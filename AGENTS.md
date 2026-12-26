@@ -29,10 +29,11 @@
 ## 远程仓库与提交
 
 - 同一分支 `main` 必须**同步推送到两个远程**，缺一不可：
-  - `origin` → GitHub：https://github.com/await-ll/Apilogue.git
+  - `origin` → GitHub：https://github.com/liufuxiang9527/Apilogue.git（旧地址 `await-ll/Apilogue` 已重定向到此，勿改回）
   - `gitee` → Gitee：https://gitee.com/await_liu/Apilogue.git
 - 每次提交后执行：`git push origin main` 和 `git push gitee main`（`main` 的上游跟踪 `origin/main`；Gitee 侧分支名也是 `main`，不要按 Gitee 默认提示改成 `master`）。
 - 只推了一个远程视为未完成。
+- 本机 GitHub 直连会超时，仓库本地配置里已为 `github.com` 单独设置系统代理（`git config --get http.https://github.com/.proxy`，值 `http://127.0.0.1:7890`）；换机器/代理端口变化时需重新配置。Gitee 直连即可。
 
 ## 约定
 
