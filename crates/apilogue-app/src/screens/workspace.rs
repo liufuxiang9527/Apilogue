@@ -1072,7 +1072,7 @@ fn core_method_color(t: &Tokens, m: CoreMethod) -> Rgba {
     }
 }
 
-fn ui_method(m: CoreMethod) -> Method {
+pub(crate) fn ui_method(m: CoreMethod) -> Method {
     match m {
         CoreMethod::Get => Method::Get,
         CoreMethod::Post => Method::Post,

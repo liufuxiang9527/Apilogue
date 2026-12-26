@@ -257,6 +257,41 @@ pub enum ScriptTarget {
     Folder(String),
 }
 
+/// What executing a global-search result does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchAction {
+    OpenRequest(String),
+    OpenEnvironment(String),
+    OpenGlobals,
+    OpenRunner,
+    OpenImport,
+    OpenEnvironmentPage,
+    OpenWebdav,
+    ToggleTheme,
+    OpenCurlImport,
+    NewCollection,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchKind {
+    Request,
+    Environment,
+    Variable,
+    Command,
+}
+
+/// One entry in the global search / command palette (COL-09).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchHit {
+    pub kind: SearchKind,
+    pub title: String,
+    pub subtitle: String,
+    /// HTTP method for request hits (rendered as a badge).
+    pub method: Option<String>,
+    pub action: SearchAction,
+    pub score: i32,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AuthLocation {
     Header,
@@ -688,6 +723,9 @@ pub struct ApilogueApp {
     pub copied: bool,
     /// Response search query (filters Body lines in success state).
     pub response_search_input: Entity<InputState>,
+    /// Global search / command palette overlay (COL-09).
+    pub show_search: bool,
+    pub search_input: Entity<InputState>,
     /// Path the response body was last saved to (shown in the response strip).
     pub response_saved: Option<String>,
     /// All environments (persisted model; the active one is mirrored by `env_rows`).
@@ -1031,6 +1069,21 @@ impl ApilogueApp {
                 _ => {}
             },
         );
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索请求、文件夹、URL、环境变量或命令…")
+        });
+        let search_sub = cx.subscribe_in(
+            &search_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { secondary, shift } if !*secondary && !*shift => {
+                    this.submit_search_first(window, cx)
+                }
+                _ => {}
+            },
+        );
 
         let url_sub = cx.subscribe_in(
             &url_input,
@@ -1222,6 +1275,7 @@ impl ApilogueApp {
             runner_data_sub,
             history_search_sub,
             response_search_sub,
+            search_sub,
         ];
         subscriptions.extend(script_subs);
         subscriptions.extend(form_subs);
@@ -1294,6 +1348,8 @@ impl ApilogueApp {
             data_dir,
             copied: false,
             response_search_input,
+            show_search: false,
+            search_input,
             response_saved: None,
             environments,
             globals,
@@ -2981,6 +3037,80 @@ impl ApilogueApp {
             }
         }
         self.bundle_feedback = Some((true, describe_bundle_summary(mode, &summary)));
+        cx.notify();
+    }
+
+    /* ----------------------------- global search ----------------------------- */
+
+    pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_search = true;
+        self.search_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn close_search(&mut self, cx: &mut Context<Self>) {
+        self.show_search = false;
+        cx.notify();
+    }
+
+    /// Run the current query and open the highest-ranked result (Enter).
+    pub fn submit_search_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.search_input.read(cx).value().to_string();
+        let first = search_workspace(&self.collections, &self.environments, &self.globals, &query)
+            .into_iter()
+            .next();
+        if let Some(hit) = first {
+            self.open_search_result(hit.action, window, cx);
+        }
+    }
+
+    /// Execute a global-search result: jump to the request / environment / page or run a command.
+    pub fn open_search_result(
+        &mut self,
+        action: SearchAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_search = false;
+        match action {
+            SearchAction::OpenRequest(id) => {
+                if request_in(&self.collections, &id).is_some() {
+                    self.go(View::Main(MainScreen::Workspace), cx);
+                    self.open_request(id, window, cx);
+                }
+            }
+            SearchAction::OpenEnvironment(id) => {
+                self.go(View::Main(MainScreen::Environment), cx);
+                self.switch_environment(id, window, cx);
+            }
+            SearchAction::OpenGlobals => {
+                self.go(View::Main(MainScreen::Environment), cx);
+                self.switch_to_globals(window, cx);
+            }
+            SearchAction::OpenRunner => self.go(View::Main(MainScreen::Runner), cx),
+            SearchAction::OpenImport => self.go(View::Main(MainScreen::Import), cx),
+            SearchAction::OpenEnvironmentPage => self.go(View::Main(MainScreen::Environment), cx),
+            SearchAction::OpenWebdav => self.go(View::Settings(SettingsTab::WebDav), cx),
+            SearchAction::ToggleTheme => {
+                let mode = if self.theme == ThemeMode::Dark {
+                    ThemeMode::Light
+                } else {
+                    ThemeMode::Dark
+                };
+                self.set_theme(mode, cx);
+            }
+            SearchAction::OpenCurlImport => {
+                self.go(View::Main(MainScreen::Workspace), cx);
+                self.open_curl_import(window, cx);
+            }
+            SearchAction::NewCollection => {
+                self.go(View::Main(MainScreen::Workspace), cx);
+                self.add_collection(cx);
+            }
+        }
         cx.notify();
     }
 
@@ -5366,6 +5496,10 @@ impl ApilogueApp {
             );
 
         let search = row()
+            .id("tb-search")
+            .cursor_pointer()
+            .hover(move |s| s.border_color(t.accent_line))
+            .on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx)))
             .w(px(430.))
             .h(px(28.))
             .px(px(10.))
@@ -5634,8 +5768,14 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let search_overlay = if self.show_search {
+            Some(screens::search::search_modal(self, &t, cx))
+        } else {
+            None
+        };
 
         let mut root = div()
+            .id("app-root")
             .relative()
             .size_full()
             .flex()
@@ -5644,6 +5784,16 @@ impl Render for ApilogueApp {
             .bg(t.bg)
             .text_color(t.text)
             .font_family(UI_FONT)
+            .on_key_down(cx.listener(
+                |this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if event.keystroke.modifiers.control
+                        && event.keystroke.key.eq_ignore_ascii_case("k")
+                    {
+                        cx.stop_propagation();
+                        this.open_search(window, cx);
+                    }
+                },
+            ))
             .child(titlebar)
             .child(div().flex_1().min_h_0().w_full().flex().flex_col().child(content))
             .child(statusbar);
@@ -5662,6 +5812,9 @@ impl Render for ApilogueApp {
         }
         if let Some(modal) = bundle_import {
             root = root.child(modal);
+        }
+        if let Some(overlay) = search_overlay {
+            root = root.child(overlay);
         }
         root
     }
@@ -5881,6 +6034,224 @@ fn build_runner_report(
         "results": result_values,
     });
     serde_json::to_string_pretty(&report).unwrap_or_default()
+}
+
+/// Search requests (name / method / URL / collection / folder path), environments,
+/// environment/global variable names and built-in commands. Matching is
+/// case-insensitive; every whitespace-separated term must appear.
+pub fn search_workspace(
+    collections: &[CollectionData],
+    environments: &[EnvironmentData],
+    globals: &[VariableData],
+    query: &str,
+) -> Vec<SearchHit> {
+    let q = query.trim().to_lowercase();
+    let terms: Vec<&str> = q.split_whitespace().collect();
+    let all_terms = |hay: &str| terms.iter().all(|t| hay.contains(t));
+    let mut hits: Vec<SearchHit> = Vec::new();
+
+    let commands: [(&str, &str, SearchAction); 9] = [
+        (
+            "新建集合",
+            "new collection add 集合 新建",
+            SearchAction::NewCollection,
+        ),
+        (
+            "导入 cURL",
+            "curl import 导入 粘贴",
+            SearchAction::OpenCurlImport,
+        ),
+        (
+            "打开集合运行器",
+            "runner run 集合运行器 运行 批量",
+            SearchAction::OpenRunner,
+        ),
+        (
+            "打开导入与迁移",
+            "import export postman bundle 导入 导出 迁移 数据包",
+            SearchAction::OpenImport,
+        ),
+        (
+            "打开环境与变量",
+            "environment env variables 环境 变量",
+            SearchAction::OpenEnvironmentPage,
+        ),
+        (
+            "编辑全局变量",
+            "globals global 全局变量 全局",
+            SearchAction::OpenGlobals,
+        ),
+        (
+            "打开 WebDAV 同步",
+            "webdav sync dav 同步 网盘",
+            SearchAction::OpenWebdav,
+        ),
+        (
+            "切换深色 / 浅色主题",
+            "theme dark light 主题 深色 浅色 外观",
+            SearchAction::ToggleTheme,
+        ),
+        (
+            "打开导入历史",
+            "history 历史",
+            SearchAction::OpenImport,
+        ),
+    ];
+    for (title, keywords, action) in commands {
+        let hay = format!("{title} {keywords}").to_lowercase();
+        if !q.is_empty() && !all_terms(&hay) {
+            continue;
+        }
+        let score = if q.is_empty() {
+            100
+        } else if title.to_lowercase().starts_with(&q) {
+            108
+        } else if title.to_lowercase().contains(&q) {
+            96
+        } else {
+            58
+        };
+        hits.push(SearchHit {
+            kind: SearchKind::Command,
+            title: title.to_string(),
+            subtitle: "命令".into(),
+            method: None,
+            action,
+            score,
+        });
+    }
+
+    if !q.is_empty() {
+        for collection in collections {
+            for req in &collection.requests {
+                let folder_path = folder_path_names(&collection.folders, req.folder_id.as_deref());
+                let folder_text = folder_path.join(" / ");
+                let hay = format!(
+                    "{} {} {} {} {}",
+                    req.name, req.method, req.url, collection.name, folder_text
+                )
+                .to_lowercase();
+                if !all_terms(&hay) {
+                    continue;
+                }
+                let name_l = req.name.to_lowercase();
+                let score = if name_l == q {
+                    150
+                } else if name_l.starts_with(&q) {
+                    130
+                } else if name_l.contains(&q) {
+                    115
+                } else if req.url.to_lowercase().contains(&q) {
+                    92
+                } else if folder_text.to_lowercase().contains(&q) {
+                    80
+                } else if collection.name.to_lowercase().contains(&q) {
+                    72
+                } else {
+                    64
+                };
+                let location = if folder_text.is_empty() {
+                    collection.name.clone()
+                } else {
+                    format!("{} / {}", collection.name, folder_text)
+                };
+                hits.push(SearchHit {
+                    kind: SearchKind::Request,
+                    title: req.name.clone(),
+                    subtitle: format!("{location} · {}", req.url),
+                    method: Some(req.method.clone()),
+                    action: SearchAction::OpenRequest(req.id.clone()),
+                    score,
+                });
+            }
+        }
+
+        for env in environments {
+            let name_l = env.name.to_lowercase();
+            if all_terms(&name_l) {
+                let score = if name_l == q {
+                    140
+                } else if name_l.starts_with(&q) {
+                    118
+                } else {
+                    98
+                };
+                hits.push(SearchHit {
+                    kind: SearchKind::Environment,
+                    title: env.name.clone(),
+                    subtitle: format!("环境 · {} 个变量", env.variables.len()),
+                    method: None,
+                    action: SearchAction::OpenEnvironment(env.id.clone()),
+                    score,
+                });
+            }
+            for var in &env.variables {
+                let key = var.key.trim();
+                if key.is_empty() {
+                    continue;
+                }
+                let hay = format!("{} {}", key, var.description).to_lowercase();
+                if !all_terms(&hay) {
+                    continue;
+                }
+                let key_l = key.to_lowercase();
+                let score = if key_l == q {
+                    126
+                } else if key_l.starts_with(&q) {
+                    106
+                } else {
+                    82
+                };
+                hits.push(SearchHit {
+                    kind: SearchKind::Variable,
+                    title: format!("{} · {}", env.name, key),
+                    subtitle: format!(
+                        "环境变量 · {}{}",
+                        if var.secret { "Secret" } else { "默认" },
+                        if var.enabled { "" } else { " · 已禁用" }
+                    ),
+                    method: None,
+                    action: SearchAction::OpenEnvironment(env.id.clone()),
+                    score,
+                });
+            }
+        }
+
+        for var in globals {
+            let key = var.key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            let hay = format!("{} {}", key, var.description).to_lowercase();
+            if !all_terms(&hay) {
+                continue;
+            }
+            let key_l = key.to_lowercase();
+            let score = if key_l == q {
+                128
+            } else if key_l.starts_with(&q) {
+                108
+            } else {
+                84
+            };
+            hits.push(SearchHit {
+                kind: SearchKind::Variable,
+                title: format!("全局变量 · {key}"),
+                subtitle: format!(
+                    "全局作用域{}{}",
+                    if var.secret { " · Secret" } else { "" },
+                    if var.enabled { "" } else { " · 已禁用" }
+                ),
+                method: None,
+                action: SearchAction::OpenGlobals,
+                score,
+            });
+        }
+    }
+
+    hits.sort_by(|a, b| b.score.cmp(&a.score));
+    hits.truncate(50);
+    hits
 }
 
 /// Folder ancestry for `folder_id` from outermost to innermost (cycle-safe:
@@ -6246,10 +6617,10 @@ mod tests {
         default_collections, default_open_tabs, describe_bundle_summary, ensure_import_folder,
         folder_path_names, header_exists, history_matches, history_request_name,
         inherited_scripts_for_request, merge_dotenv_vars, next_tab_index, parse_headers_text,
-        postman_collection_file_name, postman_environment_file_name, request_in, AuthKind,
-        AuthLocation, HistoryEntry, RunResult, VariableData,
+        postman_collection_file_name, postman_environment_file_name, request_in, search_workspace,
+        AuthKind, AuthLocation, HistoryEntry, RunResult, SearchAction, SearchKind, VariableData,
     };
-    use apilogue_storage::{BundleApplySummary, FolderData};
+    use apilogue_storage::{BundleApplySummary, EnvironmentData, FolderData};
     use apilogue_core::{
         parse_postman_collection, parse_query, KeyValue, Method, PostmanAuth, PostmanBody,
         PostmanFormField, RequestSpec,
@@ -6841,6 +7212,120 @@ mod tests {
         let mut cyclic = folders.clone();
         cyclic[0].parent_id = Some(cyclic[1].id.clone());
         assert_eq!(folder_path_names(&cyclic, Some(&cyclic[1].id)), vec!["用户", "管理"]);
+    }
+
+    #[test]
+    fn global_search_ranks_requests_env_vars_commands_and_never_leaks_secret_values() {
+        let collections = vec![CollectionData {
+            id: "col-users".into(),
+            name: "用户服务".into(),
+            pre_request_script: String::new(),
+            test_script: String::new(),
+            folders: vec![FolderData {
+                id: "fld-user".into(),
+                name: "用户".into(),
+                parent_id: None,
+                pre_request_script: String::new(),
+                test_script: String::new(),
+            }],
+            requests: vec![
+                RequestData {
+                    id: "r-get".into(),
+                    name: "Get Users".into(),
+                    folder_id: Some("fld-user".into()),
+                    method: "GET".into(),
+                    url: "https://api.example.com/users".into(),
+                    ..Default::default()
+                },
+                RequestData {
+                    id: "r-post".into(),
+                    name: "Create User".into(),
+                    folder_id: None,
+                    method: "POST".into(),
+                    url: "https://api.example.com/users".into(),
+                    ..Default::default()
+                },
+            ],
+        }];
+        let environments = vec![EnvironmentData {
+            id: "dev".into(),
+            name: "开发环境".into(),
+            variables: vec![
+                VariableData {
+                    key: "token".into(),
+                    value: "super-secret-value".into(),
+                    description: "访问令牌".into(),
+                    secret: true,
+                    enabled: true,
+                },
+                VariableData {
+                    key: "base_url".into(),
+                    value: "https://api.example.com".into(),
+                    description: "基础地址".into(),
+                    secret: false,
+                    enabled: true,
+                },
+            ],
+        }];
+        let globals = vec![VariableData {
+            key: "global_token".into(),
+            value: "global-secret-value".into(),
+            description: String::new(),
+            secret: true,
+            enabled: true,
+        }];
+
+        // Empty query shows every built-in command.
+        let commands = search_workspace(&collections, &environments, &globals, "   ");
+        assert_eq!(commands.len(), 9);
+        assert!(commands.iter().all(|h| h.kind == SearchKind::Command));
+
+        // Multi-term query matches request name + folder path, ranked first.
+        let hits = search_workspace(&collections, &environments, &globals, "users GET");
+        assert_eq!(
+            hits[0].action,
+            SearchAction::OpenRequest("r-get".into())
+        );
+        assert_eq!(hits[0].kind, SearchKind::Request);
+        assert_eq!(hits[0].method.as_deref(), Some("GET"));
+        assert!(hits[0].subtitle.contains("用户服务 / 用户"));
+        assert!(hits[0].subtitle.contains("https://api.example.com/users"));
+        assert!(!hits
+            .iter()
+            .any(|h| h.action == SearchAction::OpenRequest("r-post".into())));
+
+        // Method search finds POST requests.
+        let hits = search_workspace(&collections, &environments, &globals, "post");
+        assert!(hits
+            .iter()
+            .any(|h| h.action == SearchAction::OpenRequest("r-post".into())));
+
+        // Folder path search finds the nested request.
+        let hits = search_workspace(&collections, &environments, &globals, "用户");
+        assert!(hits
+            .iter()
+            .any(|h| h.action == SearchAction::OpenRequest("r-get".into())));
+
+        // Environment + globals variable names are searchable.
+        let hits = search_workspace(&collections, &environments, &globals, "token");
+        assert!(hits.iter().any(|h| {
+            h.kind == SearchKind::Variable
+                && h.action == SearchAction::OpenEnvironment("dev".into())
+                && h.title == "开发环境 · token"
+        }));
+        assert!(hits.iter().any(|h| {
+            h.kind == SearchKind::Variable && h.action == SearchAction::OpenGlobals
+        }));
+
+        // Command search.
+        let hits = search_workspace(&collections, &environments, &globals, "运行器");
+        assert_eq!(hits[0].action, SearchAction::OpenRunner);
+        assert_eq!(hits[0].kind, SearchKind::Command);
+
+        // Secret values are never searched / leaked.
+        assert!(search_workspace(&collections, &environments, &globals, "super-secret-value").is_empty());
+        assert!(search_workspace(&collections, &environments, &globals, "global-secret-value").is_empty());
+        assert!(search_workspace(&collections, &environments, &globals, "no-such-hit-xyz").is_empty());
     }
 
     #[test]
