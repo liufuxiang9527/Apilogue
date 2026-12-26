@@ -1,0 +1,270 @@
+//! Local persistence for Apilogue: a single JSON state file written atomically.
+//!
+//! Data directory selection:
+//! 1. `APILOGUE_DATA_DIR` env var (used by tests / portable mode / dev screenshots)
+//! 2. `%APPDATA%/Apilogue` on Windows, `~/Library/Application Support/Apilogogue`-style fallbacks otherwise
+//! 3. `.apilogue` in the current directory
+
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+pub const STATE_FILE: &str = "state.json";
+pub const STATE_SCHEMA_VERSION: u32 = 1;
+pub const MAX_HISTORY: usize = 50;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub method: String,
+    /// Raw URL as entered by the user (may contain `{{variables}}`).
+    pub url: String,
+    pub status: Option<u16>,
+    pub elapsed_ms: Option<u64>,
+    pub ok: bool,
+    /// Pre-formatted display time, e.g. `12-26 16:40`.
+    pub time: String,
+}
+
+/// Everything persisted between launches. All fields use `#[serde(default)]`
+/// so older files stay readable when new fields are added (DATA-02).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AppStateData {
+    pub schema_version: u32,
+    /// Theme id, e.g. `midnight` / `daylight`.
+    pub theme: String,
+    pub method: String,
+    pub url: String,
+    pub headers_text: String,
+    pub body_text: String,
+    pub history: Vec<HistoryEntry>,
+}
+
+impl Default for AppStateData {
+    fn default() -> Self {
+        Self {
+            schema_version: STATE_SCHEMA_VERSION,
+            theme: "midnight".into(),
+            method: "POST".into(),
+            url: String::new(),
+            headers_text: String::new(),
+            body_text: String::new(),
+            history: Vec::new(),
+        }
+    }
+}
+
+/// Resolve the directory that stores Apilogue's local state.
+pub fn default_data_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("APILOGUE_DATA_DIR") {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    if cfg!(windows) {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.trim().is_empty() {
+                return PathBuf::from(appdata).join("Apilogue");
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home).join(".apilogue");
+        }
+    }
+    PathBuf::from(".apilogue")
+}
+
+pub fn state_path(dir: &Path) -> PathBuf {
+    dir.join(STATE_FILE)
+}
+
+/// Load state; returns `None` when the file is missing, unreadable or corrupted
+/// (a corrupt file must never prevent the app from starting).
+pub fn load_state(dir: &Path) -> Option<AppStateData> {
+    let path = state_path(dir);
+    let text = fs::read_to_string(&path).ok()?;
+    match serde_json::from_str::<AppStateData>(&text) {
+        Ok(mut state) => {
+            if state.history.len() > MAX_HISTORY {
+                state.history.truncate(MAX_HISTORY);
+            }
+            Some(state)
+        }
+        Err(err) => {
+            eprintln!("apilogue: ignoring corrupted state file {}: {err}", path.display());
+            None
+        }
+    }
+}
+
+/// Write the state atomically: temp file in the same directory, fsync, then rename.
+pub fn save_state(dir: &Path, state: &AppStateData) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let mut data = state.clone();
+    data.schema_version = STATE_SCHEMA_VERSION;
+    if data.history.len() > MAX_HISTORY {
+        data.history.truncate(MAX_HISTORY);
+    }
+    let bytes = serde_json::to_vec_pretty(&data).map_err(io::Error::other)?;
+    atomic_write(&state_path(dir), &bytes)
+}
+
+/// Atomically replace `path` with `bytes` (DATA-09).
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?
+        .to_string_lossy();
+    let tmp = parent.join(format!(".{file_name}.tmp"));
+
+    let write_result = (|| -> io::Result<()> {
+        let mut file = File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "apilogue-storage-test-{}-{tag}-{n}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn sample_state() -> AppStateData {
+        AppStateData {
+            theme: "daylight".into(),
+            method: "GET".into(),
+            url: "{{base_url}}/v1/users".into(),
+            headers_text: "Accept: application/json".into(),
+            body_text: "{\"name\":\"林知夏\"}".into(),
+            history: vec![HistoryEntry {
+                method: "POST".into(),
+                url: "{{base_url}}/v1/users".into(),
+                status: Some(201),
+                elapsed_ms: Some(12),
+                ok: true,
+                time: "12-26 16:40".into(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn save_load_roundtrip() {
+        let dir = temp_dir("roundtrip");
+        let state = sample_state();
+        save_state(&dir, &state).unwrap();
+        let loaded = load_state(&dir).expect("state should load");
+        // schema_version is always refreshed on save.
+        let mut expected = state.clone();
+        expected.schema_version = STATE_SCHEMA_VERSION;
+        assert_eq!(loaded, expected);
+        assert_eq!(loaded.history.len(), 1);
+        assert_eq!(loaded.history[0].status, Some(201));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_and_corrupted_files_do_not_panic() {
+        let dir = temp_dir("corrupt");
+        assert!(load_state(&dir).is_none());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(state_path(&dir), b"{ this is not json").unwrap();
+        assert!(load_state(&dir).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_old_file_uses_defaults() {
+        let dir = temp_dir("partial");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(state_path(&dir), br#"{"theme":"daylight","url":"https://example.com"}"#).unwrap();
+        let loaded = load_state(&dir).unwrap();
+        assert_eq!(loaded.theme, "daylight");
+        assert_eq!(loaded.url, "https://example.com");
+        assert_eq!(loaded.method, "POST"); // serde(default)
+        assert!(loaded.history.is_empty());
+        assert_eq!(loaded.schema_version, STATE_SCHEMA_VERSION);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_replaces_and_leaves_no_temp_file() {
+        let dir = temp_dir("atomic");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        atomic_write(&path, b"first").unwrap();
+        atomic_write(&path, b"second").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_is_capped_on_save_and_load() {
+        let dir = temp_dir("history-cap");
+        let mut state = AppStateData::default();
+        state.history = (0..MAX_HISTORY + 10)
+            .map(|i| HistoryEntry {
+                method: "GET".into(),
+                url: format!("https://example.com/{i}"),
+                status: Some(200),
+                elapsed_ms: Some(1),
+                ok: true,
+                time: "01-01 00:00".into(),
+            })
+            .collect();
+        save_state(&dir, &state).unwrap();
+        let loaded = load_state(&dir).unwrap();
+        assert_eq!(loaded.history.len(), MAX_HISTORY);
+        assert_eq!(loaded.history[0].url, "https://example.com/0");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn data_dir_env_override_is_used() {
+        let dir = temp_dir("env-dir");
+        let old = std::env::var("APILOGUE_DATA_DIR").ok();
+        unsafe {
+            std::env::set_var("APILOGUE_DATA_DIR", &dir);
+        }
+        assert_eq!(default_data_dir(), dir);
+        match old {
+            Some(v) => unsafe { std::env::set_var("APILOGUE_DATA_DIR", v) },
+            None => unsafe { std::env::remove_var("APILOGUE_DATA_DIR") },
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

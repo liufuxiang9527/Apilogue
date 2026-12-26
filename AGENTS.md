@@ -2,33 +2,45 @@
 
 ## 仓库现状
 
-- 处于**静态 UI 原型 + 核心请求链路**阶段：`docs/` 是需求与设计稿；代码有 3 个 crate：
+- 处于**静态 UI 原型 + 核心请求链路 + 本地持久化**阶段：`docs/` 是需求与设计稿；代码有 4 个 crate：
   - `crates/apilogue-app`：Rust + GPUI 的 7 个页面（`screens/*.rs` 对应设计稿 01–07）；
   - `crates/apilogue-core`：无 UI/无网络 —— 请求模型、`{{变量}}` 替换、请求准备/校验、演示数据（11 个单测）；
-  - `crates/apilogue-http`：reqwest blocking 传输 —— 发送、超时、错误分类、charset 解码（7 个单测）。
-- `docs/FEATURES.md` §5 里的 `apilogue-script / storage / sync / updater / cli` 仍未创建。
-- 可交互范围：页面导航、深/浅主题切换、更新弹窗开关；**主工作区**（01）的 URL 输入（可编辑，支持 `{{变量}}` 与回车发送）、方法按钮循环切换、发送请求、Loading/成功/错误响应展示（真实 JSON 高亮 + 滚动、charset 解码、状态/耗时/大小/版本）。其余页面与按钮仍是静态展示（响应 Headers/Raw 标签、环境编辑、WebDAV、Runner、导入等未接真实逻辑）。
+  - `crates/apilogue-http`：reqwest blocking 传输 —— 发送、超时、错误分类、charset 解码（7 个单测）；
+  - `crates/apilogue-storage`：本地 `state.json` 持久化 —— 原子写入、损坏回退、历史上限（6 个单测）。
+- `docs/FEATURES.md` §5 里的 `apilogue-script / sync / updater / cli` 仍未创建。
+- 可交互范围：页面导航、深/浅主题切换（持久化）、更新弹窗开关；**主工作区**（01）：
+  - URL 输入（可编辑、`{{变量}}`、未定义变量警告、回车发送）、方法按钮循环切换；
+  - 请求标签页：`Body`（多行 Textarea 编辑，自动识别 JSON/Text 并补 Content-Type）、`Headers`（每行 `Name: Value`，`#` 注释，支持变量）、`参数/授权/脚本/设置`（占位说明，参数徽章统计 URL 查询参数）；
+  - 发送请求、Loading/成功/错误响应；响应标签 `Body`（Pretty/Raw 切换、JSON 高亮、滚动、截断提示）/`Headers`（列表）/`Cookies`（解析 Set-Cookie）；复制响应体到剪贴板；
+  - 左侧「历史」：记录每次发送（方法/URL/状态/耗时/时间，最多 50 条）、点击恢复 URL+方法、清空；
+  - 本地持久化：主题、方法、URL、Headers、Body、历史写入 `state.json`（`APILOGUE_DATA_DIR` → `%APPDATA%\Apilogue` → `$HOME/.apilogue`）。
+- 其余页面与按钮仍是静态展示（环境编辑、WebDAV、Runner、导入等未接真实逻辑）。
 
 ## 构建与运行
 
 - 工具链：Rust stable **≥ 1.101**（`gpui-macros 0.3` 需要 `trim_prefix_suffix`，1.96 会 E0658）；Windows 需 MSVC BuildTools。
 - 本机首次 `cargo fetch/build` 若访问 crates.io 超时，先设 `$env:CARGO_HTTP_PROXY='http://127.0.0.1:7890'`（系统代理端口）；依赖现已缓存。
-- 命令：`cargo build -p apilogue-app`、`cargo run -p apilogue-app`（dev profile 为依赖开 `opt-level=3`，见根 `Cargo.toml`）；测试：`cargo test -p apilogue-core -p apilogue-http`（18 个单测，含本地 TCP mock server 的真实 HTTP 收发/超时/GBK 解码）。
-- 演示真实发送：`APILOGUE_BASE_URL=http://127.0.0.1:<port>` 可覆盖内置环境变量 `{{base_url}}`（默认 `https://api.apilogue.dev` 是示例域名，直接发会连接失败——正常）；请求体目前固定为 `apilogue_core::DEFAULT_BODY_JSON` 加 `Accept`/`X-Tenant-Id` 头（暂无 Headers/Body 编辑器）。
+- 命令：`cargo build -p apilogue-app`、`cargo run -p apilogue-app`（dev profile 为依赖开 `opt-level=3`，见根 `Cargo.toml`）；测试：`cargo test --workspace`（24 个单测：core 11 + http 7 + storage 6，含本地 TCP mock server 的真实 HTTP 收发/超时/GBK 解码与原子写入）。
+- 演示真实发送：`APILOGUE_BASE_URL=http://127.0.0.1:<port>` 可覆盖内置环境变量 `{{base_url}}`（默认 `https://api.apilogue.dev` 是示例域名，直接发会连接失败——正常）。
+- 数据目录：`APILOGUE_DATA_DIR` 可覆盖本地持久化目录（`scripts/shot.ps1` 已用独立临时目录保证截图确定）；默认 Windows 为 `%APPDATA%\Apilogue\state.json`。
+- 默认值：URL `{{base_url}}/{{api_version}}/users`、Headers `Accept: application/json` + `X-Tenant-Id: {{tenant_id}}`、Body 为 `apilogue_core::DEFAULT_BODY_JSON`（均定义在 `app.rs` / `core`），发送时 Header 未填 Content-Type 则按 Body 自动补充。
 - 视觉回归：`powershell -ExecutionPolicy Bypass -File scripts/shot.ps1 -Start <workspace|env|runner|import|webdav|appearance|update> -Theme <dark|light> -Out <png>`；它启动 exe 并用 `PrintWindow` 截图（必须先 `cargo build`）。
 - 直达调试：`APILOGUE_START`、`APILOGUE_THEME` 环境变量可指定初始界面 / 主题（见 `app.rs::new`）。
 
 ## 代码结构与约定（crates/apilogue-app）
 
 - `src/main.rs`：1568×968 无边框窗口（`appears_transparent: true`），初始化 `gpui_kit::init` + `AllAssets`。
-- `src/app.rs`：`ApilogueApp { view, theme, show_update }`；`View::Main(MainScreen::{Workspace,Environment,Runner,Import})` / `View::Settings(SettingsTab::{WebDav,Appearance})`；渲染标题栏、状态栏、弹窗层并分发 `screens::*::render`。
+- `src/app.rs`：`ApilogueApp` 状态（`view`、`theme`、`show_update`、`url_input: Entity<InputState>`、`headers_input/body_input: Entity<TextareaState>`、`method`、`request_tab/sidebar_tab/response_tab/body_mode`、`response: ResponseState::{Sample,Loading,Success,Error}`、`warnings`、`history`、`data_dir`、`copied`）；`View::Main(MainScreen::{Workspace,Environment,Runner,Import})` / `View::Settings(SettingsTab::{WebDav,Appearance})`；渲染标题栏、状态栏、弹窗层并分发 `screens::*::render`；`persist()` 原子写 `state.json`，`restore_history()`、`copy_response()` 也在此。
 - `src/theme.rs` + `themes/*.json` + `build.rs`：`build.rs` 自动嵌入 `themes/*.json` 生成注册表；`tokens(ThemeMode)` 解析为 `Tokens`。**新增主题 = 新增 JSON，勿把颜色写回代码**；改 token 后两个主题都要重新截图检查。
 - `src/ui.rs`：共享原语（`txt/mono/paragraph/button/pill/tag/method_tag/icon_btn/card/section_label/...`）。所有组件颜色取 `Tokens` 字段，不要硬编码色值（极少数主题色板/预览缩略图除外）。
 - `src/icons.rs`：自绘内联 SVG（`Ic` 枚举 → `Icon::default().data(svg)`），与 `docs/design/mockups/icons.js` 对应；不要用 emoji 当图标。
 - `src/screens/*.rs`：每个文件对应一张设计稿（`workspace`=01、`environment`=02、`webdav`=03、`runner`=04、`import`=05、`update`=06、`appearance`=07）；`settings_common.rs` 提供设置页侧栏与 `page_head`。
-- 请求链路：`app.rs::send_request` → `apilogue_core::prepare(&RequestSpec, &vars)`（返回 `PreparedRequest` + 未定义变量 warnings）→ `cx.background_spawn(async move { apilogue_http::send(&prepared) })` → `cx.spawn` 里 `this.update(cx, ...)` 写回 `ResponseState::{Sample,Loading,Success,Error}` → `workspace.rs::response_panel` 按状态分发。
+- 请求链路：`app.rs::send_request` 读取三个输入（`url_input.read(cx).value()` / `headers_input` / `body_input`）→ `parse_headers_text`（逐行 `Name: Value`，错误行进入 warnings）构造 `RequestSpec` → `apilogue_core::prepare(&RequestSpec, &vars)`（返回 `PreparedRequest` + warnings）→ `cx.background_spawn(async move { apilogue_http::send(&prepared) })` → `cx.spawn` 里 `this.update(cx, ...)` 写入历史、`ResponseState`、`persist(cx)`、`cx.notify()` → `workspace.rs::response_panel` 按 `response`/`response_tab`/`body_mode` 分发渲染。
 - 注意 `apilogue-http` 用的是 **reqwest::blocking**（内部自带 Tokio runtime），不要改成 async reqwest 直接 `.await` 在 GPUI 执行器里（会因缺少 Tokio reactor 报错/panic）；如要换 async 需配独立 Tokio runtime。
-- `workspace.rs` 里 `Input::new(&app.url_input)` 来自 `gpui_kit::component::input`；`InputState` 在 `ApilogueApp::new(window, cx)` 创建，回车发送通过 `cx.subscribe_in` 监听 `InputEvent::PressEnter`。动态响应体在 `workspace.rs`：`body_to_lines`（JSON→行/Token 或原始文本）→ `code_scroll`（`overflow_y_scroll`，大响应截断上限 `MAX_BODY_CHARS`/`MAX_RENDER_LINES`）。
+- `workspace.rs` 的输入控件：URL 用 `Input::new(&app.url_input)`，Headers/Body 用 `Textarea::new(&app.body_input / &app.headers_input)`，均在 `ApilogueApp::new(window, cx)` 创建并 `.appearance(false).bordered(false)` 嵌进自定义编辑器；事件通过 `cx.subscribe_in` 监听（URL `PressEnter` 发送、`Blur` 保存；Textarea `Change` → `notify` 刷新行号/徽章，`Blur` → 保存）。
+- 请求标签页：`RequestTab` + `req_tab_btn`（带 id 的点击切换）；`body_editor`/`headers_editor`/`placeholder_editor` 分支；徽章动态计算（`query_param_count`、Headers 有效行数、Body JSON/Text 识别）。
+- 响应标签页：`ResponseTab` + `res_tab_btn`；`Body` 根据 `BodyMode` 用 `body_to_lines(..., pretty)` → `code_scroll`（`overflow_y_scroll`，大响应截断上限 `MAX_BODY_CHARS`/`MAX_RENDER_LINES`）；`Headers`/`Cookies` 用 `headers_panel`/`cookies_panel`；`Sample` 状态的响应来自 `SAMPLE_RESPONSE_TEXT`/`SAMPLE_RESPONSE_RAW` 常量。
+- 历史与持久化：`apilogue_storage::{AppStateData, HistoryEntry, load_state, save_state, default_data_dir}`；`MAX_HISTORY=50`；`persist(cx: &App)` 从各输入读取当前文本；`restore_history` 用 `url_input.update(cx, |s, cx| s.set_value(url, window, cx))`。存储文件用 `#[serde(default)]` 兼容旧字段，损坏文件 `load_state` 返回 `None`。
 
 ## GPUI 易踩坑
 
@@ -40,7 +52,9 @@
 - 多段富文本一行内混排用多个 `row()` 子节点（或 `paragraph(format!(...))` 整段），不要在一个 `txt()` 里拼接多色。
 - 写颜色透明度用 `rgba(0xRRGGBBAA)` / `alpha_hex(0xRRGGBB, a)`，`Tokens` 里已是 `Rgba`（可 `.into()` 为 `Hsla`）。
 - 点击发送等异步提交统一在 `cx.background_spawn`（阻塞任务）→ `cx.spawn(async move |this, cx| { let r = task.await; this.update(cx, |this, cx| { ...; cx.notify(); }); })` 模式，见 `app.rs::send_request`。
-- GPUI `Input` 要用 `.appearance(false).bordered(false).focus_bordered(false)` 嵌进自定义容器，并显式设置 `.text_size/.font_family/.text_color`；其 `InputState::value(cx)` 读取当前文本。
+- GPUI `Input` 用 `.appearance(false).bordered(false).focus_bordered(false)`，`Textarea` 用 `.appearance(false).bordered(false)`，嵌进自定义容器并显式设置 `.text_size/.font_family/.text_color`；当前版本 `InputState`/`TextareaState` 的 `value()` 不需要参数（`state.read(cx).value()`）。
+- `InputState::set_value(value, window, cx)` 需要 `&mut Window`，在 `on_click` 回调里通过第三个参数 `window` 传入（见 `restore_history`）。
+- 数值格式化/时间：`now_display()` 用 `time::macros::format_description!`（`time` crate 需同时启用 `formatting` 与 `macros` feature）。
 - `apilogue-core` 未定义模板变量时保留 `{{name}}` 并在 URL 解析时被 percent-encode（`{{x}}` → `%7B%7Bx%7D%7D`），同时返回 warning；修改相关逻辑时同步更新 `apilogue-core` 单测。
 
 ## 需求单一来源

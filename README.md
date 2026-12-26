@@ -2,7 +2,7 @@
 
 对标 Postman 的本地优先、离线可用的桌面端 API 调试工具，使用 **Rust + GPUI** 构建。
 
-> 当前阶段：**静态 UI 原型 + 核心请求链路**。7 个界面已按 `docs/design/` 设计稿实现；主工作区已可真实发送 HTTP 请求（URL 可编辑、方法切换、`{{变量}}` 替换、响应/错误/字符集解码展示）。脚本、集合 Runner、WebDAV 同步、导入解析、本地持久化等仍为静态展示。
+> 当前阶段：**静态 UI 原型 + 核心请求链路 + 本地持久化**。7 个界面已按 `docs/design/` 设计稿实现；主工作区已可编辑 URL / Headers / Body、真实发送 HTTP 请求、切换响应 Body/Headers/Cookies 与 Pretty/Raw、记录请求历史并持久化到本地。脚本、集合 Runner、WebDAV 同步、导入解析等仍为静态展示。
 
 ## 文档
 
@@ -19,16 +19,26 @@
 # $env:CARGO_HTTP_PROXY = "http://127.0.0.1:7890"
 cargo run -p apilogue-app
 
-# 单元测试（核心模型 / 变量替换 / HTTP 传输）
-cargo test -p apilogue-core -p apilogue-http
+# 单元测试（核心模型 / HTTP 传输 / 本地存储，共 24 个）
+cargo test --workspace
 ```
 
 ### 主工作区已可真实发送请求
 
-- 点击 **URL 输入框**修改地址：支持 `{{变量}}` 模板，默认变量来自内置「开发环境」（`base_url`、`api_version`、`token`、`tenant_id`）；未定义变量会保留原样并在面包屑旁给出黄色警告。
-- 点击 **方法按钮**在 `GET → POST → PUT → PATCH → DELETE → HEAD → OPTIONS` 间循环切换。
-- 点击 **发送**（或 URL 输入框内按 Enter）在后台发送 `POST` 请求（当前请求体为设计稿中的 JSON 示例，请求头含 `Accept`、`X-Tenant-Id`、`Content-Type`）。
-- 响应区实时展示：状态码（2xx 绿 / 3xx 黄 / 4xx·5xx 红）、耗时、大小、HTTP 版本、响应头数量、Cookie 数量；响应体自动按 `Content-Type` 的 charset 解码（支持 GBK/GB18030 等），JSON 自动格式化并语法高亮；响应体为空/过大/非 JSON 也有对应展示；网络失败/超时/非法 URL 显示可读错误。
+- **URL 输入框**：可编辑，支持 `{{变量}}` 模板，默认变量来自内置「开发环境」（`base_url`、`api_version`、`token`、`tenant_id`）；未定义变量保留原样并在面包屑旁给出黄色警告；输入框内按 Enter 发送。
+- **方法按钮**：点击循环 `GET → POST → PUT → PATCH → DELETE → HEAD → OPTIONS`。
+- **请求标签页**：
+  - `Body`：多行代码编辑器，可编辑任意文本/JSON，`raw · JSON` / `raw · Text` 徽章自动识别；发送时 JSON 自动补 `Content-Type: application/json`，其他文本补 `Content-Type: text/plain; charset=utf-8`。
+  - `Headers`：每行一个 `Name: Value` 的文本编辑器（`#` 开头为注释、支持 `{{变量}}`），数量徽章实时统计；无法解析的行会被忽略并给出黄色警告。
+  - `参数` / `授权` / `脚本` / `设置`：保留设计稿标签，当前显示占位说明；`参数` 徽章会实时统计 URL 中的查询参数个数。
+- **响应区**：
+  - 实时展示状态码（2xx 绿 / 3xx 黄 / 4xx·5xx 红）、耗时、大小、HTTP 版本。
+  - 标签可切换：`Body`（Pretty / Raw 切换；JSON 自动格式化 + 语法高亮 + 滚动；非 JSON 原文；空/过大响应提示）、`Headers`（真实响应头列表）、`Cookies`（解析 `Set-Cookie` 的名称/值与属性）。
+  - 点击复制按钮将响应体写入系统剪贴板，底部提示「已复制到剪贴板」。
+  - 自动按 `Content-Type` 的 charset 解码（支持 GBK/GB18030 等）；网络失败/超时/非法 URL 显示可读错误。
+- **请求历史与本地持久化**：
+  - 每次发送都会记录到左侧「历史」（最新在前，最多 50 条，含方法 / URL / 状态码 / 耗时 / 时间）；点击历史条目可恢复 URL 与方法，支持一键清空。
+  - 主题、方法、URL、Headers、Body 与历史自动保存到本地 `state.json`（Windows 默认 `%APPDATA%\Apilogue\state.json`，可用 `APILOGUE_DATA_DIR` 指定目录），写入采用临时文件 + `fsync` + 原子重命名；损坏的状态文件会被忽略而不是阻止启动。
 - 开发演示：用 `APILOGUE_BASE_URL` 可临时覆盖 `{{base_url}}`，例如指向本机测试服务：
 
 ```powershell
@@ -90,6 +100,8 @@ apilogue/
 │  └─ src/{lib,model,template}.rs  # 请求模型、{{变量}} 替换、请求准备与校验、默认演示数据（11 个单测）
 ├─ crates/apilogue-http/        # HTTP 传输层（reqwest blocking）
 │  └─ src/lib.rs                # 发送、超时、错误分类、charset 解码、响应解析（7 个单测）
+├─ crates/apilogue-storage/     # 本地持久化（状态文件、原子写入、历史）
+│  └─ src/lib.rs                # 数据目录、load/save、损坏回退、schema 版本（6 个单测）
 ├─ crates/apilogue-app/         # GPUI 桌面应用
 │  ├─ build.rs                  # 扫描 themes/*.json 生成主题注册表（新增主题只加 JSON）
 │  ├─ themes/midnight.json      # 深邃午夜（默认，深色）
@@ -107,6 +119,6 @@ apilogue/
 
 ## 当前范围说明
 
-- 已实现：7 个页面的静态布局与视觉、页面导航、深/亮主题实时切换、更新弹窗开关；**主工作区真实请求链路**（URL 编辑、方法切换、变量替换与未定义变量警告、发送/加载/成功/错误状态、真实响应头/耗时/大小/版本、charset 解码、JSON 高亮与滚动查看）。
-- 尚未实现（后续迭代）：请求头/参数/请求体可视化编辑、环境与变量界面交互、响应 Headers/Cookies/Raw 标签切换与复制、历史记录、集合 CRUD、脚本与断言、集合运行器逻辑、WebDAV 同步、导入解析、在线更新逻辑、偏好持久化等。
+- 已实现：7 个页面的静态布局与视觉、页面导航、深/亮主题实时切换（含持久化）、更新弹窗开关；**主工作区真实请求链路**（URL / Headers / Body 编辑、方法切换、变量替换与未定义变量警告、发送/加载/成功/错误状态、真实响应头/耗时/大小/版本、charset 解码、响应 Body/Headers/Cookies 与 Pretty/Raw 切换、复制响应体、JSON 高亮与滚动）；**请求历史**（记录 / 恢复 / 清空）与**本地持久化**（原子写入、损坏回退）。
+- 尚未实现（后续迭代）：参数表格/授权/脚本/请求设置的可视化编辑、响应搜索与 Preview、保存响应到文件、环境与变量界面交互、集合 CRUD、脚本与断言、集合运行器逻辑、WebDAV 同步、导入解析、在线更新逻辑等。
 - 主题系统已按 M18 资源化：`crates/apilogue-app/themes/<id>.json` 提供 Token 与语法配色，由 `build.rs` 自动嵌入注册表；新增主题只需添加 JSON 文件（并在设置页加入对应入口/卡片）。

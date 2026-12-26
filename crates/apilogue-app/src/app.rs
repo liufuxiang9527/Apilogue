@@ -4,9 +4,11 @@ use crate::icons::{icon, Ic};
 use crate::screens;
 use crate::theme::{tokens, ThemeMode, Tokens};
 use crate::ui::*;
-use apilogue_core::Method;
-use gpui_kit::component::input::{InputEvent, InputState};
+use apilogue_core::{Body, KeyValue, Method, RequestSpec};
+use apilogue_storage::{AppStateData, HistoryEntry, MAX_HISTORY};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::*;
+use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MainScreen {
@@ -37,17 +39,61 @@ pub enum ResponseState {
     Error(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SidebarTab {
+    Collections,
+    History,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RequestTab {
+    Params,
+    Auth,
+    Headers,
+    Body,
+    Script,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ResponseTab {
+    Body,
+    Headers,
+    Cookies,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BodyMode {
+    Pretty,
+    Raw,
+}
+
+pub const DEFAULT_HEADERS_TEXT: &str = "Accept: application/json\nX-Tenant-Id: {{tenant_id}}";
+
 pub struct ApilogueApp {
     pub view: View,
     pub theme: ThemeMode,
     pub show_update: bool,
     /// Editable request URL (defaults to `{{base_url}}/{{api_version}}/users`).
     pub url_input: Entity<InputState>,
+    /// Editable raw request headers (`Name: value` per line).
+    pub headers_input: Entity<TextareaState>,
+    /// Editable raw request body (JSON / text).
+    pub body_input: Entity<TextareaState>,
     /// Request method, cycled by clicking the method selector.
     pub method: Method,
+    pub request_tab: RequestTab,
+    pub response_tab: ResponseTab,
+    pub body_mode: BodyMode,
+    pub sidebar_tab: SidebarTab,
     pub response: ResponseState,
     /// Warnings from the last request preparation (undefined variables etc).
     pub warnings: Vec<String>,
+    /// Recent requests (newest first), persisted to the local data dir.
+    pub history: Vec<HistoryEntry>,
+    pub data_dir: PathBuf,
+    /// Whether the response body was copied since the last send.
+    pub copied: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -64,42 +110,174 @@ impl ApilogueApp {
             "appearance" => View::Settings(SettingsTab::Appearance),
             _ => View::Main(MainScreen::Workspace),
         };
-        let theme = if std::env::var("APILOGUE_THEME").map(|v| v == "light").unwrap_or(false) {
-            ThemeMode::Light
-        } else {
-            ThemeMode::Dark
+        let data_dir = apilogue_storage::default_data_dir();
+        let saved = apilogue_storage::load_state(&data_dir).unwrap_or_default();
+
+        let theme = match std::env::var("APILOGUE_THEME") {
+            Ok(v) if v == "light" => ThemeMode::Light,
+            Ok(_) => ThemeMode::Dark,
+            Err(_) => {
+                if saved.theme == "daylight" {
+                    ThemeMode::Light
+                } else {
+                    ThemeMode::Dark
+                }
+            }
         };
+        let method = Method::from_name(&saved.method).unwrap_or(Method::Post);
         let default_url = apilogue_core::default_request().url;
+        let saved_url = if saved.url.trim().is_empty() {
+            default_url
+        } else {
+            saved.url.clone()
+        };
+        let saved_headers = if saved.headers_text.trim().is_empty() {
+            DEFAULT_HEADERS_TEXT.to_string()
+        } else {
+            saved.headers_text.clone()
+        };
+        let saved_body = if saved.body_text.trim().is_empty() {
+            apilogue_core::DEFAULT_BODY_JSON.to_string()
+        } else {
+            saved.body_text.clone()
+        };
+
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .default_value(default_url)
+                .default_value(saved_url)
                 .placeholder("输入请求 URL，例如 https://api.example.com/v1/users")
         });
-        let enter_sub = cx.subscribe_in(
+        let headers_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(7)
+                .default_value(saved_headers)
+                .placeholder("每行一个 Header，例如：Accept: application/json")
+        });
+        let body_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(9)
+                .default_value(saved_body)
+                .placeholder("请求体，例如 JSON")
+        });
+
+        let url_sub = cx.subscribe_in(
             &url_input,
             window,
-            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
-                if matches!(
-                    event,
-                    InputEvent::PressEnter {
-                        secondary: false,
-                        shift: false
-                    }
-                ) {
-                    this.send_request(cx);
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::PressEnter { secondary, shift } if !*secondary && !*shift => {
+                    this.send_request(cx)
                 }
+                InputEvent::Blur => this.persist(cx),
+                _ => {}
             },
         );
+        let headers_sub = cx.subscribe_in(
+            &headers_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::Blur => this.persist(cx),
+                _ => {}
+            },
+        );
+        let body_sub = cx.subscribe_in(
+            &body_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::Blur => this.persist(cx),
+                _ => {}
+            },
+        );
+
         Self {
             view,
             theme,
             show_update: start == "update",
             url_input,
-            method: Method::Post,
+            headers_input,
+            body_input,
+            method,
+            request_tab: RequestTab::Body,
+            response_tab: ResponseTab::Body,
+            body_mode: BodyMode::Pretty,
+            sidebar_tab: SidebarTab::Collections,
             response: ResponseState::Sample,
             warnings: Vec::new(),
-            _subscriptions: vec![enter_sub],
+            history: saved.history,
+            data_dir,
+            copied: false,
+            _subscriptions: vec![url_sub, headers_sub, body_sub],
         }
+    }
+
+    /// Save the editable workspace state to the local data directory.
+    pub fn persist(&self, cx: &App) {
+        let state = AppStateData {
+            schema_version: apilogue_storage::STATE_SCHEMA_VERSION,
+            theme: match self.theme {
+                ThemeMode::Dark => "midnight".to_string(),
+                ThemeMode::Light => "daylight".to_string(),
+            },
+            method: self.method.as_str().to_string(),
+            url: self.url_input.read(cx).value().to_string(),
+            headers_text: self.headers_input.read(cx).value().to_string(),
+            body_text: self.body_input.read(cx).value().to_string(),
+            history: self.history.clone(),
+        };
+        if let Err(err) = apilogue_storage::save_state(&self.data_dir, &state) {
+            eprintln!("apilogue: failed to save local state: {err}");
+        }
+    }
+
+    fn push_history(
+        &mut self,
+        method: String,
+        url: String,
+        status: Option<u16>,
+        elapsed_ms: Option<u64>,
+        ok: bool,
+    ) {
+        self.history.insert(
+            0,
+            HistoryEntry {
+                method,
+                url,
+                status,
+                elapsed_ms,
+                ok,
+                time: now_display(),
+            },
+        );
+        self.history.truncate(MAX_HISTORY);
+    }
+
+    /// Restore a history entry into the request editor.
+    pub fn restore_history(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.history.get(index).cloned() else {
+            return;
+        };
+        if let Some(method) = Method::from_name(&entry.method) {
+            self.method = method;
+        }
+        let url = entry.url.clone();
+        self.url_input
+            .update(cx, |state, cx| state.set_value(url, window, cx));
+        self.warnings.clear();
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Copy the current response body to the system clipboard.
+    pub fn copy_response(&mut self, cx: &mut Context<Self>) {
+        let text = match &self.response {
+            ResponseState::Success(data) => data.body_text.clone(),
+            ResponseState::Sample => crate::screens::workspace::SAMPLE_RESPONSE_TEXT.to_string(),
+            _ => return,
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied = true;
+        cx.notify();
     }
 
     /// Prepare and execute the current request on GPUI's background executor.
@@ -107,9 +285,27 @@ impl ApilogueApp {
         if matches!(self.response, ResponseState::Loading) {
             return;
         }
-        let mut spec = apilogue_core::default_request();
-        spec.method = self.method;
-        spec.url = self.url_input.read(cx).value().to_string();
+        self.copied = false;
+
+        let raw_url = self.url_input.read(cx).value().to_string();
+        let headers_text = self.headers_input.read(cx).value().to_string();
+        let body_text = self.body_input.read(cx).value().to_string();
+        let (headers, header_notes) = parse_headers_text(&headers_text);
+
+        let mut spec = RequestSpec::new(self.method, raw_url.clone());
+        spec.headers = headers;
+        if !body_text.trim().is_empty() {
+            let content_type = if serde_json::from_str::<serde_json::Value>(&body_text).is_ok() {
+                "application/json".to_string()
+            } else {
+                "text/plain; charset=utf-8".to_string()
+            };
+            spec.body = Some(Body::Raw {
+                content_type,
+                content: body_text,
+            });
+        }
+        spec.timeout_ms = Some(30_000);
 
         let mut vars = apilogue_core::default_variables();
         // Developer/demo override, e.g. point {{base_url}} at a local test server.
@@ -121,27 +317,39 @@ impl ApilogueApp {
         }
 
         match apilogue_core::prepare(&spec, &vars) {
-            Ok((prepared, warnings)) => {
+            Ok((prepared, mut warnings)) => {
+                warnings.extend(header_notes);
                 self.warnings = warnings;
                 self.response = ResponseState::Loading;
+                self.persist(cx);
                 cx.notify();
 
+                let method_str = self.method.as_str().to_string();
                 let background = cx.background_spawn(async move { apilogue_http::send(&prepared) });
                 cx.spawn(async move |this, cx| {
                     let result = background.await;
                     let _ = this.update(cx, |this, cx| {
+                        let (status, elapsed, ok) = match &result {
+                            Ok(data) => (Some(data.status), Some(data.elapsed_ms as u64), true),
+                            Err(_) => (None, None, false),
+                        };
+                        this.push_history(method_str, raw_url, status, elapsed, ok);
                         this.response = match result {
                             Ok(data) => ResponseState::Success(data),
                             Err(err) => ResponseState::Error(err.to_string()),
                         };
+                        this.persist(cx);
                         cx.notify();
                     });
                 })
                 .detach();
             }
             Err(err) => {
-                self.warnings.clear();
+                self.warnings = header_notes;
+                let method_str = self.method.as_str().to_string();
+                self.push_history(method_str, raw_url, None, None, false);
                 self.response = ResponseState::Error(err.to_string());
+                self.persist(cx);
                 cx.notify();
             }
         }
@@ -158,6 +366,7 @@ impl ApilogueApp {
 
     pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         self.theme = mode;
+        self.persist(cx);
         cx.notify();
     }
 
@@ -452,4 +661,30 @@ impl Render for ApilogueApp {
         }
         root
     }
+}
+
+/// Parse the raw headers editor text: one `Name: value` per line; blank lines
+/// and `#` comments are ignored; malformed lines are skipped with a warning.
+fn parse_headers_text(text: &str) -> (Vec<KeyValue>, Vec<String>) {
+    let mut headers = Vec::new();
+    let mut notes = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match line.split_once(':') {
+            Some((name, value)) if !name.trim().is_empty() => {
+                headers.push(KeyValue::new(name.trim(), value.trim()));
+            }
+            Some(_) => notes.push(format!("Headers 第 {} 行缺少名称，已忽略", idx + 1)),
+            None => notes.push(format!("Headers 第 {} 行缺少冒号，已忽略", idx + 1)),
+        }
+    }
+    (headers, notes)
+}
+
+fn now_display() -> String {
+    let format = time::macros::format_description!("[month]-[day] [hour]:[minute]");
+    time::OffsetDateTime::now_utc().format(format).unwrap_or_default()
 }

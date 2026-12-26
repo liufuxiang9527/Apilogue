@@ -244,7 +244,7 @@ docs/design/
 - 修改设计 token 只需改 `mockups/styles.css` 顶部 `:root` 与 `[data-theme="light"]`；新增界面按 `01` 的骨架复制即可。
 - `06-update-dialog.html` 通过 iframe 引用 `01-workspace-dark.html` 作为模糊背景，修改 01 会自动同步到 06。
 - 实现落点（Rust + GPUI 阶段）：布局参数、颜色 token、组件状态直接映射到 gpui-component 主题；变量胶囊/风险项文案统一走 M17 多语言 key；图标采用 SVG 资源而非 emoji。
-- **静态原型实现对照**：已落地位于 `crates/apilogue-app`，`src/screens/*.rs` 与 01–07 设计稿一一对应；主题 Token 已按 M18 资源化为 `crates/apilogue-app/themes/*.json`（`build.rs` 自动嵌入注册表，新增主题 = 新增 JSON 文件）。其中 01 工作区已接入真实请求链路（`apilogue-core` + `apilogue-http`）：URL 输入框可编辑、方法按钮循环切换、发送后以真实的 Loading/Success/Error 状态替换设计稿的示例响应。
+- **静态原型实现对照**：已落地位于 `crates/apilogue-app`，`src/screens/*.rs` 与 01–07 设计稿一一对应；主题 Token 已按 M18 资源化为 `crates/apilogue-app/themes/*.json`（`build.rs` 自动嵌入注册表，新增主题 = 新增 JSON 文件）。其中 01 工作区已接入真实请求链路（`apilogue-core` + `apilogue-http` + `apilogue-storage`）：URL / Headers / Body 可编辑、方法按钮循环切换、发送后以真实的 Loading/Success/Error 状态替换设计稿的示例响应，响应 Body/Headers/Cookies 与 Pretty/Raw 可切换、支持复制响应体，请求历史与编辑状态本地持久化。
 
 ---
 

@@ -4,6 +4,7 @@ members = [
     "crates/apilogue-app",
     "crates/apilogue-core",
     "crates/apilogue-http",
+    "crates/apilogue-storage",
 ]
 
 [workspace.package]

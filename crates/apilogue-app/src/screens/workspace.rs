@@ -1,17 +1,24 @@
 ﻿//! 01 · 请求工作区（深色主界面）
 
-use crate::app::{ApilogueApp, MainScreen, ResponseState, SettingsTab, View};
+use crate::app::{
+    ApilogueApp, BodyMode, MainScreen, RequestTab, ResponseState, ResponseTab, SettingsTab,
+    SidebarTab, View,
+};
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
 use crate::ui::*;
 use apilogue_core::{human_size, Method as CoreMethod};
 use apilogue_http::HttpResponseData;
-use gpui_kit::component::input::Input;
+use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::*;
 
 const LINE_H: f32 = 23.5;
 const MAX_BODY_CHARS: usize = 200_000;
 const MAX_RENDER_LINES: usize = 400;
+
+/// Pretty sample response shown before the first request is sent (design 01).
+pub const SAMPLE_RESPONSE_TEXT: &str = "{\n  \"id\": \"usr_8f3a2c\",\n  \"name\": \"林知夏\",\n  \"email\": \"zhixia@example.com\",\n  \"role\": \"admin\",\n  \"status\": \"active\",\n  \"createdAt\": \"2026-12-26T08:14:22Z\"\n}";
+const SAMPLE_RESPONSE_RAW: &str = r#"{"id":"usr_8f3a2c","name":"林知夏","email":"zhixia@example.com","role":"admin","status":"active","createdAt":"2026-12-26T08:14:22Z"}"#;
 
 pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
@@ -27,7 +34,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 .w_full()
                 .flex()
                 .flex_row()
-                .child(sidebar(&t, cx))
+                .child(sidebar(app, &t, cx))
                 .child(main_panels(app, &t, cx)),
         )
         .into_any_element()
@@ -120,8 +127,10 @@ fn tab(t: &Tokens, m: Method, name: &'static str, active: bool, first: bool) -> 
 
 /* ----------------------------- sidebar ----------------------------- */
 
-fn sidebar(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
+    let collections_active = app.sidebar_tab == SidebarTab::Collections;
+    let history_active = app.sidebar_tab == SidebarTab::History;
 
     let seg_btn = |ic: Ic, label: &'static str, active: bool| -> Div {
         let b = row()
@@ -155,7 +164,14 @@ fn sidebar(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
         .border_1()
         .border_color(t.line)
         .rounded(px(9.))
-        .child(seg_btn(Ic::Layers, "集合", true))
+        .child(
+            seg_btn(Ic::Layers, "集合", collections_active)
+                .id("seg-collections")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sidebar_tab = SidebarTab::Collections;
+                    cx.notify();
+                })),
+        )
         .child(
             seg_btn(Ic::Globe, "环境", false)
                 .id("seg-env")
@@ -163,53 +179,169 @@ fn sidebar(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
                     this.go(View::Main(MainScreen::Environment), cx)
                 })),
         )
-        .child(seg_btn(Ic::History, "历史", false));
-
-    let head = row()
-        .justify_between()
-        .pt(px(10.))
-        .pb(px(6.))
-        .pl(px(16.))
-        .pr(px(12.))
         .child(
-            row()
-                .gap(px(6.))
-                .child(normal("集合", 11., t.text_faint))
-                .child(txt("5", 11., t.text_muted, FontWeight::SEMIBOLD)),
-        )
-        .child(
-            row()
-                .child(icon_btn(Ic::Folder, t.text_muted, 13., 24., t.panel_2))
-                .child(
-                    div().id("col-plus").on_click(cx.listener(|this, _, _, cx| {
-                        this.go(View::Main(MainScreen::Import), cx)
-                    })).child(icon_btn(Ic::Plus, t.text_muted, 13., 24., t.panel_2)),
-                ),
+            seg_btn(Ic::History, "历史", history_active)
+                .id("seg-history")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sidebar_tab = SidebarTab::History;
+                    cx.notify();
+                })),
         );
 
-    let tree = col()
-        .flex_1()
-        .min_h(px(0.))
-        .px(px(8.))
-        .overflow_hidden()
-        .child(group_row(&t, Ic::ChevDown, t.accent_text, "用户服务", "4"))
-        .child(leaf_row(&t, Method::Get, "获取用户列表", false))
-        .child(leaf_row(&t, Method::Get, "获取用户详情", false))
-        .child(leaf_row(&t, Method::Post, "创建用户", true))
-        .child(leaf_row(&t, Method::Del, "删除用户", false))
-        .child(spacer(0., 6.))
-        .child(group_row(&t, Ic::ChevDown, t.m_put, "订单服务", "3"))
-        .child(leaf_row(&t, Method::Post, "创建订单", false))
-        .child(leaf_row(&t, Method::Get, "订单详情", false))
-        .child(leaf_row(&t, Method::Del, "取消订单", false))
-        .child(spacer(0., 6.))
-        .child(group_row(&t, Ic::ChevDown, t.m_post, "认证接口", "2"))
-        .child(leaf_row(&t, Method::Post, "登录", false))
-        .child(leaf_row(&t, Method::Post, "刷新 Token", false))
-        .child(spacer(0., 6.))
-        .child(group_row(&t, Ic::ChevRight, t.m_ws, "WebSocket", "2"))
-        .child(spacer(0., 6.))
-        .child(group_row(&t, Ic::ChevRight, t.m_patch, "文件上传", "2"));
+    let body: AnyElement = if history_active {
+        let head = row()
+            .justify_between()
+            .pt(px(10.))
+            .pb(px(6.))
+            .pl(px(16.))
+            .pr(px(8.))
+            .child(
+                row()
+                    .gap(px(6.))
+                    .child(normal("历史", 11., t.text_faint))
+                    .child(txt(app.history.len().to_string(), 11., t.text_muted, FontWeight::SEMIBOLD)),
+            )
+            .child(if app.history.is_empty() {
+                div().into_any_element()
+            } else {
+                row()
+                    .id("history-clear")
+                    .h(px(24.))
+                    .px(px(8.))
+                    .gap(px(4.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.panel_2))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.history.clear();
+                        this.persist(cx);
+                        cx.notify();
+                    }))
+                    .child(icon(Ic::Trash, t.text_faint, 11.))
+                    .child(normal("清空", 11., t.text_faint))
+                    .into_any_element()
+            });
+
+        let mut list = col().px(px(8.)).pb(px(8.));
+        if app.history.is_empty() {
+            list = list.child(
+                col()
+                    .items_center()
+                    .pt(px(90.))
+                    .gap(px(6.))
+                    .child(icon(Ic::History, t.text_faint, 20.))
+                    .child(normal("暂无请求历史", 11.5, t.text_faint))
+                    .child(normal("发送请求后会自动记录", 10.5, t.text_faint)),
+            );
+        } else {
+            for (idx, entry) in app.history.iter().enumerate() {
+                let method = CoreMethod::from_name(&entry.method).unwrap_or(CoreMethod::Get);
+                let m_ui = ui_method(method);
+                let (status_txt, status_color) = match entry.status {
+                    Some(code) => {
+                        let (fg, _, _) = tone_colors(&t, status_tone(code));
+                        (code.to_string(), fg)
+                    }
+                    None => ("失败".to_string(), t.danger_text),
+                };
+                let mut sub = row()
+                    .gap(px(6.))
+                    .child(txt(status_txt, 10.5, status_color, FontWeight::SEMIBOLD));
+                if let Some(ms) = entry.elapsed_ms {
+                    sub = sub.child(normal(format!("{ms} ms"), 10.5, t.text_faint));
+                }
+                sub = sub.child(normal(entry.time.clone(), 10.5, t.text_faint));
+                list = list.child(
+                    row()
+                        .id(("hist", idx))
+                        .h(px(50.))
+                        .px(px(8.))
+                        .gap(px(8.))
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.panel))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.restore_history(idx, window, cx);
+                        }))
+                        .child(method_tag(&t, m_ui, 17., 34., 9.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(3.))
+                                .child(normal(entry.url.clone(), 11.5, t.text_2).truncate())
+                                .child(sub),
+                        ),
+                );
+            }
+        }
+
+        col()
+            .flex_1()
+            .min_h(px(0.))
+            .child(head)
+            .child(
+                div()
+                    .id("history-list")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .child(list),
+            )
+            .into_any_element()
+    } else {
+        let head = row()
+            .justify_between()
+            .pt(px(10.))
+            .pb(px(6.))
+            .pl(px(16.))
+            .pr(px(12.))
+            .child(
+                row()
+                    .gap(px(6.))
+                    .child(normal("集合", 11., t.text_faint))
+                    .child(txt("5", 11., t.text_muted, FontWeight::SEMIBOLD)),
+            )
+            .child(
+                row()
+                    .child(icon_btn(Ic::Folder, t.text_muted, 13., 24., t.panel_2))
+                    .child(
+                        div()
+                            .id("col-plus")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.go(View::Main(MainScreen::Import), cx)
+                            }))
+                            .child(icon_btn(Ic::Plus, t.text_muted, 13., 24., t.panel_2)),
+                    ),
+            );
+
+        let tree = col()
+            .flex_1()
+            .min_h(px(0.))
+            .px(px(8.))
+            .overflow_hidden()
+            .child(group_row(&t, Ic::ChevDown, t.accent_text, "用户服务", "4"))
+            .child(leaf_row(&t, Method::Get, "获取用户列表", false))
+            .child(leaf_row(&t, Method::Get, "获取用户详情", false))
+            .child(leaf_row(&t, Method::Post, "创建用户", true))
+            .child(leaf_row(&t, Method::Del, "删除用户", false))
+            .child(spacer(0., 6.))
+            .child(group_row(&t, Ic::ChevDown, t.m_put, "订单服务", "3"))
+            .child(leaf_row(&t, Method::Post, "创建订单", false))
+            .child(leaf_row(&t, Method::Get, "订单详情", false))
+            .child(leaf_row(&t, Method::Del, "取消订单", false))
+            .child(spacer(0., 6.))
+            .child(group_row(&t, Ic::ChevDown, t.m_post, "认证接口", "2"))
+            .child(leaf_row(&t, Method::Post, "登录", false))
+            .child(leaf_row(&t, Method::Post, "刷新 Token", false))
+            .child(spacer(0., 6.))
+            .child(group_row(&t, Ic::ChevRight, t.m_ws, "WebSocket", "2"))
+            .child(spacer(0., 6.))
+            .child(group_row(&t, Ic::ChevRight, t.m_patch, "文件上传", "2"));
+        col().flex_1().min_h(px(0.)).child(head).child(tree).into_any_element()
+    };
 
     let footer = row()
         .flex_none()
@@ -225,19 +357,7 @@ fn sidebar(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
         .on_click(cx.listener(|this, _, _, cx| {
             this.go(View::Settings(SettingsTab::WebDav), cx)
         }))
-        .child(
-            div()
-                .flex_none()
-                .size(px(32.))
-                .rounded(px(9.))
-                .bg(t.accent_soft)
-                .border_1()
-                .border_color(t.accent_line)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(Ic::Cloud, t.accent_text, 16.)),
-        )
+        .child(icon_box(Ic::Cloud, t.accent_text, 16., 32., 9., t.accent_soft))
         .child(
             col()
                 .gap(px(2.))
@@ -255,8 +375,7 @@ fn sidebar(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
         .border_r_1()
         .border_color(t.line)
         .child(seg)
-        .child(head)
-        .child(tree)
+        .child(body)
         .child(footer)
         .into_any_element()
 }
@@ -369,6 +488,16 @@ fn core_method_color(t: &Tokens, m: CoreMethod) -> Rgba {
     }
 }
 
+fn ui_method(m: CoreMethod) -> Method {
+    match m {
+        CoreMethod::Get => Method::Get,
+        CoreMethod::Post => Method::Post,
+        CoreMethod::Put => Method::Put,
+        CoreMethod::Patch => Method::Patch,
+        CoreMethod::Delete | CoreMethod::Head | CoreMethod::Options => Method::Del,
+    }
+}
+
 fn request_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
     let method = app.method;
@@ -449,17 +578,37 @@ fn request_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
                 .child(icon(Ic::ChevDown, send_fg, 12.)),
         );
 
+    let url_text = app.url_input.read(cx).value().to_string();
+    let headers_text = app.headers_input.read(cx).value().to_string();
+    let body_text = app.body_input.read(cx).value().to_string();
+    let params_count = query_param_count(&url_text);
+    let headers_count = headers_text
+        .lines()
+        .filter(|line| {
+            let line = line.trim();
+            !line.is_empty() && !line.starts_with('#') && line.contains(':')
+        })
+        .count();
+    let body_badge = if body_text.trim().is_empty() {
+        Some("none".to_string())
+    } else if serde_json::from_str::<serde_json::Value>(&body_text).is_ok() {
+        Some("raw · JSON".to_string())
+    } else {
+        Some("raw · Text".to_string())
+    };
+
+    let current_tab = app.request_tab;
     let tabs = row()
         .h(px(34.))
         .border_b_1()
         .border_color(t.line)
         .mb(px(10.))
-        .child(req_tab(&t, "参数", Some("2"), false))
-        .child(req_tab(&t, "授权", Some("Bearer"), false))
-        .child(req_tab(&t, "Headers", Some("5"), false))
-        .child(req_tab(&t, "Body", Some("raw · JSON"), true))
-        .child(req_tab(&t, "脚本", None, false))
-        .child(req_tab(&t, "设置", None, false))
+        .child(req_tab_btn(&t, cx, current_tab, RequestTab::Params, "参数", Some(params_count.to_string())))
+        .child(req_tab_btn(&t, cx, current_tab, RequestTab::Auth, "授权", None))
+        .child(req_tab_btn(&t, cx, current_tab, RequestTab::Headers, "Headers", Some(headers_count.to_string())))
+        .child(req_tab_btn(&t, cx, current_tab, RequestTab::Body, "Body", body_badge))
+        .child(req_tab_btn(&t, cx, current_tab, RequestTab::Script, "脚本", None))
+        .child(req_tab_btn(&t, cx, current_tab, RequestTab::Settings, "设置", None))
         .child(div().flex_1())
         .child(
             row()
@@ -479,43 +628,34 @@ fn request_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
                 .child(icon_btn(Ic::Save, t.text_muted, 13., 24., t.panel_2)),
         );
 
-    // request JSON body
-    let mut code = col().flex_1().min_w(px(0.)).pt(px(12.));
-    code = code
-        .child(brace_line(&t, "{"))
-        .child(kv_line(&t, 16., "\"name\"", "\"林知夏\"", t.syn_str, true))
-        .child(kv_line(&t, 16., "\"email\"", "\"zhixia@example.com\"", t.syn_str, true))
-        .child(kv_line(&t, 16., "\"role\"", "\"admin\"", t.syn_str, true))
-        .child(
-            row()
-                .h(px(LINE_H))
-                .pl(px(16.))
-                .child(mono("\"tags\"", 12.5, t.syn_key, FontWeight::NORMAL))
-                .child(mono(":", 12.5, t.syn_punc, FontWeight::NORMAL))
-                .child(spacer(4., 0.))
-                .child(mono("[", 12.5, t.syn_punc, FontWeight::NORMAL))
-                .child(mono("\"internal\"", 12.5, t.syn_str, FontWeight::NORMAL))
-                .child(mono(",", 12.5, t.syn_punc, FontWeight::NORMAL))
-                .child(spacer(4., 0.))
-                .child(mono("\"beta\"", 12.5, t.syn_str, FontWeight::NORMAL))
-                .child(mono("],", 12.5, t.syn_punc, FontWeight::NORMAL)),
-        )
-        .child(kv_line(&t, 16., "\"notify\"", "true", t.syn_bool, false))
-        .child(brace_line(&t, "}"));
-
-    let editor = div()
-        .flex_1()
-        .min_h(px(0.))
-        .w_full()
-        .flex()
-        .flex_row()
-        .bg(t.code_bg)
-        .border_1()
-        .border_color(t.line)
-        .rounded(px(10.))
-        .overflow_hidden()
-        .child(gutter(&t, 7))
-        .child(code);
+    let editor: AnyElement = match current_tab {
+        RequestTab::Body => body_editor(app, &t, cx),
+        RequestTab::Headers => headers_editor(app, &t, headers_count),
+        RequestTab::Params => placeholder_editor(
+            &t,
+            Ic::Braces,
+            "参数",
+            "查询参数表格将在后续迭代开放；当前可直接在 URL 中使用 ?a=1&b=2，参数数量会自动统计。",
+        ),
+        RequestTab::Auth => placeholder_editor(
+            &t,
+            Ic::Lock,
+            "授权",
+            "Bearer / Basic / API Key 等授权配置将在后续迭代开放；当前可在 Headers 中手动填写 Authorization。",
+        ),
+        RequestTab::Script => placeholder_editor(
+            &t,
+            Ic::Terminal,
+            "脚本",
+            "Pre-request / Tests 脚本将在后续迭代开放。",
+        ),
+        RequestTab::Settings => placeholder_editor(
+            &t,
+            Ic::Settings,
+            "设置",
+            "当前固定：超时 30 s · 最多跟随 10 次重定向 · 自动校验 TLS 证书。",
+        ),
+    };
 
     col()
         .flex_none()
@@ -530,7 +670,26 @@ fn request_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
         .into_any_element()
 }
 
-fn req_tab(t: &Tokens, label: &'static str, badge: Option<&'static str>, active: bool) -> AnyElement {
+fn request_tab_id(tab: RequestTab) -> &'static str {
+    match tab {
+        RequestTab::Params => "reqtab-params",
+        RequestTab::Auth => "reqtab-auth",
+        RequestTab::Headers => "reqtab-headers",
+        RequestTab::Body => "reqtab-body",
+        RequestTab::Script => "reqtab-script",
+        RequestTab::Settings => "reqtab-settings",
+    }
+}
+
+fn req_tab_btn(
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    current: RequestTab,
+    tab: RequestTab,
+    label: &'static str,
+    badge: Option<String>,
+) -> AnyElement {
+    let active = current == tab;
     let mut el = row()
         .relative()
         .h_full()
@@ -572,17 +731,131 @@ fn req_tab(t: &Tokens, label: &'static str, badge: Option<&'static str>, active:
                 .bg(t.accent),
         );
     }
-    el.into_any_element()
+    el.id(request_tab_id(tab))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.request_tab = tab;
+            cx.notify();
+        }))
+        .into_any_element()
+}
+
+fn query_param_count(url: &str) -> usize {
+    let Some((_, rest)) = url.split_once('?') else {
+        return 0;
+    };
+    let query = rest.split('#').next().unwrap_or(rest);
+    query
+        .split('&')
+        .filter(|part| !part.trim().is_empty())
+        .count()
+}
+
+fn editor_shell(t: &Tokens) -> Div {
+    div()
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .flex()
+        .flex_row()
+        .bg(t.code_bg)
+        .border_1()
+        .border_color(t.line)
+        .rounded(px(10.))
+        .overflow_hidden()
+}
+
+fn body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let t = *t;
+    let line_count = app.body_input.read(cx).value().lines().count().max(1);
+    editor_shell(&t)
+        .child(gutter(&t, line_count.min(20)))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .px(px(12.))
+                .py(px(8.))
+                .child(
+                    Textarea::new(&app.body_input)
+                        .appearance(false)
+                        .bordered(false)
+                        .h_full()
+                        .w_full()
+                        .text_size(px(12.5))
+                        .font_family(MONO_FONT)
+                        .text_color(t.code_fg),
+                ),
+        )
+        .into_any_element()
+}
+
+fn headers_editor(app: &ApilogueApp, t: &Tokens, header_count: usize) -> AnyElement {
+    let t = *t;
+    col()
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .gap(px(6.))
+        .child(
+            editor_shell(&t)
+                .child(gutter(&t, header_count.max(1)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .child(
+                            Textarea::new(&app.headers_input)
+                                .appearance(false)
+                                .bordered(false)
+                                .h_full()
+                                .w_full()
+                                .text_size(px(12.5))
+                                .font_family(MONO_FONT)
+                                .text_color(t.code_fg),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .flex_none()
+                .gap(px(6.))
+                .child(icon(Ic::Info, t.text_faint, 12.))
+                .child(normal(
+                    "每行一个 Header：Name: Value；# 开头为注释；支持 {{变量}}；Content-Type 未填写时按 Body 自动补充",
+                    11.,
+                    t.text_faint,
+                )),
+        )
+        .into_any_element()
+}
+
+fn placeholder_editor(t: &Tokens, ic: Ic, title: &'static str, desc: &'static str) -> AnyElement {
+    editor_shell(t)
+        .items_center()
+        .justify_center()
+        .child(
+            col()
+                .items_center()
+                .gap(px(8.))
+                .child(icon_box(ic, t.text_faint, 18., 40., 12., t.panel))
+                .child(semibold(title, 13., t.text_2))
+                .child(div().w(px(480.)).child(paragraph(desc, 11.5, t.text_muted))),
+        )
+        .into_any_element()
 }
 
 /* ----------------------------- response ----------------------------- */
 
 fn response_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     match &app.response {
-        ResponseState::Sample => sample_panel(t, cx),
-        ResponseState::Loading => loading_panel(t),
-        ResponseState::Success(data) => success_panel(t, data),
-        ResponseState::Error(message) => error_panel(t, message),
+        ResponseState::Sample => sample_panel(app, t, cx),
+        ResponseState::Loading => loading_panel(t, cx),
+        ResponseState::Success(data) => success_panel(app, t, data, cx),
+        ResponseState::Error(message) => error_panel(t, message, cx),
     }
 }
 
@@ -596,16 +869,23 @@ fn status_tone(status: u16) -> Tone {
     }
 }
 
-fn response_actions(t: &Tokens) -> AnyElement {
+fn response_actions(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     row()
         .gap(px(1.))
-        .child(icon_btn(Ic::Copy, t.text_muted, 13., 24., t.panel_2))
+        .child(
+            div()
+                .id("res-copy")
+                .rounded(px(7.))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.copy_response(cx)))
+                .child(icon_btn(Ic::Copy, t.text_muted, 13., 24., t.panel_2)),
+        )
         .child(icon_btn(Ic::Save, t.text_muted, 13., 24., t.panel_2))
         .child(icon_btn(Ic::More, t.text_muted, 13., 24., t.panel_2))
         .into_any_element()
 }
 
-fn loading_panel(t: &Tokens) -> AnyElement {
+fn loading_panel(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
     let head = row()
         .h(px(28.))
@@ -614,7 +894,7 @@ fn loading_panel(t: &Tokens) -> AnyElement {
         .child(bold("响应", 13., t.text))
         .child(pill(&t, Tone::Neutral, Some(Ic::Refresh), "请求中…"))
         .child(div().flex_1())
-        .child(response_actions(&t));
+        .child(response_actions(&t, cx));
     let body = div()
         .flex_1()
         .min_h(px(0.))
@@ -648,7 +928,7 @@ fn loading_panel(t: &Tokens) -> AnyElement {
         .into_any_element()
 }
 
-fn error_panel(t: &Tokens, message: &str) -> AnyElement {
+fn error_panel(t: &Tokens, message: &str, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
     let head = row()
         .h(px(28.))
@@ -657,7 +937,7 @@ fn error_panel(t: &Tokens, message: &str) -> AnyElement {
         .child(bold("响应", 13., t.text))
         .child(pill(&t, Tone::Danger, Some(Ic::Alert), "请求失败"))
         .child(div().flex_1())
-        .child(response_actions(&t));
+        .child(response_actions(&t, cx));
     let body = div()
         .flex_1()
         .min_h(px(0.))
@@ -696,12 +976,7 @@ fn error_panel(t: &Tokens, message: &str) -> AnyElement {
         .into_any_element()
 }
 
-fn res_tab_dyn(
-    t: &Tokens,
-    label: &'static str,
-    badge: Option<String>,
-    active: bool,
-) -> AnyElement {
+fn res_tab_dyn(t: &Tokens, label: &'static str, badge: Option<String>, active: bool) -> Div {
     let mut el = row()
         .relative()
         .h(px(30.))
@@ -728,7 +1003,233 @@ fn res_tab_dyn(
                 .bg(t.accent),
         );
     }
-    el.into_any_element()
+    el
+}
+
+fn res_tab_id(tab: ResponseTab) -> &'static str {
+    match tab {
+        ResponseTab::Body => "rtab-body",
+        ResponseTab::Headers => "rtab-headers",
+        ResponseTab::Cookies => "rtab-cookies",
+    }
+}
+
+fn res_tab_btn(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    tab: ResponseTab,
+    label: &'static str,
+    badge: Option<String>,
+) -> AnyElement {
+    let active = app.response_tab == tab;
+    res_tab_dyn(t, label, badge, active)
+        .id(res_tab_id(tab))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.response_tab = tab;
+            cx.notify();
+        }))
+        .into_any_element()
+}
+
+fn body_mode_btn(
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    mode: BodyMode,
+    label: &'static str,
+    active: bool,
+) -> AnyElement {
+    let id = match mode {
+        BodyMode::Pretty => "body-pretty",
+        BodyMode::Raw => "body-raw",
+    };
+    let el = row()
+        .id(id)
+        .h(px(22.))
+        .px(px(9.))
+        .rounded(px(5.))
+        .justify_center()
+        .cursor_pointer();
+    let el = if active {
+        el.bg(t.panel_3)
+            .child(txt(label, 11., t.text, FontWeight::SEMIBOLD))
+    } else {
+        el.child(normal(label, 11., t.text_muted))
+    };
+    el.on_click(cx.listener(move |this, _, _, cx| {
+        this.body_mode = mode;
+        cx.notify();
+    }))
+    .into_any_element()
+}
+
+fn response_tools(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    row()
+        .gap(px(8.))
+        .ml(px(8.))
+        .child(
+            row()
+                .p(px(2.))
+                .gap(px(2.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(t.line)
+                .bg(t.input)
+                .child(body_mode_btn(t, cx, BodyMode::Pretty, "Pretty", app.body_mode == BodyMode::Pretty))
+                .child(body_mode_btn(t, cx, BodyMode::Raw, "Raw", app.body_mode == BodyMode::Raw))
+                .child(
+                    row()
+                        .h(px(22.))
+                        .px(px(9.))
+                        .justify_center()
+                        .child(normal("Preview", 11., t.text_faint)),
+                ),
+        )
+        .child(
+            row()
+                .w(px(150.))
+                .h(px(26.))
+                .px(px(8.))
+                .gap(px(6.))
+                .rounded(px(7.))
+                .bg(t.input)
+                .border_1()
+                .border_color(t.line)
+                .child(icon(Ic::Search, t.text_faint, 11.))
+                .child(normal("搜索响应…", 11.5, t.text_faint)),
+        )
+        .child(icon_btn(Ic::Link, t.text_muted, 13., 24., t.panel_2))
+        .into_any_element()
+}
+
+fn code_placeholder(t: &Tokens, text: &'static str) -> AnyElement {
+    div()
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(t.code_bg)
+        .border_1()
+        .border_color(t.line)
+        .rounded(px(10.))
+        .child(normal(text, 12., t.text_faint))
+        .into_any_element()
+}
+
+fn headers_panel(t: &Tokens, headers: &[(String, String)]) -> AnyElement {
+    let t = *t;
+    let mut list = col().py(px(6.));
+    if headers.is_empty() {
+        list = list.child(
+            row()
+                .h(px(34.))
+                .pl(px(14.))
+                .child(normal("（无响应头）", 12., t.text_faint)),
+        );
+    }
+    for (name, value) in headers {
+        list = list.child(
+            row()
+                .px(px(12.))
+                .py(px(6.))
+                .gap(px(12.))
+                .border_b_1()
+                .border_color(t.line)
+                .child(div().w(px(210.)).flex_none().child(mono(name.clone(), 11.5, t.syn_key, FontWeight::MEDIUM)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .child(mono(value.clone(), 11.5, t.code_fg, FontWeight::NORMAL).text_ellipsis()),
+                ),
+        );
+    }
+    div()
+        .id("response-headers")
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .bg(t.code_bg)
+        .border_1()
+        .border_color(t.line)
+        .rounded(px(10.))
+        .overflow_hidden()
+        .child(
+            div()
+                .id("response-headers-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .child(list),
+        )
+        .into_any_element()
+}
+
+fn cookies_panel(t: &Tokens, headers: &[(String, String)]) -> AnyElement {
+    let t = *t;
+    let cookies: Vec<(String, String)> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+        .map(|(_, v)| match v.split_once(';') {
+            Some((pair, attrs)) => (pair.trim().to_string(), attrs.trim().to_string()),
+            None => (v.trim().to_string(), String::new()),
+        })
+        .collect();
+
+    let mut list = col().py(px(6.));
+    if cookies.is_empty() {
+        list = list.child(
+            row()
+                .h(px(34.))
+                .pl(px(14.))
+                .child(normal("无 Cookie（响应未包含 Set-Cookie）", 12., t.text_faint)),
+        );
+    }
+    for (pair, attrs) in cookies {
+        let (name, value) = pair.split_once('=').unwrap_or((pair.as_str(), ""));
+        list = list.child(
+            row()
+                .px(px(12.))
+                .py(px(7.))
+                .gap(px(10.))
+                .border_b_1()
+                .border_color(t.line)
+                .child(mono(name.to_string(), 11.5, t.syn_key, FontWeight::SEMIBOLD))
+                .child(mono("=", 11.5, t.code_fg, FontWeight::NORMAL))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .flex_none()
+                        .child(mono(value.to_string(), 11.5, t.code_fg, FontWeight::NORMAL)),
+                )
+                .child(div().flex_1())
+                .child(normal(attrs, 10.5, t.text_faint)),
+        );
+    }
+    div()
+        .id("response-cookies")
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .bg(t.code_bg)
+        .border_1()
+        .border_color(t.line)
+        .rounded(px(10.))
+        .overflow_hidden()
+        .child(
+            div()
+                .id("response-cookies-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .child(list),
+        )
+        .into_any_element()
 }
 
 fn info_chip(t: &Tokens, label: String) -> AnyElement {
@@ -897,6 +1398,7 @@ fn body_to_lines(
     body: &str,
     t: &Tokens,
     original_len: usize,
+    pretty: bool,
 ) -> (Vec<CodeLine>, Option<String>) {
     let mut note: Option<String> = None;
     let mut text = body.to_string();
@@ -915,20 +1417,16 @@ fn body_to_lines(
 
     let mut lines: Vec<CodeLine> = if text.trim().is_empty() {
         Vec::new()
-    } else if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
-        let mut ls = Vec::new();
-        json_lines(&value, 0, None, false, t, &mut ls);
-        ls
+    } else if pretty {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+            let mut ls = Vec::new();
+            json_lines(&value, 0, None, false, t, &mut ls);
+            ls
+        } else {
+            raw_lines(&text, t)
+        }
     } else {
-        text.lines()
-            .map(|line| CodeLine {
-                indent: 0,
-                toks: vec![CodeTok {
-                    text: line.replace('\t', "    ").chars().take(800).collect(),
-                    color: t.code_fg,
-                }],
-            })
-            .collect()
+        raw_lines(&text, t)
     };
 
     if lines.len() > MAX_RENDER_LINES {
@@ -939,6 +1437,18 @@ fn body_to_lines(
         });
     }
     (lines, note)
+}
+
+fn raw_lines(text: &str, t: &Tokens) -> Vec<CodeLine> {
+    text.lines()
+        .map(|line| CodeLine {
+            indent: 0,
+            toks: vec![CodeTok {
+                text: line.replace('\t', "    ").chars().take(800).collect(),
+                color: t.code_fg,
+            }],
+        })
+        .collect()
 }
 
 fn code_scroll(t: &Tokens, lines: &[CodeLine], note: Option<&str>) -> AnyElement {
@@ -1017,8 +1527,14 @@ fn code_scroll(t: &Tokens, lines: &[CodeLine], note: Option<&str>) -> AnyElement
         .into_any_element()
 }
 
-fn success_panel(t: &Tokens, data: &HttpResponseData) -> AnyElement {
+fn success_panel(
+    app: &ApilogueApp,
+    t: &Tokens,
+    data: &HttpResponseData,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
     let t = *t;
+    let copied = app.copied;
     let tone = status_tone(data.status);
     let mut status_label = data.status.to_string();
     if !data.status_text.trim().is_empty() {
@@ -1041,7 +1557,7 @@ fn success_panel(t: &Tokens, data: &HttpResponseData) -> AnyElement {
         .child(meta(&t, None, human_size(data.body_bytes_len), true))
         .child(meta(&t, None, data.http_version.clone(), true))
         .child(div().flex_1())
-        .child(response_actions(&t));
+        .child(response_actions(&t, cx));
 
     let cookie_count = data
         .headers
@@ -1052,44 +1568,34 @@ fn success_panel(t: &Tokens, data: &HttpResponseData) -> AnyElement {
         .h(px(32.))
         .mb(px(8.))
         .gap(px(2.))
-        .child(res_tab_dyn(&t, "Body", None, true))
-        .child(res_tab_dyn(&t, "Headers", Some(data.headers.len().to_string()), false))
-        .child(res_tab_dyn(&t, "Cookies", Some(cookie_count.to_string()), false))
-        .child(res_tab_dyn(&t, "耗时", None, false))
-        .child(
-            row()
-                .gap(px(8.))
-                .ml(px(8.))
-                .child(
-                    row()
-                        .p(px(2.))
-                        .gap(px(2.))
-                        .rounded(px(7.))
-                        .border_1()
-                        .border_color(t.line)
-                        .bg(t.input)
-                        .child(seg_mini(&t, "Pretty", true))
-                        .child(seg_mini(&t, "Raw", false))
-                        .child(seg_mini(&t, "Preview", false)),
-                )
-                .child(
-                    row()
-                        .w(px(150.))
-                        .h(px(26.))
-                        .px(px(8.))
-                        .gap(px(6.))
-                        .rounded(px(7.))
-                        .bg(t.input)
-                        .border_1()
-                        .border_color(t.line)
-                        .child(icon(Ic::Search, t.text_faint, 11.))
-                        .child(normal("搜索响应…", 11.5, t.text_faint)),
-                )
-                .child(icon_btn(Ic::Link, t.text_muted, 13., 24., t.panel_2)),
-        );
+        .child(res_tab_btn(app, &t, cx, ResponseTab::Body, "Body", None))
+        .child(res_tab_btn(
+            app,
+            &t,
+            cx,
+            ResponseTab::Headers,
+            "Headers",
+            Some(data.headers.len().to_string()),
+        ))
+        .child(res_tab_btn(
+            app,
+            &t,
+            cx,
+            ResponseTab::Cookies,
+            "Cookies",
+            Some(cookie_count.to_string()),
+        ))
+        .child(response_tools(app, &t, cx));
 
-    let (lines, note) = body_to_lines(&data.body_text, &t, data.body_bytes_len);
-    let editor = code_scroll(&t, &lines, note.as_deref());
+    let editor: AnyElement = match app.response_tab {
+        ResponseTab::Headers => headers_panel(&t, &data.headers),
+        ResponseTab::Cookies => cookies_panel(&t, &data.headers),
+        ResponseTab::Body => {
+            let pretty = app.body_mode == BodyMode::Pretty;
+            let (lines, note) = body_to_lines(&data.body_text, &t, data.body_bytes_len, pretty);
+            code_scroll(&t, &lines, note.as_deref())
+        }
+    };
 
     let content_type = data
         .headers
@@ -1101,16 +1607,23 @@ fn success_panel(t: &Tokens, data: &HttpResponseData) -> AnyElement {
         .map(|v| v.split(';').next().unwrap_or(v).trim().to_string())
         .unwrap_or_else(|| "—".to_string());
 
+    let strip_left = if copied {
+        row()
+            .gap(px(5.))
+            .child(icon(Ic::Check, t.ok, 13.))
+            .child(txt("已复制到剪贴板", 11., t.ok_text, FontWeight::SEMIBOLD))
+    } else {
+        row()
+            .gap(px(5.))
+            .child(icon(Ic::Shield, t.ok, 13.))
+            .child(txt("响应", 11., t.text_faint, FontWeight::SEMIBOLD))
+    };
+
     let strip = row()
         .h(px(30.))
         .mt(px(8.))
         .gap(px(8.))
-        .child(
-            row()
-                .gap(px(5.))
-                .child(icon(Ic::Shield, t.ok, 13.))
-                .child(txt("响应", 11., t.text_faint, FontWeight::SEMIBOLD)),
-        )
+        .child(strip_left)
         .child(info_chip(&t, format!("Content-Type: {ct_short}")))
         .child(info_chip(&t, format!("解码 · {}", data.charset)))
         .child(div().flex_1())
@@ -1132,7 +1645,7 @@ fn success_panel(t: &Tokens, data: &HttpResponseData) -> AnyElement {
         .into_any_element()
 }
 
-fn sample_panel(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+fn sample_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
 
     let head = row()
@@ -1145,17 +1658,15 @@ fn sample_panel(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
         .child(meta(&t, None, "1.24 KB", true))
         .child(meta(&t, None, "HTTP/1.1", true))
         .child(div().flex_1())
-        .child(icon_btn(Ic::Copy, t.text_muted, 13., 24., t.panel_2))
-        .child(icon_btn(Ic::Save, t.text_muted, 13., 24., t.panel_2))
-        .child(icon_btn(Ic::More, t.text_muted, 13., 24., t.panel_2));
+        .child(response_actions(&t, cx));
 
     let sub = row()
         .h(px(32.))
         .mb(px(8.))
         .gap(px(2.))
-        .child(res_tab(&t, "Body", None, true))
-        .child(res_tab(&t, "Headers", Some("8"), false))
-        .child(res_tab(&t, "Cookies", Some("2"), false))
+        .child(res_tab_btn(app, &t, cx, ResponseTab::Body, "Body", None))
+        .child(res_tab_btn(app, &t, cx, ResponseTab::Headers, "Headers", Some("8".to_string())))
+        .child(res_tab_btn(app, &t, cx, ResponseTab::Cookies, "Cookies", Some("2".to_string())))
         .child(
             div()
                 .id("res-tests-tab")
@@ -1163,68 +1674,50 @@ fn sample_panel(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.go(View::Main(MainScreen::Runner), cx)
                 }))
-                .child(res_tab(&t, "测试", Some("3/3"), false)),
+                .child(res_tab_dyn(&t, "测试", Some("3/3".to_string()), false)),
         )
-        .child(res_tab(&t, "耗时", None, false))
-        .child(
-            row()
-                .gap(px(8.))
-                .ml(px(8.))
-                .child(
-                    row()
-                        .p(px(2.))
-                        .gap(px(2.))
-                        .rounded(px(7.))
-                        .border_1()
-                        .border_color(t.line)
-                        .bg(t.input)
-                        .child(seg_mini(&t, "Pretty", true))
-                        .child(seg_mini(&t, "Raw", false))
-                        .child(seg_mini(&t, "Preview", false)),
-                )
-                .child(
-                    row()
-                        .w(px(150.))
-                        .h(px(26.))
-                        .px(px(8.))
-                        .gap(px(6.))
-                        .rounded(px(7.))
-                        .bg(t.input)
-                        .border_1()
-                        .border_color(t.line)
-                        .child(icon(Ic::Search, t.text_faint, 11.))
-                        .child(normal("搜索响应…", 11.5, t.text_faint)),
-                )
-                .child(icon_btn(Ic::Link, t.text_muted, 13., 24., t.panel_2)),
-        );
+        .child(res_tab_dyn(&t, "耗时", None, false))
+        .child(response_tools(app, &t, cx));
 
-    // response JSON
-    let mut code = col().flex_1().min_w(px(0.)).pt(px(12.));
-    code = code
-        .child(brace_line(&t, "{"))
-        .child(kv_line(&t, 16., "\"id\"", "\"usr_8f3a2c\"", t.syn_str, true))
-        .child(kv_line(&t, 16., "\"name\"", "\"林知夏\"", t.syn_str, true))
-        .child(kv_line(&t, 16., "\"email\"", "\"zhixia@example.com\"", t.syn_str, true))
-        .child(kv_line(&t, 16., "\"role\"", "\"admin\"", t.syn_str, true))
-        .child(kv_line(&t, 16., "\"status\"", "\"active\"", t.syn_str, true))
-        .child(kv_line(&t, 16., "\"createdAt\"", "\"2026-12-26T08:14:22Z\"", t.syn_str, false))
-        .child(brace_line(&t, "}"));
+    let editor: AnyElement = match app.response_tab {
+        ResponseTab::Body => {
+            if app.body_mode == BodyMode::Raw {
+                let (lines, note) =
+                    body_to_lines(SAMPLE_RESPONSE_RAW, &t, SAMPLE_RESPONSE_RAW.len(), false);
+                code_scroll(&t, &lines, note.as_deref())
+            } else {
+                // response JSON (static design sample)
+                let mut code = col().flex_1().min_w(px(0.)).pt(px(12.));
+                code = code
+                    .child(brace_line(&t, "{"))
+                    .child(kv_line(&t, 16., "\"id\"", "\"usr_8f3a2c\"", t.syn_str, true))
+                    .child(kv_line(&t, 16., "\"name\"", "\"林知夏\"", t.syn_str, true))
+                    .child(kv_line(&t, 16., "\"email\"", "\"zhixia@example.com\"", t.syn_str, true))
+                    .child(kv_line(&t, 16., "\"role\"", "\"admin\"", t.syn_str, true))
+                    .child(kv_line(&t, 16., "\"status\"", "\"active\"", t.syn_str, true))
+                    .child(kv_line(&t, 16., "\"createdAt\"", "\"2026-12-26T08:14:22Z\"", t.syn_str, false))
+                    .child(brace_line(&t, "}"));
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .bg(t.code_bg)
+                    .border_1()
+                    .border_color(t.line)
+                    .rounded(px(10.))
+                    .overflow_hidden()
+                    .child(gutter(&t, 8))
+                    .child(code)
+                    .into_any_element()
+            }
+        }
+        ResponseTab::Headers => code_placeholder(&t, "发送请求后在此查看真实响应 Headers"),
+        ResponseTab::Cookies => code_placeholder(&t, "发送请求后在此查看响应 Set-Cookie"),
+    };
 
-    let editor = div()
-        .flex_1()
-        .min_h(px(0.))
-        .w_full()
-        .flex()
-        .flex_row()
-        .bg(t.code_bg)
-        .border_1()
-        .border_color(t.line)
-        .rounded(px(10.))
-        .overflow_hidden()
-        .child(gutter(&t, 8))
-        .child(code);
-
-    let tests = row()
+    let mut tests = row()
         .id("test-strip")
         .h(px(30.))
         .mt(px(8.))
@@ -1249,6 +1742,9 @@ fn sample_panel(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
                 .child(normal("0 失败", 11., t.text_faint))
                 .child(normal("14 ms", 11., t.text_faint)),
         );
+    if app.copied {
+        tests = tests.child(txt("已复制到剪贴板", 11., t.ok_text, FontWeight::SEMIBOLD));
+    }
 
     col()
         .flex_1()
@@ -1280,51 +1776,6 @@ fn meta(t: &Tokens, ic: Option<Ic>, label: impl Into<SharedString>, divider: boo
     }
     el.child(mono(label, 11.5, t.text_muted, FontWeight::MEDIUM))
         .into_any_element()
-}
-
-fn res_tab(t: &Tokens, label: &'static str, badge: Option<&'static str>, active: bool) -> AnyElement {
-    let mut el = row()
-        .relative()
-        .h(px(30.))
-        .px(px(9.))
-        .gap(px(6.))
-        .cursor_pointer();
-    if active {
-        el = el.child(semibold(label, 12., t.text));
-    } else {
-        el = el.child(normal(label, 12., t.text_muted));
-    }
-    if let Some(badge) = badge {
-        let fg = if active { t.accent_text } else { t.text_faint };
-        el = el.child(txt(badge, 10.5, fg, FontWeight::SEMIBOLD));
-    }
-    if active {
-        el = el.child(
-            div()
-                .absolute()
-                .left(px(0.))
-                .right(px(0.))
-                .bottom(px(0.))
-                .h(px(2.))
-                .bg(t.accent),
-        );
-    }
-    el.into_any_element()
-}
-
-fn seg_mini(t: &Tokens, label: &'static str, active: bool) -> Div {
-    let b = row()
-        .h(px(22.))
-        .px(px(9.))
-        .rounded(px(5.))
-        .justify_center()
-        .cursor_pointer();
-    if active {
-        b.bg(t.panel_3)
-            .child(txt(label, 11., t.text, FontWeight::SEMIBOLD))
-    } else {
-        b.child(normal(label, 11., t.text_muted))
-    }
 }
 
 fn test_chip(t: &Tokens, label: &'static str) -> AnyElement {

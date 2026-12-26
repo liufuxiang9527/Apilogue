@@ -23,6 +23,11 @@ Get-Process apilogue-app -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 300
 $env:APILOGUE_START = $Start
 $env:APILOGUE_THEME = $Theme
+# Isolated, clean local data dir so screenshots are deterministic.
+$dataDir = Join-Path $env:TEMP "apilogue-shot-data"
+Remove-Item $dataDir -Recurse -Force -ErrorAction SilentlyContinue
+$env:APILOGUE_DATA_DIR = $dataDir
+Remove-Item Env:APILOGUE_BASE_URL -ErrorAction SilentlyContinue
 Start-Process -FilePath $exe | Out-Null
 Start-Sleep -Seconds 4
 $p = Get-Process apilogue-app -ErrorAction SilentlyContinue | Select-Object -First 1
