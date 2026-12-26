@@ -5,9 +5,12 @@ use crate::screens;
 use crate::theme::{tokens, ThemeMode, Tokens};
 use crate::ui::*;
 use apilogue_core::{Body, KeyValue, Method, RequestSpec};
-use apilogue_storage::{AppStateData, HistoryEntry, MAX_HISTORY};
+use apilogue_storage::{
+    AppStateData, EnvironmentData, HistoryEntry, VariableData, MAX_HISTORY,
+};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::*;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,6 +73,84 @@ pub enum BodyMode {
 
 pub const DEFAULT_HEADERS_TEXT: &str = "Accept: application/json\nX-Tenant-Id: {{tenant_id}}";
 
+/// Editable row of the environment variable table (entities hold the current text).
+pub struct EnvVarRow {
+    pub enabled: bool,
+    pub secret: bool,
+    pub key: Entity<InputState>,
+    pub value: Entity<InputState>,
+    pub desc: Entity<InputState>,
+}
+
+fn var(
+    key: &str,
+    value: &str,
+    description: &str,
+    secret: bool,
+    enabled: bool,
+) -> VariableData {
+    VariableData {
+        key: key.to_string(),
+        value: value.to_string(),
+        description: description.to_string(),
+        secret,
+        enabled,
+    }
+}
+
+/// Built-in environments, shown on screen 02 when no local state exists yet.
+pub fn default_environments() -> Vec<EnvironmentData> {
+    vec![
+        EnvironmentData {
+            id: "dev".into(),
+            name: "开发环境".into(),
+            variables: vec![
+                var("base_url", "https://api.apilogue.dev", "API 基础地址", false, true),
+                var("api_version", "v1", "接口版本前缀", false, true),
+                var("token", "dev-token-demo", "测试环境访问令牌", true, true),
+                var("tenant_id", "acme-labs", "租户标识", false, true),
+                var("timeout_ms", "30000", "请求超时（毫秒）", false, false),
+                var("admin_email", "admin@apilogue.dev", "测试账号邮箱", false, false),
+                var("webhook_secret", "whsec_demo", "Webhook 验签密钥", true, false),
+                var("user_agent", "Apilogue/0.6", "自定义 User-Agent", false, false),
+                var("api_region", "cn-east-1", "服务区域", false, false),
+            ],
+        },
+        EnvironmentData {
+            id: "staging".into(),
+            name: "预发布环境".into(),
+            variables: vec![
+                var("base_url", "https://staging.api.apilogue.dev", "预发布 API 地址", false, true),
+                var("api_version", "v1", "接口版本前缀", false, true),
+                var("token", "staging-token-demo", "预发布访问令牌", true, true),
+                var("tenant_id", "acme-labs", "租户标识", false, true),
+                var("debug", "true", "开启调试响应头", false, true),
+            ],
+        },
+        EnvironmentData {
+            id: "prod".into(),
+            name: "生产环境".into(),
+            variables: vec![
+                var("base_url", "https://api.apilogue.com", "生产 API 地址", false, true),
+                var("api_version", "v1", "接口版本前缀", false, true),
+                var("token", "prod-token-placeholder", "生产访问令牌", true, true),
+                var("tenant_id", "acme-labs", "租户标识", false, true),
+                var("timeout_ms", "15000", "请求超时（毫秒）", false, true),
+                var("api_region", "cn-east-1", "服务区域", false, true),
+            ],
+        },
+    ]
+}
+
+/// Built-in global variables (lowest user-defined scope).
+pub fn default_globals() -> Vec<VariableData> {
+    vec![
+        var("user_agent", "Apilogue/0.6", "全局 User-Agent", false, true),
+        var("accept_language", "zh-CN", "全局语言偏好", false, true),
+        var("default_currency", "CNY", "默认货币", false, true),
+    ]
+}
+
 pub struct ApilogueApp {
     pub view: View,
     pub theme: ThemeMode,
@@ -94,7 +175,16 @@ pub struct ApilogueApp {
     pub data_dir: PathBuf,
     /// Whether the response body was copied since the last send.
     pub copied: bool,
+    /// All environments (persisted model; the active one is mirrored by `env_rows`).
+    pub environments: Vec<EnvironmentData>,
+    pub globals: Vec<VariableData>,
+    pub active_environment: String,
+    /// Editable rows of the active environment (source of truth while editing).
+    pub env_rows: Vec<EnvVarRow>,
+    /// Whether secret values are revealed in the variable table.
+    pub reveal_secrets: bool,
     _subscriptions: Vec<Subscription>,
+    _env_subscriptions: Vec<Subscription>,
 }
 
 impl ApilogueApp {
@@ -190,7 +280,21 @@ impl ApilogueApp {
             },
         );
 
-        Self {
+        let mut environments = saved.environments;
+        if environments.is_empty() {
+            environments = default_environments();
+        }
+        let mut globals = saved.globals;
+        if globals.is_empty() {
+            globals = default_globals();
+        }
+        let active_environment = if environments.iter().any(|e| e.id == saved.active_environment) {
+            saved.active_environment.clone()
+        } else {
+            environments[0].id.clone()
+        };
+
+        let mut app = Self {
             view,
             theme,
             show_update: start == "update",
@@ -207,12 +311,190 @@ impl ApilogueApp {
             history: saved.history,
             data_dir,
             copied: false,
+            environments,
+            globals,
+            active_environment,
+            env_rows: Vec::new(),
+            reveal_secrets: false,
             _subscriptions: vec![url_sub, headers_sub, body_sub],
+            _env_subscriptions: Vec::new(),
+        };
+        app.rebuild_env_rows(window, cx);
+        app
+    }
+
+    /* ----------------------------- environments ----------------------------- */
+
+    pub fn active_env_name(&self) -> String {
+        self.environments
+            .iter()
+            .find(|e| e.id == self.active_environment)
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| "未选择环境".to_string())
+    }
+
+    /// Snapshot of the editable rows of the active environment.
+    pub fn current_env_variables(&self, cx: &App) -> Vec<VariableData> {
+        self.env_rows
+            .iter()
+            .map(|row| VariableData {
+                key: row.key.read(cx).value().to_string(),
+                value: row.value.read(cx).value().to_string(),
+                description: row.desc.read(cx).value().to_string(),
+                secret: row.secret,
+                enabled: row.enabled,
+            })
+            .collect()
+    }
+
+    /// Write the current row text back into `self.environments`.
+    fn sync_active_env(&mut self, cx: &App) {
+        let vars = self.current_env_variables(cx);
+        if let Some(env) = self
+            .environments
+            .iter_mut()
+            .find(|e| e.id == self.active_environment)
+        {
+            env.variables = vars;
         }
+    }
+
+    /// (Re)create input entities for the active environment's variables.
+    fn rebuild_env_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.env_rows.clear();
+        self._env_subscriptions.clear();
+        let vars = self
+            .environments
+            .iter()
+            .find(|e| e.id == self.active_environment)
+            .map(|e| e.variables.clone())
+            .unwrap_or_default();
+        for v in vars {
+            let key = cx.new(|cx| InputState::new(window, cx).default_value(v.key.clone()));
+            let value = cx.new(|cx| InputState::new(window, cx).default_value(v.value.clone()));
+            let desc =
+                cx.new(|cx| InputState::new(window, cx).default_value(v.description.clone()));
+            for input in [&key, &value, &desc] {
+                let sub = cx.subscribe_in(
+                    input,
+                    window,
+                    |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                        InputEvent::Change => cx.notify(),
+                        InputEvent::Blur => this.persist(cx),
+                        _ => {}
+                    },
+                );
+                self._env_subscriptions.push(sub);
+            }
+            self.env_rows.push(EnvVarRow {
+                enabled: v.enabled,
+                secret: v.secret,
+                key,
+                value,
+                desc,
+            });
+        }
+        cx.notify();
+    }
+
+    /// Resolve variables in scope order: global < active environment (enabled only).
+    pub fn active_variable_map(&self, cx: &App) -> BTreeMap<String, String> {
+        let mut vars = BTreeMap::new();
+        for g in &self.globals {
+            let key = g.key.trim();
+            if g.enabled && !key.is_empty() {
+                vars.insert(key.to_string(), g.value.clone());
+            }
+        }
+        for row in &self.env_rows {
+            let key = row.key.read(cx).value().to_string();
+            let key = key.trim();
+            if row.enabled && !key.is_empty() {
+                vars.insert(key.to_string(), row.value.read(cx).value().to_string());
+            }
+        }
+        vars
+    }
+
+    pub fn enable_count(&self, env: &EnvironmentData) -> usize {
+        if env.id == self.active_environment {
+            self.env_rows.iter().filter(|r| r.enabled).count()
+        } else {
+            env.variables.iter().filter(|v| v.enabled).count()
+        }
+    }
+
+    /// Switch the active environment (loads its rows and saves the old one).
+    pub fn switch_environment(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_environment == id {
+            return;
+        }
+        self.sync_active_env(cx);
+        self.active_environment = id;
+        self.rebuild_env_rows(window, cx);
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Append a new empty variable to the active environment.
+    pub fn add_env_variable(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_active_env(cx);
+        if let Some(env) = self
+            .environments
+            .iter_mut()
+            .find(|e| e.id == self.active_environment)
+        {
+            env.variables.push(var("", "", "", false, true));
+        }
+        self.rebuild_env_rows(window, cx);
+        self.persist(cx);
+    }
+
+    pub fn delete_env_variable(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_active_env(cx);
+        if let Some(env) = self
+            .environments
+            .iter_mut()
+            .find(|e| e.id == self.active_environment)
+        {
+            if index < env.variables.len() {
+                env.variables.remove(index);
+            }
+        }
+        self.rebuild_env_rows(window, cx);
+        self.persist(cx);
+    }
+
+    pub fn toggle_env_variable_enabled(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(row) = self.env_rows.get_mut(index) {
+            row.enabled = !row.enabled;
+            self.persist(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_env_variable_secret(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(row) = self.env_rows.get_mut(index) {
+            row.secret = !row.secret;
+            self.persist(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_reveal_secrets(&mut self, cx: &mut Context<Self>) {
+        self.reveal_secrets = !self.reveal_secrets;
+        cx.notify();
     }
 
     /// Save the editable workspace state to the local data directory.
     pub fn persist(&self, cx: &App) {
+        let mut environments = self.environments.clone();
+        if let Some(env) = environments
+            .iter_mut()
+            .find(|e| e.id == self.active_environment)
+        {
+            env.variables = self.current_env_variables(cx);
+        }
         let state = AppStateData {
             schema_version: apilogue_storage::STATE_SCHEMA_VERSION,
             theme: match self.theme {
@@ -224,6 +506,9 @@ impl ApilogueApp {
             headers_text: self.headers_input.read(cx).value().to_string(),
             body_text: self.body_input.read(cx).value().to_string(),
             history: self.history.clone(),
+            active_environment: self.active_environment.clone(),
+            environments,
+            globals: self.globals.clone(),
         };
         if let Err(err) = apilogue_storage::save_state(&self.data_dir, &state) {
             eprintln!("apilogue: failed to save local state: {err}");
@@ -307,7 +592,7 @@ impl ApilogueApp {
         }
         spec.timeout_ms = Some(30_000);
 
-        let mut vars = apilogue_core::default_variables();
+        let mut vars = self.active_variable_map(cx);
         // Developer/demo override, e.g. point {{base_url}} at a local test server.
         if let Ok(base) = std::env::var("APILOGUE_BASE_URL") {
             let base = base.trim();

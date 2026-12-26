@@ -1,12 +1,14 @@
-//! 02 · 环境与变量
+//! 02 · 环境与变量（可切换环境、编辑变量并驱动 {{变量}} 替换）
 
-use crate::app::{ApilogueApp, MainScreen, SettingsTab, View};
+use crate::app::{ApilogueApp, MainScreen, SidebarTab, View};
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
 use crate::ui::*;
+use apilogue_core::resolve_template;
+use gpui_kit::component::input::Input;
 use gpui_kit::*;
 
-pub fn render(_app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
     div()
         .flex_1()
@@ -14,14 +16,14 @@ pub fn render(_app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
         .w_full()
         .flex()
         .flex_row()
-        .child(sidebar(&t, cx))
-        .child(main_area(&t))
+        .child(sidebar(app, &t, cx))
+        .child(main_area(app, &t, cx))
         .into_any_element()
 }
 
 /* ----------------------------- sidebar ----------------------------- */
 
-fn sidebar(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
 
     let seg_btn = |ic: Ic, label: &'static str, active: bool| -> Div {
@@ -64,7 +66,14 @@ fn sidebar(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
                 })),
         )
         .child(seg_btn(Ic::Globe, "环境", true))
-        .child(seg_btn(Ic::History, "历史", false));
+        .child(
+            seg_btn(Ic::History, "历史", false)
+                .id("env-seg-history")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.sidebar_tab = SidebarTab::History;
+                    this.go(View::Main(MainScreen::Workspace), cx)
+                })),
+        );
 
     let head = row()
         .justify_between()
@@ -76,18 +85,36 @@ fn sidebar(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
             row()
                 .gap(px(6.))
                 .child(normal("环境", 11., t.text_faint))
-                .child(txt("3", 11., t.text_muted, FontWeight::SEMIBOLD)),
+                .child(txt(
+                    app.environments.len().to_string(),
+                    11.,
+                    t.text_muted,
+                    FontWeight::SEMIBOLD,
+                )),
         )
         .child(icon_btn(Ic::Plus, t.text_muted, 13., 24., t.panel_2));
 
-    let tree = col()
-        .flex_1()
-        .min_h(px(0.))
-        .px(px(8.))
-        .overflow_hidden()
-        .child(env_row(&t, t.accent, "开发环境", "4", true))
-        .child(env_row(&t, t.m_put, "预发布环境", "5", false))
-        .child(env_row(&t, t.warn, "生产环境", "6", false))
+    let mut tree = col().flex_1().min_h(px(0.)).px(px(8.)).overflow_hidden();
+    for (idx, env) in app.environments.iter().enumerate() {
+        let active = env.id == app.active_environment;
+        let count = app.enable_count(env).to_string();
+        let dot_color = match idx {
+            0 => t.accent,
+            1 => t.m_put,
+            _ => t.warn,
+        };
+        let env_id = env.id.clone();
+        let row_el = env_row(&t, dot_color, env.name.clone(), &count, active)
+            .id(("env-row", idx))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.switch_environment(env_id.clone(), window, cx);
+            }));
+        tree = tree.child(row_el);
+    }
+
+    let global_enabled = app.globals.iter().filter(|g| g.enabled).count();
+    tree = tree
         .child(spacer(0., 6.))
         .child(
             row()
@@ -100,7 +127,12 @@ fn sidebar(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
                     row()
                         .gap(px(6.))
                         .child(normal("全局变量", 11., t.text_faint))
-                        .child(txt("6", 11., t.text_muted, FontWeight::SEMIBOLD)),
+                        .child(txt(
+                            global_enabled.to_string(),
+                            11.,
+                            t.text_muted,
+                            FontWeight::SEMIBOLD,
+                        )),
                 )
                 .child(icon_btn(Ic::Plus, t.text_muted, 13., 24., t.panel_2)),
         )
@@ -113,7 +145,7 @@ fn sidebar(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
                 .child(icon(Ic::Globe, t.text_muted, 13.))
                 .child(normal("全局变量", 12.5, t.text_2))
                 .child(div().flex_1())
-                .child(count_badge(&t, "6")),
+                .child(count_badge(&t, &global_enabled.to_string())),
         )
         .child(
             row()
@@ -137,16 +169,9 @@ fn sidebar(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
         .cursor_pointer()
         .hover(move |s| s.bg(t.panel))
         .on_click(cx.listener(|this, _, _, cx| {
-            this.go(View::Settings(SettingsTab::WebDav), cx)
+            this.go(View::Settings(crate::app::SettingsTab::WebDav), cx)
         }))
-        .child(icon_box(
-            Ic::Cloud,
-            t.accent_text,
-            16.,
-            32.,
-            9.,
-            t.accent_soft,
-        ))
+        .child(icon_box(Ic::Cloud, t.accent_text, 16., 32., 9., t.accent_soft))
         .child(
             col()
                 .gap(px(2.))
@@ -182,7 +207,13 @@ fn count_badge(t: &Tokens, label: &str) -> Div {
         .child(mono(label, 10., t.text_faint, FontWeight::SEMIBOLD))
 }
 
-fn env_row(t: &Tokens, dot_color: Rgba, name: &'static str, count: &'static str, active: bool) -> Div {
+fn env_row(
+    t: &Tokens,
+    dot_color: Rgba,
+    name: String,
+    count: &str,
+    active: bool,
+) -> Div {
     let r = row()
         .relative()
         .h(px(30.))
@@ -229,11 +260,37 @@ fn search_box(t: &Tokens, width: f32, placeholder: &'static str) -> Div {
         .child(normal(placeholder, 11.5, t.text_faint))
 }
 
-fn main_area(t: &Tokens) -> AnyElement {
+fn var_input(
+    entity: &Entity<gpui_kit::component::input::InputState>,
+    _t: &Tokens,
+    mono_font: bool,
+    color: Rgba,
+) -> Div {
+    let input = Input::new(entity)
+        .appearance(false)
+        .bordered(false)
+        .focus_bordered(false)
+        .h(px(30.))
+        .w_full()
+        .text_size(px(12.))
+        .text_color(color);
+    let input = if mono_font {
+        input.font_family(MONO_FONT)
+    } else {
+        input
+    };
+    div().w_full().child(input)
+}
+
+fn main_area(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
+    let env_name = app.active_env_name();
+    let enabled = app.env_rows.iter().filter(|r| r.enabled).count();
+    let total = app.env_rows.len();
 
     let head = row()
         .items_start()
+        .flex_none()
         .gap(px(12.))
         .mb(px(14.))
         .child(
@@ -241,13 +298,15 @@ fn main_area(t: &Tokens) -> AnyElement {
                 .child(
                     row()
                         .gap(px(9.))
-                        .child(bold("开发环境", 18., t.text))
+                        .child(bold(env_name.clone(), 18., t.text))
                         .child(pill(&t, Tone::Ok, Some(Ic::Check), "当前激活")),
                 )
                 .child(
-                    div()
-                        .mt(px(4.))
-                        .child(normal("4 个已启用变量 · 用于本地联调与测试环境", 12., t.text_muted)),
+                    div().mt(px(4.)).child(normal(
+                        format!("{enabled} 个已启用变量 · 共 {total} 个 · 用于本地联调与测试环境"),
+                        12.,
+                        t.text_muted,
+                    )),
                 ),
         )
         .child(div().flex_1())
@@ -258,76 +317,93 @@ fn main_area(t: &Tokens) -> AnyElement {
                 .child(button(&t, BtnKind::Ghost, Some(Ic::Upload), "从 .env 导入", 28., true))
                 .child(button(&t, BtnKind::Ghost, Some(Ic::Download), "导出", 28., true))
                 .child(button(&t, BtnKind::Secondary, Some(Ic::Copy), "复制环境", 28., true))
-                .child(button(&t, BtnKind::Primary, Some(Ic::Plus), "新增变量", 28., true)),
+                .child(
+                    button(&t, BtnKind::Primary, Some(Ic::Plus), "新增变量", 28., true)
+                        .id("env-add-var")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.add_env_variable(window, cx);
+                        })),
+                ),
         );
+
+    // Stats for the scope / preview / reference cards.
+    let vars = app.active_variable_map(cx);
+    let global_enabled = app.globals.iter().filter(|g| g.enabled).count();
+    let url_text = app.url_input.read(cx).value().to_string();
+    let headers_text = app.headers_input.read(cx).value().to_string();
+    let body_text = app.body_input.read(cx).value().to_string();
 
     let grid = row()
         .flex_1()
         .min_h(px(0.))
         .items_start()
         .gap(px(14.))
-        .child(variables_card(&t))
+        .child(variables_card(app, &t, cx, enabled, total))
         .child(
             col()
                 .flex_none()
                 .w(px(322.))
+                .min_w(px(322.))
+                .max_w(px(322.))
                 .h_full()
                 .gap(px(12.))
-                .child(scope_card(&t))
-                .child(preview_card(&t))
-                .child(refs_card(&t))
+                .child(scope_card(&t, &env_name, enabled, global_enabled))
+                .child(preview_card(app, &t, cx))
+                .child(refs_card(app, &t, cx, &url_text, &headers_text, &body_text))
                 .child(tip_card(&t)),
         );
 
-    col().flex_1().min_w(px(0.)).min_h(px(0.)).pt(px(16.)).px(px(22.)).pb(px(14.))
+    let _ = vars;
+    col()
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .pt(px(16.))
+        .px(px(22.))
+        .pb(px(14.))
         .child(head)
         .child(grid)
         .into_any_element()
 }
 
-struct VarRow {
-    key: &'static str,
-    value: &'static str,
-    secret: bool,
-    enabled: bool,
-    desc: &'static str,
-}
-
-fn variables_card(t: &Tokens) -> AnyElement {
+fn variables_card(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    enabled: usize,
+    total: usize,
+) -> AnyElement {
     let t = *t;
 
-    let rows = [
-        VarRow { key: "base_url", value: "https://api.apilogue.dev", secret: false, enabled: true, desc: "API 基础地址" },
-        VarRow { key: "api_version", value: "v1", secret: false, enabled: true, desc: "接口版本前缀" },
-        VarRow { key: "token", value: "••••••••••••••••", secret: true, enabled: true, desc: "测试环境访问令牌" },
-        VarRow { key: "tenant_id", value: "acme-labs", secret: false, enabled: true, desc: "租户标识" },
-        VarRow { key: "timeout_ms", value: "30000", secret: false, enabled: false, desc: "请求超时（毫秒）" },
-        VarRow { key: "admin_email", value: "admin@apilogue.dev", secret: false, enabled: false, desc: "测试账号邮箱" },
-        VarRow { key: "webhook_secret", value: "••••••••••••", secret: true, enabled: false, desc: "Webhook 验签密钥" },
-        VarRow { key: "user_agent", value: "Apilogue/0.6", secret: false, enabled: false, desc: "自定义 User-Agent" },
-        VarRow { key: "api_region", value: "cn-east-1", secret: false, enabled: false, desc: "服务区域" },
-    ];
+    let header = row()
+        .flex_none()
+        .h(px(32.))
+        .px(px(16.))
+        .gap(px(8.))
+        .bg(t.bg_2)
+        .border_t_1()
+        .border_b_1()
+        .border_color(t.line)
+        .child(div().w(px(15.)).child(normal("启用", 11., t.text_faint)))
+        .child(div().w(px(164.)).child(normal("变量名", 11., t.text_faint)))
+        .child(div().w(px(266.)).child(normal("值", 11., t.text_faint)))
+        .child(div().w(px(76.)).child(normal("类型", 11., t.text_faint)))
+        .child(div().flex_1().child(normal("说明", 11., t.text_faint)))
+        .child(div().w(px(24.)));
 
-    let mut table = col().w_full();
-    // header row
-    table = table.child(
-        row()
-            .h(px(32.))
-            .px(px(16.))
-            .gap(px(8.))
-            .bg(t.bg_2)
-            .border_t_1()
-            .border_b_1()
-            .border_color(t.line)
-            .child(normal("启用", 11., t.text_faint))
-            .child(div().w(px(172.)).child(normal("变量名", 11., t.text_faint)))
-            .child(div().w(px(280.)).child(normal("值", 11., t.text_faint)))
-            .child(div().w(px(76.)).child(normal("类型", 11., t.text_faint)))
-            .child(div().flex_1().child(normal("说明", 11., t.text_faint)))
-            .child(div().w(px(24.))),
-    );
-
-    for (idx, r) in rows.iter().enumerate() {
+    let mut rows = col().w_full();
+    if app.env_rows.is_empty() {
+        rows = rows.child(
+            row()
+                .h(px(64.))
+                .px(px(16.))
+                .justify_center()
+                .child(normal("暂无变量，点击右上角「新增变量」或下方「添加变量」", 12., t.text_faint)),
+        );
+    }
+    for (idx, row_data) in app.env_rows.iter().enumerate() {
+        let is_secret = row_data.secret;
+        let hidden_secret = is_secret && !app.reveal_secrets;
         let mut row_el = row()
             .h(px(48.))
             .px(px(16.))
@@ -335,49 +411,88 @@ fn variables_card(t: &Tokens) -> AnyElement {
             .border_b_1()
             .border_color(t.line);
 
-        // checkbox
-        let mut check = div()
-            .flex_none()
-            .size(px(15.))
-            .rounded(px(4.))
-            .flex()
-            .items_center()
-            .justify_center();
-        if r.enabled {
-            check = check.bg(t.accent).child(icon(Ic::Check, t.on_accent, 10.));
+        // enabled checkbox
+        let check_box = if row_data.enabled {
+            div()
+                .flex_none()
+                .size(px(15.))
+                .rounded(px(4.))
+                .bg(t.accent)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(Ic::Check, t.on_accent, 10.))
         } else {
-            check = check.bg(t.input).border_1().border_color(t.line_3);
-        }
-        row_el = row_el.child(check);
+            div()
+                .flex_none()
+                .size(px(15.))
+                .rounded(px(4.))
+                .bg(t.input)
+                .border_1()
+                .border_color(t.line_3)
+        };
+        row_el = row_el.child(
+            div()
+                .id(("env-check", idx))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_env_variable_enabled(idx, cx);
+                }))
+                .child(check_box),
+        );
 
         // key
         row_el = row_el.child(
             div()
-                .w(px(172.))
-                .child(mono(r.key, 12., t.text, FontWeight::MEDIUM)),
+                .w(px(164.))
+                .child(var_input(&row_data.key, &t, true, t.text)),
         );
 
-        // value
-        if r.secret {
-            row_el = row_el.child(
-                row()
-                    .w(px(280.))
-                    .gap(px(6.))
-                    .child(mono(r.value, 13., t.text_2, FontWeight::NORMAL))
-                    .child(div().flex_1())
-                    .child(icon(Ic::EyeOff, t.text_faint, 13.)),
-            );
-        } else {
-            row_el = row_el.child(
+        // value (secret rows are masked unless revealed)
+        let eye_btn = if is_secret {
+            let ic = if app.reveal_secrets {
+                Ic::Eye
+            } else {
+                Ic::EyeOff
+            };
+            Some(
                 div()
-                    .w(px(280.))
-                    .overflow_hidden()
-                    .child(mono(r.value, 12., t.text_2, FontWeight::NORMAL)),
+                    .id(("env-eye", idx))
+                    .flex_none()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_reveal_secrets(cx)))
+                    .child(icon_btn(ic, t.text_faint, 13., 22., t.panel_2)),
+            )
+        } else {
+            None
+        };
+
+        if hidden_secret {
+            let mut v = row()
+                .w(px(266.))
+                .gap(px(6.))
+                .child(mono("••••••••••••••••", 13., t.text_2, FontWeight::NORMAL));
+            v = v.child(div().flex_1());
+            if let Some(eye) = eye_btn {
+                v = v.child(eye);
+            }
+            row_el = row_el.child(v);
+        } else {
+            let mut v = row().w(px(266.)).gap(px(6.)).child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(var_input(&row_data.value, &t, true, t.text_2)),
             );
+            if let Some(eye) = eye_btn {
+                v = v.child(eye);
+            }
+            row_el = row_el.child(v);
         }
 
-        // type
-        let type_el = if r.secret {
+        // type (click toggles Secret)
+        let type_el = if is_secret {
             row()
                 .flex_none()
                 .h(px(20.))
@@ -390,25 +505,45 @@ fn variables_card(t: &Tokens) -> AnyElement {
         } else {
             tag(&t, t.text_muted, t.panel_2, "默认")
         };
-        row_el = row_el.child(row().w(px(76.)).child(type_el));
+        row_el = row_el.child(
+            row()
+                .w(px(76.))
+                .child(
+                    div()
+                        .id(("env-type", idx))
+                        .cursor_pointer()
+                        .rounded(px(5.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_env_variable_secret(idx, cx);
+                        }))
+                        .child(type_el),
+                ),
+        );
 
         // description
         row_el = row_el.child(
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .overflow_hidden()
-                .child(normal(r.desc, 12., t.text_muted)),
+                .child(var_input(&row_data.desc, &t, false, t.text_muted)),
         );
 
-        // more
-        let _ = idx;
-        row_el = row_el.child(icon_btn(Ic::More, t.text_faint, 13., 24., t.panel_2));
+        // delete
+        row_el = row_el.child(
+            div()
+                .id(("env-del", idx))
+                .rounded(px(7.))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.delete_env_variable(idx, window, cx);
+                }))
+                .child(icon_btn(Ic::Trash, t.text_faint, 12., 24., t.danger_soft)),
+        );
 
-        table = table.child(row_el);
+        rows = rows.child(row_el);
     }
 
     let add_row = row()
+        .id("env-add-row")
         .mx(px(16.))
         .mt(px(10.))
         .h(px(38.))
@@ -420,6 +555,9 @@ fn variables_card(t: &Tokens) -> AnyElement {
         .border_color(t.line_2)
         .cursor_pointer()
         .hover(move |s| s.bg(t.bg_2))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.add_env_variable(window, cx);
+        }))
         .child(icon(Ic::Plus, t.text_muted, 13.))
         .child(normal("添加变量", 12., t.text_muted));
 
@@ -431,11 +569,16 @@ fn variables_card(t: &Tokens) -> AnyElement {
         .py(px(10.))
         .gap(px(8.))
         .child(icon(Ic::Info, t.text_faint, 13.))
-        .child(normal("变量名区分大小写，在 URL、Headers、Body 与脚本中使用 {{变量名}} 引用", 11.5, t.text_faint))
+        .child(normal(
+            "变量名区分大小写，在 URL、Headers、Body 与脚本中使用 {{变量名}} 引用；点击类型可切换 Secret",
+            11.5,
+            t.text_faint,
+        ))
         .child(div().flex_1())
         .child(button(&t, BtnKind::Ghost, Some(Ic::Pencil), "批量编辑", 28., true));
 
     let head = row()
+        .flex_none()
         .justify_between()
         .px(px(16.))
         .pt(px(13.))
@@ -451,7 +594,7 @@ fn variables_card(t: &Tokens) -> AnyElement {
         .child(
             row()
                 .gap(px(8.))
-                .child(normal("已启用 4 / 10", 11., t.text_faint))
+                .child(normal(format!("已启用 {enabled} / {total}"), 11., t.text_faint))
                 .child(search_box(&t, 168., "筛选变量…")),
         );
 
@@ -462,19 +605,26 @@ fn variables_card(t: &Tokens) -> AnyElement {
         .flex()
         .flex_col()
         .child(head)
-        .child(table)
+        .child(header)
+        .child(
+            col()
+                .id("env-rows-scroll")
+                .max_h(px(470.))
+                .overflow_y_scroll()
+                .child(rows),
+        )
         .child(add_row)
         .child(div().flex_1())
         .child(foot)
         .into_any_element()
 }
 
-fn scope_card(t: &Tokens) -> AnyElement {
+fn scope_card(t: &Tokens, env_name: &str, env_enabled: usize, global_enabled: usize) -> AnyElement {
     let t = *t;
     let item = |rank: &'static str,
                 name: &'static str,
-                src: &'static str,
-                cnt: &'static str,
+                src: String,
+                cnt: String,
                 active: bool,
                 dim: bool|
      -> AnyElement {
@@ -494,6 +644,7 @@ fn scope_card(t: &Tokens) -> AnyElement {
     };
 
     card(&t)
+        .flex_none()
         .child(
             row()
                 .justify_between()
@@ -512,22 +663,60 @@ fn scope_card(t: &Tokens) -> AnyElement {
                 .px(px(10.))
                 .pt(px(8.))
                 .gap(px(2.))
-                .child(item("1", "Local", "运行时 / 脚本", "0", false, true))
-                .child(item("2", "Data", "Runner 数据文件", "0", false, true))
-                .child(item("3", "Environment", "开发环境", "4", true, false))
-                .child(item("4", "Collection", "用户服务", "2", false, false))
-                .child(item("5", "Global", "全局", "6", false, false))
-                .child(item("6", "Dynamic", "内置动态变量", "$", false, true)),
+                .child(item("1", "Local", "运行时 / 脚本".into(), "0".into(), false, true))
+                .child(item("2", "Data", "Runner 数据文件".into(), "0".into(), false, true))
+                .child(item("3", "Environment", env_name.to_string(), env_enabled.to_string(), true, false))
+                .child(item("4", "Collection", "用户服务".into(), "2".into(), false, false))
+                .child(item("5", "Global", "全局".into(), global_enabled.to_string(), false, false))
+                .child(item("6", "Dynamic", "内置动态变量".into(), "$".into(), false, true)),
         )
         .child(
-            div().px(px(16.)).pt(px(4.)).child(normal("同名变量按序号靠前者生效", 10.5, t.text_faint)),
+            div()
+                .px(px(16.))
+                .pt(px(4.))
+                .pb(px(10.))
+                .child(normal("同名变量按序号靠前者生效", 10.5, t.text_faint)),
         )
         .into_any_element()
 }
 
-fn preview_card(t: &Tokens) -> AnyElement {
+fn preview_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
+    let vars = app.active_variable_map(cx);
+    let template = "{{base_url}}/{{api_version}}/users";
+    let resolved = resolve_template(template, &vars);
+    let ok = resolved.missing.is_empty();
+    let resolved_text = resolved.text;
+    let resolved_color = t.text;
+    let placeholders = template.matches("{{").count();
+    let resolved_count = placeholders - resolved.missing.len();
+    let _ = resolved_color;
+
+    let resolved_row = if ok {
+        row()
+            .gap(px(6.))
+            .child(icon(Ic::ArrowRight, t.accent, 13.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(mono(resolved_text, 11.5, t.text, FontWeight::NORMAL)),
+            )
+    } else {
+        row()
+            .gap(px(6.))
+            .child(icon(Ic::Alert, t.warn, 13.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .child(mono(resolved_text, 11.5, t.warn_text, FontWeight::NORMAL).truncate()),
+            )
+    };
+
     card(&t)
+        .flex_none()
         .child(
             row()
                 .justify_between()
@@ -545,6 +734,7 @@ fn preview_card(t: &Tokens) -> AnyElement {
             col()
                 .px(px(14.))
                 .pt(px(10.))
+                .pb(px(2.))
                 .gap(px(8.))
                 .child(
                     row()
@@ -559,43 +749,93 @@ fn preview_card(t: &Tokens) -> AnyElement {
                         .child(mono("{{api_version}}", 11.5, t.accent_text, FontWeight::SEMIBOLD))
                         .child(mono("/users", 11.5, t.text_2, FontWeight::NORMAL)),
                 )
-                .child(
-                    row()
-                        .gap(px(6.))
-                        .child(icon(Ic::ArrowRight, t.accent, 13.))
-                        .child(mono("https://api.apilogue.dev/v1/users", 11.5, t.text, FontWeight::NORMAL)),
-                )
-                .child(normal("发送时按当前环境替换 2 个变量", 11., t.text_faint)),
+                .child(resolved_row)
+                .child(normal(
+                    format!("发送时按当前环境替换 {resolved_count} 个变量"),
+                    11.,
+                    t.text_faint,
+                )),
         )
-        .child(div().h(px(12.)))
         .into_any_element()
 }
 
-fn refs_card(t: &Tokens) -> AnyElement {
+fn placeholder_count(text: &str, key: &str) -> usize {
+    if key.trim().is_empty() {
+        return 0;
+    }
+    let pattern = format!("{{{{{}}}}}", key);
+    text.matches(&pattern).count()
+}
+
+fn refs_card(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    url: &str,
+    headers: &str,
+    body: &str,
+) -> AnyElement {
     let t = *t;
-    let ref_row = |name: &'static str, width: f32, count: &'static str| -> AnyElement {
-        row()
-            .px(px(14.))
-            .py(px(6.))
-            .gap(px(8.))
-            .child(div().w(px(88.)).child(mono(name, 11.5, t.text, FontWeight::MEDIUM)))
-            .child(
-                div()
-                    .flex_1()
-                    .h(px(5.))
-                    .rounded(px(3.))
-                    .bg(t.panel_2)
-                    .overflow_hidden()
-                    .child(div().w(px(width)).h_full().rounded(px(3.)).bg(t.accent)),
-            )
-            .child(
-                div()
-                    .w(px(44.))
-                    .child(txt(count, 10.5, t.text_faint, FontWeight::MEDIUM).font_family(MONO_FONT)),
-            )
-            .into_any_element()
-    };
+    let mut list = col().pt(px(8.)).pb(px(4.));
+    if app.env_rows.is_empty() {
+        list = list.child(
+            row()
+                .px(px(14.))
+                .py(px(6.))
+                .child(normal("暂无变量", 11.5, t.text_faint)),
+        );
+    }
+    for row_data in app.env_rows.iter().take(6) {
+        let key = row_data.key.read(cx).value().to_string();
+        let count = placeholder_count(url, &key)
+            + placeholder_count(headers, &key)
+            + placeholder_count(body, &key);
+        let width = (count as f32 * 11.0).min(132.0);
+        let label = if key.trim().is_empty() {
+            "（未命名）".to_string()
+        } else {
+            key
+        };
+        list = list.child(
+            row()
+                .px(px(14.))
+                .py(px(6.))
+                .gap(px(8.))
+                .child(
+                    div()
+                        .w(px(92.))
+                        .min_w(px(92.))
+                        .overflow_hidden()
+                        .child(mono(label, 11.5, t.text, FontWeight::MEDIUM).truncate()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h(px(5.))
+                        .rounded(px(3.))
+                        .bg(t.panel_2)
+                        .overflow_hidden()
+                        .child(div().w(px(width)).h_full().rounded(px(3.)).bg(t.accent)),
+                )
+                .child(
+                    div()
+                        .w(px(46.))
+                        .child(txt(
+                            if count == 0 {
+                                "未使用".to_string()
+                            } else {
+                                format!("{count} 处")
+                            },
+                            10.5,
+                            t.text_faint,
+                            FontWeight::MEDIUM,
+                        )),
+                ),
+        );
+    }
+
     card(&t)
+        .flex_none()
         .child(
             row()
                 .justify_between()
@@ -607,18 +847,9 @@ fn refs_card(t: &Tokens) -> AnyElement {
                         .child(icon(Ic::Link, t.text_muted, 14.))
                         .child(bold("变量引用", 12.5, t.text)),
                 )
-                .child(normal("当前集合", 11., t.text_faint)),
+                .child(normal("当前请求", 11., t.text_faint)),
         )
-        .child(
-            col()
-                .pt(px(8.))
-                .pb(px(2.))
-                .child(ref_row("base_url", 132., "12 处"))
-                .child(ref_row("api_version", 92., "8 处"))
-                .child(ref_row("token", 58., "5 处"))
-                .child(ref_row("tenant_id", 34., "3 处"))
-                .child(ref_row("admin_email", 0., "未使用")),
-        )
+        .child(list)
         .into_any_element()
 }
 

@@ -26,6 +26,26 @@ pub struct HistoryEntry {
     pub time: String,
 }
 
+/// One variable row inside an environment (or the global scope).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct VariableData {
+    pub key: String,
+    pub value: String,
+    pub description: String,
+    pub secret: bool,
+    pub enabled: bool,
+}
+
+/// A named environment ("开发环境" / "预发布环境" / "生产环境" ...).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct EnvironmentData {
+    pub id: String,
+    pub name: String,
+    pub variables: Vec<VariableData>,
+}
+
 /// Everything persisted between launches. All fields use `#[serde(default)]`
 /// so older files stay readable when new fields are added (DATA-02).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -39,6 +59,11 @@ pub struct AppStateData {
     pub headers_text: String,
     pub body_text: String,
     pub history: Vec<HistoryEntry>,
+    /// Id of the currently active environment (used for `{{variable}}` resolution).
+    pub active_environment: String,
+    pub environments: Vec<EnvironmentData>,
+    /// Global variables (lowest user-defined scope).
+    pub globals: Vec<VariableData>,
 }
 
 impl Default for AppStateData {
@@ -51,6 +76,9 @@ impl Default for AppStateData {
             headers_text: String::new(),
             body_text: String::new(),
             history: Vec::new(),
+            active_environment: String::new(),
+            environments: Vec::new(),
+            globals: Vec::new(),
         }
     }
 }
@@ -171,6 +199,34 @@ mod tests {
                 ok: true,
                 time: "12-26 16:40".into(),
             }],
+            active_environment: "dev".into(),
+            environments: vec![EnvironmentData {
+                id: "dev".into(),
+                name: "开发环境".into(),
+                variables: vec![
+                    VariableData {
+                        key: "base_url".into(),
+                        value: "https://api.apilogue.dev".into(),
+                        description: "API 基础地址".into(),
+                        secret: false,
+                        enabled: true,
+                    },
+                    VariableData {
+                        key: "token".into(),
+                        value: "secret-token".into(),
+                        description: "访问令牌".into(),
+                        secret: true,
+                        enabled: true,
+                    },
+                ],
+            }],
+            globals: vec![VariableData {
+                key: "user_agent".into(),
+                value: "Apilogue/0.6".into(),
+                description: String::new(),
+                secret: false,
+                enabled: true,
+            }],
             ..Default::default()
         }
     }
@@ -187,6 +243,24 @@ mod tests {
         assert_eq!(loaded, expected);
         assert_eq!(loaded.history.len(), 1);
         assert_eq!(loaded.history[0].status, Some(201));
+        assert_eq!(loaded.active_environment, "dev");
+        assert_eq!(loaded.environments.len(), 1);
+        assert_eq!(loaded.environments[0].name, "开发环境");
+        assert_eq!(loaded.environments[0].variables[1].key, "token");
+        assert!(loaded.environments[0].variables[1].secret);
+        assert_eq!(loaded.globals[0].value, "Apilogue/0.6");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn environments_default_when_missing_from_old_state() {
+        let dir = temp_dir("env-default");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(state_path(&dir), br#"{"theme":"midnight"}"#).unwrap();
+        let loaded = load_state(&dir).unwrap();
+        assert!(loaded.environments.is_empty());
+        assert!(loaded.active_environment.is_empty());
+        assert!(loaded.globals.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 

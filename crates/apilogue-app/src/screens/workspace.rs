@@ -26,7 +26,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
         .flex_1()
         .min_h(px(0.))
         .w_full()
-        .child(tabstrip(&t, cx))
+        .child(tabstrip(app, &t, cx))
         .child(
             div()
                 .flex_1()
@@ -42,8 +42,9 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
 
 /* ----------------------------- tab strip ----------------------------- */
 
-fn tabstrip(t: &Tokens, _cx: &mut Context<ApilogueApp>) -> AnyElement {
+fn tabstrip(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
+    let env_name = app.active_env_name();
     row()
         .flex_none()
         .h(px(40.))
@@ -72,6 +73,7 @@ fn tabstrip(t: &Tokens, _cx: &mut Context<ApilogueApp>) -> AnyElement {
         .child(
             div().pr(px(12.)).child(
                 row()
+                    .id("env-select")
                     .h(px(28.))
                     .px(px(9.))
                     .gap(px(7.))
@@ -79,9 +81,14 @@ fn tabstrip(t: &Tokens, _cx: &mut Context<ApilogueApp>) -> AnyElement {
                     .border_1()
                     .border_color(t.line)
                     .bg(t.panel)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.panel_2))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.go(View::Main(MainScreen::Environment), cx)
+                    }))
                     .child(dot(7., t.accent))
                     .child(normal("环境", 12., t.text_muted))
-                    .child(semibold("开发环境", 12., t.text))
+                    .child(semibold(env_name, 12., t.text))
                     .child(icon(Ic::ChevDown, t.text_muted, 10.)),
             ),
         )
