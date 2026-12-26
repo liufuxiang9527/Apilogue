@@ -145,6 +145,26 @@ pub struct SyncLogEntry {
     pub message: String,
 }
 
+/// Parsed Postman collection waiting for import confirmation.
+#[derive(Clone, Debug)]
+pub struct ImportPreview {
+    pub source_name: String,
+    pub source_path: String,
+    pub collection: apilogue_core::PostmanCollection,
+}
+
+/// Summary shown after a Postman import finished.
+#[derive(Clone, Debug, Default)]
+pub struct ImportDone {
+    pub collection_name: String,
+    pub requests: usize,
+    pub env_name: Option<String>,
+    pub variables: usize,
+    pub scripts: usize,
+    pub warnings: Vec<String>,
+    pub first_request_id: Option<String>,
+}
+
 /// What is currently being renamed inline in the collection tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenameTarget {
@@ -321,6 +341,8 @@ fn seed_request(
         url: url.into(),
         headers_text: headers_text.into(),
         body_text: body_text.into(),
+        pre_request_script: String::new(),
+        test_script: String::new(),
         body_mode: if body_text.is_empty() {
             "none".into()
         } else {
@@ -516,6 +538,14 @@ pub struct ApilogueApp {
     pub form_rows: Vec<FormRow>,
     /// File path for the binary body kind.
     pub binary_path_input: Entity<InputState>,
+    /// Pre-request / Tests scripts of the current request.
+    pub pre_script_input: Entity<TextareaState>,
+    pub test_script_input: Entity<TextareaState>,
+    /// Postman import workflow state.
+    pub import_path_input: Entity<InputState>,
+    pub import_preview: Option<ImportPreview>,
+    pub import_error: Option<String>,
+    pub import_done: Option<ImportDone>,
     /// Request method, cycled by clicking the method selector.
     pub method: Method,
     pub request_tab: RequestTab,
@@ -721,6 +751,14 @@ impl ApilogueApp {
             Some(req) => req.binary_path.clone(),
             None => saved.binary_path.clone(),
         };
+        let saved_pre_script = match &initial_request {
+            Some(req) => req.pre_request_script.clone(),
+            None => saved.pre_request_script.clone(),
+        };
+        let saved_test_script = match &initial_request {
+            Some(req) => req.test_script.clone(),
+            None => saved.test_script.clone(),
+        };
 
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -753,6 +791,48 @@ impl ApilogueApp {
                     cx.notify();
                 }
                 InputEvent::Blur => this.persist(cx),
+                _ => {}
+            },
+        );
+        let pre_script_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(6)
+                .default_value(saved_pre_script)
+                .placeholder("Pre-request Script（JavaScript，支持 {{变量}}）")
+        });
+        let test_script_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(6)
+                .default_value(saved_test_script)
+                .placeholder("Tests / Post-response Script（JavaScript）")
+        });
+        let mut script_subs = Vec::new();
+        for input in [&pre_script_input, &test_script_input] {
+            script_subs.push(cx.subscribe_in(
+                input,
+                window,
+                |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                    InputEvent::Change => {
+                        this.mark_dirty(cx);
+                        cx.notify();
+                    }
+                    InputEvent::Blur => this.persist(cx),
+                    _ => {}
+                },
+            ));
+        }
+        let import_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("C:\\path\\to\\collection.postman_collection.json")
+        });
+        let import_sub = cx.subscribe_in(
+            &import_path_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::PressEnter { secondary, shift } if !*secondary && !*shift => {
+                    this.preview_postman_file(cx)
+                }
+                InputEvent::Change => cx.notify(),
                 _ => {}
             },
         );
@@ -937,7 +1017,14 @@ impl ApilogueApp {
             },
         );
         form_subs.push(curl_sub);
-        let mut subscriptions = vec![url_sub, headers_sub, body_sub, binary_sub];
+        let mut subscriptions = vec![
+            url_sub,
+            headers_sub,
+            body_sub,
+            binary_sub,
+            import_sub,
+        ];
+        subscriptions.extend(script_subs);
         subscriptions.extend(form_subs);
 
         let mut environments = saved.environments;
@@ -964,6 +1051,12 @@ impl ApilogueApp {
             request_body_kind: saved_body_kind,
             form_rows: Vec::new(),
             binary_path_input,
+            pre_script_input,
+            test_script_input,
+            import_path_input,
+            import_preview: None,
+            import_error: None,
+            import_done: None,
             method,
             request_tab: RequestTab::Body,
             response_tab: ResponseTab::Body,
@@ -1098,6 +1191,8 @@ impl ApilogueApp {
         let body_mode = self.request_body_kind.id().to_string();
         let form_fields = self.current_form_fields(cx);
         let binary_path = self.binary_path_input.read(cx).value().to_string();
+        let pre_request_script = self.pre_script_input.read(cx).value().to_string();
+        let test_script = self.test_script_input.read(cx).value().to_string();
         let timeout_ms = self.timeout_setting(cx).0;
         let follow_redirects = self.follow_redirects;
         let Some(req) = request_in_mut(&mut self.collections, &id) else {
@@ -1110,6 +1205,8 @@ impl ApilogueApp {
         req.body_mode = body_mode;
         req.form_fields = form_fields;
         req.binary_path = binary_path;
+        req.pre_request_script = pre_request_script;
+        req.test_script = test_script;
         req.auth = auth;
         req.timeout_ms = timeout_ms;
         req.follow_redirects = follow_redirects;
@@ -1134,6 +1231,11 @@ impl ApilogueApp {
             .update(cx, |s, cx| s.set_value(req.binary_path.clone(), window, cx));
         let fields = req.form_fields.clone();
         self.rebuild_form_rows(&fields, window, cx);
+        self.pre_script_input.update(cx, |s, cx| {
+            s.set_value(req.pre_request_script.clone(), window, cx)
+        });
+        self.test_script_input
+            .update(cx, |s, cx| s.set_value(req.test_script.clone(), window, cx));
         self.auth_kind = AuthKind::from_id(&req.auth.kind);
         self.auth_location = AuthLocation::from_id(&req.auth.api_key_in);
         self.auth_token_input
@@ -1298,6 +1400,8 @@ impl ApilogueApp {
             body_mode: "none".into(),
             form_fields: Vec::new(),
             binary_path: String::new(),
+            pre_request_script: String::new(),
+            test_script: String::new(),
             auth: AuthData::default(),
             timeout_ms: 30_000,
             follow_redirects: true,
@@ -1668,6 +1772,8 @@ impl ApilogueApp {
             body_mode,
             form_fields,
             binary_path,
+            pre_request_script: String::new(),
+            test_script: String::new(),
             auth,
             timeout_ms: parsed.timeout_ms.unwrap_or(30_000).max(1),
             follow_redirects: parsed.follow_redirects,
@@ -1695,6 +1801,333 @@ impl ApilogueApp {
         self.show_curl_import = false;
         self.curl_error = None;
         self.open_request(id, window, cx);
+    }
+
+    /* ----------------------------- postman import ----------------------------- */
+
+    pub fn preview_postman_file(&mut self, cx: &mut Context<Self>) {
+        let path = self.import_path_input.read(cx).value().to_string();
+        self.preview_postman_path(&path, cx);
+    }
+
+    pub fn preview_postman_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        let path = path.trim().to_string();
+        if path.is_empty() {
+            self.import_error = Some("请先选择或填写 Postman Collection JSON 文件路径".into());
+            self.import_preview = None;
+            cx.notify();
+            return;
+        }
+        match std::fs::read_to_string(&path) {
+            Err(err) => {
+                self.import_error = Some(format!("无法读取文件 `{path}`：{err}"));
+                self.import_preview = None;
+                cx.notify();
+            }
+            Ok(text) => match apilogue_core::parse_postman_collection(&text) {
+                Ok(collection) => {
+                    let source_name = std::path::Path::new(&path)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.clone());
+                    self.import_preview = Some(ImportPreview {
+                        source_name,
+                        source_path: path,
+                        collection,
+                    });
+                    self.import_error = None;
+                    self.import_done = None;
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.import_error = Some(err);
+                    self.import_preview = None;
+                    cx.notify();
+                }
+            },
+        }
+    }
+
+    pub fn pick_import_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择 Postman Collection JSON".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let text = path.to_string_lossy().to_string();
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.import_path_input
+                        .update(cx, |s, cx| s.set_value(text.clone(), window, cx));
+                    this.preview_postman_path(&text, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn clear_import(&mut self, cx: &mut Context<Self>) {
+        self.import_preview = None;
+        self.import_error = None;
+        self.import_done = None;
+        cx.notify();
+    }
+
+    /// Confirm the previewed Postman collection: create a new collection, an
+    /// environment for collection variables, and keep scripts verbatim.
+    pub fn submit_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(preview) = self.import_preview.clone() else {
+            return;
+        };
+        if preview.collection.requests.is_empty() {
+            self.import_error = Some("集合中没有可导入的请求".into());
+            cx.notify();
+            return;
+        }
+        let col_data = &preview.collection;
+        let base_name = if col_data.name.trim().is_empty() {
+            "Postman 导入".to_string()
+        } else {
+            col_data.name.trim().to_string()
+        };
+        let mut collection_name = base_name.clone();
+        let mut suffix = 2;
+        while self
+            .collections
+            .iter()
+            .any(|c| c.name == collection_name)
+        {
+            collection_name = format!("{base_name} ({suffix})");
+            suffix += 1;
+        }
+
+        let mut warnings = col_data.warnings.clone();
+        let mut scripts = 0usize;
+        let mut requests: Vec<RequestData> = Vec::with_capacity(col_data.requests.len());
+        let mut first_request_id: Option<String> = None;
+
+        for r in &col_data.requests {
+            let full_name = if r.folder.is_empty() {
+                r.name.clone()
+            } else if r.name.is_empty() {
+                r.folder.join(" / ")
+            } else {
+                format!("{} / {}", r.folder.join(" / "), r.name)
+            };
+            let method = match Method::from_name(&r.method) {
+                Some(m) => m.as_str().to_string(),
+                None => {
+                    warnings.push(format!(
+                        "请求 `{full_name}` 使用了暂不支持的方法 `{}`，已按 GET 导入",
+                        r.method
+                    ));
+                    "GET".to_string()
+                }
+            };
+            let mut headers = r.headers.clone();
+            let has_ct = |headers: &[(String, String)]| {
+                headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            };
+            let mut body_mode = "none".to_string();
+            let mut body_text = String::new();
+            let mut form_fields: Vec<FormFieldData> = Vec::new();
+            let mut binary_path = String::new();
+            match &r.body {
+                apilogue_core::PostmanBody::None => {}
+                apilogue_core::PostmanBody::Raw {
+                    content_type,
+                    content,
+                } => {
+                    body_mode = "raw".into();
+                    body_text = content.clone();
+                    if !has_ct(&headers) {
+                        headers.push(("Content-Type".into(), content_type.clone()));
+                    }
+                }
+                apilogue_core::PostmanBody::FormData { fields } => {
+                    body_mode = "form_data".into();
+                    form_fields = fields
+                        .iter()
+                        .map(|f| {
+                            FormFieldData::new(f.key.clone(), f.value.clone(), f.is_file, f.enabled)
+                        })
+                        .collect();
+                }
+                apilogue_core::PostmanBody::UrlEncoded { fields } => {
+                    body_mode = "urlencoded".into();
+                    form_fields = fields
+                        .iter()
+                        .map(|f| {
+                            FormFieldData::new(f.key.clone(), f.value.clone(), false, f.enabled)
+                        })
+                        .collect();
+                }
+                apilogue_core::PostmanBody::File { path } => {
+                    body_mode = "binary".into();
+                    binary_path = path.clone();
+                    if !path.is_empty() && !has_ct(&headers) {
+                        headers.push((
+                            "Content-Type".into(),
+                            apilogue_core::guess_content_type(path).to_string(),
+                        ));
+                    }
+                }
+                apilogue_core::PostmanBody::Graphql { query, variables } => {
+                    body_mode = "raw".into();
+                    let vars_value: serde_json::Value = if variables.trim().is_empty() {
+                        serde_json::json!({})
+                    } else {
+                        match serde_json::from_str::<serde_json::Value>(variables) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                warnings.push(format!(
+                                    "请求 `{full_name}` 的 GraphQL variables 不是合法 JSON，已按字符串保留"
+                                ));
+                                serde_json::Value::String(variables.clone())
+                            }
+                        }
+                    };
+                    let payload = serde_json::json!({ "query": query, "variables": vars_value });
+                    body_text = serde_json::to_string_pretty(&payload).unwrap_or_default();
+                    if !has_ct(&headers) {
+                        headers.push(("Content-Type".into(), "application/json".into()));
+                    }
+                }
+            }
+            let headers_text = headers
+                .iter()
+                .map(|(k, v)| format!("{k}: {v}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let auth = match &r.auth {
+                Some(apilogue_core::PostmanAuth::Bearer { token }) => AuthData {
+                    kind: "bearer".into(),
+                    token: token.clone(),
+                    ..AuthData::default()
+                },
+                Some(apilogue_core::PostmanAuth::Basic { username, password }) => AuthData {
+                    kind: "basic".into(),
+                    username: username.clone(),
+                    password: password.clone(),
+                    ..AuthData::default()
+                },
+                Some(apilogue_core::PostmanAuth::ApiKey {
+                    key,
+                    value,
+                    in_query,
+                }) => AuthData {
+                    kind: "api_key".into(),
+                    api_key_name: key.clone(),
+                    api_key_value: value.clone(),
+                    api_key_in: if *in_query { "query".into() } else { "header".into() },
+                    ..AuthData::default()
+                },
+                _ => AuthData::default(),
+            };
+            if !r.pre_request_script.trim().is_empty() {
+                scripts += 1;
+            }
+            if !r.test_script.trim().is_empty() {
+                scripts += 1;
+            }
+            let id = new_id("req");
+            if first_request_id.is_none() {
+                first_request_id = Some(id.clone());
+            }
+            requests.push(RequestData {
+                id,
+                name: full_name,
+                method,
+                url: r.url.clone(),
+                headers_text,
+                body_text,
+                body_mode,
+                form_fields,
+                binary_path,
+                pre_request_script: r.pre_request_script.clone(),
+                test_script: r.test_script.clone(),
+                auth,
+                timeout_ms: r.timeout_ms.unwrap_or(30_000).max(1),
+                follow_redirects: r.follow_redirects,
+            });
+        }
+
+        let request_count = requests.len();
+        let collection_id = new_id("col");
+        self.collections.push(CollectionData {
+            id: collection_id.clone(),
+            name: collection_name.clone(),
+            requests,
+        });
+        self.collapsed_collections.clear();
+
+        let mut env_name: Option<String> = None;
+        let mut variable_count = 0usize;
+        if !col_data.variables.is_empty() {
+            let mut name = format!("{base_name} 变量");
+            let mut n = 2;
+            while self.environments.iter().any(|e| e.name == name) {
+                name = format!("{base_name} 变量 ({n})");
+                n += 1;
+            }
+            let variables: Vec<VariableData> = col_data
+                .variables
+                .iter()
+                .map(|v| VariableData {
+                    key: v.key.clone(),
+                    value: v.value.clone(),
+                    description: "Postman 集合变量".into(),
+                    secret: false,
+                    enabled: true,
+                })
+                .collect();
+            variable_count = variables.len();
+            self.sync_viewed_scope(cx);
+            let env_id = new_id("env");
+            self.environments.push(EnvironmentData {
+                id: env_id.clone(),
+                name: name.clone(),
+                variables,
+            });
+            self.active_environment = env_id;
+            self.viewing_global = false;
+            self.rebuild_env_rows(window, cx);
+            env_name = Some(name);
+        }
+
+        self.import_preview = None;
+        self.import_error = None;
+        self.import_done = Some(ImportDone {
+            collection_name,
+            requests: request_count,
+            env_name,
+            variables: variable_count,
+            scripts,
+            warnings,
+            first_request_id,
+        });
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn go_imported_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.go(View::Main(MainScreen::Workspace), cx);
+        if let Some(id) = self
+            .import_done
+            .as_ref()
+            .and_then(|done| done.first_request_id.clone())
+        {
+            self.open_request(id, window, cx);
+        }
+        cx.notify();
     }
 
     /* ----------------------------- webdav sync ----------------------------- */
@@ -1751,6 +2184,8 @@ impl ApilogueApp {
             body_mode: self.request_body_kind.id().to_string(),
             form_fields: self.current_form_fields(cx),
             binary_path: self.binary_path_input.read(cx).value().to_string(),
+            pre_request_script: self.pre_script_input.read(cx).value().to_string(),
+            test_script: self.test_script_input.read(cx).value().to_string(),
             auth: AuthData {
                 kind: self.auth_kind.id().to_string(),
                 token: self.auth_token_input.read(cx).value().to_string(),
@@ -1789,6 +2224,12 @@ impl ApilogueApp {
             .update(cx, |s, cx| s.set_value(snapshot.binary_path.clone(), window, cx));
         let snapshot_fields = snapshot.form_fields.clone();
         self.rebuild_form_rows(&snapshot_fields, window, cx);
+        self.pre_script_input.update(cx, |s, cx| {
+            s.set_value(snapshot.pre_request_script.clone(), window, cx)
+        });
+        self.test_script_input.update(cx, |s, cx| {
+            s.set_value(snapshot.test_script.clone(), window, cx)
+        });
         self.auth_kind = AuthKind::from_id(&snapshot.auth.kind);
         self.auth_location = AuthLocation::from_id(&snapshot.auth.api_key_in);
         let auth = snapshot.auth;
@@ -2661,6 +3102,8 @@ impl ApilogueApp {
             body_mode: self.request_body_kind.id().to_string(),
             form_fields: self.current_form_fields(cx),
             binary_path: self.binary_path_input.read(cx).value().to_string(),
+            pre_request_script: self.pre_script_input.read(cx).value().to_string(),
+            test_script: self.test_script_input.read(cx).value().to_string(),
             history: self.history.clone(),
             active_environment: self.active_environment.clone(),
             environments,

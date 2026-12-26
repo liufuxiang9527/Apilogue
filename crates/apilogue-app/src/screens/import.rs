@@ -1,12 +1,16 @@
-//! 05 · 导入与迁移（Postman 兼容性预览）
+//! 05 · 导入与迁移（Postman Collection v2.0 / v2.1 真实解析、预览与导入）
 
-use crate::app::ApilogueApp;
+use crate::app::{ApilogueApp, ImportDone};
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
 use crate::ui::*;
+use apilogue_core::{
+    Method as CoreMethod, PostmanAuth, PostmanBody, PostmanCollection,
+};
+use gpui_kit::component::input::Input;
 use gpui_kit::*;
 
-pub fn render(_app: &ApilogueApp, t: &Tokens, _cx: &mut Context<ApilogueApp>) -> AnyElement {
+pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
 
     let head = row()
@@ -18,7 +22,7 @@ pub fn render(_app: &ApilogueApp, t: &Tokens, _cx: &mut Context<ApilogueApp>) ->
                 .child(bold("导入与迁移", 18., t.text))
                 .child(
                     div().mt(px(4.)).child(normal(
-                        "从 Postman、配置数据包或 cURL 导入；导入前先查看内容与兼容性，确认后才会写入本地数据",
+                        "导入 Postman Collection v2.0 / v2.1 JSON：先解析并预览兼容性，确认后写入本地集合并可随 WebDAV 同步",
                         12.,
                         t.text_muted,
                     )),
@@ -32,8 +36,8 @@ pub fn render(_app: &ApilogueApp, t: &Tokens, _cx: &mut Context<ApilogueApp>) ->
         .min_h(px(0.))
         .items_start()
         .gap(px(14.))
-        .child(dialog_card(&t))
-        .child(aside(&t));
+        .child(dialog_card(app, &t, cx))
+        .child(aside(app, &t));
 
     col()
         .flex_1()
@@ -47,6 +51,8 @@ pub fn render(_app: &ApilogueApp, t: &Tokens, _cx: &mut Context<ApilogueApp>) ->
         .child(body)
         .into_any_element()
 }
+
+/* ----------------------------- left dialog ----------------------------- */
 
 fn step_done(t: &Tokens, label: &'static str) -> AnyElement {
     row()
@@ -98,8 +104,19 @@ fn step(t: &Tokens, n: &'static str, label: &'static str, active: bool) -> AnyEl
         .into_any_element()
 }
 
-fn stepper(t: &Tokens) -> AnyElement {
+fn stepper(t: &Tokens, stage: u8) -> AnyElement {
     let line = || div().flex_1().h(px(1.)).bg(t.line);
+    let first = if stage >= 2 {
+        step_done(t, "选择来源")
+    } else {
+        step(t, "1", "选择来源", true)
+    };
+    let second = if stage >= 3 {
+        step_done(t, "预览与兼容性")
+    } else {
+        step(t, "2", "预览与兼容性", stage == 2)
+    };
+    let third = step(t, "3", "完成", stage >= 3);
     row()
         .flex_none()
         .px(px(18.))
@@ -107,11 +124,11 @@ fn stepper(t: &Tokens) -> AnyElement {
         .gap(px(10.))
         .border_b_1()
         .border_color(t.line)
-        .child(step_done(t, "选择来源"))
+        .child(first)
         .child(line())
-        .child(step(t, "2", "预览与兼容性", true))
+        .child(second)
         .child(line())
-        .child(step(t, "3", "完成", false))
+        .child(third)
         .into_any_element()
 }
 
@@ -132,96 +149,256 @@ fn src_tab(t: &Tokens, ic: Ic, label: &'static str, active: bool) -> AnyElement 
     el.into_any_element()
 }
 
-fn dropzone(t: &Tokens) -> AnyElement {
-    row()
+fn count_scripts(collection: &PostmanCollection) -> usize {
+    collection
+        .requests
+        .iter()
+        .map(|r| {
+            usize::from(!r.pre_request_script.trim().is_empty())
+                + usize::from(!r.test_script.trim().is_empty())
+        })
+        .sum()
+}
+
+fn ui_method(core: CoreMethod) -> Method {
+    match core {
+        CoreMethod::Get => Method::Get,
+        CoreMethod::Post => Method::Post,
+        CoreMethod::Put => Method::Put,
+        CoreMethod::Patch => Method::Patch,
+        CoreMethod::Delete | CoreMethod::Head | CoreMethod::Options => Method::Del,
+    }
+}
+
+fn count_body(collection: &PostmanCollection, want: u8) -> usize {
+    collection
+        .requests
+        .iter()
+        .filter(|r| {
+            let kind = match &r.body {
+                PostmanBody::None => 0,
+                PostmanBody::Raw { .. } => 1,
+                PostmanBody::FormData { .. } => 2,
+                PostmanBody::UrlEncoded { .. } => 3,
+                PostmanBody::File { .. } => 4,
+                PostmanBody::Graphql { .. } => 5,
+            };
+            kind == want
+        })
+        .count()
+}
+
+fn count_auth(collection: &PostmanCollection, kind: &str) -> usize {
+    collection
+        .requests
+        .iter()
+        .filter(|r| match (&r.auth, kind) {
+            (None, "none") => true,
+            (Some(PostmanAuth::Bearer { .. }), "bearer") => true,
+            (Some(PostmanAuth::Basic { .. }), "basic") => true,
+            (Some(PostmanAuth::ApiKey { .. }), "apikey") => true,
+            (Some(PostmanAuth::Unsupported { .. }), "unsupported") => true,
+            _ => false,
+        })
+        .count()
+}
+
+fn stat_box(t: &Tokens, value: String, label: &'static str, warn: bool) -> AnyElement {
+    col()
+        .flex_1()
+        .h(px(48.))
+        .px(px(9.))
+        .py(px(6.))
+        .rounded(px(8.))
+        .bg(t.bg_2)
+        .border_1()
+        .border_color(t.line)
+        .child(mono(value, 15., if warn { t.warn_text } else { t.text }, FontWeight::BOLD))
+        .child(normal(label, 10.5, t.text_faint))
+        .into_any_element()
+}
+
+fn compat_row(
+    ic: Ic,
+    ic_color: Rgba,
+    text: impl Into<SharedString>,
+    note: Option<String>,
+    top_border: bool,
+    t: &Tokens,
+) -> AnyElement {
+    let mut r = row()
+        .px(px(11.))
+        .py(px(8.))
+        .gap(px(8.))
+        .items_start()
+        .child(icon(ic, ic_color, 13.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .child(paragraph(text, 11.5, t.text_2)),
+        );
+    if let Some(note) = note {
+        r = r.child(normal(note, 10.5, t.text_faint));
+    }
+    if top_border {
+        r = r.border_t_1().border_color(t.line);
+    }
+    r.into_any_element()
+}
+
+fn source_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let input = Input::new(&app.import_path_input)
+        .appearance(false)
+        .bordered(false)
+        .focus_bordered(false)
+        .h(px(32.))
+        .w_full()
+        .text_size(px(12.))
+        .font_family(MONO_FONT)
+        .text_color(t.text);
+
+    let status: AnyElement = if app.import_preview.is_some() {
+        pill(t, Tone::Ok, Some(Ic::Check), "解析成功").into_any_element()
+    } else {
+        div().into_any_element()
+    };
+
+    let mut card = col()
         .flex_none()
         .mx(px(18.))
         .mt(px(12.))
-        .px(px(14.))
-        .py(px(10.))
-        .gap(px(11.))
+        .p(px(12.))
+        .gap(px(9.))
         .rounded(px(10.))
         .bg(t.bg_2)
         .border_1()
-        .border_dashed()
-        .border_color(t.line_3)
+        .border_color(t.line)
         .child(
-            div()
-                .flex_none()
-                .size(px(36.))
-                .rounded(px(9.))
-                .bg(t.panel)
-                .border_1()
-                .border_color(t.line)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(Ic::File, t.text_muted, 17.)),
-        )
-        .child(
-            col()
-                .flex_1()
-                .min_w(px(0.))
-                .gap(px(3.))
-                .child(mono("用户服务.postman_collection.json", 12., t.text, FontWeight::SEMIBOLD))
-                .child(normal(
-                    "2.4 MB · 拖拽文件到此处替换 · 已按 Postman Collection v2.1 解析",
-                    11.,
-                    t.text_faint,
-                )),
+            row()
+                .gap(px(7.))
+                .child(icon(Ic::File, t.text_muted, 14.))
+                .child(semibold("Postman Collection 文件（v2.0 / v2.1）", 12., t.text_2))
+                .child(div().flex_1())
+                .child(status),
         )
         .child(
             row()
-                .flex_none()
+                .gap(px(8.))
+                .child(
+                    row()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h(px(34.))
+                        .px(px(10.))
+                        .gap(px(8.))
+                        .rounded(px(8.))
+                        .bg(t.input)
+                        .border_1()
+                        .border_color(t.line)
+                        .child(icon(Ic::File, t.text_faint, 12.))
+                        .child(div().flex_1().min_w(px(0.)).child(input)),
+                )
+                .child(
+                    button(t, BtnKind::Secondary, Some(Ic::Folder), "选择文件…", 34., true)
+                        .id("import-pick")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.pick_import_file(window, cx)
+                        })),
+                )
+                .child(
+                    button(t, BtnKind::Primary, Some(Ic::Search), "读取并预览", 34., true)
+                        .id("import-preview-btn")
+                        .on_click(cx.listener(|this, _, _, cx| this.preview_postman_file(cx))),
+                ),
+        )
+        .child(
+            div().child(normal(
+                "选择或粘贴导出的 .postman_collection.json 路径；按 Enter 或点击「读取并预览」解析，确认前不会写入任何本地数据",
+                10.5,
+                t.text_faint,
+            )),
+        );
+    if let Some(preview) = &app.import_preview {
+        card = card.child(
+            row()
                 .gap(px(6.))
-                .child(pill(t, Tone::Ok, Some(Ic::Check), "解析成功"))
-                .child(button(t, BtnKind::Ghost, None, "重新选择", 28., true)),
+                .child(icon(Ic::Check, t.ok, 12.))
+                .child(
+                    mono(
+                        preview.source_name.clone(),
+                        11.,
+                        t.text_2,
+                        FontWeight::MEDIUM,
+                    )
+                    .truncate(),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .child(normal(preview.source_path.clone(), 10.5, t.text_faint).truncate()),
+                ),
+        );
+    }
+    card.into_any_element()
+}
+
+fn error_box(err: &str, t: &Tokens) -> AnyElement {
+    row()
+        .flex_none()
+        .items_start()
+        .mx(px(18.))
+        .mt(px(10.))
+        .px(px(10.))
+        .py(px(8.))
+        .gap(px(7.))
+        .rounded(px(8.))
+        .bg(t.danger_soft)
+        .border_1()
+        .border_color(alpha_hex(0xf87171, 0.28))
+        .child(icon(Ic::Alert, t.danger_text, 13.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .child(paragraph(err.to_string(), 11., t.danger_text)),
         )
         .into_any_element()
 }
 
-fn summary(t: &Tokens) -> AnyElement {
-    let item = |value: &'static str, label: &'static str, warn: bool| -> AnyElement {
-        col()
-            .flex_1()
-            .h(px(48.))
-            .px(px(9.))
-            .py(px(6.))
-            .rounded(px(8.))
-            .bg(t.bg_2)
-            .border_1()
-            .border_color(t.line)
-            .child(mono(value, 15., if warn { t.warn_text } else { t.text }, FontWeight::BOLD))
-            .child(normal(label, 10.5, t.text_faint))
-            .into_any_element()
-    };
+fn preview_summary(collection: &PostmanCollection, t: &Tokens) -> AnyElement {
+    let scripts = count_scripts(collection);
     row()
         .flex_none()
         .gap(px(8.))
         .px(px(18.))
         .pt(px(12.))
-        .child(item("4", "集合", false))
-        .child(item("32", "请求", false))
-        .child(item("12", "脚本", false))
-        .child(item("3", "需要降级处理", true))
+        .child(stat_box(t, collection.requests.len().to_string(), "请求", false))
+        .child(stat_box(t, collection.folders.to_string(), "文件夹", false))
+        .child(stat_box(t, collection.variables.len().to_string(), "变量", false))
+        .child(stat_box(t, scripts.to_string(), "脚本", false))
+        .child(stat_box(
+            t,
+            collection.warnings.len().to_string(),
+            "兼容性提示",
+            !collection.warnings.is_empty(),
+        ))
         .into_any_element()
 }
 
-fn compat_row(ic: Ic, ic_color: Rgba, parts: Vec<AnyElement>, top_border: bool, t: &Tokens) -> AnyElement {
-    let mut r = row().px(px(11.)).py(px(8.)).gap(px(8.)).child(icon(ic, ic_color, 13.));
-    if top_border {
-        r = r.border_t_1().border_color(t.line);
-    }
-    for p in parts {
-        r = r.child(p);
-    }
-    r.into_any_element()
-}
+fn compat_card(collection: &PostmanCollection, t: &Tokens) -> AnyElement {
+    let scripts = count_scripts(collection);
+    let raw = count_body(collection, 1);
+    let form_data = count_body(collection, 2);
+    let urlencoded = count_body(collection, 3);
+    let file = count_body(collection, 4);
+    let graphql = count_body(collection, 5);
+    let bearer = count_auth(collection, "bearer");
+    let basic = count_auth(collection, "basic");
+    let apikey = count_auth(collection, "apikey");
+    let unsupported_auth = count_auth(collection, "unsupported");
 
-fn compat(t: &Tokens) -> AnyElement {
-    let cnt = |s: &'static str, color: Rgba| -> AnyElement {
-        normal(s, 11.5, color).into_any_element()
-    };
     let head = row()
         .flex_none()
         .h(px(32.))
@@ -233,7 +410,90 @@ fn compat(t: &Tokens) -> AnyElement {
         .child(icon(Ic::Shield, t.text_muted, 13.))
         .child(semibold("兼容性报告", 11.5, t.text_2))
         .child(div().flex_1())
-        .child(normal("导入后可在集合描述中查看", 11., t.text_faint));
+        .child(normal("解析阶段实时生成", 11., t.text_faint));
+
+    let mut body = col();
+    body = body.child(compat_row(
+        Ic::Folder,
+        t.text_muted,
+        format!(
+            "文件夹 {} 个 — 展平为「文件夹 / 请求名」导入（层级折叠后续支持）",
+            collection.folders
+        ),
+        None,
+        false,
+        t,
+    ));
+    body = body.child(compat_row(
+        Ic::Check,
+        t.ok,
+        format!(
+            "请求体：raw {raw} · form-data {form_data} · urlencoded {urlencoded} · file {file} · GraphQL {graphql}"
+        ),
+        None,
+        true,
+        t,
+    ));
+    body = body.child(compat_row(
+        if unsupported_auth > 0 { Ic::Alert } else { Ic::Check },
+        if unsupported_auth > 0 { t.warn } else { t.ok },
+        format!("认证：Bearer {bearer} · Basic {basic} · API Key {apikey}"),
+        (unsupported_auth > 0).then(|| format!("{unsupported_auth} 个不支持")),
+        true,
+        t,
+    ));
+    body = body.child(compat_row(
+        Ic::Check,
+        t.ok,
+        format!("脚本：Pre-request / Tests 共 {scripts} 段 — 原文保留到请求「脚本」标签"),
+        Some("执行引擎后续接入".into()),
+        true,
+        t,
+    ));
+    let var_note = if collection.variables.is_empty() {
+        "无集合变量".to_string()
+    } else {
+        format!("将生成环境「{} 变量」", collection.name)
+    };
+    body = body.child(compat_row(
+        Ic::Check,
+        t.ok,
+        format!("集合变量：{} 个", collection.variables.len()),
+        Some(var_note),
+        true,
+        t,
+    ));
+    if collection.warnings.is_empty() {
+        body = body.child(compat_row(
+            Ic::Check,
+            t.ok,
+            "未发现需要降级处理的内容",
+            None,
+            true,
+            t,
+        ));
+    } else {
+        for warning in collection.warnings.iter().take(8) {
+            body = body.child(compat_row(
+                Ic::Alert,
+                t.warn,
+                warning.clone(),
+                None,
+                true,
+                t,
+            ));
+        }
+        if collection.warnings.len() > 8 {
+            body = body.child(compat_row(
+                Ic::Alert,
+                t.warn,
+                format!("另有 {} 条兼容性提示将在导入结果中保留", collection.warnings.len() - 8),
+                None,
+                true,
+                t,
+            ));
+        }
+    }
 
     col()
         .flex_none()
@@ -244,69 +504,13 @@ fn compat(t: &Tokens) -> AnyElement {
         .border_color(t.line)
         .overflow_hidden()
         .child(head)
-        .child(compat_row(
-            Ic::Check,
-            t.ok,
-            vec![
-                cnt("变量、Headers、Body、Auth 与示例", t.text_2),
-                cnt(" — 完整支持（28 个请求）", t.text_muted),
-            ],
-            false,
-            t,
-        ))
-        .child(compat_row(
-            Ic::Check,
-            t.ok,
-            vec![
-                cnt("Postman 脚本", t.text_2),
-                cnt(" — 11 / 12 可直接运行，已兼容 lodash、CryptoJS、pm.* 等", t.text_muted),
-            ],
-            true,
-            t,
-        ))
-        .child(compat_row(
-            Ic::Alert,
-            t.warn,
-            vec![
-                normal("「生成签名」脚本第 3 行使用了未兼容的模块 ", 11.5, t.text_2).into_any_element(),
-                mono("require('npm:crypto-js')", 11.5, t.warn_text, FontWeight::MEDIUM).into_any_element(),
-                cnt(" — 导入后保留原文并标记为不执行", t.text_muted),
-                div().flex_1().into_any_element(),
-                txt("查看脚本", 11.5, t.accent_text, FontWeight::MEDIUM).into_any_element(),
-            ],
-            true,
-            t,
-        ))
-        .child(compat_row(
-            Ic::Alert,
-            t.warn,
-            vec![
-                cnt("云端 Mock 与 Monitor 配置 2 项不支持", t.text_2),
-                cnt(" — 已忽略，不影响集合使用", t.text_muted),
-            ],
-            true,
-            t,
-        ))
+        .child(body)
         .into_any_element()
 }
 
-fn pv_item(t: &Tokens, m: Method, name: &'static str, warn: bool) -> AnyElement {
-    row()
-        .flex_1()
-        .min_w(px(0.))
-        .h(px(27.))
-        .gap(px(7.))
-        .child(method_tag(t, m, 17., 34., 9.))
-        .child(div().flex_1().min_w(px(0.)).overflow_hidden().child(normal(name, 12., t.text_2)))
-        .child(icon(
-            if warn { Ic::Alert } else { Ic::Check },
-            if warn { t.warn } else { t.ok },
-            12.,
-        ))
-        .into_any_element()
-}
-
-fn preview_box(t: &Tokens) -> AnyElement {
+fn preview_box(collection: &PostmanCollection, t: &Tokens) -> AnyElement {
+    let total = collection.requests.len();
+    let shown = total.min(8);
     let head = row()
         .flex_none()
         .h(px(32.))
@@ -316,13 +520,56 @@ fn preview_box(t: &Tokens) -> AnyElement {
         .border_b_1()
         .border_color(t.line)
         .child(icon(Ic::Layers, t.text_muted, 13.))
-        .child(semibold("导入预览 · 用户服务", 11.5, t.text_2))
+        .child(semibold(format!("导入预览 · {}", collection.name), 11.5, t.text_2))
         .child(div().flex_1())
-        .child(normal("展示前 8 个请求（共 32 个）", 11., t.text_faint));
+        .child(normal(
+            if total > shown {
+                format!("展示前 {shown} 个请求（共 {total} 个）")
+            } else {
+                format!("共 {total} 个请求")
+            },
+            11.,
+            t.text_faint,
+        ));
 
-    let line = |a: AnyElement, b: AnyElement| -> AnyElement {
-        row().gap(px(14.)).child(a).child(b).into_any_element()
-    };
+    let mut list = col().px(px(11.)).py(px(6.)).gap(px(1.));
+    for req in collection.requests.iter().take(8) {
+        let core = CoreMethod::from_name(&req.method).unwrap_or(CoreMethod::Get);
+        let m = ui_method(core);
+        let label = if req.folder.is_empty() {
+            req.name.clone()
+        } else {
+            format!("{} / {}", req.folder.join(" / "), req.name)
+        };
+        list = list.child(
+            row()
+                .h(px(27.))
+                .gap(px(7.))
+                .child(method_tag(t, m, 17., 34., 9.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .child(normal(label, 12., t.text_2).truncate()),
+                )
+                .child(
+                    div()
+                        .w(px(300.))
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .child(
+                            mono(
+                                if req.url.is_empty() { "(无 URL)" } else { &req.url },
+                                10.5,
+                                t.text_faint,
+                                FontWeight::NORMAL,
+                            )
+                            .truncate(),
+                        ),
+                ),
+        );
+    }
 
     col()
         .flex_none()
@@ -333,97 +580,21 @@ fn preview_box(t: &Tokens) -> AnyElement {
         .border_color(t.line)
         .overflow_hidden()
         .child(head)
-        .child(
-            col()
-                .px(px(11.))
-                .pt(px(6.))
-                .pb(px(8.))
-                .child(line(
-                    pv_item(t, Method::Get, "获取用户列表", false),
-                    pv_item(t, Method::Post, "创建用户", false),
-                ))
-                .child(line(
-                    pv_item(t, Method::Get, "获取用户详情", false),
-                    pv_item(t, Method::Post, "生成签名", true),
-                ))
-                .child(line(
-                    pv_item(t, Method::Del, "删除用户", false),
-                    pv_item(t, Method::Post, "登录", false),
-                ))
-                .child(line(
-                    pv_item(t, Method::Post, "刷新 Token", false),
-                    pv_item(t, Method::Get, "订单详情", false),
-                )),
-        )
+        .child(list)
         .into_any_element()
 }
 
-fn radio(t: &Tokens, label: &'static str, active: bool) -> Div {
-    let mut el = row()
-        .flex_none()
-        .h(px(30.))
-        .px(px(9.))
-        .gap(px(6.))
-        .rounded(px(7.))
-        .border_1();
-    let rd = if active {
-        div()
-            .flex_none()
-            .size(px(12.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(t.accent)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(dot(6., t.accent))
-    } else {
-        div()
-            .flex_none()
-            .size(px(12.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(t.line_3)
-    };
-    if active {
-        el = el
-            .bg(t.accent_soft)
-            .border_color(t.accent_line)
-            .child(rd)
-            .child(normal(label, 11.5, t.text));
-    } else {
-        el = el
-            .bg(t.input)
-            .border_color(t.line)
-            .child(rd)
-            .child(normal(label, 11.5, t.text_muted));
-    }
-    el
-}
-
 fn options(t: &Tokens) -> AnyElement {
-    let cred = row()
+    let rd = div()
         .flex_none()
-        .h(px(28.))
-        .px(px(9.))
-        .gap(px(7.))
-        .rounded(px(7.))
-        .bg(t.accent_soft)
+        .size(px(12.))
+        .rounded(px(6.))
         .border_1()
-        .border_color(t.accent_line)
-        .child(
-            div()
-                .flex_none()
-                .size(px(15.))
-                .rounded(px(4.))
-                .bg(t.accent)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(Ic::Check, t.on_accent, 10.)),
-        )
-        .child(normal("不导入凭据", 11.5, t.text));
-
+        .border_color(t.accent)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(dot(6., t.accent));
     row()
         .flex_none()
         .items_start()
@@ -434,32 +605,142 @@ fn options(t: &Tokens) -> AnyElement {
             col()
                 .flex_none()
                 .gap(px(6.))
-                .child(normal("导入模式", 11., t.text_muted))
+                .child(normal("导入方式", 11., t.text_muted))
                 .child(
                     row()
+                        .h(px(30.))
+                        .px(px(9.))
                         .gap(px(6.))
-                        .child(radio(t, "合并（跳过重复）", true))
-                        .child(radio(t, "覆盖", false))
-                        .child(radio(t, "另存为副本", false)),
+                        .rounded(px(7.))
+                        .bg(t.accent_soft)
+                        .border_1()
+                        .border_color(t.accent_line)
+                        .child(rd)
+                        .child(normal("作为新集合导入（同名自动追加序号）", 11.5, t.text)),
                 ),
         )
         .child(
             col()
                 .flex_1()
+                .min_w(px(0.))
                 .gap(px(6.))
                 .child(normal("凭据处理", 11., t.text_muted))
                 .child(
                     row()
-                        .gap(px(8.))
-                        .child(cred)
-                        .child(normal("密码 / Token 需在新环境重新填写", 11., t.text_faint)),
+                        .h(px(30.))
+                        .px(px(9.))
+                        .rounded(px(7.))
+                        .bg(t.input)
+                        .border_1()
+                        .border_color(t.line)
+                        .child(normal(
+                            "Bearer / Basic / API Key 按集合原文导入，请自行确认敏感值",
+                            11.,
+                            t.text_faint,
+                        )),
                 ),
         )
         .into_any_element()
 }
 
-fn dialog_foot(t: &Tokens) -> AnyElement {
-    row()
+fn done_view(done: &ImportDone, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let mut card = col()
+        .mx(px(18.))
+        .mt(px(14.))
+        .p(px(16.))
+        .gap(px(12.))
+        .rounded(px(12.))
+        .bg(t.bg_2)
+        .border_1()
+        .border_color(t.accent_line)
+        .child(
+            row()
+                .gap(px(11.))
+                .child(icon_box(Ic::Check, t.accent_text, 18., 36., 10., t.accent_soft))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(2.))
+                        .child(bold("导入完成", 15., t.text))
+                        .child(normal(
+                            format!("集合「{}」已写入本地，可在工作区集合树中查看", done.collection_name),
+                            11.5,
+                            t.text_muted,
+                        )),
+                ),
+        )
+        .child(
+            row()
+                .gap(px(8.))
+                .child(stat_box(t, done.requests.to_string(), "已导入请求", false))
+                .child(stat_box(t, done.variables.to_string(), "集合变量", false))
+                .child(stat_box(t, done.scripts.to_string(), "脚本原文", false))
+                .child(stat_box(
+                    t,
+                    done.warnings.len().to_string(),
+                    "兼容性提示",
+                    !done.warnings.is_empty(),
+                )),
+        );
+    if let Some(env) = &done.env_name {
+        card = card.child(
+            row()
+                .gap(px(6.))
+                .child(icon(Ic::Globe, t.accent_text, 13.))
+                .child(normal(
+                    format!("集合变量已导入为新环境「{env}」并设为当前激活环境，可在环境与变量页继续编辑"),
+                    11.5,
+                    t.text_2,
+                )),
+        );
+    }
+    if done.warnings.is_empty() {
+        card = card.child(
+            row()
+                .gap(px(6.))
+                .child(icon(Ic::Check, t.ok, 13.))
+                .child(normal("未发现兼容性问题，所有请求均已按原文导入", 11.5, t.text_2)),
+        );
+    } else {
+        let mut list = col().gap(px(4.));
+        for warning in done.warnings.iter().take(10) {
+            list = list.child(
+                row()
+                    .items_start()
+                    .gap(px(6.))
+                    .child(icon(Ic::Alert, t.warn, 12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(paragraph(warning.clone(), 11., t.warn_text)),
+                    ),
+            );
+        }
+        card = card.child(list);
+    }
+    card.child(
+        row()
+            .gap(px(8.))
+            .child(
+                button(t, BtnKind::Primary, Some(Ic::ArrowRight), "前往工作区", 32., false)
+                    .id("import-go")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.go_imported_request(window, cx);
+                    })),
+            )
+            .child(
+                button(t, BtnKind::Secondary, None, "继续导入", 32., false)
+                    .id("import-continue")
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_import(cx))),
+            ),
+    )
+    .into_any_element()
+}
+
+fn footer(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let mut row_el = row()
         .flex_none()
         .mt(px(12.))
         .border_t_1()
@@ -468,15 +749,83 @@ fn dialog_foot(t: &Tokens) -> AnyElement {
         .py(px(12.))
         .gap(px(8.))
         .child(icon(Ic::Shield, t.text_faint, 12.))
-        .child(normal("导入失败会自动回滚，不会破坏现有数据", 11., t.text_faint))
-        .child(div().flex_1())
-        .child(button(t, BtnKind::Ghost, None, "取消", 32., false))
-        .child(button(t, BtnKind::Secondary, None, "上一步", 32., false))
-        .child(button(t, BtnKind::Primary, Some(Ic::Upload), "导入 32 个请求", 32., false))
-        .into_any_element()
+        .child(normal(
+            "解析仅在本机进行；导入失败不会修改现有集合与请求",
+            11.,
+            t.text_faint,
+        ))
+        .child(div().flex_1());
+    if app.import_done.is_some() {
+        row_el = row_el
+            .child(
+                button(t, BtnKind::Primary, Some(Ic::ArrowRight), "前往工作区", 32., false)
+                    .id("import-go-2")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.go_imported_request(window, cx);
+                    })),
+            )
+            .child(
+                button(t, BtnKind::Secondary, None, "继续导入", 32., false)
+                    .id("import-continue-2")
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_import(cx))),
+            );
+    } else {
+        row_el = row_el.child(
+            button(t, BtnKind::Secondary, None, "清空", 32., false)
+                .id("import-clear")
+                .on_click(cx.listener(|this, _, _, cx| this.clear_import(cx))),
+        );
+        if let Some(preview) = &app.import_preview {
+            let label = format!("导入 {} 个请求", preview.collection.requests.len());
+            row_el = row_el.child(
+                button(t, BtnKind::Primary, Some(Ic::Upload), &label, 32., false)
+                    .id("import-submit")
+                    .on_click(cx.listener(|this, _, window, cx| this.submit_import(window, cx))),
+            );
+        } else {
+            row_el = row_el.child(
+                div()
+                    .h(px(32.))
+                    .px(px(13.))
+                    .rounded(px(8.))
+                    .bg(t.bg_2)
+                    .border_1()
+                    .border_color(t.line)
+                    .flex()
+                    .items_center()
+                    .child(normal("导入请求", 12.5, t.text_faint)),
+            );
+        }
+    }
+    row_el.into_any_element()
 }
 
-fn dialog_card(t: &Tokens) -> AnyElement {
+fn dialog_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let stage = if app.import_done.is_some() {
+        3
+    } else if app.import_preview.is_some() {
+        2
+    } else {
+        1
+    };
+    let mut middle = col().w_full().pb(px(6.));
+    if let Some(done) = &app.import_done {
+        middle = middle.child(done_view(done, t, cx));
+    } else {
+        middle = middle.child(source_card(app, t, cx));
+        if let Some(err) = &app.import_error {
+            middle = middle.child(error_box(err, t));
+        }
+        if let Some(preview) = &app.import_preview {
+            let collection = &preview.collection;
+            middle = middle
+                .child(preview_summary(collection, t))
+                .child(compat_card(collection, t))
+                .child(preview_box(collection, t))
+                .child(options(t));
+        }
+    }
+
     card(t)
         .flex_1()
         .min_w(px(0.))
@@ -484,7 +833,7 @@ fn dialog_card(t: &Tokens) -> AnyElement {
         .flex()
         .flex_col()
         .overflow_hidden()
-        .child(stepper(t))
+        .child(stepper(t, stage))
         .child(
             row()
                 .flex_none()
@@ -493,16 +842,18 @@ fn dialog_card(t: &Tokens) -> AnyElement {
                 .pt(px(12.))
                 .child(src_tab(t, Ic::Package, "Postman Collection", true))
                 .child(src_tab(t, Ic::Database, "配置数据包 .zip", false))
-                .child(src_tab(t, Ic::Terminal, "cURL", false))
+                .child(src_tab(t, Ic::Terminal, "cURL（工作区侧栏）", false))
                 .child(src_tab(t, Ic::Braces, "OpenAPI", false)),
         )
-        .child(dropzone(t))
-        .child(summary(t))
-        .child(compat(t))
-        .child(preview_box(t))
-        .child(options(t))
-        .child(div().flex_1())
-        .child(dialog_foot(t))
+        .child(
+            div()
+                .id("import-body-scroll")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .child(middle),
+        )
+        .child(footer(app, t, cx))
         .into_any_element()
 }
 
@@ -521,30 +872,55 @@ fn side_head(t: &Tokens, ic: Ic, title: &'static str, right: Option<&'static str
     r.into_any_element()
 }
 
-fn aside(t: &Tokens) -> AnyElement {
-    let pkg_row = |ic: Ic, label: &'static str, value: &'static str, warn: bool| -> AnyElement {
+fn aside(app: &ApilogueApp, t: &Tokens) -> AnyElement {
+    let preview = app.import_preview.as_ref().map(|p| &p.collection);
+    let done = app.import_done.as_ref();
+    let req_count = preview
+        .map(|c| c.requests.len())
+        .or_else(|| done.map(|d| d.requests));
+    let var_count = preview
+        .map(|c| c.variables.len())
+        .or_else(|| done.map(|d| d.variables));
+    let script_count = preview.map(count_scripts).or_else(|| done.map(|d| d.scripts));
+    let folder_count = preview.map(|c| c.folders);
+    let warn_count = preview
+        .map(|c| c.warnings.len())
+        .or_else(|| done.map(|d| d.warnings.len()));
+    let fmt = |v: Option<usize>| v.map(|n| n.to_string()).unwrap_or_else(|| "—".to_string());
+
+    let pkg_row = |ic: Ic, label: &'static str, value: String, warn: bool| -> AnyElement {
         row()
             .h(px(30.))
             .gap(px(8.))
             .child(icon(ic, t.text_faint, 13.))
             .child(normal(label, 12., t.text_2))
             .child(div().flex_1())
-            .child(mono(value, 10.5, if warn { t.warn_text } else { t.text_faint }, FontWeight::MEDIUM))
+            .child(mono(
+                value,
+                10.5,
+                if warn { t.warn_text } else { t.text_faint },
+                FontWeight::MEDIUM,
+            ))
             .into_any_element()
     };
 
     let pkg_card = card(t)
-        .child(side_head(t, Ic::Package, "将导入的内容", Some("可取消勾选")))
+        .child(side_head(t, Ic::Package, "将导入的内容", Some("解析结果")))
         .child(
             col()
                 .px(px(12.))
                 .pt(px(8.))
-                .child(pkg_row(Ic::Layers, "集合", "4", false))
-                .child(pkg_row(Ic::Globe, "环境", "3", false))
-                .child(pkg_row(Ic::File, "请求", "32", false))
-                .child(pkg_row(Ic::Braces, "脚本", "12", false))
-                .child(pkg_row(Ic::Eye, "响应示例", "8", false))
-                .child(pkg_row(Ic::Lock, "证书与代理设置", "2 项忽略", true)),
+                .child(pkg_row(Ic::Layers, "新集合", fmt(Some(1)), false))
+                .child(pkg_row(Ic::File, "请求", fmt(req_count), false))
+                .child(pkg_row(Ic::Folder, "文件夹", fmt(folder_count), false))
+                .child(pkg_row(Ic::Braces, "脚本原文", fmt(script_count), false))
+                .child(pkg_row(Ic::Globe, "集合变量", fmt(var_count), false))
+                .child(pkg_row(
+                    Ic::Alert,
+                    "兼容性提示",
+                    fmt(warn_count),
+                    warn_count.unwrap_or(0) > 0,
+                )),
         )
         .child(div().h(px(10.)));
 
@@ -565,38 +941,12 @@ fn aside(t: &Tokens) -> AnyElement {
             .into_any_element()
     };
     let rule_card = card(t)
-        .child(side_head(t, Ic::Info, "导入模式说明", None))
-        .child(rule("合并：", "跳过 ID 相同的已有请求，其余内容新增到目标集合。"))
-        .child(rule("覆盖：", "以导入内容替换同名集合，原集合先进入回收站。"))
-        .child(rule("另存为副本：", "保留原集合，生成带「副本」后缀的新集合。"))
+        .child(side_head(t, Ic::Info, "导入规则", None))
+        .child(rule("新集合：", "始终作为新集合导入，同名时自动追加序号，不覆盖已有集合。"))
+        .child(rule("文件夹：", "展平为「文件夹 / 请求名」保留层级线索，文件夹折叠后续支持。"))
+        .child(rule("变量：", "集合变量生成新环境「集合名 变量」，可用 {{变量}} 引用。"))
+        .child(rule("脚本：", "Pre-request / Tests 原文保留到请求「脚本」标签，执行引擎后续接入。"))
         .child(div().h(px(12.)));
-
-    let past = |ic: Ic, name: &'static str, tm: &'static str| -> AnyElement {
-        row()
-            .gap(px(8.))
-            .py(px(5.))
-            .child(icon(ic, t.text_faint, 13.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .child(normal(name, 11.5, t.text_2).text_ellipsis()),
-            )
-            .child(normal(tm, 10.5, t.text_faint))
-            .into_any_element()
-    };
-    let past_card = card(t)
-        .child(side_head(t, Ic::History, "最近导入", None))
-        .child(
-            col()
-                .px(px(12.))
-                .pt(px(6.))
-                .pb(px(8.))
-                .child(past(Ic::File, "订单服务.postman_collection.json", "12-24 14:02"))
-                .child(past(Ic::Database, "Apilogue-配置数据包.zip", "12-20 09:11"))
-                .child(past(Ic::Terminal, "从 cURL 创建「创建订单」", "12-18 17:45")),
-        );
 
     let tip = row()
         .items_start()
@@ -613,9 +963,9 @@ fn aside(t: &Tokens) -> AnyElement {
                 .flex_1()
                 .min_w(px(0.))
                 .gap(px(2.))
-                .child(semibold("敏感值默认剔除", 12., t.text))
+                .child(semibold("本机解析 · 失败不改数据", 12., t.text))
                 .child(paragraph(
-                    "导入数据包或 Postman 环境时，Secret 变量、密码与 Token 不会被写入；导出时同样默认脱敏。",
+                    "文件只在本机读取；解析失败或未确认时不会写入集合、环境或 state.json。导入成功后集合与变量环境会随 WebDAV 同步。",
                     11.,
                     t.text_muted,
                 )),
@@ -630,7 +980,6 @@ fn aside(t: &Tokens) -> AnyElement {
         .gap(px(12.))
         .child(pkg_card.into_any_element())
         .child(rule_card.into_any_element())
-        .child(past_card.into_any_element())
         .child(tip)
         .into_any_element()
 }

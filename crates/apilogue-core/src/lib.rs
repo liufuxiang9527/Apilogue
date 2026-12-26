@@ -9,11 +9,16 @@ use std::time::Duration;
 
 mod curl;
 mod model;
+mod postman;
 mod query;
 mod template;
 
 pub use curl::{export_curl, parse_curl, CurlFormField, CurlRequest};
 pub use model::{guess_content_type, human_size, Body, FormField, KeyValue, Method, RequestSpec};
+pub use postman::{
+    parse_postman_collection, PostmanAuth, PostmanBody, PostmanCollection, PostmanFormField,
+    PostmanRequest, PostmanVariable,
+};
 pub use query::{build_url_with_query, parse_query, split_url};
 pub use template::{resolve_template, TemplateResult};
 

@@ -23,7 +23,7 @@ use url::Url;
 
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const DATA_FILE: &str = "workspace.json";
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 3;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 4;
 
 /* ----------------------------- data ----------------------------- */
 
@@ -39,6 +39,8 @@ pub struct SyncSnapshot {
     pub body_mode: String,
     pub form_fields: Vec<FormFieldData>,
     pub binary_path: String,
+    pub pre_request_script: String,
+    pub test_script: String,
     pub auth: AuthData,
     pub timeout_ms: u64,
     pub follow_redirects: bool,
@@ -59,6 +61,8 @@ impl Default for SyncSnapshot {
             body_mode: String::new(),
             form_fields: Vec::new(),
             binary_path: String::new(),
+            pre_request_script: String::new(),
+            test_script: String::new(),
             auth: AuthData::default(),
             timeout_ms: 30_000,
             follow_redirects: true,
@@ -672,6 +676,8 @@ mod tests {
             body_mode: "form_data".into(),
             form_fields: vec![FormFieldData::new("name", "林知夏", false, true)],
             binary_path: String::new(),
+            pre_request_script: "console.log('pre');".into(),
+            test_script: "pm.test('ok', () => {});".into(),
             timeout_ms: 30_000,
             follow_redirects: true,
             active_environment: "dev".into(),
@@ -706,6 +712,8 @@ mod tests {
                     body_mode: "raw".into(),
                     form_fields: Vec::new(),
                     binary_path: String::new(),
+                    pre_request_script: String::new(),
+                    test_script: String::new(),
                     auth: AuthData::default(),
                     timeout_ms: 30_000,
                     follow_redirects: true,
@@ -872,6 +880,8 @@ mod tests {
         assert!(snapshot.body_mode.is_empty());
         assert!(snapshot.form_fields.is_empty());
         assert!(snapshot.binary_path.is_empty());
+        assert!(snapshot.pre_request_script.is_empty());
+        assert!(snapshot.test_script.is_empty());
         assert_eq!(snapshot.timeout_ms, 30_000);
     }
 

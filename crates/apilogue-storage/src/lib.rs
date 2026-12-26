@@ -83,6 +83,10 @@ pub struct RequestData {
     pub body_mode: String,
     pub form_fields: Vec<FormFieldData>,
     pub binary_path: String,
+    /// Pre-request script (JavaScript; preserved and editable, runner not wired yet).
+    pub pre_request_script: String,
+    /// Post-response / Tests script (JavaScript; preserved and editable).
+    pub test_script: String,
     pub auth: AuthData,
     pub timeout_ms: u64,
     pub follow_redirects: bool,
@@ -100,6 +104,8 @@ impl Default for RequestData {
             body_mode: String::new(),
             form_fields: Vec::new(),
             binary_path: String::new(),
+            pre_request_script: String::new(),
+            test_script: String::new(),
             auth: AuthData::default(),
             timeout_ms: 30_000,
             follow_redirects: true,
@@ -183,6 +189,8 @@ pub struct AppStateData {
     pub body_mode: String,
     pub form_fields: Vec<FormFieldData>,
     pub binary_path: String,
+    pub pre_request_script: String,
+    pub test_script: String,
     pub history: Vec<HistoryEntry>,
     /// Id of the currently active environment (used for `{{variable}}` resolution).
     pub active_environment: String,
@@ -217,6 +225,8 @@ impl Default for AppStateData {
             body_mode: String::new(),
             form_fields: Vec::new(),
             binary_path: String::new(),
+            pre_request_script: String::new(),
+            test_script: String::new(),
             history: Vec::new(),
             active_environment: String::new(),
             environments: Vec::new(),
@@ -343,6 +353,8 @@ mod tests {
             body_mode: "raw".into(),
             form_fields: vec![FormFieldData::new("file", "C:\\tmp\\a.png", true, true)],
             binary_path: "C:\\tmp\\blob.bin".into(),
+            pre_request_script: "console.log('pre');".into(),
+            test_script: "pm.test('ok', () => {});".into(),
             history: vec![HistoryEntry {
                 method: "POST".into(),
                 url: "{{base_url}}/v1/users".into(),
@@ -405,6 +417,8 @@ mod tests {
                     body_mode: "form_data".into(),
                     form_fields: vec![FormFieldData::new("name", "林知夏", false, true)],
                     binary_path: "C:\\tmp\\blob.bin".into(),
+                    pre_request_script: "pm.environment.set('a', 1);".into(),
+                    test_script: "pm.test('status', () => pm.response.to.have.status(200));".into(),
                     auth: AuthData::default(),
                     timeout_ms: 15_000,
                     follow_redirects: false,
@@ -440,6 +454,8 @@ mod tests {
         assert_eq!(loaded.form_fields.len(), 1);
         assert!(loaded.form_fields[0].is_file);
         assert_eq!(loaded.binary_path, "C:\\tmp\\blob.bin");
+        assert_eq!(loaded.pre_request_script, "console.log('pre');");
+        assert_eq!(loaded.test_script, "pm.test('ok', () => {});");
         assert_eq!(loaded.timeout_ms, 12_345);
         assert!(!loaded.follow_redirects);
         assert_eq!(loaded.webdav.base_url, "https://dav.example.com/dav/");
@@ -454,6 +470,11 @@ mod tests {
         assert_eq!(loaded.collections[0].requests[0].body_mode, "form_data");
         assert_eq!(loaded.collections[0].requests[0].form_fields[0].key, "name");
         assert_eq!(loaded.collections[0].requests[0].binary_path, "C:\\tmp\\blob.bin");
+        assert_eq!(
+            loaded.collections[0].requests[0].pre_request_script,
+            "pm.environment.set('a', 1);"
+        );
+        assert!(loaded.collections[0].requests[0].test_script.contains("pm.test"));
         assert_eq!(loaded.open_tabs, vec!["req-create-user".to_string()]);
         assert_eq!(loaded.active_request.as_deref(), Some("req-create-user"));
         let _ = fs::remove_dir_all(&dir);
@@ -476,6 +497,8 @@ mod tests {
         assert!(loaded.body_mode.is_empty());
         assert!(loaded.form_fields.is_empty());
         assert!(loaded.binary_path.is_empty());
+        assert!(loaded.pre_request_script.is_empty());
+        assert!(loaded.test_script.is_empty());
         assert_eq!(loaded.timeout_ms, 30_000);
         assert!(loaded.follow_redirects);
         assert!(loaded.webdav.base_url.is_empty());

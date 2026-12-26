@@ -1,4 +1,4 @@
-﻿//! 01 · 请求工作区（深色主界面）
+//! 01 · 请求工作区（深色主界面）
 
 use crate::app::{
     ApilogueApp, AuthKind, AuthLocation, BodyMode, MainScreen, RenameTarget, RequestBodyKind,
@@ -363,6 +363,15 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
             )
             .child(
                 row()
+                    .child(
+                        div()
+                            .id("import-open")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.go(View::Main(MainScreen::Import), cx)
+                            }))
+                            .child(icon_btn(Ic::Upload, t.text_muted, 13., 24., t.panel_2)),
+                    )
                     .child(
                         div()
                             .id("curl-import-open")
@@ -916,6 +925,16 @@ fn request_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
 
     let current_tab = app.request_tab;
     let auth_badge = app.auth_kind.badge().map(|s| s.to_string());
+    let script_badge = {
+        let pre = app.pre_script_input.read(cx).value();
+        let test = app.test_script_input.read(cx).value();
+        match (pre.trim().is_empty(), test.trim().is_empty()) {
+            (true, true) => None,
+            (false, true) => Some("pre".to_string()),
+            (true, false) => Some("tests".to_string()),
+            (false, false) => Some("2".to_string()),
+        }
+    };
     let tabs = row()
         .h(px(34.))
         .border_b_1()
@@ -925,7 +944,7 @@ fn request_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
         .child(req_tab_btn(&t, cx, current_tab, RequestTab::Auth, "授权", auth_badge))
         .child(req_tab_btn(&t, cx, current_tab, RequestTab::Headers, "Headers", Some(headers_count.to_string())))
         .child(req_tab_btn(&t, cx, current_tab, RequestTab::Body, "Body", body_badge))
-        .child(req_tab_btn(&t, cx, current_tab, RequestTab::Script, "脚本", None))
+        .child(req_tab_btn(&t, cx, current_tab, RequestTab::Script, "脚本", script_badge))
         .child(req_tab_btn(&t, cx, current_tab, RequestTab::Settings, "设置", None))
         .child(div().flex_1())
         .child(
@@ -984,12 +1003,7 @@ fn request_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
         RequestTab::Headers => headers_editor(app, &t, headers_count),
         RequestTab::Params => params_editor(app, &t, cx),
         RequestTab::Auth => auth_editor(app, &t, cx),
-        RequestTab::Script => placeholder_editor(
-            &t,
-            Ic::Terminal,
-            "脚本",
-            "Pre-request / Tests 脚本将在后续迭代开放。",
-        ),
+        RequestTab::Script => script_editor(app, &t),
         RequestTab::Settings => settings_editor(app, &t, cx),
     };
 
@@ -1493,6 +1507,71 @@ fn binary_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueAp
             "文件在发送时按绝对路径或相对路径读取；路径不存在会在发送前给出可读错误。",
             10.5,
             t.text_faint,
+        ))
+        .into_any_element()
+}
+
+fn script_editor(app: &ApilogueApp, t: &Tokens) -> AnyElement {
+    let t = *t;
+    let pane = |title: &'static str,
+                hint: &'static str,
+                input: &Entity<gpui_kit::component::input::TextareaState>|
+     -> AnyElement {
+        col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .h_full()
+            .gap(px(6.))
+            .child(
+                row()
+                    .flex_none()
+                    .gap(px(6.))
+                    .child(icon(Ic::Terminal, t.text_muted, 12.))
+                    .child(semibold(title, 11.5, t.text_2))
+                    .child(div().flex_1())
+                    .child(normal(hint, 10., t.text_faint)),
+            )
+            .child(
+                editor_shell(&t)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .h_full()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .child(
+                                Textarea::new(input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .h_full()
+                                    .w_full()
+                                    .text_size(px(11.5))
+                                    .font_family(MONO_FONT)
+                                    .text_color(t.code_fg),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+            .into_any_element()
+    };
+    div()
+        .flex()
+        .flex_row()
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .gap(px(10.))
+        .child(pane(
+            "Pre-request Script",
+            "请求发送前执行（JavaScript）",
+            &app.pre_script_input,
+        ))
+        .child(pane(
+            "Tests · Post-response",
+            "收到响应后执行（JavaScript）",
+            &app.test_script_input,
         ))
         .into_any_element()
 }
@@ -2036,23 +2115,6 @@ fn headers_editor(app: &ApilogueApp, t: &Tokens, header_count: usize) -> AnyElem
         )
         .into_any_element()
 }
-
-fn placeholder_editor(t: &Tokens, ic: Ic, title: &'static str, desc: &'static str) -> AnyElement {
-    editor_shell(t)
-        .items_center()
-        .justify_center()
-        .child(
-            col()
-                .items_center()
-                .gap(px(8.))
-                .child(icon_box(ic, t.text_faint, 18., 40., 12., t.panel))
-                .child(semibold(title, 13., t.text_2))
-                .child(div().w(px(480.)).child(paragraph(desc, 11.5, t.text_muted))),
-        )
-        .into_any_element()
-}
-
-/* ----------------------------- response ----------------------------- */
 
 fn response_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     match &app.response {

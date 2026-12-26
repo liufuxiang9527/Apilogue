@@ -2,7 +2,7 @@
 
 对标 Postman 的本地优先、离线可用的桌面端 API 调试工具，使用 **Rust + GPUI** 构建。
 
-> 当前阶段：**静态 UI 原型 + 集合与多标签页 + 核心请求链路 + 环境变量管理 + WebDAV 同步核心 + 本地持久化**。7 个界面已按 `docs/design/` 设计稿实现；主工作区已可管理集合树（新增 / 复制 / 重命名 / 删除集合与请求）、多标签页打开与切换、导入 / 导出 cURL 命令、在各自请求中编辑 URL / Query 参数表 / Headers / 请求体（无 / raw / form-data / x-www-form-urlencoded / binary）/ 授权 / 请求设置并真实发送 HTTP 请求、切换响应 Body/Headers/Cookies 与 Pretty/Raw、记录请求历史；「环境与变量」页已可新建 / 复制 / 重命名 / 删除 / 切换环境，编辑多环境与全局变量并驱动 `{{变量}}` 替换；WebDAV 设置页可配置服务器、测试连接并执行上传 / 下载 / 双向同步（含集合同步）；数据持久化到本地。脚本、集合 Runner、Postman 集合导入等仍为静态展示。
+> 当前阶段：**静态 UI 原型 + 集合与多标签页 + 核心请求链路 + 环境变量管理 + WebDAV 同步核心 + 本地持久化**。7 个界面已按 `docs/design/` 设计稿实现；主工作区已可管理集合树（新增 / 复制 / 重命名 / 删除集合与请求）、多标签页打开与切换、导入 / 导出 cURL 命令、在各自请求中编辑 URL / Query 参数表 / Headers / 请求体（无 / raw / form-data / x-www-form-urlencoded / binary）/ 授权 / 请求设置 / Pre-request 与 Tests 脚本并真实发送 HTTP 请求、切换响应 Body/Headers/Cookies 与 Pretty/Raw、记录请求历史；「环境与变量」页已可新建 / 复制 / 重命名 / 删除 / 切换环境，编辑多环境与全局变量并驱动 `{{变量}}` 替换；「导入与迁移」页已可真实读取 **Postman Collection v2.0 / v2.1** JSON，先预览兼容性再导入集合、请求与集合变量环境；WebDAV 设置页可配置服务器、测试连接并执行上传 / 下载 / 双向同步（含集合同步）；数据持久化到本地。脚本执行引擎、集合 Runner、OpenAPI 导入等尚未实现。
 
 ## 文档
 
@@ -19,7 +19,7 @@
 # $env:CARGO_HTTP_PROXY = "http://127.0.0.1:7890"
 cargo run -p apilogue-app
 
-# 单元测试（核心模型 / 请求体构建 / cURL 解析导出 / HTTP 传输 / 本地存储 / WebDAV 同步 / 授权与设置辅助 / 集合种子数据，共 67 个）
+# 单元测试（核心模型 / 请求体构建 / cURL 解析导出 / Postman v2.1 解析 / HTTP 传输 / 本地存储 / WebDAV 同步 / 授权与设置辅助 / 集合种子数据，共 78 个）
 cargo test --workspace
 ```
 
@@ -28,10 +28,10 @@ cargo test --workspace
 - 入口：侧栏底部「WebDAV 已同步」卡片或标题栏设置图标 →「WebDAV 同步」。
 - **连接配置可编辑**：服务器地址（如 `https://dav.jianguoyun.com/dav/`）、远程目录（默认 `Apilogue`）、用户名、密码 / 应用专用密码；配置保存在本地 `state.json`（原型阶段；后续接入系统 keyring）。「测试连接」使用 `PROPFIND Depth: 0` 探测目录（区分连接成功 / 目录尚不存在 / 认证失败 / 其他 HTTP 错误）。
 - **同步方向**：双向同步 / 仅上传 / 仅下载（切换立即生效，点击「立即同步」执行；右侧新增「保存配置」会立即落盘）。
-- **同步内容**：集合与全部已保存请求、当前工作区请求配置（URL / 方法 / Headers / 请求体类型与表单字段 / 二进制路径 / 授权 / 超时 / 重定向）、全部环境（含当前激活环境）、全局变量。**不参与同步**：历史记录、主题、WebDAV 连接配置。
+- **同步内容**：集合与全部已保存请求、当前工作区请求配置（URL / 方法 / Headers / 请求体类型与表单字段 / 二进制路径 / 脚本原文 / 授权 / 超时 / 重定向）、全部环境（含当前激活环境）、全局变量。**不参与同步**：历史记录、主题、WebDAV 连接配置。
 - **远端布局**（自动 `MKCOL` 创建目录）：
-  - `<base>/<remote_dir>/manifest.json`：`schema_version`（当前为 3）、`app_version`、`updated_at`（Unix 毫秒）、`device`、`size`、`sha256`
-  - `<base>/<remote_dir>/workspace.json`：同步快照（工作区 + 集合 + 环境 + 全局变量 + 请求体配置）；旧版（schema 1/2，无集合或请求体字段）远端快照仍可读取
+  - `<base>/<remote_dir>/manifest.json`：`schema_version`（当前为 4）、`app_version`、`updated_at`（Unix 毫秒）、`device`、`size`、`sha256`
+  - `<base>/<remote_dir>/workspace.json`：同步快照（工作区 + 集合 + 环境 + 全局变量 + 请求体与脚本配置）；旧版（schema 1/2/3，缺集合、请求体或脚本字段）远端快照仍可读取
 - **完整性校验**：上传先写 `workspace.json` 再写 `manifest.json`；下载读取 manifest 后校验 `workspace.json` 的 SHA-256，不一致时拒绝应用并报错；远端 schema 版本高于当前应用时提示升级。
 - **双向同步规则（保留较新版本）**：内容哈希一致 → 无需同步；远端为空 → 上传；远端 `updated_at` 晚于本地 `state.json` 修改时间 → 下载并应用到界面；本地较新 → 上传；时间相同但内容不同 → 提示冲突，需改用「仅上传」或「仅下载」。
 - 状态卡、同步日志（时间 / 符号 / 内容，最多保留 50 条，可清空）均为真实结果；下载成功后会立即更新集合树、已打开标签页、URL、方法、Headers、Body、授权、请求设置、环境与全局变量及参数表。
@@ -60,6 +60,20 @@ cargo test --workspace
 - 右侧「实时预览」按当前环境实时解析 `{{base_url}}/{{api_version}}/users`；未定义变量以黄色提示；「变量引用」按当前 URL/Headers/Body 统计各变量引用次数（未引用显示「未使用」）。
 - 变量作用域：Global（全局共享）→ Environment（当前激活环境中已启用的变量覆盖同名全局变量）。
 
+### Postman Collection 导入已可用（IO-01）
+
+- 入口：工作区侧栏集合标题右侧上传图标 →「导入与迁移」页；或 `APILOGUE_START=import`。
+- **读取与预览**：输入或粘贴 Postman 导出的 `.postman_collection.json` 路径（支持「选择文件…」系统文件选择框），点击「读取并预览」/ 按 Enter 解析；解析失败、非 Postman 文件或 v1 格式会在页面内给出可读错误。**确认前不会写入任何本地数据**。
+- **支持范围**（纯核心 `apilogue-core::parse_postman_collection`，11 个单测）：
+  - Postman Collection **v2.0 / v2.1**（`info`、`item`、嵌套文件夹、集合描述）；v1 格式给出明确升级提示。
+  - 请求：方法、URL（字符串或对象形式，`raw` 优先；无 `raw` 时按 protocol/host/path/query 重建并跳过 disabled 参数）、Headers（跳过 disabled）、超时、`protocolProfileBehavior.followRedirects`。
+  - 请求体：`raw`（JSON/XML/HTML/JS/Text 自动补 `Content-Type`）、`urlencoded`、`formdata`（文本 + `file` 类型取 `src`，多文件时取第一个并警告）、`file`（→ binary）、`graphql`（Query + Variables 转为 JSON raw 请求体）。
+  - 认证：Bearer / Basic / API Key（Header 或 Query）、`noauth` 覆盖；请求未声明时继承集合级 Auth；遇到 OAuth2 等暂不支持类型给出兼容性警告并降级为无认证。
+  - 集合变量 `variable`（跳过 disabled）→ 导入后自动创建环境「`<集合名> 变量`」并设为当前激活环境；脚本 `event`（`prerequest` / `test`）→ 保留到请求「脚本」标签。
+- **预览与兼容性报告**：统计请求 / 文件夹 / 变量 / 脚本 / 兼容性提示数量；逐项说明文件夹展平、请求体、认证、脚本、集合变量与警告；列出前 8 个请求的方法 / 名称 / URL。
+- **确认导入**：作为**新集合**写入（同名自动追加 `(2)` 等序号，不覆盖已有集合；重复导入不会破坏数据）；文件夹展平为「文件夹 / 请求名」；导入完成页展示已导入请求数、变量环境、脚本段数与警告，可直接「前往工作区」打开第一个导入请求，或「继续导入」。
+- 导入后的集合、请求（含 body 类型 / 表单字段 / 二进制路径 / 脚本原文 / 认证）与变量环境全部写入 `state.json` 并参与 WebDAV 同步。
+
 ### 主工作区已可真实发送请求
 
 - **URL 输入框**：可编辑，支持 `{{变量}}` 模板，默认变量来自内置「开发环境」（`base_url`、`api_version`、`token`、`tenant_id`）；未定义变量保留原样并在面包屑旁给出黄色警告；输入框内按 Enter 发送。
@@ -79,7 +93,7 @@ cargo test --workspace
     - API Key：可设置 Key 名称/值，并选择添加到请求 Header 或 URL Query 参数；
     - 若 Headers 中已手动填写 `Authorization`（或同名 Header），不覆盖并给出黄色警告；授权字段含未定义变量时不会注入并提示。
   - `设置`：可编辑超时时间（毫秒，默认 30000，非法值回退上次有效值并提示）、开关「跟随 3xx 重定向（最多 10 次）」；关闭后 3xx 响应直接返回（可查看 Location 等响应头）。
-  - `脚本`：保留设计稿标签，当前显示占位说明。
+  - `脚本`：左右两栏代码编辑器，分别为 `Pre-request Script`（发送前执行）与 `Tests · Post-response`（响应后执行），JavaScript 原文按请求保存/同步；当前仅存储与编辑，执行引擎将在后续接入（常见 `pm.test` / `pm.*` 脚本由 Postman 导入原样保留）；标签徽章显示 `pre` / `tests` / `2`。
 - **cURL 导入 / 导出与请求复制**：
   - 请求工具栏「复制为 cURL」将当前请求（方法 / URL / Headers / 请求体 / 授权 / 超时 / 重定向）导出为 POSIX 单引号转义的 `curl` 命令写入剪贴板，按钮短暂显示「已复制 cURL」；raw 导出 `--data-raw`，form-data 导出 `-F`（文件字段 `name=@path`），urlencoded 导出逐项 `--data-urlencode`，binary 导出 `--data-binary '@path'`；Bearer Token 导出为 `Authorization` 头，Basic Auth 导出为 `-u`，API Key 按 Header / Query 位置导出，非默认超时导出 `--max-time`，关闭重定向时不加 `-L`。
   - 集合标题终端图标打开「导入 cURL」弹窗：粘贴命令（支持 `-X/--request`、`-H/--header`、`-d/--data/--data-raw`、`--data-binary`（`@file` → binary）、`--data-urlencode`（→ urlencoded）、`-F/--form`（`name=value` / `name=@path` → form-data）、`--json`、`--url`、`-G/--get`、`-u/--user`、`-A/-e/-b`、`-I/--head`、`-L/--location`、`-m/--max-time`、`-XPOST` 紧贴参数、POSIX `\` / PowerShell `` ` `` / cmd `^` 续行符、`$ ` 与 `PS> ` 提示符），解析后作为新请求保存到当前集合并打开其标签（名称取 URL 最后路径段 / 主机名）；Basic Auth `-u` 写入授权标签；无效输入在弹窗内给出可读错误。
@@ -109,6 +123,7 @@ cargo run -p apilogue-app
 | 左侧「集合 / 环境」分段 | 切换「01 请求工作区」↔「02 环境与变量」 |
 | 集合树行内 `+` / 铅笔 / 垃圾桶 | 新增请求 / 内联重命名 / 删除（集合或请求） |
 | 请求行复制图标 / 集合标题终端图标 | 复制请求 / 打开「导入 cURL」弹窗 |
+| 集合标题上传图标 | 打开「导入与迁移」页（Postman Collection v2.0 / v2.1 真实导入） |
 | 请求工具栏「复制为 cURL」 | 复制当前请求的 cURL 命令到剪贴板 |
 | 环境侧栏 `+` / 铅笔 / 复制 / 垃圾桶 | 新建 / 重命名 / 复制 / 删除环境 |
 | 标签栏 `+` | 在当前集合新建请求并打开标签 |
@@ -143,7 +158,7 @@ powershell -ExecutionPolicy Bypass -File scripts/shot.ps1 -Start workspace -Them
 | 02 | 环境与变量 | 亮色 | 环境管理、Secret 掩码、作用域解析、变量预览、变量引用 |
 | 03 | WebDAV 同步设置 | 深色 | 连接配置、同步范围/冲突策略、远端目录布局、状态与日志 |
 | 04 | 集合运行器与测试 | 深色 | 迭代进度、执行队列、断言明细、Console |
-| 05 | 导入与迁移 | 亮色 | Postman 导入预览、兼容性报告、导入模式、凭据剔除 |
+| 05 | 导入与迁移 | 亮色 | Postman Collection v2.0 / v2.1 真实读取、解析预览、兼容性报告与集合/变量/脚本导入 |
 | 06 | 在线更新弹窗 | 深色 | 版本说明、签名校验、下载进度、默认检查提示 |
 | 07 | 外观与语言 | 深色 | 主题卡片、实时预览、显示与语言、主题 Token、后续主题计划 |
 
@@ -154,7 +169,7 @@ powershell -ExecutionPolicy Bypass -File scripts/shot.ps1 -Start workspace -Them
 ```
 apilogue/
 ├─ crates/apilogue-core/        # 无 UI / 无网络的核心层
-│  └─ src/{lib,model,template,query,curl}.rs # 请求模型、{{变量}} 替换、Query 解析/构造、cURL 解析/导出、multipart/urlencoded/binary 请求体构建、请求准备与校验、默认演示数据（33 个单测）
+│  └─ src/{lib,model,template,query,curl,postman}.rs # 请求模型、{{变量}} 替换、Query 解析/构造、cURL 解析/导出、Postman v2.1 解析、multipart/urlencoded/binary 请求体构建、请求准备与校验、演示数据（44 个单测）
 ├─ crates/apilogue-http/        # HTTP 传输层（reqwest blocking）
 │  └─ src/lib.rs                # 发送、超时、重定向开关、错误分类、charset 解码、响应解析（9 个单测）
 ├─ crates/apilogue-storage/     # 本地持久化（状态文件、原子写入、历史、环境、集合/请求、WebDAV 配置）
@@ -179,6 +194,6 @@ apilogue/
 
 ## 当前范围说明
 
-- 已实现：7 个页面的静态布局与视觉、页面导航、深/亮主题实时切换（含持久化）、更新弹窗开关；**集合树与多标签页**（示例集合、集合/请求增删改、展开折叠、标签打开/切换/关闭、每个请求独立配置与自动保存、集合与标签持久化）；**主工作区真实请求链路**（URL / Query Params 表格 / Headers / 请求体类型（无 / raw / form-data 文本与文件 / x-www-form-urlencoded / binary 文件）/ 授权 / 请求设置编辑、方法切换、变量替换与未定义变量警告、发送/加载/成功/错误状态、真实响应头/耗时/大小/版本、charset 解码、响应 Body/Headers/Cookies 与 Pretty/Raw 切换、复制响应体、JSON 高亮与滚动）；**环境与变量管理**（多环境新建 / 复制 / 重命名 / 删除 / 切换、全局变量编辑、变量增删改、启用/Secret、掩码切换、实时预览与引用统计，驱动请求变量解析）；**cURL 导入 / 导出与请求复制**（弹窗粘贴解析、复制为 cURL、复制请求副本）；**WebDAV 同步核心**（连接配置、连接测试、上传 / 下载 / 双向同步、manifest + SHA-256 校验、状态与日志、集合同步）；**请求历史**（记录 / 恢复 / 清空）与**本地持久化**（原子写入、损坏回退）。
-- 尚未实现（后续迭代）：`.env` 导入/导出、脚本标签页（Pre-request/Tests）、响应搜索与 Preview、保存响应到文件、集合文件夹嵌套 / 拖拽排序 / 右键菜单 / 搜索过滤、删除确认与回收站、脚本与断言、集合运行器逻辑、Postman / OpenAPI / 配置文件导入解析、在线更新逻辑等。
+- 已实现：7 个页面的静态布局与视觉、页面导航、深/亮主题实时切换（含持久化）、更新弹窗开关；**集合树与多标签页**（示例集合、集合/请求增删改、展开折叠、标签打开/切换/关闭、每个请求独立配置与自动保存、集合与标签持久化）；**主工作区真实请求链路**（URL / Query Params 表格 / Headers / 请求体类型（无 / raw / form-data 文本与文件 / x-www-form-urlencoded / binary 文件）/ 授权 / 请求设置编辑、方法切换、变量替换与未定义变量警告、发送/加载/成功/错误状态、真实响应头/耗时/大小/版本、charset 解码、响应 Body/Headers/Cookies 与 Pretty/Raw 切换、复制响应体、JSON 高亮与滚动）；**环境与变量管理**（多环境新建 / 复制 / 重命名 / 删除 / 切换、全局变量编辑、变量增删改、启用/Secret、掩码切换、实时预览与引用统计，驱动请求变量解析）；**cURL 导入 / 导出与请求复制**（弹窗粘贴解析、复制为 cURL、复制请求副本）；**Postman Collection v2.0 / v2.1 导入**（文件读取与预览、兼容性报告、请求体/认证/集合变量/脚本映射、新集合写入）；**脚本编辑与存储**（Pre-request / Tests 原文持久化与同步，执行引擎待接入）；**WebDAV 同步核心**（连接配置、连接测试、上传 / 下载 / 双向同步、manifest + SHA-256 校验、状态与日志、集合同步）；**请求历史**（记录 / 恢复 / 清空）与**本地持久化**（原子写入、损坏回退）。
+- 尚未实现（后续迭代）：脚本执行引擎与断言（rquickjs）、集合运行器、`.env` 导入/导出、响应搜索与 Preview、保存响应到文件、集合文件夹嵌套 / 拖拽排序 / 右键菜单 / 搜索过滤、删除确认与回收站、OpenAPI / 配置文件导入导出、在线更新逻辑等。
 - 主题系统已按 M18 资源化：`crates/apilogue-app/themes/<id>.json` 提供 Token 与语法配色，由 `build.rs` 自动嵌入注册表；新增主题只需添加 JSON 文件（并在设置页加入对应入口/卡片）。
