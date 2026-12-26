@@ -5,8 +5,13 @@
 //! with an execution deadline, and collects test results, console logs and
 //! environment/global variable mutations back into Rust.
 
+use base64::Engine as _;
+use hmac::{Hmac, Mac};
+use md5::Md5;
 use rquickjs::{Context, Function, Runtime};
 use serde::{Deserialize, Serialize};
+use sha1::Sha1;
+use sha2::{Digest, Sha256, Sha512};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -146,6 +151,14 @@ pub fn run_script(
         ) {
             let _ = ctx.globals().set("__apilogueSendRequest", func);
         }
+        if let Ok(func) = Function::new(
+            ctx.clone(),
+            |algo: String, text: String, key: Option<String>, base64_out: bool| -> String {
+                native_hash(&algo, &text, key.as_deref(), base64_out)
+            },
+        ) {
+            let _ = ctx.globals().set("__apilogueHash", func);
+        }
 
         let input = serde_json::json!({
             "phase": match phase {
@@ -258,6 +271,52 @@ pub fn run_script(
         outcome.error = Some(format!("脚本执行超时（超过 {timeout_ms} ms）"));
     }
     outcome
+}
+
+/// Digest / HMAC helper exposed to `require('crypto-js')` shims.
+fn native_hash(algo: &str, text: &str, key: Option<&str>, base64_out: bool) -> String {
+    let data = text.as_bytes();
+    let key_bytes = key.unwrap_or("").as_bytes();
+    let digest: Vec<u8> = match algo.to_ascii_lowercase().as_str() {
+        "md5" => Md5::digest(data).to_vec(),
+        "sha1" => Sha1::digest(data).to_vec(),
+        "sha256" => Sha256::digest(data).to_vec(),
+        "sha512" => Sha512::digest(data).to_vec(),
+        "hmac-md5" => {
+            let mut mac = <Hmac<Md5> as Mac>::new_from_slice(key_bytes)
+                .expect("HMAC accepts keys of any size");
+            mac.update(data);
+            mac.finalize().into_bytes().to_vec()
+        }
+        "hmac-sha1" => {
+            let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(key_bytes)
+                .expect("HMAC accepts keys of any size");
+            mac.update(data);
+            mac.finalize().into_bytes().to_vec()
+        }
+        "hmac-sha256" => {
+            let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key_bytes)
+                .expect("HMAC accepts keys of any size");
+            mac.update(data);
+            mac.finalize().into_bytes().to_vec()
+        }
+        "hmac-sha512" => {
+            let mut mac = <Hmac<Sha512> as Mac>::new_from_slice(key_bytes)
+                .expect("HMAC accepts keys of any size");
+            mac.update(data);
+            mac.finalize().into_bytes().to_vec()
+        }
+        _ => return String::new(),
+    };
+    if base64_out {
+        base64::engine::general_purpose::STANDARD.encode(&digest)
+    } else {
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            hex.push_str(&format!("{byte:02x}"));
+        }
+        hex
+    }
 }
 
 fn native_send_request(
@@ -716,6 +775,163 @@ mod tests {
         assert_eq!(out.tests.len(), 2);
         assert!(out.tests[0].passed, "{:?}", out.tests[0].error);
         assert!(out.tests[1].passed, "{:?}", out.tests[1].error);
+    }
+
+    #[test]
+    fn builtin_btoa_atob_and_uuid_modules_work() {
+        let out = run_tests(
+            r#"
+            const uuid = require("uuid");
+            const uuidV4 = require("uuid/v4");
+            pm.test("btoa/atob", () => {
+                pm.expect(btoa("hello")).to.equal("aGVsbG8=");
+                pm.expect(atob("aGVsbG8=")).to.equal("hello");
+                pm.expect(btoa("\u00ff")).to.equal("/w==");
+                let threw = false;
+                try { btoa("\u4e2d"); } catch (e) { threw = /Latin1/.test(String(e.message)); }
+                pm.expect(threw).to.be.true;
+            });
+            pm.test("uuid", () => {
+                const id = uuid.v4();
+                pm.expect(id).to.match(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+                pm.expect(uuid.validate(id)).to.be.true;
+                pm.expect(uuid.version(id)).to.equal(4);
+                pm.expect(uuid.validate("not-a-uuid")).to.be.false;
+                pm.expect(uuid.validate(uuidV4())).to.be.true;
+                pm.expect(uuid.v4()).to.not.equal(uuid.v4());
+            });
+            "#,
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.tests.len(), 2, "tests={:?} logs={:?}", out.tests, out.logs);
+        assert!(out.tests[0].passed, "{:?}", out.tests[0].error);
+        assert!(out.tests[1].passed, "{:?}", out.tests[1].error);
+    }
+
+    #[test]
+    fn crypto_js_digest_hmac_and_encoders_match_known_vectors() {
+        let out = run_tests(
+            r#"
+            const CryptoJS = require("crypto-js");
+            pm.test("digests and hmac", () => {
+                pm.expect(CryptoJS.MD5("abc").toString()).to.equal("900150983cd24fb0d6963f7d28e17f72");
+                pm.expect(CryptoJS.SHA1("abc").toString()).to.equal("a9993e364706816aba3e25717850c26c9cd0d89d");
+                pm.expect(CryptoJS.SHA256("abc").toString()).to.equal("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+                pm.expect(CryptoJS.SHA256("abc").toString(CryptoJS.enc.Hex)).to.equal("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+                pm.expect(CryptoJS.SHA256("abc").toString(CryptoJS.enc.Base64)).to.equal("ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=");
+                pm.expect(CryptoJS.enc.Hex.stringify(CryptoJS.SHA256("abc"))).to.equal("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+                pm.expect(CryptoJS.HmacSHA256("The quick brown fox jumps over the lazy dog", "key").toString()).to.equal("f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");
+                pm.expect(CryptoJS.HmacSHA1("The quick brown fox jumps over the lazy dog", "key").toString()).to.equal("de7c9b85b8b78aa6bc8a7a36f70a90701c9db4d9");
+            });
+            pm.test("encoders", () => {
+                pm.expect(CryptoJS.enc.Base64.stringify(CryptoJS.enc.Utf8.parse("hello"))).to.equal("aGVsbG8=");
+                pm.expect(CryptoJS.enc.Hex.stringify(CryptoJS.enc.Utf8.parse("abc"))).to.equal("616263");
+            });
+            pm.test("unsupported AES throws readable error", () => {
+                let msg = "";
+                try { CryptoJS.AES.encrypt("x", "k"); } catch (e) { msg = String(e.message); }
+                pm.expect(msg).to.include("暂未兼容");
+            });
+            "#,
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.tests.len(), 3);
+        for test in &out.tests {
+            assert!(test.passed, "{} failed: {:?}", test.name, test.error);
+        }
+    }
+
+    #[test]
+    fn lodash_module_covers_common_collection_and_object_helpers() {
+        let out = run_tests(
+            r#"
+            const _ = require("lodash");
+            const { get, set, map, filter, groupBy, sortBy, uniqBy, merge, cloneDeep, isEqual } = require("lodash");
+            pm.test("objects", () => {
+                const obj = { a: { b: [{ c: 3 }, { c: 1 }, { c: 2 }] } };
+                pm.expect(get(obj, "a.b[1].c")).to.equal(1);
+                pm.expect(get(obj, "a.x.y", "fallback")).to.equal("fallback");
+                pm.expect(_.has(obj, "a.b[0].c")).to.be.true;
+                set(obj, "a.d.e", 9);
+                pm.expect(obj.a.d.e).to.equal(9);
+                const src = { x: 1, nested: { y: 2 } };
+                const copy = cloneDeep(src);
+                copy.nested.y = 99;
+                pm.expect(src.nested.y).to.equal(2);
+                pm.expect(merge({ a: { b: 1 } }, { a: { c: 2 } })).to.eql({ a: { b: 1, c: 2 } });
+                pm.expect(isEqual([1, { a: 2 }], [1, { a: 2 }])).to.be.true;
+                pm.expect(_.pick({ a: 1, b: 2, c: 3 }, ["a", "c"])).to.eql({ a: 1, c: 3 });
+                pm.expect(_.omit({ a: 1, b: 2 }, "b")).to.eql({ a: 1 });
+            });
+            pm.test("collections", () => {
+                const users = [{ n: "b", age: 30 }, { n: "a", age: 20 }, { n: "c", age: 30 }];
+                pm.expect(map(users, "n")).to.eql(["b", "a", "c"]);
+                pm.expect(filter(users, { age: 30 }).length).to.equal(2);
+                pm.expect(_.find(users, ["n", "c"]).age).to.equal(30);
+                pm.expect(sortBy(users, "age", "n").map((u) => u.n)).to.eql(["a", "b", "c"]);
+                pm.expect(uniqBy(users, "age").length).to.equal(2);
+                pm.expect(groupBy(users, "age")["30"].length).to.equal(2);
+                pm.expect(require("lodash/get")({ a: { b: 5 } }, "a.b")).to.equal(5);
+                pm.expect(_.range(1, 4)).to.eql([1, 2, 3]);
+                pm.expect(_.flattenDeep([1, [2, [3]]])).to.eql([1, 2, 3]);
+                pm.expect(_.chunk([1, 2, 3, 4, 5], 2)).to.eql([[1, 2], [3, 4], [5]]);
+                pm.expect(_.camelCase("hello_world-test")).to.equal("helloWorldTest");
+                pm.expect(_.snakeCase("helloWorld")).to.equal("hello_world");
+                pm.expect(_.reduce([1, 2, 3], (a, b) => a + b, 0)).to.equal(6);
+                pm.expect(_.difference([1, 2, 3], [2])).to.eql([1, 3]);
+                pm.expect(_.sumBy(users, "age")).to.equal(80);
+                pm.expect(_.max([1, 9, 3])).to.equal(9);
+            });
+            "#,
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.tests.len(), 2);
+        for test in &out.tests {
+            assert!(test.passed, "{} failed: {:?}", test.name, test.error);
+        }
+    }
+
+    #[test]
+    fn moment_module_formats_and_shifts_dates() {
+        let out = run_tests(
+            r#"
+            const moment = require("moment");
+            pm.test("moment", () => {
+                const m = moment.utc("2026-12-26T08:14:22Z");
+                pm.expect(m.format("YYYY-MM-DD HH:mm:ss")).to.equal("2026-12-26 08:14:22");
+                pm.expect(m.format("[at] HH:mm")).to.equal("at 08:14");
+                pm.expect(m.clone().add(2, "days").format("YYYY-MM-DD")).to.equal("2026-12-28");
+                pm.expect(m.clone().subtract(30, "minutes").format("HH:mm")).to.equal("07:44");
+                pm.expect(m.unix()).to.equal(1798272862);
+                pm.expect(m.toISOString()).to.equal("2026-12-26T08:14:22.000Z");
+                pm.expect(moment.isMoment(m)).to.be.true;
+                pm.expect(moment.utc(0).format("YYYY-MM-DD")).to.equal("1970-01-01");
+                pm.expect(m.clone().startOf("day").format("HH:mm")).to.equal("00:00");
+                pm.expect(m.clone().endOf("day").format("HH:mm:ss")).to.equal("23:59:59");
+                pm.expect(moment.utc("2026-12-26T08:14:22Z").format("ddd D MMM YYYY")).to.equal("Sat 26 Dec 2026");
+            });
+            "#,
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert!(out.tests[0].passed, "{:?}", out.tests[0].error);
+    }
+
+    #[test]
+    fn unknown_require_reports_supported_modules() {
+        let out = run_tests(
+            r#"
+            pm.test("unknown require", () => {
+                let msg = "";
+                try { require("cheerio"); } catch (e) { msg = String(e.message || e); }
+                pm.expect(msg).to.include("暂不兼容");
+                pm.expect(msg).to.include("cheerio");
+                let lodashMsg = "";
+                try { require("lodash/notARealFn"); } catch (e) { lodashMsg = String(e.message || e); }
+                pm.expect(lodashMsg).to.include("notARealFn");
+            });
+            "#,
+        );
+        assert!(out.tests[0].passed, "{:?}", out.tests[0].error);
     }
 
     #[test]

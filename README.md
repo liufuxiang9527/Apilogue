@@ -19,7 +19,7 @@
 # $env:CARGO_HTTP_PROXY = "http://127.0.0.1:7890"
 cargo run -p apilogue-app
 
-# 单元测试（核心模型 / 请求体构建 / cURL 解析导出 / Postman v2.1 解析 / 运行器数据文件 / 动态变量 / .env 解析导出 / JS 脚本沙箱（含异步）/ HTTP 传输 / 本地存储 / WebDAV 同步 / 授权与设置辅助 / 集合种子数据 / 报告与历史辅助，共 117 个）
+# 单元测试（核心模型 / 请求体构建 / cURL 解析导出 / Postman v2.1 解析 / 运行器数据文件 / 动态变量 / .env 解析导出 / JS 脚本沙箱（含异步与 require 内置模块）/ HTTP 传输 / 本地存储 / WebDAV 同步 / 授权与设置辅助 / 集合种子数据 / 报告与历史辅助，共 122 个）
 cargo test --workspace
 ```
 
@@ -98,7 +98,14 @@ cargo test --workspace
 - **异步脚本（SCR-17）**：用户脚本在 async 包装中执行，支持 **顶层 `await`、`async/await`、Promise 微任务、`setTimeout / clearTimeout / setInterval / clearInterval`**；执行器通过 QuickJS job 队列（`drain_jobs`）与真实定时器等待推进异步流程，整体受 5000 ms 执行超时约束（含定时器等待）；异步测试未结算或顶层 `await` 永不完成会返回可读错误（`异步测试未完成…` / `脚本存在未完成的异步操作…`），单个脚本异步循环上限 5000 轮防止死循环。
 - **错误处理**：Pre-request 脚本抛错或超时会**中止本次发送**（不发出请求），响应区显示 `Pre-request 脚本执行失败：…` 并记录失败历史；Tests 脚本抛错时保留已有断言结果并追加「Tests 脚本执行错误」失败项。
 - **响应面板**：新增 `测试` 标签（徽章 `通过数/总数`），展示每条断言（通过绿 / 失败红 + 失败原因）、脚本错误与 Console 日志；响应底部状态条在存在测试结果时展示前 3 条测试 chip、通过 / 失败计数。
-- 当前限制：暂不支持 `require()`（lodash / CryptoJS 等 npm 兼容模块）、集合 / 文件夹级脚本继承与 `pm.execution.setNextRequest`，这些属于后续 P1 兼容性迭代。
+- **`require()` 内置兼容模块（SCR-18 常用子集）**：
+  - 全局 `btoa` / `atob`（Latin-1，非法字符报错，支持 `-`/`_` 与缺省填充容错）；
+  - `require('crypto-js')`：`MD5`、`SHA1`、`SHA256`、`SHA512`、`HmacMD5/HmacSHA1/HmacSHA256/HmacSHA512`（`WordArray.toString()` 默认 Hex，可传 `CryptoJS.enc.Base64`；`CryptoJS.enc.Hex/Base64/Utf8.stringify/parse`），摘要由 Rust 原生桥计算；`AES/TripleDES` 调用会抛出可读的「暂未兼容」错误；
+  - `require('lodash')`（及 `lodash/<fn>` 单函数、`_` 别名）：`get/set/has/unset`、`map/filter/reject/find/findIndex/some/every/reduce/forEach/each/mapValues`、`includes`、`assign/extend/defaults/merge/pick/omit/cloneDeep/isEqual`、`keys/values/entries/fromPairs/zipObject/invert`、`uniq/uniqBy/sortBy/groupBy/keyBy/flatten/flattenDeep/compact/difference/intersection/union/without`、`first/head/last/nth/take/drop/chunk`、字符串与数值工具（`trim/trimStart/trimEnd/toLower/toUpper/capitalize/camelCase/snakeCase/kebabCase/startsWith/endsWith/padStart/padEnd/repeat/split/join/sum/sumBy/max/min/mean/range/times/clamp/round/floor/ceil/random`）、`isArray/isObject/isPlainObject/isString/isNumber/isBoolean/isFunction/isNil/isEmpty`、`debounce/throttle/memoize`（简化版）；集合迭代函数支持函数 / 属性路径 / `[path, value]` / 对象匹配简写；
+  - `require('moment')`：`moment(input)`、`moment.utc`、`moment.unix`、`format`（`YYYY/YY/MMMM/MMM/MM/M/DD/D/dddd/ddd/dd/d/HH/H/hh/h/mm/m/ss/s/SSS/Z/ZZ/X/x` 与 `[转义]`）、`add/subtract`、`startOf/endOf`、`toISOString/toDate/unix/valueOf/clone`、`isBefore/isAfter/isSame`、`utc()/local()`、`year/month/date/hour/minute/second`；
+  - `require('uuid')`（`v4/validate/version`）与 `require('uuid/v4')`；
+  - 其他模块（`cheerio`、`xml2js`、`ajv`、`tv4` 等）会抛出包含「暂不兼容」与已支持模块清单的可读错误。
+- 当前限制：暂未兼容 `cheerio / xml2js / ajv / tv4` 与 `CryptoJS.AES`，以及集合 / 文件夹级脚本继承与 `pm.execution.setNextRequest`，这些属于后续 P1 兼容性迭代。
 
 ### Postman Collection 导入已可用（IO-01）
 
@@ -220,8 +227,8 @@ apilogue/
 ├─ crates/apilogue-sync/        # WebDAV 同步核心（reqwest blocking + sha2）
 │  └─ src/lib.rs                # PROPFIND/MKCOL/PUT/GET、manifest+SHA-256、上传/下载/双向同步（8 个单测，内置 Mock WebDAV）
 ├─ crates/apilogue-script/      # JavaScript 脚本沙箱（rquickjs 0.15 / QuickJS）
-│  ├─ src/lib.rs                # run_script、异步 job/定时器驱动、超时中断、pm.sendRequest 原生桥、iterationData、结果收集（15 个单测）
-│  └─ src/prelude.js            # pm / expect / console 注入脚本
+│  ├─ src/lib.rs                # run_script、异步 job/定时器驱动、超时中断、pm.sendRequest 与摘要原生桥、iterationData、结果收集（20 个单测）
+│  └─ src/prelude.js            # pm / expect / console / 定时器 / btoa·atob / require 内置模块（crypto-js、lodash、moment、uuid）
 ├─ crates/apilogue-app/         # GPUI 桌面应用
 │  ├─ build.rs                  # 扫描 themes/*.json 生成主题注册表（新增主题只加 JSON）
 │  ├─ themes/midnight.json      # 深邃午夜（默认，深色）
@@ -240,6 +247,6 @@ apilogue/
 
 ## 当前范围说明
 
-- 已实现：7 个页面的静态布局与视觉、页面导航、深/亮主题实时切换（含持久化）、更新弹窗开关；**集合树与多标签页**（示例集合、集合/请求增删改、展开折叠、标签打开/切换/关闭、每个请求独立配置与自动保存、集合与标签持久化）；**主工作区真实请求链路**（URL / Query Params 表格 / Headers / 请求体类型（无 / raw / form-data 文本与文件 / x-www-form-urlencoded / binary 文件）/ 授权 / 请求设置编辑、方法切换、变量替换与未定义变量警告、发送/加载/成功/错误状态、真实响应头/耗时/大小/版本、charset 解码、响应 Body/Headers/Cookies 与 Pretty/Raw 切换、复制响应体、JSON 高亮与滚动）；**环境与变量管理**（多环境新建 / 复制 / 重命名 / 删除 / 切换、全局变量编辑、变量增删改、启用/Secret、掩码切换、实时预览与引用统计、`.env` 导入导出、`{{$guid}}` 等动态变量，驱动请求变量解析）；**cURL 导入 / 导出与请求复制**（弹窗粘贴解析、复制为 cURL、复制请求副本）；**Postman Collection v2.0 / v2.1 导入**（文件读取与预览、兼容性报告、请求体/认证/集合变量/脚本映射、新集合写入）；**脚本执行与断言**（`apilogue-script` QuickJS 沙箱：Pre-request 变量改写与中止、Tests 断言、Console、`pm.sendRequest`、5s 超时、响应「测试」标签与底部测试条）；**集合运行器**（集合选择、1–50 次迭代或 CSV/JSON 数据文件每行一次迭代、`pm.iterationData` 与 `{{列名}}`、开始 / 停止、实时队列与进度、结果明细、断言统计、Console、脚本变量改写持久化、导出 JSON 报告）；**WebDAV 同步核心**（连接配置、连接测试、上传 / 下载 / 双向同步、manifest + SHA-256 校验、状态与日志、集合同步）；**请求历史**（请求快照记录 / 搜索 / 完整恢复 / 另存为请求 / 单条删除 / 清空）、**响应增强**（Body 搜索过滤、保存响应体到文件）与**本地持久化**（原子写入、损坏回退）。
-- 尚未实现（后续迭代）：`require()` 兼容模块（lodash / CryptoJS 等）、集合/文件夹级脚本继承、运行器 HTML/JUnit 报告与非 UTF-8 数据文件、响应 Preview（HTML/图片）/原文 Headers 视图、集合文件夹嵌套 / 拖拽排序 / 右键菜单 / 搜索过滤、删除确认与回收站、OpenAPI / 配置文件导入导出、在线更新逻辑等。
+- 已实现：7 个页面的静态布局与视觉、页面导航、深/亮主题实时切换（含持久化）、更新弹窗开关；**集合树与多标签页**（示例集合、集合/请求增删改、展开折叠、标签打开/切换/关闭、每个请求独立配置与自动保存、集合与标签持久化）；**主工作区真实请求链路**（URL / Query Params 表格 / Headers / 请求体类型（无 / raw / form-data 文本与文件 / x-www-form-urlencoded / binary 文件）/ 授权 / 请求设置编辑、方法切换、变量替换与未定义变量警告、发送/加载/成功/错误状态、真实响应头/耗时/大小/版本、charset 解码、响应 Body/Headers/Cookies 与 Pretty/Raw 切换、复制响应体、JSON 高亮与滚动）；**环境与变量管理**（多环境新建 / 复制 / 重命名 / 删除 / 切换、全局变量编辑、变量增删改、启用/Secret、掩码切换、实时预览与引用统计、`.env` 导入导出、`{{$guid}}` 等动态变量，驱动请求变量解析）；**cURL 导入 / 导出与请求复制**（弹窗粘贴解析、复制为 cURL、复制请求副本）；**Postman Collection v2.0 / v2.1 导入**（文件读取与预览、兼容性报告、请求体/认证/集合变量/脚本映射、新集合写入）；**脚本执行与断言**（`apilogue-script` QuickJS 沙箱：Pre-request 变量改写与中止、Tests 断言、Console、`pm.sendRequest` 回调/Promise、异步 await/定时器、`require()` 内置 crypto-js/lodash/moment/uuid 与 `btoa/atob`、5s 超时、响应「测试」标签与底部测试条）；**集合运行器**（集合选择、1–50 次迭代或 CSV/JSON 数据文件每行一次迭代、`pm.iterationData` 与 `{{列名}}`、开始 / 停止、实时队列与进度、结果明细、断言统计、Console、脚本变量改写持久化、导出 JSON 报告）；**WebDAV 同步核心**（连接配置、连接测试、上传 / 下载 / 双向同步、manifest + SHA-256 校验、状态与日志、集合同步）；**请求历史**（请求快照记录 / 搜索 / 完整恢复 / 另存为请求 / 单条删除 / 清空）、**响应增强**（Body 搜索过滤、保存响应体到文件）与**本地持久化**（原子写入、损坏回退）。
+- 尚未实现（后续迭代）：`require()` 兼容模块的剩余部分（cheerio、xml2js、ajv/tv4、CryptoJS.AES 等）、集合/文件夹级脚本继承、运行器 HTML/JUnit 报告与非 UTF-8 数据文件、响应 Preview（HTML/图片）/原文 Headers 视图、集合文件夹嵌套 / 拖拽排序 / 右键菜单 / 搜索过滤、删除确认与回收站、OpenAPI / 配置文件导入导出、在线更新逻辑等。
 - 主题系统已按 M18 资源化：`crates/apilogue-app/themes/<id>.json` 提供 Token 与语法配色，由 `build.rs` 自动嵌入注册表；新增主题只需添加 JSON 文件（并在设置页加入对应入口/卡片）。
