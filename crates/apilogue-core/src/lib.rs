@@ -8,6 +8,7 @@ use std::fmt;
 use std::time::Duration;
 
 mod curl;
+mod dotenv;
 mod model;
 mod postman;
 mod query;
@@ -15,6 +16,7 @@ mod runner_data;
 mod template;
 
 pub use curl::{export_curl, parse_curl, CurlFormField, CurlRequest};
+pub use dotenv::{format_dotenv, parse_dotenv, DotEnvFile};
 pub use model::{guess_content_type, human_size, Body, FormField, KeyValue, Method, RequestSpec};
 pub use postman::{
     parse_postman_collection, PostmanAuth, PostmanBody, PostmanCollection, PostmanFormField,
@@ -22,7 +24,7 @@ pub use postman::{
 };
 pub use runner_data::{parse_runner_data, RunnerData};
 pub use query::{build_url_with_query, parse_query, split_url};
-pub use template::{resolve_template, TemplateResult};
+pub use template::{dynamic_value, resolve_template, TemplateResult};
 
 /* ----------------------------- prepared request ----------------------------- */
 

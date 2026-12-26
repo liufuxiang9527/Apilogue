@@ -491,8 +491,20 @@ fn main_area(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> An
             row()
                 .gap(px(8.))
                 .pt(px(2.))
-                .child(button(&t, BtnKind::Ghost, Some(Ic::Upload), "从 .env 导入", 28., true))
-                .child(button(&t, BtnKind::Ghost, Some(Ic::Download), "导出", 28., true))
+                .child(
+                    button(&t, BtnKind::Ghost, Some(Ic::Upload), "从 .env 导入", 28., true)
+                        .id("env-import-dotenv")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.import_dotenv_file(window, cx)
+                        })),
+                )
+                .child(
+                    button(&t, BtnKind::Ghost, Some(Ic::Download), "导出 .env", 28., true)
+                        .id("env-export-dotenv")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.export_dotenv_file(window, cx)
+                        })),
+                )
                 .child(if viewing_global {
                     div().into_any_element()
                 } else {
@@ -558,6 +570,40 @@ fn main_area(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> An
                 .child(tip_card(&t)),
         );
 
+    let feedback: AnyElement = match &app.env_feedback {
+        Some((ok, msg)) => {
+            let (fg, bg, border, ic) = if *ok {
+                (t.ok_text, t.ok_soft, t.accent_line, Ic::Check)
+            } else {
+                (
+                    t.danger_text,
+                    t.danger_soft,
+                    alpha_hex(0xf87171, 0.28),
+                    Ic::Alert,
+                )
+            };
+            row()
+                .flex_none()
+                .mb(px(10.))
+                .px(px(12.))
+                .py(px(8.))
+                .gap(px(8.))
+                .rounded(px(8.))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .child(icon(ic, fg, 13.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(paragraph(msg.clone(), 11.5, fg)),
+                )
+                .into_any_element()
+        }
+        None => div().into_any_element(),
+    };
+
     col()
         .flex_1()
         .min_w(px(0.))
@@ -566,6 +612,7 @@ fn main_area(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> An
         .px(px(22.))
         .pb(px(14.))
         .child(head)
+        .child(feedback)
         .child(grid)
         .into_any_element()
 }

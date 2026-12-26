@@ -654,6 +654,8 @@ pub struct ApilogueApp {
     pub reveal_secrets: bool,
     /// Whether the variable table is currently editing global variables.
     pub viewing_global: bool,
+    /// Feedback banner for `.env` import / export on the environment page.
+    pub env_feedback: Option<(bool, String)>,
     /// Editable Query Params rows (two-way synced with `url_input`).
     pub param_rows: Vec<ParamRow>,
     /// Authorization tab state.
@@ -1231,6 +1233,7 @@ impl ApilogueApp {
             env_rows: Vec::new(),
             reveal_secrets: false,
             viewing_global: false,
+            env_feedback: None,
             param_rows: Vec::new(),
             auth_kind,
             auth_location,
@@ -3511,6 +3514,7 @@ impl ApilogueApp {
         self.sync_viewed_scope(cx);
         self.viewing_global = false;
         self.active_environment = id;
+        self.env_feedback = None;
         self.rebuild_env_rows(window, cx);
         self.persist(cx);
         cx.notify();
@@ -3523,9 +3527,147 @@ impl ApilogueApp {
         }
         self.sync_viewed_scope(cx);
         self.viewing_global = true;
+        self.env_feedback = None;
         self.rebuild_env_rows(window, cx);
         self.persist(cx);
         cx.notify();
+    }
+
+    /// Import `KEY=VALUE` entries from a `.env` file into the viewed scope.
+    pub fn import_dotenv_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择 .env 文件".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let file_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.to_string_lossy().to_string());
+                let content = std::fs::read_to_string(&path);
+                let _ = this.update_in(cx, |this, window, cx| {
+                    match content {
+                        Err(err) => {
+                            this.env_feedback =
+                                Some((false, format!("读取 .env 文件失败：{err}")));
+                        }
+                        Ok(text) => {
+                            let parsed = apilogue_core::parse_dotenv(&text);
+                            if parsed.entries.is_empty() {
+                                let mut msg = format!("{file_name} 中没有可导入的变量");
+                                if !parsed.skipped.is_empty() {
+                                    msg.push_str(&format!(
+                                        "（忽略 {} 行无效内容）",
+                                        parsed.skipped.len()
+                                    ));
+                                }
+                                this.env_feedback = Some((false, msg));
+                            } else {
+                                this.sync_viewed_scope(cx);
+                                let (scope_name, added, updated) = if this.viewing_global {
+                                    let (a, u) = merge_dotenv_vars(&mut this.globals, &parsed.entries);
+                                    ("全局变量".to_string(), a, u)
+                                } else {
+                                    let env_name = this.active_env_name();
+                                    let active_id = this.active_environment.clone();
+                                    let (a, u) = match this
+                                        .environments
+                                        .iter_mut()
+                                        .find(|e| e.id == active_id)
+                                    {
+                                        Some(env) => {
+                                            merge_dotenv_vars(&mut env.variables, &parsed.entries)
+                                        }
+                                        None => (0, 0),
+                                    };
+                                    (env_name, a, u)
+                                };
+                                this.rebuild_env_rows(window, cx);
+                                this.persist(cx);
+                                let mut msg = format!(
+                                    "已从 {file_name} 导入 {} 个变量到「{scope_name}」（新增 {added}，更新 {updated}）",
+                                    added + updated
+                                );
+                                if !parsed.skipped.is_empty() {
+                                    msg.push_str(&format!(
+                                        "；忽略 {} 行无效内容",
+                                        parsed.skipped.len()
+                                    ));
+                                }
+                                this.env_feedback = Some((true, msg));
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Export enabled variables of the viewed scope to a `.env` file.
+    pub fn export_dotenv_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_viewed_scope(cx);
+        let scope_label = if self.viewing_global {
+            "全局变量".to_string()
+        } else {
+            self.active_env_name()
+        };
+        let vars: Vec<VariableData> = if self.viewing_global {
+            self.globals.clone()
+        } else {
+            self.environments
+                .iter()
+                .find(|e| e.id == self.active_environment)
+                .map(|e| e.variables.clone())
+                .unwrap_or_default()
+        };
+        let total = vars.len();
+        let entries: Vec<(String, String)> = vars
+            .into_iter()
+            .filter(|v| v.enabled && !v.key.trim().is_empty())
+            .map(|v| (v.key.trim().to_string(), v.value))
+            .collect();
+        let skipped = total.saturating_sub(entries.len());
+        if entries.is_empty() {
+            self.env_feedback = Some((
+                false,
+                format!("「{scope_label}」没有已启用的变量可导出"),
+            ));
+            cx.notify();
+            return;
+        }
+        let exported = entries.len();
+        let mut text = format!("# Apilogue environment export · {scope_label}\n");
+        text.push_str(&apilogue_core::format_dotenv(&entries));
+        let directory = std::env::current_dir().unwrap_or_else(|_| self.data_dir.clone());
+        let rx = cx.prompt_for_new_path(&directory, Some("apilogue.env"));
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    match std::fs::write(&path, text.as_bytes()) {
+                        Ok(_) => {
+                            let mut msg = format!("已导出 {exported} 个变量到 {}", path.display());
+                            if skipped > 0 {
+                                msg.push_str(&format!("（跳过 {skipped} 个已禁用/空名变量）"));
+                            }
+                            this.env_feedback = Some((true, msg));
+                        }
+                        Err(err) => {
+                            this.env_feedback = Some((false, format!("导出 .env 失败：{err}")));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// Append a new empty variable to the viewed scope.
@@ -4995,6 +5137,24 @@ fn execute_runner_request(
     }
 }
 
+/// Merge `.env` entries into a variable list: existing keys are updated and
+/// re-enabled, new keys are appended. Returns `(added, updated)`.
+fn merge_dotenv_vars(vars: &mut Vec<VariableData>, entries: &[(String, String)]) -> (usize, usize) {
+    let mut added = 0usize;
+    let mut updated = 0usize;
+    for (key, value) in entries {
+        if let Some(existing) = vars.iter_mut().find(|v| v.key == *key) {
+            existing.value = value.clone();
+            existing.enabled = true;
+            updated += 1;
+        } else {
+            vars.push(var(key, value, "从 .env 导入", false, true));
+            added += 1;
+        }
+    }
+    (added, updated)
+}
+
 pub fn history_matches(entry: &HistoryEntry, query: &str) -> bool {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
@@ -5093,8 +5253,9 @@ mod tests {
     // and shadow the built-in `#[test]` attribute.
     use super::{
         apply_auth, build_runner_report, curl_name_from_url, default_collections, default_open_tabs,
-        header_exists, history_matches, history_request_name, next_tab_index, parse_headers_text,
-        request_in, AuthKind, AuthLocation, HistoryEntry, RunResult,
+        header_exists, history_matches, history_request_name, merge_dotenv_vars, next_tab_index,
+        parse_headers_text, request_in, AuthKind, AuthLocation, HistoryEntry, RunResult,
+        VariableData,
     };
     use apilogue_core::{parse_query, KeyValue, Method, RequestSpec};
     use std::collections::{BTreeMap, HashSet};
@@ -5411,6 +5572,36 @@ mod tests {
         assert_eq!(value["results"][1]["request"], "创建用户");
         assert_eq!(value["results"][1]["passed"], false);
         assert_eq!(value["results"][1]["assertions"][0]["passed"], false);
+    }
+
+    #[test]
+    fn merge_dotenv_vars_updates_existing_appends_new_and_reenables() {
+        let existing = |key: &str, value: &str, enabled: bool| VariableData {
+            key: key.into(),
+            value: value.into(),
+            description: "old".into(),
+            secret: false,
+            enabled,
+        };
+        let mut vars = vec![
+            existing("base_url", "https://old.example.com", true),
+            existing("disabled_key", "old", false),
+        ];
+        let entries = vec![
+            ("base_url".to_string(), "https://new.example.com".to_string()),
+            ("disabled_key".to_string(), "revived".to_string()),
+            ("api_key".to_string(), "secret".to_string()),
+        ];
+        let (added, updated) = merge_dotenv_vars(&mut vars, &entries);
+        assert_eq!((added, updated), (1, 2));
+        assert_eq!(vars[0].value, "https://new.example.com");
+        assert_eq!(vars[0].description, "old");
+        assert_eq!(vars[1].value, "revived");
+        assert!(vars[1].enabled);
+        assert_eq!(vars[2].key, "api_key");
+        assert_eq!(vars[2].value, "secret");
+        assert_eq!(vars[2].description, "从 .env 导入");
+        assert!(vars[2].enabled);
     }
 
     #[test]
