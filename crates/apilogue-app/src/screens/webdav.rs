@@ -1,13 +1,14 @@
-//! 03 · WebDAV 同步设置
+//! 03 · WebDAV 同步设置（真实连接测试 / 上传 / 下载 / 双向同步）
 
-use crate::app::{ApilogueApp, SettingsTab};
+use crate::app::{ApilogueApp, SettingsTab, SyncDirection, SyncLogLevel, SyncStatus};
 use crate::icons::{icon, Ic};
 use crate::screens::settings_common::{page_head, settings_page};
 use crate::theme::Tokens;
 use crate::ui::*;
+use gpui_kit::component::input::Input;
 use gpui_kit::*;
 
-pub fn render(_app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
 
     let main = col()
@@ -20,8 +21,8 @@ pub fn render(_app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
         .child(page_head(
             &t,
             "WebDAV 同步",
-            "将集合、环境与全局变量同步到自托管的 WebDAV 服务器，不依赖任何云端账号",
-            Some(pill(&t, Tone::Ok, Some(Ic::Check), "已同步 · 2 分钟前").into_any_element()),
+            "将工作区请求配置、环境与全局变量同步到自托管 WebDAV 服务器，不依赖任何云端账号",
+            Some(status_pill(&t, app)),
         ))
         .child(
             row()
@@ -34,8 +35,8 @@ pub fn render(_app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                         .flex_1()
                         .min_w(px(0.))
                         .gap(px(12.))
-                        .child(connection_card(&t))
-                        .child(scope_card(&t))
+                        .child(connection_card(app, &t, cx))
+                        .child(scope_card(app, &t, cx))
                         .child(layout_card(&t))
                         .child(same_format_tip(&t)),
                 )
@@ -43,18 +44,30 @@ pub fn render(_app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                     col()
                         .flex_none()
                         .w(px(382.))
+                        .min_w(px(382.))
+                        .max_w(px(382.))
                         .h_full()
                         .gap(px(12.))
-                        .child(status_card(&t))
+                        .child(status_card(app, &t, cx))
                         .child(caps_card(&t))
-                        .child(log_card(&t)),
+                        .child(log_card(app, &t, cx)),
                 ),
         );
 
     settings_page(&t, SettingsTab::WebDav, main.into_any_element(), cx)
 }
 
-fn card_head(t: &Tokens, ic: Ic, title: &'static str, right: &'static str) -> AnyElement {
+fn status_pill(t: &Tokens, app: &ApilogueApp) -> AnyElement {
+    let (tone, ic, text) = match &app.sync_status {
+        SyncStatus::Idle => (Tone::Neutral, Ic::Cloud, "尚未同步".to_string()),
+        SyncStatus::Busy(msg) => (Tone::Neutral, Ic::Refresh, msg.clone()),
+        SyncStatus::Ok(msg) => (Tone::Ok, Ic::Check, msg.clone()),
+        SyncStatus::Error(_) => (Tone::Danger, Ic::Alert, "同步失败".to_string()),
+    };
+    pill(t, tone, Some(ic), text).into_any_element()
+}
+
+fn card_head(t: &Tokens, ic: Ic, title: &'static str, right: impl Into<SharedString>) -> AnyElement {
     row()
         .justify_between()
         .px(px(16.))
@@ -69,7 +82,24 @@ fn card_head(t: &Tokens, ic: Ic, title: &'static str, right: &'static str) -> An
         .into_any_element()
 }
 
-fn input_box(t: &Tokens) -> Div {
+fn wd_input(
+    entity: &Entity<gpui_kit::component::input::InputState>,
+    t: &Tokens,
+    mono_font: bool,
+) -> Div {
+    let input = Input::new(entity)
+        .appearance(false)
+        .bordered(false)
+        .focus_bordered(false)
+        .h(px(32.))
+        .w_full()
+        .text_size(px(11.5))
+        .text_color(t.text);
+    let input = if mono_font {
+        input.font_family(MONO_FONT)
+    } else {
+        input
+    };
     row()
         .h(px(34.))
         .px(px(10.))
@@ -78,6 +108,7 @@ fn input_box(t: &Tokens) -> Div {
         .bg(t.input)
         .border_1()
         .border_color(t.line)
+        .child(div().flex_1().min_w(px(0.)).child(input))
 }
 
 fn field(t: &Tokens, label: &'static str, content: Div) -> Div {
@@ -89,13 +120,55 @@ fn field(t: &Tokens, label: &'static str, content: Div) -> Div {
         .child(content)
 }
 
-fn connection_card(t: &Tokens) -> AnyElement {
+fn connection_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let status_row = {
+        let (bg, border, fg, icon_ic, text) = match &app.sync_status {
+            SyncStatus::Idle => (
+                t.bg_2,
+                t.line,
+                t.text_muted,
+                Ic::Info,
+                "填写服务器与凭据后点击「测试连接」".to_string(),
+            ),
+            SyncStatus::Busy(msg) => (t.bg_2, t.line, t.text_2, Ic::Refresh, msg.clone()),
+            SyncStatus::Ok(msg) => (t.ok_soft, t.accent_line, t.ok_text, Ic::Check, msg.clone()),
+            SyncStatus::Error(msg) => (
+                t.danger_soft,
+                alpha_hex(0xf87171, 0.28),
+                t.danger_text,
+                Ic::Alert,
+                msg.clone(),
+            ),
+        };
+        row()
+            .mt(px(2.))
+            .px(px(10.))
+            .py(px(9.))
+            .gap(px(8.))
+            .rounded(px(9.))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .child(icon(icon_ic, fg, 15.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(paragraph(text, 11.5, fg)),
+            )
+            .child(
+                button(t, BtnKind::Secondary, Some(Ic::Refresh), "测试连接", 26., true)
+                    .id("webdav-test")
+                    .on_click(cx.listener(|this, _, window, cx| this.webdav_test(window, cx))),
+            )
+    };
+
     card(t)
         .child(card_head(
             t,
             Ic::Cloud,
             "连接配置",
-            "凭据加密存储于系统 keyring",
+            "配置仅保存在本地 state.json",
         ))
         .child(
             col()
@@ -108,21 +181,12 @@ fn connection_card(t: &Tokens) -> AnyElement {
                         .child(field(
                             t,
                             "服务器地址",
-                            input_box(t)
-                                .child(icon(Ic::Globe, t.text_faint, 13.))
-                                .child(mono(
-                                    "https://dav.jianguoyun.com/dav/",
-                                    11.5,
-                                    t.text,
-                                    FontWeight::NORMAL,
-                                )),
+                            wd_input(&app.webdav_url_input, t, true),
                         ))
                         .child(field(
                             t,
                             "远程目录",
-                            input_box(t)
-                                .child(icon(Ic::Folder, t.text_faint, 13.))
-                                .child(mono("Apilogue/", 11.5, t.text, FontWeight::NORMAL)),
+                            wd_input(&app.webdav_dir_input, t, true),
                         )),
                 )
                 .child(
@@ -131,35 +195,15 @@ fn connection_card(t: &Tokens) -> AnyElement {
                         .child(field(
                             t,
                             "用户名",
-                            input_box(t).child(normal("await_liu@example.com", 12., t.text)),
+                            wd_input(&app.webdav_user_input, t, false),
                         ))
                         .child(field(
                             t,
                             "密码 / 应用专用密码",
-                            input_box(t)
-                                .child(mono("••••••••••••••", 12., t.text, FontWeight::NORMAL))
-                                .child(div().flex_1())
-                                .child(icon(Ic::Lock, t.text_faint, 13.))
-                                .child(icon(Ic::EyeOff, t.text_faint, 13.)),
+                            wd_input(&app.webdav_pass_input, t, false),
                         )),
                 )
-                .child(
-                    row()
-                        .mx(px(0.))
-                        .mt(px(2.))
-                        .px(px(10.))
-                        .py(px(9.))
-                        .gap(px(8.))
-                        .rounded(px(9.))
-                        .bg(t.ok_soft)
-                        .border_1()
-                        .border_color(t.accent_line)
-                        .child(icon(Ic::Check, t.ok, 15.))
-                        .child(semibold("连接成功", 12., t.ok_text))
-                        .child(normal("坚果云 WebDAV · 86 ms · 支持 ETag / If-Match", 11., t.text_muted))
-                        .child(div().flex_1())
-                        .child(button(t, BtnKind::Secondary, Some(Ic::Refresh), "测试连接", 26., true)),
-                ),
+                .child(status_row),
         )
         .into_any_element()
 }
@@ -186,7 +230,7 @@ fn check_off(t: &Tokens) -> Div {
         .border_color(t.line_3)
 }
 
-fn opt_on(t: &Tokens, label: &'static str, count: &'static str) -> Div {
+fn opt_on(t: &Tokens, label: &'static str, count: String) -> Div {
     row()
         .flex_none()
         .h(px(30.))
@@ -220,64 +264,52 @@ fn opt_off(t: &Tokens, label: &'static str, hint: Option<&'static str>) -> Div {
     el
 }
 
-fn scope_card(t: &Tokens) -> AnyElement {
-    let seg_item = |ic: Option<Ic>, label: &'static str, active: bool| -> AnyElement {
-        let mut el = row()
-            .flex_1()
-            .h_full()
-            .justify_center()
-            .gap(px(5.))
-            .rounded(px(6.))
-            .child(if active {
-                semibold(label, 11.5, t.text)
-            } else {
-                normal(label, 11.5, t.text_muted)
-            })
-            .into_any_element();
-        if let Some(ic) = ic {
-            el = row()
-                .flex_1()
-                .h_full()
-                .justify_center()
-                .gap(px(5.))
-                .rounded(px(6.))
-                .bg(t.panel_3)
-                .child(icon(ic, t.text, 11.))
-                .child(semibold(label, 11.5, t.text))
-                .into_any_element();
-        }
-        el
-    };
-    let _ = seg_item;
-
-    let dir_on = row()
+fn dir_chip(
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    current: SyncDirection,
+    dir: SyncDirection,
+    id: &'static str,
+    label: &'static str,
+    with_icon: bool,
+) -> AnyElement {
+    let active = current == dir;
+    let base = row()
         .flex_1()
         .h_full()
         .justify_center()
         .gap(px(5.))
         .rounded(px(6.))
-        .bg(t.panel_3)
-        .child(icon(Ic::Refresh, t.text, 11.))
-        .child(semibold("双向同步", 11.5, t.text));
+        .cursor_pointer();
+    let el = if active {
+        let el = base.bg(t.panel_3);
+        let el = if with_icon {
+            el.child(icon(Ic::Refresh, t.text, 11.))
+        } else {
+            el
+        };
+        el.child(semibold(label, 11.5, t.text))
+    } else {
+        base.child(normal(label, 11.5, t.text_muted))
+    };
+    el.id(id)
+        .on_click(cx.listener(move |this, _, _, cx| this.set_sync_direction(dir, cx)))
+        .into_any_element()
+}
 
-    let dirs = row()
-        .h(px(34.))
-        .p(px(3.))
-        .gap(px(2.))
-        .rounded(px(8.))
-        .bg(t.input)
-        .border_1()
-        .border_color(t.line)
-        .child(dir_on)
-        .child(row().flex_1().h_full().justify_center().child(normal("仅上传", 11.5, t.text_muted)))
-        .child(row().flex_1().h_full().justify_center().child(normal("仅下载", 11.5, t.text_muted)));
-
+fn scope_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let globals_enabled = if app.viewing_global {
+        app.env_rows.iter().filter(|r| r.enabled).count()
+    } else {
+        app.globals.iter().filter(|g| g.enabled).count()
+    };
+    let direction = app.sync_direction;
     card(t)
         .child(card_head(
             t,
             Ic::Layers,
             "同步范围与策略",
-            "保存后下次同步生效",
+            "设置修改后立即生效",
         ))
         .child(
             row()
@@ -285,11 +317,11 @@ fn scope_card(t: &Tokens) -> AnyElement {
                 .gap(px(8.))
                 .px(px(16.))
                 .pt(px(10.))
-                .child(opt_on(t, "集合", "5"))
-                .child(opt_on(t, "环境", "3"))
-                .child(opt_on(t, "全局变量", "6"))
-                .child(opt_off(t, "历史记录", Some("默认不同步")))
-                .child(opt_off(t, "应用设置", None)),
+                .child(opt_on(t, "环境", app.environments.len().to_string()))
+                .child(opt_on(t, "全局变量", globals_enabled.to_string()))
+                .child(opt_on(t, "工作区配置", "1".to_string()))
+                .child(opt_off(t, "集合", Some("暂不同步")))
+                .child(opt_off(t, "历史记录", Some("默认不同步"))),
         )
         .child(
             row()
@@ -302,7 +334,43 @@ fn scope_card(t: &Tokens) -> AnyElement {
                         .flex_1()
                         .gap(px(5.))
                         .child(normal("同步方向", 11., t.text_muted))
-                        .child(dirs),
+                        .child(
+                            row()
+                                .h(px(34.))
+                                .p(px(3.))
+                                .gap(px(2.))
+                                .rounded(px(8.))
+                                .bg(t.input)
+                                .border_1()
+                                .border_color(t.line)
+                                .child(dir_chip(
+                                    t,
+                                    cx,
+                                    direction,
+                                    SyncDirection::Both,
+                                    "sync-dir-both",
+                                    "双向同步",
+                                    true,
+                                ))
+                                .child(dir_chip(
+                                    t,
+                                    cx,
+                                    direction,
+                                    SyncDirection::Upload,
+                                    "sync-dir-upload",
+                                    "仅上传",
+                                    false,
+                                ))
+                                .child(dir_chip(
+                                    t,
+                                    cx,
+                                    direction,
+                                    SyncDirection::Download,
+                                    "sync-dir-download",
+                                    "仅下载",
+                                    false,
+                                )),
+                        ),
                 )
                 .child(
                     col()
@@ -337,8 +405,8 @@ fn scope_card(t: &Tokens) -> AnyElement {
                 .border_color(t.line)
                 .child(icon(Ic::Shield, t.text_faint, 13.))
                 .child(
-                    div().flex_1().child(paragraph(
-                        "覆盖前会校验 ETag 与内容哈希，冲突不会静默覆盖；正在编辑的未保存草稿受保护，同步后已打开的标签页会提示刷新。",
+                    div().flex_1().min_w(px(0.)).child(paragraph(
+                        "双向同步会先比较 SHA-256 内容哈希：一致则跳过；本地较新（按 state.json 修改时间与远端更新时间比较）则上传，远端较新则下载；时间相同且内容不同会提示冲突，请改用「仅上传」或「仅下载」。",
                         11.,
                         t.text_muted,
                     )),
@@ -348,12 +416,11 @@ fn scope_card(t: &Tokens) -> AnyElement {
 }
 
 fn tree_line(parts: Vec<(String, Rgba, bool)>) -> AnyElement {
-    // (text, color, bold)
     let mut r = row().h(px(21.));
     for (text, color, bold_flag) in parts {
         r = r.child(mono(
             text,
-            if bold_flag { 11.5 } else { 11.5 },
+            11.5,
             color,
             if bold_flag { FontWeight::SEMIBOLD } else { FontWeight::NORMAL },
         ));
@@ -376,26 +443,16 @@ fn layout_card(t: &Tokens) -> AnyElement {
         .child(tree_line(vec![
             ("├─ ".into(), faint, false),
             ("manifest.json".into(), t.accent_text, true),
-            ("      # 版本号 · 校验和 · 设备标识".into(), faint, false),
-        ]))
-        .child(tree_line(vec![
-            ("├─ ".into(), faint, false),
-            ("collections/".into(), t.text_2, false),
-            ("       # 用户服务.json · 订单服务.json · …".into(), faint, false),
-        ]))
-        .child(tree_line(vec![
-            ("├─ ".into(), faint, false),
-            ("environments/".into(), t.text_2, false),
-            ("      # 开发环境.json · 预发布环境.json · …".into(), faint, false),
+            ("      # schema · 更新时间 · 设备 · SHA-256".into(), faint, false),
         ]))
         .child(tree_line(vec![
             ("└─ ".into(), faint, false),
-            ("globals.json".into(), t.accent_text, true),
-            ("       # 全局变量（凭据默认剔除）".into(), faint, false),
+            ("workspace.json".into(), t.accent_text, true),
+            ("     # 工作区请求配置 · 环境 · 全局变量".into(), faint, false),
         ]));
 
     card(t)
-        .child(card_head(t, Ic::Folder, "远端目录布局", "与配置数据包同构"))
+        .child(card_head(t, Ic::Folder, "远端目录布局", "自动创建目录"))
         .child(box_row)
         .into_any_element()
 }
@@ -414,10 +471,11 @@ fn same_format_tip(t: &Tokens) -> AnyElement {
         .child(
             col()
                 .flex_1()
+                .min_w(px(0.))
                 .gap(px(2.))
-                .child(semibold("与配置数据包同构", 12., t.text))
+                .child(semibold("上传 / 下载 / 双向同步", 12., t.text))
                 .child(paragraph(
-                    "导出配置数据包等同于下载一份相同的目录快照；每次同步前自动在本地保留备份，可随时回滚到上一次同步状态。",
+                    "上传先写 workspace.json 再写 manifest.json；下载按 manifest 的 SHA-256 校验数据完整性；集合（尚未动态化）与历史记录不参与同步。",
                     11.,
                     t.text_muted,
                 )),
@@ -425,63 +483,158 @@ fn same_format_tip(t: &Tokens) -> AnyElement {
         .into_any_element()
 }
 
-fn status_card(t: &Tokens) -> AnyElement {
-    let stat = |num: &'static str, label: &'static str, color: Rgba, first: bool| -> AnyElement {
-        let mut el = col().flex_1().items_center().py(px(8.));
-        if !first {
-            el = el.border_l_1().border_color(t.line);
-        }
-        el.child(mono(num, 16., color, FontWeight::BOLD))
-            .child(div().mt(px(1.)).child(normal(label, 10.5, t.text_faint)))
-            .into_any_element()
+fn status_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let remote_dir = app
+        .webdav_dir_input
+        .read(cx)
+        .value()
+        .trim()
+        .to_string();
+    let remote_label = if remote_dir.is_empty() {
+        "Apilogue".to_string()
+    } else {
+        remote_dir
+    };
+
+    let (ring_bg, ring_border, ring_ic, ring_fg, big, small) = match &app.sync_status {
+        SyncStatus::Idle => (
+            t.bg_2,
+            t.line,
+            Ic::Cloud,
+            t.text_faint,
+            "尚未同步".to_string(),
+            "填写连接配置后点击「立即同步」".to_string(),
+        ),
+        SyncStatus::Busy(msg) => (
+            t.panel_2,
+            t.line,
+            Ic::Refresh,
+            t.text,
+            "同步中…".to_string(),
+            msg.clone(),
+        ),
+        SyncStatus::Ok(msg) => (
+            t.accent_soft,
+            t.accent_line,
+            Ic::Check,
+            t.accent_text,
+            "已同步".to_string(),
+            msg.clone(),
+        ),
+        SyncStatus::Error(msg) => (
+            t.danger_soft,
+            alpha_hex(0xf87171, 0.28),
+            Ic::Alert,
+            t.danger_text,
+            "同步失败".to_string(),
+            msg.clone(),
+        ),
+    };
+    let last_log = app
+        .sync_logs
+        .first()
+        .map(|entry| format!("{} · {}", entry.time, entry.message))
+        .unwrap_or(small);
+    let globals_enabled = if app.viewing_global {
+        app.env_rows.iter().filter(|r| r.enabled).count()
+    } else {
+        app.globals.iter().filter(|g| g.enabled).count()
     };
 
     card(t)
-        .child(card_head(t, Ic::Cloud, "同步状态", "坚果云"))
+        .child(card_head(t, Ic::Cloud, "同步状态", &remote_label))
         .child(
-            col().px(px(16.)).pt(px(2.)).pb(px(14.)).child(
-                row()
-                    .pb(px(12.))
-                    .gap(px(13.))
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(56.))
-                            .rounded(px(28.))
-                            .bg(t.accent_soft)
-                            .border_1()
-                            .border_color(t.accent_line)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon(Ic::Check, t.accent_text, 24.)),
-                    )
-                    .child(
-                        col()
-                            .gap(px(3.))
-                            .child(bold("已同步", 16., t.text))
-                            .child(normal("上次同步：今天 14:32 · 耗时 1.2 s", 11.5, t.text_muted)),
-                    ),
-            )
-            .child(
-                row()
-                    .h(px(54.))
-                    .rounded(px(9.))
-                    .bg(t.bg_2)
-                    .border_1()
-                    .border_color(t.line)
-                    .overflow_hidden()
-                    .child(stat("2", "新增", t.ok_text, true))
-                    .child(stat("5", "更新", t.text, false))
-                    .child(stat("0", "冲突", t.text, false)),
-            )
-            .child(
-                row()
-                    .mt(px(12.))
-                    .gap(px(8.))
-                    .child(button(t, BtnKind::Primary, Some(Ic::Refresh), "立即同步", 34., false).flex_1())
-                    .child(button(t, BtnKind::Secondary, None, "保存配置", 34., false).flex_1()),
-            ),
+            col().px(px(16.)).pt(px(4.)).pb(px(14.))
+                .child(
+                    row()
+                        .pb(px(12.))
+                        .gap(px(13.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(56.))
+                                .rounded(px(28.))
+                                .bg(ring_bg)
+                                .border_1()
+                                .border_color(ring_border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(ring_ic, ring_fg, 24.)),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(3.))
+                                .child(bold(big, 16., t.text))
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .child(normal(last_log, 11.5, t.text_muted).truncate()),
+                                ),
+                        ),
+                )
+                .child(
+                    row()
+                        .h(px(54.))
+                        .rounded(px(9.))
+                        .bg(t.bg_2)
+                        .border_1()
+                        .border_color(t.line)
+                        .overflow_hidden()
+                        .child(
+                            col()
+                                .flex_1()
+                                .items_center()
+                                .py(px(8.))
+                                .child(mono(app.environments.len().to_string(), 16., t.text, FontWeight::BOLD))
+                                .child(div().mt(px(1.)).child(normal("环境", 10.5, t.text_faint))),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .items_center()
+                                .py(px(8.))
+                                .border_l_1()
+                                .border_color(t.line)
+                                .child(mono(globals_enabled.to_string(), 16., t.text, FontWeight::BOLD))
+                                .child(div().mt(px(1.)).child(normal("全局变量", 10.5, t.text_faint))),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .items_center()
+                                .py(px(8.))
+                                .border_l_1()
+                                .border_color(t.line)
+                                .child(mono("1", 16., t.text, FontWeight::BOLD))
+                                .child(div().mt(px(1.)).child(normal("工作区配置", 10.5, t.text_faint))),
+                        ),
+                )
+                .child(
+                    row()
+                        .mt(px(12.))
+                        .gap(px(8.))
+                        .child(
+                            button(t, BtnKind::Primary, Some(Ic::Refresh), "立即同步", 34., false)
+                                .id("webdav-sync")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.sync_action(window, cx);
+                                }))
+                                .flex_1(),
+                        )
+                        .child(
+                            button(t, BtnKind::Secondary, None, "保存配置", 34., false)
+                                .id("webdav-save")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.persist(cx);
+                                    this.push_sync_log(SyncLogLevel::Info, "配置已保存到本地");
+                                    cx.notify();
+                                }))
+                                .flex_1(),
+                        ),
+                ),
         )
         .into_any_element()
 }
@@ -500,7 +653,7 @@ fn caps_card(t: &Tokens) -> AnyElement {
     };
 
     card(t)
-        .child(card_head(t, Ic::Shield, "服务器能力", "自动探测 · 坚果云"))
+        .child(card_head(t, Ic::Shield, "同步客户端能力", "Basic Auth · HTTPS 校验"))
         .child(
             row()
                 .flex_wrap()
@@ -508,49 +661,84 @@ fn caps_card(t: &Tokens) -> AnyElement {
                 .px(px(16.))
                 .pt(px(9.))
                 .pb(px(14.))
-                .child(cap("ETag"))
-                .child(cap("If-Match"))
-                .child(cap("MKCOL"))
                 .child(cap("PROPFIND"))
-                .child(cap("Basic Auth"))
-                .child(cap("MOVE")),
+                .child(cap("MKCOL"))
+                .child(cap("PUT"))
+                .child(cap("GET"))
+                .child(cap("SHA-256")),
         )
         .into_any_element()
 }
 
-fn log_card(t: &Tokens) -> AnyElement {
-    struct LogLine {
-        time: &'static str,
-        level: &'static str,
-        level_color: Rgba,
-        msg: &'static str,
-        bright: bool,
+fn log_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let mut body: AnyElement = if app.sync_logs.is_empty() {
+        col()
+            .items_center()
+            .pt(px(42.))
+            .pb(px(36.))
+            .gap(px(6.))
+            .child(icon(Ic::Terminal, t.text_faint, 20.))
+            .child(normal("暂无同步日志", 11.5, t.text_faint))
+            .child(normal("点击「测试连接」或「立即同步」后显示", 10.5, t.text_faint))
+            .into_any_element()
+    } else {
+        let mut list = col().px(px(12.)).py(px(8.)).gap(px(4.));
+        for entry in &app.sync_logs {
+            let (glyph, color) = match entry.level {
+                SyncLogLevel::Ok => ("✓", t.ok),
+                SyncLogLevel::Up => ("↑", t.m_put),
+                SyncLogLevel::Down => ("↓", t.m_patch),
+                SyncLogLevel::Info => ("·", t.text_faint),
+                SyncLogLevel::Error => ("✗", t.danger),
+            };
+            list = list.child(
+                row()
+                    .items_start()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(mono(entry.time.clone(), 11., t.text_faint, FontWeight::NORMAL)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(12.))
+                            .child(mono(glyph, 11., color, FontWeight::BOLD)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(paragraph(entry.message.clone(), 11., t.text_2)),
+                    ),
+            );
+        }
+        div()
+            .id("sync-log-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .child(list)
+            .into_any_element()
+    };
+    if app.sync_logs.is_empty() {
+        body = col().child(body).into_any_element();
     }
-    let faint = t.text_faint;
-    let lines = [
-        LogLine { time: "14:32:07", level: "✓", level_color: t.ok, msg: "同步完成 · 新增 2 · 更新 5 · 冲突 0 · 1.2 s", bright: true },
-        LogLine { time: "14:32:06", level: "↑", level_color: t.m_put, msg: "PUT collections/用户服务.json（If-Match）", bright: true },
-        LogLine { time: "14:32:05", level: "↓", level_color: t.m_patch, msg: "GET environments/开发环境.json", bright: true },
-        LogLine { time: "14:32:05", level: "→", level_color: faint, msg: "PROPFIND Apilogue/ · 24 项", bright: true },
-        LogLine { time: "14:20:31", level: "✓", level_color: t.ok, msg: "连接测试通过 · 86 ms", bright: false },
-        LogLine { time: "14:20:18", level: "!", level_color: faint, msg: "冲突已按「保留较新版本」处理 1 项", bright: false },
-        LogLine { time: "13:58:02", level: "✓", level_color: t.ok, msg: "手动同步完成 · 新增 0 · 更新 3 · 冲突 0", bright: false },
-        LogLine { time: "13:58:01", level: "↓", level_color: t.m_patch, msg: "GET manifest.json", bright: false },
-        LogLine { time: "13:58:00", level: "→", level_color: faint, msg: "PROPFIND Apilogue/ · 21 项", bright: false },
-    ];
 
-    let mut body = col().px(px(12.)).pt(px(8.)).pb(px(10.));
-    for l in lines {
-        let msg_color = if l.bright { t.text_2 } else { t.text_faint };
-        body = body.child(
-            row()
-                .h(px(21.))
-                .gap(px(8.))
-                .child(mono(l.time, 11., faint, FontWeight::NORMAL))
-                .child(div().w(px(12.)).flex().justify_center().child(mono(l.level, 11., l.level_color, FontWeight::BOLD)))
-                .child(mono(l.msg, 11., msg_color, FontWeight::NORMAL)),
-        );
-    }
+    let clear: AnyElement = if app.sync_logs.is_empty() {
+        div().into_any_element()
+    } else {
+        div()
+            .id("sync-log-clear")
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.sync_logs.clear();
+                cx.notify();
+            }))
+            .child(normal("清空", 11., t.text_faint))
+            .into_any_element()
+    };
 
     card(t)
         .flex_1()
@@ -569,12 +757,7 @@ fn log_card(t: &Tokens) -> AnyElement {
                         .child(icon(Ic::Terminal, t.text_muted, 14.))
                         .child(bold("同步日志", 12.5, t.text)),
                 )
-                .child(
-                    row()
-                        .gap(px(4.))
-                        .child(icon(Ic::Download, t.accent_text, 11.))
-                        .child(normal("导出诊断", 11., t.accent_text)),
-                ),
+                .child(clear),
         )
         .child(body)
         .into_any_element()

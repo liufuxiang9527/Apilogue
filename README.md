@@ -2,7 +2,7 @@
 
 对标 Postman 的本地优先、离线可用的桌面端 API 调试工具，使用 **Rust + GPUI** 构建。
 
-> 当前阶段：**静态 UI 原型 + 核心请求链路 + 环境变量管理 + 本地持久化**。7 个界面已按 `docs/design/` 设计稿实现；主工作区已可编辑 URL / Query 参数表 / Headers / Body / 授权 / 请求设置、真实发送 HTTP 请求、切换响应 Body/Headers/Cookies 与 Pretty/Raw、记录请求历史；「环境与变量」页已可管理多环境与全局变量并驱动 `{{变量}}` 替换；数据持久化到本地。脚本、集合 Runner、WebDAV 同步、导入解析等仍为静态展示。
+> 当前阶段：**静态 UI 原型 + 核心请求链路 + 环境变量管理 + WebDAV 同步核心 + 本地持久化**。7 个界面已按 `docs/design/` 设计稿实现；主工作区已可编辑 URL / Query 参数表 / Headers / Body / 授权 / 请求设置、真实发送 HTTP 请求、切换响应 Body/Headers/Cookies 与 Pretty/Raw、记录请求历史；「环境与变量」页已可管理多环境与全局变量并驱动 `{{变量}}` 替换；WebDAV 设置页可配置服务器、测试连接并执行上传 / 下载 / 双向同步；数据持久化到本地。脚本、集合 Runner、导入解析等仍为静态展示。
 
 ## 文档
 
@@ -19,9 +19,22 @@
 # $env:CARGO_HTTP_PROXY = "http://127.0.0.1:7890"
 cargo run -p apilogue-app
 
-# 单元测试（核心模型 / HTTP 传输 / 本地存储 / 授权与设置辅助，共 39 个）
+# 单元测试（核心模型 / HTTP 传输 / 本地存储 / WebDAV 同步 / 授权与设置辅助，共 46 个）
 cargo test --workspace
 ```
+
+### WebDAV 同步（MVP 核心）
+
+- 入口：侧栏底部「WebDAV 已同步」卡片或标题栏设置图标 →「WebDAV 同步」。
+- **连接配置可编辑**：服务器地址（如 `https://dav.jianguoyun.com/dav/`）、远程目录（默认 `Apilogue`）、用户名、密码 / 应用专用密码；配置保存在本地 `state.json`（原型阶段；后续接入系统 keyring）。「测试连接」使用 `PROPFIND Depth: 0` 探测目录（区分连接成功 / 目录尚不存在 / 认证失败 / 其他 HTTP 错误）。
+- **同步方向**：双向同步 / 仅上传 / 仅下载（切换立即生效，点击「立即同步」执行；右侧新增「保存配置」会立即落盘）。
+- **同步内容**：工作区请求配置（URL / 方法 / Headers / Body / 授权 / 超时 / 重定向）、全部环境（含当前激活环境）、全局变量。**不参与同步**：历史记录、主题、WebDAV 连接配置、集合（尚未动态化）。
+- **远端布局**（自动 `MKCOL` 创建目录）：
+  - `<base>/<remote_dir>/manifest.json`：`schema_version`、`app_version`、`updated_at`（Unix 毫秒）、`device`、`size`、`sha256`
+  - `<base>/<remote_dir>/workspace.json`：同步快照（工作区 + 环境 + 全局变量）
+- **完整性校验**：上传先写 `workspace.json` 再写 `manifest.json`；下载读取 manifest 后校验 `workspace.json` 的 SHA-256，不一致时拒绝应用并报错；远端 schema 版本高于当前应用时提示升级。
+- **双向同步规则（保留较新版本）**：内容哈希一致 → 无需同步；远端为空 → 上传；远端 `updated_at` 晚于本地 `state.json` 修改时间 → 下载并应用到界面；本地较新 → 上传；时间相同但内容不同 → 提示冲突，需改用「仅上传」或「仅下载」。
+- 状态卡、同步日志（时间 / 符号 / 内容，最多保留 50 条，可清空）均为真实结果；下载成功后会立即更新 URL、方法、Headers、Body、授权、请求设置、环境与全局变量及参数表。
 
 ### 环境与变量已可交互
 
@@ -57,7 +70,7 @@ cargo test --workspace
   - 自动按 `Content-Type` 的 charset 解码（支持 GBK/GB18030 等）；网络失败/超时/非法 URL 显示可读错误。
 - **请求历史与本地持久化**：
   - 每次发送都会记录到左侧「历史」（最新在前，最多 50 条，含方法 / URL / 状态码 / 耗时 / 时间）；点击历史条目可恢复 URL 与方法，支持一键清空。
-  - 主题、方法、URL（含 Query Params）、Headers、Body、授权配置、超时/重定向设置、环境与变量（含当前激活环境）、全局变量与历史自动保存到本地 `state.json`（Windows 默认 `%APPDATA%\Apilogue\state.json`，可用 `APILOGUE_DATA_DIR` 指定目录），写入采用临时文件 + `fsync` + 原子重命名；损坏的状态文件会被忽略而不是阻止启动。
+  - 主题、方法、URL（含 Query Params）、Headers、Body、授权配置、超时/重定向设置、环境与变量（含当前激活环境）、全局变量、历史与 WebDAV 连接配置自动保存到本地 `state.json`（Windows 默认 `%APPDATA%\Apilogue\state.json`，可用 `APILOGUE_DATA_DIR` 指定目录），写入采用临时文件 + `fsync` + 原子重命名；损坏的状态文件会被忽略而不是阻止启动。
 - 开发演示：用 `APILOGUE_BASE_URL` 可临时覆盖 `{{base_url}}`，例如指向本机测试服务：
 
 ```powershell
@@ -119,8 +132,10 @@ apilogue/
 │  └─ src/{lib,model,template,query}.rs # 请求模型、{{变量}} 替换、Query 解析/构造、请求准备与校验、默认演示数据（17 个单测）
 ├─ crates/apilogue-http/        # HTTP 传输层（reqwest blocking）
 │  └─ src/lib.rs                # 发送、超时、重定向开关、错误分类、charset 解码、响应解析（9 个单测）
-├─ crates/apilogue-storage/     # 本地持久化（状态文件、原子写入、历史、环境）
+├─ crates/apilogue-storage/     # 本地持久化（状态文件、原子写入、历史、环境、WebDAV 配置）
 │  └─ src/lib.rs                # 数据目录、load/save、损坏回退、schema 版本（7 个单测）
+├─ crates/apilogue-sync/        # WebDAV 同步核心（reqwest blocking + sha2）
+│  └─ src/lib.rs                # PROPFIND/MKCOL/PUT/GET、manifest+SHA-256、上传/下载/双向同步（7 个单测，内置 Mock WebDAV）
 ├─ crates/apilogue-app/         # GPUI 桌面应用
 │  ├─ build.rs                  # 扫描 themes/*.json 生成主题注册表（新增主题只加 JSON）
 │  ├─ themes/midnight.json      # 深邃午夜（默认，深色）
@@ -139,6 +154,6 @@ apilogue/
 
 ## 当前范围说明
 
-- 已实现：7 个页面的静态布局与视觉、页面导航、深/亮主题实时切换（含持久化）、更新弹窗开关；**主工作区真实请求链路**（URL / Query Params 表格 / Headers / Body / 授权 / 请求设置编辑、方法切换、变量替换与未定义变量警告、发送/加载/成功/错误状态、真实响应头/耗时/大小/版本、charset 解码、响应 Body/Headers/Cookies 与 Pretty/Raw 切换、复制响应体、JSON 高亮与滚动）；**环境与变量管理**（多环境切换、全局变量编辑、变量增删改、启用/Secret、掩码切换、实时预览与引用统计，驱动请求变量解析）；**请求历史**（记录 / 恢复 / 清空）与**本地持久化**（原子写入、损坏回退）。
-- 尚未实现（后续迭代）：`.env` 导入/导出、脚本标签页（Pre-request/Tests）、响应搜索与 Preview、保存响应到文件、集合 CRUD、脚本与断言、集合运行器逻辑、WebDAV 同步、导入解析、在线更新逻辑等。
+- 已实现：7 个页面的静态布局与视觉、页面导航、深/亮主题实时切换（含持久化）、更新弹窗开关；**主工作区真实请求链路**（URL / Query Params 表格 / Headers / Body / 授权 / 请求设置编辑、方法切换、变量替换与未定义变量警告、发送/加载/成功/错误状态、真实响应头/耗时/大小/版本、charset 解码、响应 Body/Headers/Cookies 与 Pretty/Raw 切换、复制响应体、JSON 高亮与滚动）；**环境与变量管理**（多环境切换、全局变量编辑、变量增删改、启用/Secret、掩码切换、实时预览与引用统计，驱动请求变量解析）；**WebDAV 同步核心**（连接配置、连接测试、上传 / 下载 / 双向同步、manifest + SHA-256 校验、状态与日志）；**请求历史**（记录 / 恢复 / 清空）与**本地持久化**（原子写入、损坏回退）。
+- 尚未实现（后续迭代）：`.env` 导入/导出、脚本标签页（Pre-request/Tests）、响应搜索与 Preview、保存响应到文件、集合 CRUD 与集合同步、脚本与断言、集合运行器逻辑、导入解析、在线更新逻辑等。
 - 主题系统已按 M18 资源化：`crates/apilogue-app/themes/<id>.json` 提供 Token 与语法配色，由 `build.rs` 自动嵌入注册表；新增主题只需添加 JSON 文件（并在设置页加入对应入口/卡片）。

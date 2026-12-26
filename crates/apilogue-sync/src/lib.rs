@@ -1,0 +1,844 @@
+﻿//! WebDAV sync core (MVP): connection test, upload, download and time-based
+//! bidirectional sync with SHA-256 integrity checks.
+//!
+//! Remote layout (under `<base>/<remote_dir>/`):
+//! ```text
+//! manifest.json   # schema_version, app_version, updated_at, device, size, sha256
+//! workspace.json  # SyncSnapshot: workspace request config + environments + globals
+//! ```
+//! Collections are not synced yet because collections are not stored dynamically
+//! in the app; `workspace.json` contains everything that is real today.
+
+use apilogue_storage::{AuthData, EnvironmentData, VariableData, WebDavData};
+use reqwest::blocking::Client;
+use reqwest::header::CONTENT_TYPE;
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fmt;
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use url::Url;
+
+pub const MANIFEST_FILE: &str = "manifest.json";
+pub const DATA_FILE: &str = "workspace.json";
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+
+/* ----------------------------- data ----------------------------- */
+
+/// The synced configuration payload (local workspace + environments + globals).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SyncSnapshot {
+    pub url: String,
+    pub method: String,
+    pub headers_text: String,
+    pub body_text: String,
+    pub auth: AuthData,
+    pub timeout_ms: u64,
+    pub follow_redirects: bool,
+    pub active_environment: String,
+    pub environments: Vec<EnvironmentData>,
+    pub globals: Vec<VariableData>,
+}
+
+impl Default for SyncSnapshot {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            method: "GET".into(),
+            headers_text: String::new(),
+            body_text: String::new(),
+            auth: AuthData::default(),
+            timeout_ms: 30_000,
+            follow_redirects: true,
+            active_environment: String::new(),
+            environments: Vec::new(),
+            globals: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Manifest {
+    pub schema_version: u32,
+    pub app_version: String,
+    /// Unix milliseconds when the current remote snapshot was uploaded.
+    pub updated_at: u64,
+    pub device: String,
+    pub sha256: String,
+    pub size: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectionInfo {
+    pub status: u16,
+    /// Whether the remote directory already exists.
+    pub exists: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteBundle {
+    pub manifest: Manifest,
+    pub snapshot: SyncSnapshot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncOutcome {
+    UpToDate(Manifest),
+    Uploaded(Manifest),
+    Downloaded(SyncSnapshot),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncError {
+    Config(String),
+    Transport(String),
+    Auth,
+    Status { action: &'static str, status: u16 },
+    InvalidManifest(String),
+    Checksum,
+    NoRemoteData,
+    Conflict,
+}
+
+impl fmt::Display for SyncError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SyncError::Config(d) => write!(f, "WebDAV 配置错误：{d}"),
+            SyncError::Transport(d) => write!(f, "网络请求失败：{d}"),
+            SyncError::Auth => write!(f, "认证失败（401/403）：请检查用户名与密码 / 应用专用密码"),
+            SyncError::Status { action, status } => {
+                write!(f, "{action}失败：服务器返回 HTTP {status}")
+            }
+            SyncError::InvalidManifest(d) => write!(f, "远端数据格式无效：{d}"),
+            SyncError::Checksum => write!(f, "远端数据校验失败：SHA-256 与 manifest 不一致"),
+            SyncError::NoRemoteData => write!(f, "远端还没有同步数据，请先上传到远端"),
+            SyncError::Conflict => write!(
+                f,
+                "本地与远端同时有修改且时间相同，无法自动判断；请选择仅上传或仅下载"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SyncError {}
+
+/* ----------------------------- helpers ----------------------------- */
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Unix milliseconds of a local file's modification time (0 when unavailable).
+pub fn file_modified_millis(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn device_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "unknown".to_string())
+}
+
+fn map_transport(e: reqwest::Error) -> SyncError {
+    if e.is_timeout() {
+        SyncError::Transport(format!("请求超时：{e}"))
+    } else {
+        SyncError::Transport(e.to_string())
+    }
+}
+
+fn snapshot_bytes(snapshot: &SyncSnapshot) -> Result<Vec<u8>, SyncError> {
+    serde_json::to_vec_pretty(snapshot)
+        .map_err(|e| SyncError::InvalidManifest(format!("无法序列化本地数据：{e}")))
+}
+
+/* ----------------------------- client ----------------------------- */
+
+pub struct WebDavClient {
+    client: Client,
+    base: Url,
+    dir_segments: Vec<String>,
+    auth: Option<(String, String)>,
+}
+
+impl WebDavClient {
+    pub fn new(cfg: &WebDavData) -> Result<Self, SyncError> {
+        let raw = cfg.base_url.trim();
+        if raw.is_empty() {
+            return Err(SyncError::Config("请填写 WebDAV 服务器地址".into()));
+        }
+        let mut base = Url::parse(raw)
+            .map_err(|e| SyncError::Config(format!("服务器地址无效：{e}")))?;
+        if base.scheme() != "http" && base.scheme() != "https" {
+            return Err(SyncError::Config("服务器地址必须以 http:// 或 https:// 开头".into()));
+        }
+        base.set_query(None);
+        base.set_fragment(None);
+        if !base.path().ends_with('/') {
+            let p = format!("{}/", base.path());
+            base.set_path(&p);
+        }
+        let dir_segments: Vec<String> = cfg
+            .remote_dir
+            .trim()
+            .trim_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+        if dir_segments.iter().any(|s| s == "." || s == "..") {
+            return Err(SyncError::Config("远程目录不能包含 . 或 ..".into()));
+        }
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::limited(5))
+            .timeout(Duration::from_secs(30))
+            .user_agent(concat!("Apilogue/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(map_transport)?;
+        let auth = if cfg.username.trim().is_empty() {
+            None
+        } else {
+            Some((cfg.username.clone(), cfg.password.clone()))
+        };
+        Ok(Self {
+            client,
+            base,
+            dir_segments,
+            auth,
+        })
+    }
+
+    /// URL for `<base>/<remote_dir>/<rel...>`; `collection=true` appends a
+    /// trailing slash (needed for PROPFIND/MKCOL).
+    fn url_for(&self, rel: &[&str], collection: bool) -> Result<Url, SyncError> {
+        let mut url = self.base.clone();
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|_| SyncError::Config("服务器地址不能作为 WebDAV 基础路径".into()))?;
+            segs.pop_if_empty();
+            for s in &self.dir_segments {
+                segs.push(s);
+            }
+            for r in rel {
+                if !r.is_empty() {
+                    for part in r.split('/') {
+                        segs.push(part);
+                    }
+                }
+            }
+            if collection {
+                segs.push("");
+            }
+        }
+        Ok(url)
+    }
+
+    fn request(&self, method: Method, url: Url) -> reqwest::blocking::RequestBuilder {
+        let rb = self.client.request(method, url);
+        match &self.auth {
+            Some((user, pass)) => rb.basic_auth(user, Some(pass)),
+            None => rb,
+        }
+    }
+
+    /// Probe `<remote_dir>/` with PROPFIND Depth: 0.
+    /// 200/207 → directory exists; 404 → server reachable but directory missing.
+    pub fn test_connection(&self) -> Result<ConnectionInfo, SyncError> {
+        let url = self.url_for(&[], true)?;
+        let method = Method::from_bytes(b"PROPFIND")
+            .map_err(|e| SyncError::Config(format!("无法构造 PROPFIND：{e}")))?;
+        let body = r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>"#;
+        let resp = self
+            .request(method, url)
+            .header("Depth", "0")
+            .header(CONTENT_TYPE, "application/xml; charset=utf-8")
+            .body(body)
+            .send()
+            .map_err(map_transport)?;
+        let status = resp.status().as_u16();
+        match status {
+            200 | 207 => Ok(ConnectionInfo {
+                status,
+                exists: true,
+            }),
+            404 => Ok(ConnectionInfo {
+                status,
+                exists: false,
+            }),
+            401 | 403 => Err(SyncError::Auth),
+            other => Err(SyncError::Status {
+                action: "测试连接",
+                status: other,
+            }),
+        }
+    }
+
+    /// Create every missing directory level under the base URL (MKCOL).
+    pub fn ensure_remote_dir(&self) -> Result<(), SyncError> {
+        for depth in 1..=self.dir_segments.len() {
+            let url = {
+                let mut url = self.base.clone();
+                {
+                    let mut segs = url.path_segments_mut().map_err(|_| {
+                        SyncError::Config("服务器地址不能作为 WebDAV 基础路径".into())
+                    })?;
+                    segs.pop_if_empty();
+                    for s in &self.dir_segments[..depth] {
+                        segs.push(s);
+                    }
+                    segs.push("");
+                }
+                url
+            };
+            let resp = self
+                .request(Method::from_bytes(b"MKCOL").map_err(|e| SyncError::Config(e.to_string()))?, url)
+                .send()
+                .map_err(map_transport)?;
+            match resp.status().as_u16() {
+                200 | 201 | 204 | 405 => {}
+                401 | 403 => return Err(SyncError::Auth),
+                other => {
+                    return Err(SyncError::Status {
+                        action: "创建远端目录",
+                        status: other,
+                    })
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn put(&self, name: &str, bytes: &[u8]) -> Result<(), SyncError> {
+        let url = self.url_for(&[name], false)?;
+        let resp = self
+            .request(Method::PUT, url)
+            .header(CONTENT_TYPE, "application/json; charset=utf-8")
+            .body(bytes.to_vec())
+            .send()
+            .map_err(map_transport)?;
+        match resp.status().as_u16() {
+            200 | 201 | 204 => Ok(()),
+            401 | 403 => Err(SyncError::Auth),
+            other => Err(SyncError::Status {
+                action: "上传文件",
+                status: other,
+            }),
+        }
+    }
+
+    fn get(&self, name: &str) -> Result<Option<Vec<u8>>, SyncError> {
+        let url = self.url_for(&[name], false)?;
+        let resp = self
+            .request(Method::GET, url)
+            .send()
+            .map_err(map_transport)?;
+        match resp.status().as_u16() {
+            200 => resp
+                .bytes()
+                .map(|b| Some(b.to_vec()))
+                .map_err(map_transport),
+            404 => Ok(None),
+            401 | 403 => Err(SyncError::Auth),
+            other => Err(SyncError::Status {
+                action: "下载文件",
+                status: other,
+            }),
+        }
+    }
+}
+
+/* ----------------------------- operations ----------------------------- */
+
+/// Upload the local snapshot and a fresh manifest to the remote directory.
+pub fn upload(client: &WebDavClient, snapshot: &SyncSnapshot) -> Result<Manifest, SyncError> {
+    client.ensure_remote_dir()?;
+    let data = snapshot_bytes(snapshot)?;
+    let manifest = Manifest {
+        schema_version: SNAPSHOT_SCHEMA_VERSION,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        updated_at: now_millis(),
+        device: device_name(),
+        sha256: sha256_hex(&data),
+        size: data.len(),
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| SyncError::InvalidManifest(e.to_string()))?;
+    client.put(DATA_FILE, &data)?;
+    client.put(MANIFEST_FILE, &manifest_bytes)?;
+    Ok(manifest)
+}
+
+/// Fetch manifest + data and verify the SHA-256 checksum.
+pub fn fetch_remote(client: &WebDavClient) -> Result<Option<RemoteBundle>, SyncError> {
+    let Some(manifest_bytes) = client.get(MANIFEST_FILE)? else {
+        return Ok(None);
+    };
+    let manifest: Manifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| SyncError::InvalidManifest(format!("manifest.json 解析失败：{e}")))?;
+    if manifest.schema_version > SNAPSHOT_SCHEMA_VERSION {
+        return Err(SyncError::InvalidManifest(format!(
+            "远端数据版本 {} 高于当前应用支持的 {}，请升级 Apilogue",
+            manifest.schema_version, SNAPSHOT_SCHEMA_VERSION
+        )));
+    }
+    let Some(data) = client.get(DATA_FILE)? else {
+        return Err(SyncError::InvalidManifest(format!(
+            "远端缺少 {DATA_FILE}"
+        )));
+    };
+    if sha256_hex(&data) != manifest.sha256 {
+        return Err(SyncError::Checksum);
+    }
+    let snapshot: SyncSnapshot = serde_json::from_slice(&data)
+        .map_err(|e| SyncError::InvalidManifest(format!("{DATA_FILE} 解析失败：{e}")))?;
+    Ok(Some(RemoteBundle { manifest, snapshot }))
+}
+
+/// Download the remote snapshot (errors when the remote is empty).
+pub fn download(client: &WebDavClient) -> Result<SyncSnapshot, SyncError> {
+    fetch_remote(client)?
+        .map(|b| b.snapshot)
+        .ok_or(SyncError::NoRemoteData)
+}
+
+/// Bidirectional sync with the "keep newer version" rule:
+/// - identical content → `UpToDate`
+/// - remote empty → upload local
+/// - remote newer (remote `updated_at` > local state file mtime) → download
+/// - local newer → upload
+/// - same timestamp but different content → `Conflict`
+pub fn sync_auto(
+    client: &WebDavClient,
+    local: &SyncSnapshot,
+    local_modified_at: u64,
+) -> Result<SyncOutcome, SyncError> {
+    let local_bytes = snapshot_bytes(local)?;
+    let local_hash = sha256_hex(&local_bytes);
+    let Some(remote) = fetch_remote(client)? else {
+        return upload(client, local).map(SyncOutcome::Uploaded);
+    };
+    if remote.manifest.sha256 == local_hash {
+        return Ok(SyncOutcome::UpToDate(remote.manifest));
+    }
+    if remote.manifest.updated_at > local_modified_at {
+        Ok(SyncOutcome::Downloaded(remote.snapshot))
+    } else if local_modified_at > remote.manifest.updated_at {
+        upload(client, local).map(SyncOutcome::Uploaded)
+    } else {
+        Err(SyncError::Conflict)
+    }
+}
+
+/* ----------------------------- tests ----------------------------- */
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    struct MockDav {
+        base_url: String,
+        state: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Drop for MockDav {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn read_request(stream: &mut TcpStream) -> (String, String, Vec<(String, String)>, Vec<u8>) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let mut header_end = 0;
+        loop {
+            let n = stream.read(&mut tmp).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut lines = head.split("\r\n");
+        let first = lines.next().unwrap_or("");
+        let mut parts = first.split(' ');
+        let method = parts.next().unwrap_or("").to_string();
+        let target = parts.next().unwrap_or("").to_string();
+        let mut headers = Vec::new();
+        let mut content_length = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let k = k.trim().to_string();
+                let v = v.trim().to_string();
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_length = v.parse().unwrap_or(0);
+                }
+                headers.push((k, v));
+            }
+        }
+        let mut body = buf[header_end.min(buf.len())..].to_vec();
+        while body.len() < content_length {
+            let n = stream.read(&mut tmp).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(content_length);
+        (method, target, headers, body)
+    }
+
+    fn respond(stream: &mut TcpStream, status: &str, extra_headers: &[(&str, &str)], body: &[u8]) {
+        let mut out = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+        for (k, v) in extra_headers {
+            out.push_str(&format!("{k}: {v}\r\n"));
+        }
+        out.push_str("\r\n");
+        let mut bytes = out.into_bytes();
+        bytes.extend_from_slice(body);
+        let _ = stream.write_all(&bytes);
+        let _ = stream.flush();
+    }
+
+    fn path_only(target: &str) -> String {
+        // reqwest may send absolute-form targets; keep just the path component.
+        if let Some(rest) = target.strip_prefix("http://").or_else(|| target.strip_prefix("https://")) {
+            match rest.find('/') {
+                Some(idx) => rest[idx..].to_string(),
+                None => "/".to_string(),
+            }
+        } else {
+            target.to_string()
+        }
+    }
+
+    fn spawn_mock_dav(require_auth: bool) -> MockDav {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let state: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let dirs: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let state_bg = state.clone();
+        let stop_bg = stop.clone();
+        let expected_auth = format!(
+            "Basic {}",
+            base64_encode(b"alice:secret")
+        );
+        thread::spawn(move || {
+            while !stop_bg.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let (method, target, headers, body) = read_request(&mut stream);
+                        let path = path_only(&target);
+                        if require_auth {
+                            let ok = headers.iter().any(|(k, v)| {
+                                k.eq_ignore_ascii_case("authorization") && v == &expected_auth
+                            });
+                            if !ok {
+                                respond(&mut stream, "401 Unauthorized", &[], b"auth required");
+                                continue;
+                            }
+                        }
+                        match method.as_str() {
+                            "PROPFIND" => {
+                                let key = format!("{}/", path.trim_end_matches('/'));
+                                if dirs.lock().unwrap().contains(&key) {
+                                    respond(&mut stream, "207 Multi-Status", &[], b"<multistatus/>");
+                                } else {
+                                    respond(&mut stream, "404 Not Found", &[], b"");
+                                }
+                            }
+                            "MKCOL" => {
+                                let key = format!("{}/", path.trim_end_matches('/'));
+                                let inserted = dirs.lock().unwrap().insert(key);
+                                if inserted {
+                                    respond(&mut stream, "201 Created", &[], b"");
+                                } else {
+                                    respond(&mut stream, "405 Method Not Allowed", &[], b"");
+                                }
+                            }
+                            "PUT" => {
+                                state_bg.lock().unwrap().insert(path, body);
+                                respond(&mut stream, "201 Created", &[], b"");
+                            }
+                            "GET" => {
+                                let existing = state_bg.lock().unwrap().get(&path).cloned();
+                                match existing {
+                                    Some(bytes) => respond(
+                                        &mut stream,
+                                        "200 OK",
+                                        &[("Content-Type", "application/json"), ("ETag", "\"v1\"")],
+                                        &bytes,
+                                    ),
+                                    None => respond(&mut stream, "404 Not Found", &[], b""),
+                                }
+                            }
+                            _ => respond(&mut stream, "405 Method Not Allowed", &[], b""),
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        MockDav {
+            base_url: format!("http://{addr}/dav/"),
+            state,
+            stop,
+        }
+    }
+
+    fn base64_encode(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+            out.push(TABLE[(b[0] >> 2) as usize] as char);
+            out.push(TABLE[(((b[0] & 0x03) << 4) | (b[1] >> 4)) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[(((b[1] & 0x0f) << 2) | (b[2] >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(b[2] & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn config(base_url: &str, user: &str, pass: &str) -> WebDavData {
+        WebDavData {
+            base_url: base_url.to_string(),
+            remote_dir: "Apilogue".into(),
+            username: user.into(),
+            password: pass.into(),
+        }
+    }
+
+    fn sample_snapshot(tag: &str) -> SyncSnapshot {
+        SyncSnapshot {
+            url: format!("{{{{base_url}}}}/v1/{tag}"),
+            method: "POST".into(),
+            headers_text: "Accept: application/json".into(),
+            body_text: "{\"name\":\"林知夏\"}".into(),
+            timeout_ms: 30_000,
+            follow_redirects: true,
+            active_environment: "dev".into(),
+            environments: vec![EnvironmentData {
+                id: "dev".into(),
+                name: "开发环境".into(),
+                variables: vec![VariableData {
+                    key: "base_url".into(),
+                    value: "https://api.apilogue.dev".into(),
+                    description: String::new(),
+                    secret: false,
+                    enabled: true,
+                }],
+            }],
+            globals: vec![VariableData {
+                key: "user_agent".into(),
+                value: "Apilogue/0.6".into(),
+                description: String::new(),
+                secret: false,
+                enabled: true,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn connection_test_and_auth_failure() {
+        let dav = spawn_mock_dav(true);
+        let good = WebDavClient::new(&config(&dav.base_url, "alice", "secret")).unwrap();
+        let info = good.test_connection().unwrap();
+        assert_eq!(info.status, 404);
+        assert!(!info.exists, "remote dir must not exist before first upload");
+
+        let bad = WebDavClient::new(&config(&dav.base_url, "alice", "wrong")).unwrap();
+        assert_eq!(bad.test_connection().unwrap_err(), SyncError::Auth);
+
+        let no_creds = WebDavClient::new(&config(&dav.base_url, "", "")).unwrap();
+        assert_eq!(no_creds.test_connection().unwrap_err(), SyncError::Auth);
+
+        // Empty / invalid configuration is rejected before any network call.
+        assert!(matches!(
+            WebDavClient::new(&config("", "a", "b")).err(),
+            Some(SyncError::Config(_))
+        ));
+        assert!(matches!(
+            WebDavClient::new(&config("file:///tmp/dav", "a", "b")).err(),
+            Some(SyncError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn upload_creates_dirs_writes_manifest_and_roundtrips() {
+        let dav = spawn_mock_dav(false);
+        let client = WebDavClient::new(&config(&dav.base_url, "", "")).unwrap();
+        let snapshot = sample_snapshot("users");
+
+        let manifest = upload(&client, &snapshot).unwrap();
+        assert_eq!(manifest.schema_version, SNAPSHOT_SCHEMA_VERSION);
+        assert!(manifest.size > 0);
+        assert_eq!(manifest.sha256.len(), 64);
+        assert!(manifest.updated_at > 0);
+
+        // Remote files exist at the expected paths with verified checksum.
+        {
+            let state = dav.state.lock().unwrap();
+            assert!(
+                state.contains_key("/dav/Apilogue/manifest.json"),
+                "keys={:?}",
+                state.keys().collect::<Vec<_>>()
+            );
+            assert!(state.contains_key("/dav/Apilogue/workspace.json"));
+            let data = &state["/dav/Apilogue/workspace.json"];
+            assert_eq!(sha256_hex(data), manifest.sha256);
+            assert_eq!(data.len(), manifest.size);
+        }
+
+        let info = client.test_connection().unwrap();
+        assert!(info.exists);
+        assert_eq!(info.status, 207);
+
+        let bundle = fetch_remote(&client).unwrap().unwrap();
+        assert_eq!(bundle.snapshot, snapshot);
+        assert_eq!(bundle.manifest, manifest);
+        assert_eq!(download(&client).unwrap(), snapshot);
+    }
+
+    #[test]
+    fn download_on_empty_remote_reports_no_data() {
+        let dav = spawn_mock_dav(false);
+        let client = WebDavClient::new(&config(&dav.base_url, "", "")).unwrap();
+        assert!(fetch_remote(&client).unwrap().is_none());
+        assert_eq!(download(&client).unwrap_err(), SyncError::NoRemoteData);
+    }
+
+    #[test]
+    fn checksum_mismatch_detected() {
+        let dav = spawn_mock_dav(false);
+        let client = WebDavClient::new(&config(&dav.base_url, "", "")).unwrap();
+        upload(&client, &sample_snapshot("users")).unwrap();
+        // Tamper with the data file while keeping the old manifest.
+        dav.state
+            .lock()
+            .unwrap()
+            .insert("/dav/Apilogue/workspace.json".into(), b"{\"tampered\":true}".to_vec());
+        assert_eq!(download(&client).unwrap_err(), SyncError::Checksum);
+    }
+
+    #[test]
+    fn sync_auto_handles_upload_uptodate_download_and_conflict() {
+        let dav = spawn_mock_dav(false);
+        let client = WebDavClient::new(&config(&dav.base_url, "", "")).unwrap();
+        let local = sample_snapshot("users");
+
+        // Empty remote → upload.
+        let outcome = sync_auto(&client, &local, 100).unwrap();
+        let manifest = match outcome {
+            SyncOutcome::Uploaded(m) => m,
+            other => panic!("expected upload, got {other:?}"),
+        };
+
+        // Same content → up to date.
+        assert!(matches!(
+            sync_auto(&client, &local, manifest.updated_at).unwrap(),
+            SyncOutcome::UpToDate(_)
+        ));
+
+        // Local changed and is newer → upload.
+        let mut local_newer = local.clone();
+        local_newer.body_text = "{\"name\":\"新内容\"}".into();
+        let newer_ts = manifest.updated_at + 100;
+        let outcome = sync_auto(&client, &local_newer, newer_ts).unwrap();
+        let manifest2 = match outcome {
+            SyncOutcome::Uploaded(m) => m,
+            other => panic!("expected upload, got {other:?}"),
+        };
+        assert_ne!(manifest2.sha256, manifest.sha256);
+
+        // Local stale (older timestamp), different content → download remote.
+        let local_older = local.clone();
+        let outcome = sync_auto(&client, &local_older, manifest2.updated_at - 50).unwrap();
+        match outcome {
+            SyncOutcome::Downloaded(snap) => assert_eq!(snap, local_newer),
+            other => panic!("expected download, got {other:?}"),
+        }
+
+        // Same timestamp but different content → conflict.
+        assert_eq!(
+            sync_auto(&client, &local, manifest2.updated_at).unwrap_err(),
+            SyncError::Conflict
+        );
+    }
+
+    #[test]
+    fn manifest_from_newer_schema_is_rejected() {
+        let dav = spawn_mock_dav(false);
+        let client = WebDavClient::new(&config(&dav.base_url, "", "")).unwrap();
+        upload(&client, &sample_snapshot("users")).unwrap();
+        let mut manifest: Manifest = serde_json::from_slice(
+            &dav.state.lock().unwrap()["/dav/Apilogue/manifest.json"],
+        )
+        .unwrap();
+        manifest.schema_version = SNAPSHOT_SCHEMA_VERSION + 1;
+        dav.state.lock().unwrap().insert(
+            "/dav/Apilogue/manifest.json".into(),
+            serde_json::to_vec(&manifest).unwrap(),
+        );
+        assert!(matches!(
+            fetch_remote(&client).unwrap_err(),
+            SyncError::InvalidManifest(_)
+        ));
+    }
+
+    #[test]
+    fn file_modified_millis_reads_real_file_time() {
+        let path = std::env::temp_dir().join(format!(
+            "apilogue-sync-mtime-{}.txt",
+            std::process::id()
+        ));
+        let _ = std::fs::write(&path, b"x");
+        assert!(file_modified_millis(&path) > 0);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(file_modified_millis(&path), 0);
+    }
+}

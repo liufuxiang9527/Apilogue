@@ -6,7 +6,7 @@ use crate::theme::{tokens, ThemeMode, Tokens};
 use crate::ui::*;
 use apilogue_core::{Body, KeyValue, Method, RequestSpec, parse_query, build_url_with_query};
 use apilogue_storage::{
-    AppStateData, AuthData, EnvironmentData, HistoryEntry, VariableData, MAX_HISTORY,
+    AppStateData, AuthData, EnvironmentData, HistoryEntry, VariableData, WebDavData, MAX_HISTORY,
 };
 use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -109,6 +109,37 @@ impl AuthKind {
             AuthKind::ApiKey => Some("API Key"),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SyncDirection {
+    Both,
+    Upload,
+    Download,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncStatus {
+    Idle,
+    Busy(String),
+    Ok(String),
+    Error(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SyncLogLevel {
+    Ok,
+    Up,
+    Down,
+    Info,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct SyncLogEntry {
+    pub time: String,
+    pub level: SyncLogLevel,
+    pub message: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -267,6 +298,14 @@ pub struct ApilogueApp {
     pub timeout_input: Entity<InputState>,
     pub timeout_ms: u64,
     pub follow_redirects: bool,
+    /// WebDAV sync configuration inputs + UI state.
+    pub webdav_url_input: Entity<InputState>,
+    pub webdav_dir_input: Entity<InputState>,
+    pub webdav_user_input: Entity<InputState>,
+    pub webdav_pass_input: Entity<InputState>,
+    pub sync_direction: SyncDirection,
+    pub sync_status: SyncStatus,
+    pub sync_logs: Vec<SyncLogEntry>,
     _subscriptions: Vec<Subscription>,
     _env_subscriptions: Vec<Subscription>,
     _param_subscriptions: Vec<Subscription>,
@@ -402,6 +441,35 @@ impl ApilogueApp {
                 .default_value(saved_timeout.to_string())
                 .placeholder("30000")
         });
+
+        // WebDAV configuration inputs.
+        let saved_webdav = saved.webdav.clone();
+        let saved_remote_dir = if saved_webdav.remote_dir.trim().is_empty() {
+            "Apilogue".to_string()
+        } else {
+            saved_webdav.remote_dir.clone()
+        };
+        let webdav_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_webdav.base_url.clone())
+                .placeholder("https://dav.jianguoyun.com/dav/")
+        });
+        let webdav_dir_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_remote_dir)
+                .placeholder("Apilogue")
+        });
+        let webdav_user_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_webdav.username.clone())
+                .placeholder("用户名 / 邮箱")
+        });
+        let webdav_pass_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_webdav.password.clone())
+                .placeholder("密码 / 应用专用密码")
+        });
+
         let mut form_subs = Vec::new();
         for input in [
             &auth_token_input,
@@ -410,6 +478,10 @@ impl ApilogueApp {
             &auth_key_name_input,
             &auth_key_value_input,
             &timeout_input,
+            &webdav_url_input,
+            &webdav_dir_input,
+            &webdav_user_input,
+            &webdav_pass_input,
         ] {
             form_subs.push(cx.subscribe_in(
                 input,
@@ -472,6 +544,13 @@ impl ApilogueApp {
             timeout_input,
             timeout_ms: saved_timeout,
             follow_redirects: saved_follow,
+            webdav_url_input,
+            webdav_dir_input,
+            webdav_user_input,
+            webdav_pass_input,
+            sync_direction: SyncDirection::Both,
+            sync_status: SyncStatus::Idle,
+            sync_logs: Vec::new(),
             _subscriptions: subscriptions,
             _env_subscriptions: Vec::new(),
             _param_subscriptions: Vec::new(),
@@ -499,6 +578,290 @@ impl ApilogueApp {
         self.follow_redirects = !self.follow_redirects;
         self.persist(cx);
         cx.notify();
+    }
+
+    /* ----------------------------- webdav sync ----------------------------- */
+
+    pub fn webdav_config(&self, cx: &App) -> WebDavData {
+        let dir = self.webdav_dir_input.read(cx).value().trim().to_string();
+        WebDavData {
+            base_url: self.webdav_url_input.read(cx).value().trim().to_string(),
+            remote_dir: if dir.is_empty() {
+                "Apilogue".to_string()
+            } else {
+                dir
+            },
+            username: self.webdav_user_input.read(cx).value().trim().to_string(),
+            password: self.webdav_pass_input.read(cx).value().to_string(),
+        }
+    }
+
+    pub fn set_sync_direction(&mut self, direction: SyncDirection, cx: &mut Context<Self>) {
+        self.sync_direction = direction;
+        cx.notify();
+    }
+
+    pub fn push_sync_log(&mut self, level: SyncLogLevel, message: impl Into<String>) {
+        self.sync_logs.insert(
+            0,
+            SyncLogEntry {
+                time: now_hms(),
+                level,
+                message: message.into(),
+            },
+        );
+        self.sync_logs.truncate(50);
+    }
+
+    fn build_sync_snapshot(&self, cx: &App) -> apilogue_sync::SyncSnapshot {
+        let mut environments = self.environments.clone();
+        let mut globals = self.globals.clone();
+        if self.viewing_global {
+            globals = self.current_env_variables(cx);
+        } else if let Some(env) = environments
+            .iter_mut()
+            .find(|e| e.id == self.active_environment)
+        {
+            env.variables = self.current_env_variables(cx);
+        }
+        let (timeout_ms, _) = self.timeout_setting(cx);
+        apilogue_sync::SyncSnapshot {
+            url: self.url_input.read(cx).value().to_string(),
+            method: self.method.as_str().to_string(),
+            headers_text: self.headers_input.read(cx).value().to_string(),
+            body_text: self.body_input.read(cx).value().to_string(),
+            auth: AuthData {
+                kind: self.auth_kind.id().to_string(),
+                token: self.auth_token_input.read(cx).value().to_string(),
+                username: self.auth_user_input.read(cx).value().to_string(),
+                password: self.auth_pass_input.read(cx).value().to_string(),
+                api_key_name: self.auth_key_name_input.read(cx).value().to_string(),
+                api_key_value: self.auth_key_value_input.read(cx).value().to_string(),
+                api_key_in: self.auth_location.id().to_string(),
+            },
+            timeout_ms,
+            follow_redirects: self.follow_redirects,
+            active_environment: self.active_environment.clone(),
+            environments,
+            globals,
+        }
+    }
+
+    fn apply_sync_snapshot(
+        &mut self,
+        snapshot: apilogue_sync::SyncSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(method) = Method::from_name(&snapshot.method) {
+            self.method = method;
+        }
+        self.url_input
+            .update(cx, |s, cx| s.set_value(snapshot.url, window, cx));
+        self.headers_input
+            .update(cx, |s, cx| s.set_value(snapshot.headers_text, window, cx));
+        self.body_input
+            .update(cx, |s, cx| s.set_value(snapshot.body_text, window, cx));
+        self.auth_kind = AuthKind::from_id(&snapshot.auth.kind);
+        self.auth_location = AuthLocation::from_id(&snapshot.auth.api_key_in);
+        let auth = snapshot.auth;
+        self.auth_token_input
+            .update(cx, |s, cx| s.set_value(auth.token, window, cx));
+        self.auth_user_input
+            .update(cx, |s, cx| s.set_value(auth.username, window, cx));
+        self.auth_pass_input
+            .update(cx, |s, cx| s.set_value(auth.password, window, cx));
+        self.auth_key_name_input
+            .update(cx, |s, cx| s.set_value(auth.api_key_name, window, cx));
+        self.auth_key_value_input
+            .update(cx, |s, cx| s.set_value(auth.api_key_value, window, cx));
+        self.timeout_ms = snapshot.timeout_ms.max(1);
+        let timeout_text = self.timeout_ms.to_string();
+        self.timeout_input
+            .update(cx, |s, cx| s.set_value(timeout_text, window, cx));
+        self.follow_redirects = snapshot.follow_redirects;
+        self.environments = if snapshot.environments.is_empty() {
+            default_environments()
+        } else {
+            snapshot.environments
+        };
+        self.globals = if snapshot.globals.is_empty() {
+            default_globals()
+        } else {
+            snapshot.globals
+        };
+        self.active_environment = if self
+            .environments
+            .iter()
+            .any(|e| e.id == snapshot.active_environment)
+        {
+            snapshot.active_environment
+        } else {
+            self.environments[0].id.clone()
+        };
+        self.viewing_global = false;
+        self.rebuild_env_rows(window, cx);
+        self.rebuild_param_rows_from_url(window, cx);
+        self.warnings.clear();
+        self.persist(cx);
+    }
+
+    pub fn webdav_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cfg = self.webdav_config(cx);
+        self.sync_status = SyncStatus::Busy("正在测试连接…".into());
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            let client = apilogue_sync::WebDavClient::new(&cfg)?;
+            client.test_connection()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                match result {
+                    Ok(info) => {
+                        let msg = if info.exists {
+                            format!("连接成功 · 远端目录已存在（HTTP {}）", info.status)
+                        } else {
+                            format!(
+                                "连接成功 · 远端目录尚未创建（HTTP {}），上传时自动创建",
+                                info.status
+                            )
+                        };
+                        this.push_sync_log(SyncLogLevel::Ok, msg);
+                        this.sync_status = SyncStatus::Ok("连接成功".into());
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        this.push_sync_log(SyncLogLevel::Error, format!("连接测试失败：{msg}"));
+                        this.sync_status = SyncStatus::Error(msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn webdav_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cfg = self.webdav_config(cx);
+        let snapshot = self.build_sync_snapshot(cx);
+        self.sync_status = SyncStatus::Busy("正在上传到远端…".into());
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            let client = apilogue_sync::WebDavClient::new(&cfg)?;
+            apilogue_sync::upload(&client, &snapshot)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                match result {
+                    Ok(manifest) => {
+                        let hash: String = manifest.sha256.chars().take(10).collect();
+                        this.push_sync_log(
+                            SyncLogLevel::Up,
+                            format!(
+                                "上传成功 · {} B · SHA-256 {hash}… · 设备 {}",
+                                manifest.size, manifest.device
+                            ),
+                        );
+                        this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        this.push_sync_log(SyncLogLevel::Error, format!("上传失败：{msg}"));
+                        this.sync_status = SyncStatus::Error(msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn webdav_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cfg = self.webdav_config(cx);
+        self.sync_status = SyncStatus::Busy("正在从远端下载…".into());
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            let client = apilogue_sync::WebDavClient::new(&cfg)?;
+            apilogue_sync::download(&client)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(snapshot) => {
+                        this.apply_sync_snapshot(snapshot, window, cx);
+                        this.push_sync_log(
+                            SyncLogLevel::Down,
+                            "下载成功 · 已应用远端配置（工作区 / 环境 / 全局变量）",
+                        );
+                        this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        this.push_sync_log(SyncLogLevel::Error, format!("下载失败：{msg}"));
+                        this.sync_status = SyncStatus::Error(msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn webdav_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cfg = self.webdav_config(cx);
+        let snapshot = self.build_sync_snapshot(cx);
+        let local_mtime =
+            apilogue_sync::file_modified_millis(&apilogue_storage::state_path(&self.data_dir));
+        self.sync_status = SyncStatus::Busy("正在双向同步…".into());
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            let client = apilogue_sync::WebDavClient::new(&cfg)?;
+            apilogue_sync::sync_auto(&client, &snapshot, local_mtime)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(apilogue_sync::SyncOutcome::UpToDate(_)) => {
+                        this.push_sync_log(SyncLogLevel::Info, "本地与远端一致，无需同步");
+                        this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
+                    }
+                    Ok(apilogue_sync::SyncOutcome::Uploaded(manifest)) => {
+                        this.push_sync_log(
+                            SyncLogLevel::Up,
+                            format!("双向同步：本地较新，已上传（{} B）", manifest.size),
+                        );
+                        this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
+                    }
+                    Ok(apilogue_sync::SyncOutcome::Downloaded(remote)) => {
+                        this.apply_sync_snapshot(remote, window, cx);
+                        this.push_sync_log(
+                            SyncLogLevel::Down,
+                            "双向同步：远端较新，已下载并应用",
+                        );
+                        this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        this.push_sync_log(SyncLogLevel::Error, format!("同步失败：{msg}"));
+                        this.sync_status = SyncStatus::Error(msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn sync_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.sync_direction {
+            SyncDirection::Both => self.webdav_sync(window, cx),
+            SyncDirection::Upload => self.webdav_upload(window, cx),
+            SyncDirection::Download => self.webdav_download(window, cx),
+        }
     }
 
     fn timeout_setting(&self, cx: &App) -> (u64, Option<String>) {
@@ -882,6 +1245,7 @@ impl ApilogueApp {
             },
             timeout_ms: self.timeout_setting(cx).0,
             follow_redirects: self.follow_redirects,
+            webdav: self.webdav_config(cx),
         };
         if let Err(err) = apilogue_storage::save_state(&self.data_dir, &state) {
             eprintln!("apilogue: failed to save local state: {err}");
@@ -1364,6 +1728,11 @@ fn parse_headers_text(text: &str) -> (Vec<KeyValue>, Vec<String>) {
 
 fn now_display() -> String {
     let format = time::macros::format_description!("[month]-[day] [hour]:[minute]");
+    time::OffsetDateTime::now_utc().format(format).unwrap_or_default()
+}
+
+fn now_hms() -> String {
+    let format = time::macros::format_description!("[hour]:[minute]:[second]");
     time::OffsetDateTime::now_utc().format(format).unwrap_or_default()
 }
 

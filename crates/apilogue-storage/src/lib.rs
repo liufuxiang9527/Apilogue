@@ -47,6 +47,28 @@ pub struct EnvironmentData {
 }
 
 /// Authorization configuration of the workspace request.
+/// WebDAV server configuration (local, never uploaded to the remote itself).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct WebDavData {
+    pub base_url: String,
+    /// Directory under the WebDAV root, e.g. `Apilogue`.
+    pub remote_dir: String,
+    pub username: String,
+    pub password: String,
+}
+
+impl Default for WebDavData {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            remote_dir: "Apilogue".into(),
+            username: String::new(),
+            password: String::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AuthData {
@@ -99,6 +121,8 @@ pub struct AppStateData {
     pub timeout_ms: u64,
     /// Whether 3xx redirects are followed (default true).
     pub follow_redirects: bool,
+    /// WebDAV server configuration.
+    pub webdav: WebDavData,
 }
 
 impl Default for AppStateData {
@@ -117,6 +141,7 @@ impl Default for AppStateData {
             auth: AuthData::default(),
             timeout_ms: 30_000,
             follow_redirects: true,
+            webdav: WebDavData::default(),
         }
     }
 }
@@ -272,6 +297,12 @@ mod tests {
             },
             timeout_ms: 12_345,
             follow_redirects: false,
+            webdav: WebDavData {
+                base_url: "https://dav.example.com/dav/".into(),
+                remote_dir: "Apilogue".into(),
+                username: "alice".into(),
+                password: "app-password".into(),
+            },
             ..Default::default()
         }
     }
@@ -298,6 +329,9 @@ mod tests {
         assert_eq!(loaded.auth.token, "{{token}}");
         assert_eq!(loaded.timeout_ms, 12_345);
         assert!(!loaded.follow_redirects);
+        assert_eq!(loaded.webdav.base_url, "https://dav.example.com/dav/");
+        assert_eq!(loaded.webdav.remote_dir, "Apilogue");
+        assert_eq!(loaded.webdav.username, "alice");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -317,6 +351,8 @@ mod tests {
         assert_eq!(loaded.auth.api_key_in, "header");
         assert_eq!(loaded.timeout_ms, 30_000);
         assert!(loaded.follow_redirects);
+        assert!(loaded.webdav.base_url.is_empty());
+        assert_eq!(loaded.webdav.remote_dir, "Apilogue");
         let _ = fs::remove_dir_all(&dir);
     }
 

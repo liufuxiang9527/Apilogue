@@ -6,8 +6,9 @@
   - `crates/apilogue-app`：Rust + GPUI 的 7 个页面（`screens/*.rs` 对应设计稿 01–07）；`app.rs` 内含授权注入 / Headers 解析等 6 个单元测试；
   - `crates/apilogue-core`：无 UI/无网络 —— 请求模型、`{{变量}}` 替换、Query 解析/构造、请求准备/校验、演示数据（17 个单测）；
   - `crates/apilogue-http`：reqwest blocking 传输 —— 发送、超时、重定向开关、错误分类、charset 解码（9 个单测）；
-  - `crates/apilogue-storage`：本地 `state.json` 持久化 —— 原子写入、损坏回退、历史上限、环境/变量数据结构（7 个单测）。
-- `docs/FEATURES.md` §5 里的 `apilogue-script / sync / updater / cli` 仍未创建。
+  - `crates/apilogue-storage`：本地 `state.json` 持久化 —— 原子写入、损坏回退、历史上限、环境/变量/授权/WebDAV 配置数据结构（7 个单测）；
+  - `crates/apilogue-sync`：WebDAV 同步核心 —— PROPFIND/MKCOL/PUT/GET、manifest + SHA-256、上传/下载/双向同步（7 个单测，内置进程内 Mock WebDAV 服务器）。
+- `docs/FEATURES.md` §5 里的 `apilogue-script / updater / cli` 仍未创建。
 - 可交互范围：页面导航、深/浅主题切换（持久化）、更新弹窗开关；**主工作区**（01）：
   - URL 输入（可编辑、`{{变量}}`、未定义变量警告、回车发送）、方法按钮循环切换；
   - 请求标签页：`参数`（Query Params 表格，启用/参数名/参数值可编辑、增删，与 URL 查询字符串双向实时同步，支持 `{{变量}}` 占位不转义）、`授权`（无授权 / Bearer Token / Basic Auth / API Key→Header 或 Query，字段支持 `{{变量}}`，发送时由 `apply_auth` 注入，手动 Authorization 不覆盖）、`Headers`（每行 `Name: Value`，`#` 注释，支持变量）、`Body`（多行 Textarea 编辑，自动识别 JSON/Text 并补 Content-Type）、`设置`（超时毫秒输入、跟随 3xx 重定向开关；非法超时回退上次有效值并警告）、`脚本`（占位说明）；
@@ -15,13 +16,14 @@
   - 左侧「历史」：记录每次发送（方法/URL/状态/耗时/时间，最多 50 条）、点击恢复 URL+方法、清空；
   - 本地持久化：主题、方法、URL、Headers、Body、历史、环境/变量与当前激活环境写入 `state.json`（`APILOGUE_DATA_DIR` → `%APPDATA%\Apilogue` → `$HOME/.apilogue`）。
 - **环境与变量页（02）**：3 个内置环境（开发/预发布/生产，定义在 `app.rs::default_environments`）+ 全局变量（`default_globals`）；点击侧栏环境切换激活环境；点击「全局变量」进入全局编辑模式（`viewing_global`，标题显示「全局作用域」，作用域卡高亮 Global）；变量表可编辑 key/value/description（每行独立 `InputState` 实体）、勾选启用、点击类型切换 Secret、眼睛切换掩码显示（`reveal_secrets`）、删除、新增；实时预览与变量引用计数为真实计算结果；作用域 Global < Environment（只取启用变量）。工作区右上角环境选择器显示当前环境名并可跳转本页。
-- 其余页面与按钮仍是静态展示（WebDAV、Runner、导入、外观页显示/语言控件等未接真实逻辑）。
+- **WebDAV 同步页（03）**：服务器地址 / 远程目录 / 用户名 / 密码输入（保存到本地 `state.json`，keyring 待接）；「测试连接」真实 PROPFIND；同步方向 双向/仅上传/仅下载（可点击切换）；「立即同步」按方向执行；「保存配置」写盘；状态卡（Idle/Busy/Ok/Error）与同步日志（最多 50 条，可清空）动态；下载成功会把远端快照应用到工作区输入/环境/全局变量/参数表。同步内容 = 工作区请求配置 + 环境 + 全局变量；不含历史、主题、WebDAV 配置、集合（集合尚未动态化）。
+- 其余页面与按钮仍是静态展示（Runner、导入、外观页显示/语言控件等未接真实逻辑）。
 
 ## 构建与运行
 
 - 工具链：Rust stable **≥ 1.101**（`gpui-macros 0.3` 需要 `trim_prefix_suffix`，1.96 会 E0658）；Windows 需 MSVC BuildTools。
 - 本机首次 `cargo fetch/build` 若访问 crates.io 超时，先设 `$env:CARGO_HTTP_PROXY='http://127.0.0.1:7890'`（系统代理端口）；依赖现已缓存。
-- 命令：`cargo build -p apilogue-app`、`cargo run -p apilogue-app`（dev profile 为依赖开 `opt-level=3`，见根 `Cargo.toml`）；测试：`cargo test --workspace`（39 个单测：app 6 + core 17 + http 9 + storage 7，含本地 TCP mock server 的真实 HTTP 收发/超时/重定向开关/GBK 解码、Query 解析/构造、授权注入、环境序列化与原子写入）。
+- 命令：`cargo build -p apilogue-app`、`cargo run -p apilogue-app`（dev profile 为依赖开 `opt-level=3`，见根 `Cargo.toml`）；测试：`cargo test --workspace`（46 个单测：app 6 + core 17 + http 9 + storage 7 + sync 7，含本地 TCP mock server 的真实 HTTP 收发/超时/重定向开关/GBK 解码、Query 解析/构造、授权注入、环境序列化、原子写入与 Mock WebDAV 同步流程）。
 - 演示真实发送：`APILOGUE_BASE_URL=http://127.0.0.1:<port>` 可覆盖内置环境变量 `{{base_url}}`（默认 `https://api.apilogue.dev` 是示例域名，直接发会连接失败——正常）。
 - 数据目录：`APILOGUE_DATA_DIR` 可覆盖本地持久化目录（`scripts/shot.ps1` 已用独立临时目录保证截图确定）；默认 Windows 为 `%APPDATA%\Apilogue\state.json`。
 - 默认值：URL `{{base_url}}/{{api_version}}/users`、Headers `Accept: application/json` + `X-Tenant-Id: {{tenant_id}}`、Body 为 `apilogue_core::DEFAULT_BODY_JSON`（均定义在 `app.rs` / `core`），发送时 Header 未填 Content-Type 则按 Body 自动补充。
@@ -31,7 +33,7 @@
 ## 代码结构与约定（crates/apilogue-app）
 
 - `src/main.rs`：1568×968 无边框窗口（`appears_transparent: true`），初始化 `gpui_kit::init` + `AllAssets`。
-- `src/app.rs`：`ApilogueApp` 状态（`view`、`theme`、`show_update`、`url_input: Entity<InputState>`、`headers_input/body_input: Entity<TextareaState>`、`method`、`request_tab/sidebar_tab/response_tab/body_mode`、`response: ResponseState::{Sample,Loading,Success,Error}`、`warnings`、`history`、`data_dir`、`copied`、`environments: Vec<EnvironmentData>`、`globals: Vec<VariableData>`、`active_environment`、`env_rows: Vec<EnvVarRow>`、`reveal_secrets`、`viewing_global`、`param_rows: Vec<ParamRow>`、授权状态 `auth_kind/auth_location` + `auth_token_input/auth_user_input/auth_pass_input/auth_key_name_input/auth_key_value_input`、`timeout_input/timeout_ms/follow_redirects`）；`View::Main(MainScreen::{Workspace,Environment,Runner,Import})` / `View::Settings(SettingsTab::{WebDav,Appearance})`；渲染标题栏、状态栏、弹窗层并分发 `screens::*::render`；`persist()` 原子写 `state.json`，`restore_history()`、`copy_response()` 也在此。
+- `src/app.rs`：`ApilogueApp` 状态（`view`、`theme`、`show_update`、`url_input: Entity<InputState>`、`headers_input/body_input: Entity<TextareaState>`、`method`、`request_tab/sidebar_tab/response_tab/body_mode`、`response: ResponseState::{Sample,Loading,Success,Error}`、`warnings`、`history`、`data_dir`、`copied`、`environments: Vec<EnvironmentData>`、`globals: Vec<VariableData>`、`active_environment`、`env_rows: Vec<EnvVarRow>`、`reveal_secrets`、`viewing_global`、`param_rows: Vec<ParamRow>`、授权状态 `auth_kind/auth_location` + `auth_token_input/auth_user_input/auth_pass_input/auth_key_name_input/auth_key_value_input`、`timeout_input/timeout_ms/follow_redirects`、WebDAV 配置输入 `webdav_url_input/webdav_dir_input/webdav_user_input/webdav_pass_input`、`sync_direction/sync_status/sync_logs`）；`View::Main(MainScreen::{Workspace,Environment,Runner,Import})` / `View::Settings(SettingsTab::{WebDav,Appearance})`；渲染标题栏、状态栏、弹窗层并分发 `screens::*::render`；`persist()` 原子写 `state.json`，`restore_history()`、`copy_response()` 也在此。
 - 环境逻辑（均在 `app.rs`）：`EnvVarRow { enabled, secret, key/value/desc: Entity<InputState> }` 是当前激活环境的编辑源；`rebuild_env_rows(window,cx)` 在启动/切换环境/增删变量时重建实体并订阅 `Change`（notify 刷新预览/引用）与 `Blur`（persist）；`current_env_variables(cx)` 读取实体快照；`sync_viewed_scope` 按 `viewing_global` 写回 `globals` 或当前环境；`switch_environment/switch_to_globals/add_env_variable/delete_env_variable/toggle_env_variable_enabled/toggle_env_variable_secret/toggle_reveal_secrets`；`active_variable_map(cx)` = 全局（启用）叠加当前环境启用变量；`send_request` 用它替代旧 `default_variables()`（`APILOGUE_BASE_URL` 仍可覆盖 `base_url`）。
 - `src/theme.rs` + `themes/*.json` + `build.rs`：`build.rs` 自动嵌入 `themes/*.json` 生成注册表；`tokens(ThemeMode)` 解析为 `Tokens`。**新增主题 = 新增 JSON，勿把颜色写回代码**；改 token 后两个主题都要重新截图检查。
 - `src/ui.rs`：共享原语（`txt/mono/paragraph/button/pill/tag/method_tag/icon_btn/card/section_label/...`）。所有组件颜色取 `Tokens` 字段，不要硬编码色值（极少数主题色板/预览缩略图除外）。
@@ -47,6 +49,10 @@
 - 全局变量模式：`switch_to_globals(window,cx)` 把 `viewing_global=true` 并 `rebuild_env_rows` 读取 `globals`；`sync_viewed_scope`/`persist` 按 `viewing_global` 写回 `globals` 或当前环境；`active_variable_map` 在两种模式下都保证 Global < Environment 优先级（全局编辑时环境值取自 `environments` 状态）。
 - 授权与请求设置（`app.rs` + `workspace.rs` 的 `auth_editor`/`settings_editor`）：`AuthKind::{None,Bearer,Basic,ApiKey}`、`AuthLocation::{Header,Query}`；`set_auth_kind/set_auth_location/toggle_follow_redirects` 修改后 `persist`；`send_request` 用 `timeout_setting(cx)` 解析超时（无效→`timeout_ms` 并 warning），把 `spec.follow_redirects = self.follow_redirects`，并在 `prepare` 前调用 `apply_auth(spec, kind, location, token, username, password, key_name, key_value, &vars, &mut pre_warnings)`：Bearer 注入 `Authorization: Bearer`，Basic 用 `base64`（`base64` crate `STANDARD`）编码 `user:pass`，API Key 可加 Header 或追加 `parse_query/build_url_with_query` 到 URL；`apply_auth` 对未定义变量/空值/已存在同名 Header 跳过注入并写入 warnings。`AuthData`（storage）持久化这些字段与 `timeout_ms`/`follow_redirects`。
 - `RequestSpec`/`PreparedRequest` 新字段 `follow_redirects: bool`（默认 true；构造器 `.with_follow_redirects(false)`）；`apilogue-http` 用两个静态 Client（FOLLOW/NO_FOLLOW，Policy::limited(10) / Policy::none()) 实现关闭重定向；改签名时同步更新测试里的 `PreparedRequest` 字面量。
+- WebDAV 同步（`apilogue-sync` + `app.rs` + `screens/webdav.rs`）：
+  - `WebDavClient::new(&WebDavData)` 校验 http/https 并把目录拆段；`url_for`/`ensure_remote_dir` 用 `Url::path_segments_mut()` 且必须先 `pop_if_empty()`（否则 base 尾部斜杠会产生 `/dav//Apilogue` 双斜杠）；`test_connection`（PROPFIND Depth 0：207/200=目录存在，404=可达但未建目录，401/403=认证失败）、`ensure_remote_dir`（逐级 MKCOL，200/201/204/405 视为成功）、`put`、`get`（404→None）。
+  - `SyncSnapshot`（url/method/headers/body/auth/timeout/follow/active_environment/environments/globals）；远端 `manifest.json`（schema_version、app_version、`updated_at` 为 **Unix 毫秒**、device、size、sha256）与 `workspace.json`（快照原文）；`upload` 先 PUT workspace 再 PUT manifest；`fetch_remote` 校验 sha256 与 schema_version；`sync_auto(client, local, local_mtime_ms)`：哈希相同→`UpToDate`，远端空→`Uploaded`，远端 `updated_at` 更新→`Downloaded`，本地更新→`Uploaded`，同毫秒且不同→`Conflict`。
+  - App 端 `build_sync_snapshot(cx)` 汇总当前输入/环境/全局；`apply_sync_snapshot(snapshot, window, cx)` 用 `set_value` 回填所有 InputState 并重建 env_rows/param_rows；`webdav_test / webdav_upload / webdav_download / webdav_sync / sync_action` 均用 `cx.background_spawn`（阻塞 WebDAV）+ `cx.spawn_in(window, async move |this, cx| { ... this.update_in(cx, |this, window, cx| { ... }) })`，因为下载后回填需要 `&mut Window`；本地时间戳用 `state_path(&data_dir)` 的 `file_modified_millis`。改 WebDAV UI 时注意保持 `webdav.rs` 的动态状态/日志渲染（不再有静态假日志）。
 - 环境页 `screens/environment.rs`：侧栏渲染 `app.environments`（点击 `switch_environment`）与「全局变量」行（点击 `switch_to_globals`）；变量表每行动态绑定 `app.env_rows[idx]` 的实体（`var_input`），Secret 隐藏时显示掩码 + 眼睛按钮 `toggle_reveal_secrets`，类型标签点击 `toggle_env_variable_secret`，垃圾桶 `delete_env_variable`；预览卡用 `resolve_template` 实时解析，引用卡统计 URL/Headers/Body 中 `{{key}}` 出现次数。
 
 ## GPUI 易踩坑
@@ -58,7 +64,7 @@
 - 字体：界面 `Microsoft YaHei UI`（根节点 `font_family` 继承），等宽 `Consolas`（`ui.rs::MONO_FONT`）；图标尺寸通过 `Icon::with_size(px(…))`。
 - 多段富文本一行内混排用多个 `row()` 子节点（或 `paragraph(format!(...))` 整段），不要在一个 `txt()` 里拼接多色。
 - 写颜色透明度用 `rgba(0xRRGGBBAA)` / `alpha_hex(0xRRGGBB, a)`，`Tokens` 里已是 `Rgba`（可 `.into()` 为 `Hsla`）。
-- 点击发送等异步提交统一在 `cx.background_spawn`（阻塞任务）→ `cx.spawn(async move |this, cx| { let r = task.await; this.update(cx, |this, cx| { ...; cx.notify(); }); })` 模式，见 `app.rs::send_request`。
+- 点击发送等异步提交统一在 `cx.background_spawn`（阻塞任务）→ `cx.spawn(async move |this, cx| { let r = task.await; this.update(cx, |this, cx| { ...; cx.notify(); }); })` 模式，见 `app.rs::send_request`；若异步结果需要 `&mut Window`（如 `InputState::set_value`、重建实体行），改用 `cx.spawn_in(window, ...)` + `this.update_in(cx, |this, window, cx| { ... })`，见 `webdav_*` 方法。
 - GPUI `Input` 用 `.appearance(false).bordered(false).focus_bordered(false)`，`Textarea` 用 `.appearance(false).bordered(false)`，嵌进自定义容器并显式设置 `.text_size/.font_family/.text_color`；当前版本 `InputState`/`TextareaState` 的 `value()` 不需要参数（`state.read(cx).value()`）。
 - `InputState::set_value(value, window, cx)` 需要 `&mut Window`，在 `on_click` 回调里通过第三个参数 `window` 传入（见 `restore_history`）。
 - 数值格式化/时间：`now_display()` 用 `time::macros::format_description!`（`time` crate 需同时启用 `formatting` 与 `macros` feature）。
