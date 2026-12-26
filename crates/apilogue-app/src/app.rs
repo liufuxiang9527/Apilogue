@@ -13,8 +13,8 @@ use apilogue_core::{
 use apilogue_storage::{
     apply_bundle, bundle_from_state, bundle_to_json, parse_bundle_json, AppStateData, AuthData,
     BundleApplySummary, BundleData, BundleExportOptions, BundleImportMode, CollectionData,
-    EnvironmentData, FolderData, FormFieldData, HistoryEntry, RequestData, VariableData,
-    WebDavData, MAX_HISTORY,
+    EnvironmentData, FolderData, FormFieldData, HistoryEntry, RequestData, RunnerConfigData,
+    VariableData, WebDavData, MAX_HISTORY,
 };
 use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -199,6 +199,7 @@ enum RunnerReportFormat {
 pub enum RunnerStatus {
     Idle,
     Running,
+    Paused,
     Finished,
     Stopped,
 }
@@ -706,6 +707,9 @@ pub struct ApilogueApp {
     /// Collection runner state (session only).
     pub runner_collection_id: Option<String>,
     pub runner_iterations_input: Entity<InputState>,
+    /// Delay between consecutive runner requests in milliseconds (RUN-12).
+    pub runner_delay_input: Entity<InputState>,
+    pub runner_delay_ms: u64,
     pub runner_data_path_input: Entity<InputState>,
     pub runner_data: Option<apilogue_core::RunnerData>,
     pub runner_data_info: Option<RunnerDataInfo>,
@@ -1033,21 +1037,48 @@ impl ApilogueApp {
                 _ => {}
             },
         );
+        let saved_runner = saved.runner.clone();
+        let saved_runner_collection_id = if collections
+            .iter()
+            .any(|c| c.id == saved_runner.collection_id)
+        {
+            Some(saved_runner.collection_id.clone())
+        } else {
+            None
+        };
+        let saved_runner_iterations = saved_runner.iterations.clamp(1, 50);
+        let saved_runner_delay = saved_runner.delay_ms.min(60_000);
         let runner_iterations_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .default_value("1")
+                .default_value(saved_runner_iterations.to_string())
                 .placeholder("1")
         });
         let runner_iterations_sub = cx.subscribe_in(
             &runner_iterations_input,
             window,
-            |_this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
                 InputEvent::Change => cx.notify(),
+                InputEvent::Blur => this.persist(cx),
+                _ => {}
+            },
+        );
+        let runner_delay_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_runner_delay.to_string())
+                .placeholder("0")
+        });
+        let runner_delay_sub = cx.subscribe_in(
+            &runner_delay_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::Blur => this.persist(cx),
                 _ => {}
             },
         );
         let runner_data_path_input = cx.new(|cx| {
             InputState::new(window, cx)
+                .default_value(saved_runner.data_path.clone())
                 .placeholder("可选：CSV / JSON 数据文件路径（每行一次迭代，pm.iterationData 读取）")
         });
         let runner_data_sub = cx.subscribe_in(
@@ -1059,6 +1090,7 @@ impl ApilogueApp {
                     this.runner_data_info = None;
                     cx.notify();
                 }
+                InputEvent::Blur => this.persist(cx),
                 _ => {}
             },
         );
@@ -1287,6 +1319,7 @@ impl ApilogueApp {
             binary_sub,
             import_sub,
             runner_iterations_sub,
+            runner_delay_sub,
             runner_data_sub,
             history_search_sub,
             response_search_sub,
@@ -1336,8 +1369,10 @@ impl ApilogueApp {
             bundle_export_include_credentials: false,
             bundle_feedback: None,
             pending_bundle: None,
-            runner_collection_id: None,
+            runner_collection_id: saved_runner_collection_id,
             runner_iterations_input,
+            runner_delay_input,
+            runner_delay_ms: saved_runner_delay,
             runner_data_path_input,
             runner_data: None,
             runner_data_info: None,
@@ -3182,10 +3217,14 @@ impl ApilogueApp {
     }
 
     pub fn set_runner_collection(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.runner_status == RunnerStatus::Running {
+        if matches!(
+            self.runner_status,
+            RunnerStatus::Running | RunnerStatus::Paused
+        ) {
             return;
         }
         self.runner_collection_id = Some(id);
+        self.persist(cx);
         cx.notify();
     }
 
@@ -3356,7 +3395,10 @@ impl ApilogueApp {
     }
 
     pub fn start_runner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.runner_status == RunnerStatus::Running {
+        if matches!(
+            self.runner_status,
+            RunnerStatus::Running | RunnerStatus::Paused
+        ) {
             return;
         }
         let Some(cid) = self.runner_active_collection_id() else {
@@ -3429,6 +3471,8 @@ impl ApilogueApp {
                 false,
             )
         };
+        let delay_ms = parse_runner_delay(&self.runner_delay_input.read(cx).value());
+        self.runner_delay_ms = delay_ms;
         self.runner_run_id = self.runner_run_id.wrapping_add(1);
         self.runner_iterations = iterations;
         self.runner_total = iterations * collection.requests.len();
@@ -3448,6 +3492,9 @@ impl ApilogueApp {
                 info.file_name, info.rows
             ));
         }
+        if delay_ms > 0 {
+            start_msg.push_str(&format!(" · 请求间隔 {delay_ms} ms"));
+        }
         start_msg.push_str(&format!(" · 环境 {}", self.active_env_name()));
         self.push_runner_log(RunnerLogKind::Info, start_msg);
         if truncated {
@@ -3457,8 +3504,39 @@ impl ApilogueApp {
         self.run_next_runner_job(window, cx);
     }
 
-    pub fn stop_runner(&mut self, cx: &mut Context<Self>) {
+    pub fn pause_runner(&mut self, cx: &mut Context<Self>) {
         if self.runner_status != RunnerStatus::Running {
+            return;
+        }
+        self.runner_status = RunnerStatus::Paused;
+        let msg = if self.runner_running_request.is_some() {
+            "已暂停：等待当前请求完成后停止调度"
+        } else {
+            "已暂停运行"
+        };
+        self.push_runner_log(RunnerLogKind::Info, msg);
+        cx.notify();
+    }
+
+    pub fn resume_runner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.runner_status != RunnerStatus::Paused {
+            return;
+        }
+        self.runner_status = RunnerStatus::Running;
+        self.push_runner_log(RunnerLogKind::Info, "继续运行");
+        cx.notify();
+        // If a request was in flight when paused, its completion callback will
+        // schedule the next job; otherwise schedule it now.
+        if self.runner_running_request.is_none() {
+            self.run_next_runner_job(window, cx);
+        }
+    }
+
+    pub fn stop_runner(&mut self, cx: &mut Context<Self>) {
+        if !matches!(
+            self.runner_status,
+            RunnerStatus::Running | RunnerStatus::Paused
+        ) {
             return;
         }
         self.runner_status = RunnerStatus::Stopped;
@@ -3466,6 +3544,31 @@ impl ApilogueApp {
         self.runner_run_id = self.runner_run_id.wrapping_add(1);
         self.push_runner_log(RunnerLogKind::Info, "已停止运行");
         cx.notify();
+    }
+
+    fn schedule_next_runner_job(
+        &mut self,
+        window: &mut Window,
+        delay_ms: u64,
+        run_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if delay_ms == 0 {
+            self.run_next_runner_job(window, cx);
+            return;
+        }
+        let task = cx.background_spawn(async move {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.runner_run_id == run_id && this.runner_status == RunnerStatus::Running {
+                    this.run_next_runner_job(window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn run_next_runner_job(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3500,6 +3603,7 @@ impl ApilogueApp {
         let request = collection.requests[req_index].clone();
         let request_id = request.id.clone();
         let run_id = self.runner_run_id;
+        let job_delay_ms = self.runner_delay_ms;
         self.runner_running_request = Some(request_id);
         let iteration_data = self
             .runner_data
@@ -3534,7 +3638,12 @@ impl ApilogueApp {
         cx.spawn_in(window, async move |this, cx| {
             let output = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.runner_run_id != run_id || this.runner_status != RunnerStatus::Running {
+                if this.runner_run_id != run_id
+                    || !matches!(
+                        this.runner_status,
+                        RunnerStatus::Running | RunnerStatus::Paused
+                    )
+                {
                     return;
                 }
                 if !output.mutations.is_empty() {
@@ -3634,9 +3743,12 @@ impl ApilogueApp {
                         ),
                     );
                     cx.notify();
-                } else {
+                } else if this.runner_status == RunnerStatus::Running {
                     cx.notify();
-                    this.run_next_runner_job(window, cx);
+                    this.schedule_next_runner_job(window, job_delay_ms, run_id, cx);
+                } else {
+                    // Paused: the result is recorded; resume_runner schedules the next job.
+                    cx.notify();
                 }
             });
         })
@@ -4969,6 +5081,26 @@ impl ApilogueApp {
             collections: self.collections.clone(),
             open_tabs: self.open_tabs.clone(),
             active_request: self.active_request.clone(),
+            runner: RunnerConfigData {
+                collection_id: self.runner_collection_id.clone().unwrap_or_default(),
+                iterations: self
+                    .runner_iterations_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n >= 1)
+                    .unwrap_or(1)
+                    .min(50),
+                data_path: self
+                    .runner_data_path_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string(),
+                delay_ms: parse_runner_delay(&self.runner_delay_input.read(cx).value()),
+            },
         }
     }
 
@@ -5726,6 +5858,10 @@ impl ApilogueApp {
                     RunnerStatus::Idle => ("就绪", "未运行".to_string()),
                     RunnerStatus::Running => (
                         "运行中",
+                        format!("已执行 {} / {}", self.runner_done, self.runner_total),
+                    ),
+                    RunnerStatus::Paused => (
+                        "已暂停",
                         format!("已执行 {} / {}", self.runner_done, self.runner_total),
                     ),
                     RunnerStatus::Finished => {
@@ -6963,8 +7099,9 @@ mod tests {
         default_collections, default_open_tabs, describe_bundle_summary, ensure_import_folder,
         folder_path_names, header_exists, history_matches, history_request_name,
         inherited_scripts_for_request, merge_dotenv_vars, next_tab_index, parse_headers_text,
-        postman_collection_file_name, postman_environment_file_name, request_in, search_workspace,
-        AuthKind, AuthLocation, HistoryEntry, RunResult, SearchAction, SearchKind, VariableData,
+        parse_runner_delay, postman_collection_file_name, postman_environment_file_name, request_in,
+        search_workspace, AuthKind, AuthLocation, HistoryEntry, RunResult, SearchAction, SearchKind,
+        VariableData,
     };
     use apilogue_storage::{BundleApplySummary, EnvironmentData, FolderData};
     use apilogue_core::{
@@ -7286,6 +7423,17 @@ mod tests {
         assert_eq!(value["results"][1]["request"], "创建用户");
         assert_eq!(value["results"][1]["passed"], false);
         assert_eq!(value["results"][1]["assertions"][0]["passed"], false);
+    }
+
+    #[test]
+    fn runner_delay_input_parses_clamps_and_falls_back_to_zero() {
+        assert_eq!(parse_runner_delay("0"), 0);
+        assert_eq!(parse_runner_delay(" 250 "), 250);
+        assert_eq!(parse_runner_delay("60000"), 60_000);
+        assert_eq!(parse_runner_delay("999999"), 60_000);
+        assert_eq!(parse_runner_delay("-10"), 0);
+        assert_eq!(parse_runner_delay("abc"), 0);
+        assert_eq!(parse_runner_delay(""), 0);
     }
 
     #[test]
@@ -7984,6 +8132,16 @@ fn postman_environment_file_name(name: &str) -> String {
         "{}.postman_environment.json",
         sanitize_file_stem(name, "apilogue-environment")
     )
+}
+
+/// Parse the runner request delay input (milliseconds, clamped to 0–60000;
+/// invalid or negative values fall back to 0).
+fn parse_runner_delay(text: &str) -> u64 {
+    text.trim()
+        .parse::<i64>()
+        .ok()
+        .map(|n| n.clamp(0, 60_000) as u64)
+        .unwrap_or(0)
 }
 
 fn looks_like_openapi(text: &str) -> bool {

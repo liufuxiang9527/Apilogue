@@ -150,7 +150,11 @@ fn tabstrip(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> Any
 
 fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
-    let running = app.runner_status == RunnerStatus::Running;
+    let running = matches!(
+        app.runner_status,
+        RunnerStatus::Running | RunnerStatus::Paused
+    );
+    let paused = app.runner_status == RunnerStatus::Paused;
     let active_id = app.runner_active_collection_id();
     let collection = active_id
         .as_ref()
@@ -188,17 +192,30 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
             Tone::Ok,
             format!("运行中 · {}/{}", app.runner_done, app.runner_total),
         ),
+        RunnerStatus::Paused => (
+            Tone::Warn,
+            format!("已暂停 · {}/{}", app.runner_done, app.runner_total),
+        ),
         RunnerStatus::Finished => (Tone::Ok, "已完成".to_string()),
         RunnerStatus::Stopped => (Tone::Warn, "已停止".to_string()),
     };
     let status_icon = match app.runner_status {
         RunnerStatus::Running => Ic::Refresh,
+        RunnerStatus::Paused | RunnerStatus::Idle => Ic::Pause,
         RunnerStatus::Finished => Ic::Check,
         RunnerStatus::Stopped => Ic::Stop,
-        RunnerStatus::Idle => Ic::Pause,
     };
 
     let iter_input = Input::new(&app.runner_iterations_input)
+        .appearance(false)
+        .bordered(false)
+        .focus_bordered(false)
+        .h(px(26.))
+        .w_full()
+        .text_size(px(11.5))
+        .font_family(MONO_FONT)
+        .text_color(t.text);
+    let delay_input = Input::new(&app.runner_delay_input)
         .appearance(false)
         .bordered(false)
         .focus_bordered(false)
@@ -243,18 +260,55 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
                         .child(normal("迭代", 11.5, t.text_muted))
                         .child(div().w(px(38.)).child(iter_input)),
                 )
+                .child(
+                    row()
+                        .h(px(30.))
+                        .px(px(9.))
+                        .gap(px(6.))
+                        .rounded(px(8.))
+                        .bg(t.panel)
+                        .border_1()
+                        .border_color(t.line)
+                        .child(normal("间隔", 11.5, t.text_muted))
+                        .child(div().w(px(56.)).child(delay_input))
+                        .child(normal("ms", 10.5, t.text_faint)),
+                )
                 .child(pill(&t, tone, Some(status_icon), status_text))
                 .child(
                     button(
                         &t,
                         BtnKind::Primary,
                         Some(Ic::Play),
-                        if running { "运行中…" } else { "开始运行" },
+                        if paused {
+                            "已暂停"
+                        } else if running {
+                            "运行中…"
+                        } else {
+                            "开始运行"
+                        },
                         30.,
                         true,
                     )
                     .id("runner-start")
                     .on_click(cx.listener(|this, _, window, cx| this.start_runner(window, cx))),
+                )
+                .child(
+                    button(
+                        &t,
+                        BtnKind::Secondary,
+                        if paused { Some(Ic::Play) } else { Some(Ic::Pause) },
+                        if paused { "继续" } else { "暂停" },
+                        30.,
+                        true,
+                    )
+                    .id("runner-pause")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.runner_status == RunnerStatus::Paused {
+                            this.resume_runner(window, cx)
+                        } else {
+                            this.pause_runner(cx)
+                        }
+                    })),
                 )
                 .child(
                     button(&t, BtnKind::DangerSoft, Some(Ic::Stop), "停止", 30., true)
@@ -536,7 +590,11 @@ fn queue_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
         .as_ref()
         .and_then(|id| app.collections.iter().find(|c| &c.id == id));
     let req_count = collection.map(|c| c.requests.len()).unwrap_or(0);
-    let running = app.runner_status == RunnerStatus::Running;
+    let running = matches!(
+        app.runner_status,
+        RunnerStatus::Running | RunnerStatus::Paused
+    );
+    let paused = app.runner_status == RunnerStatus::Paused;
     let iterations = app.runner_iterations;
     let current_iteration = if req_count == 0 {
         0
@@ -648,7 +706,9 @@ fn queue_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
     } else {
         150.0 * app.runner_done as f32 / app.runner_total as f32
     };
-    let progress_text = if running {
+    let progress_text = if running && paused {
+        format!("已暂停 · 迭代 {current_iteration} / {iterations}")
+    } else if running {
         format!("迭代 {current_iteration} / {iterations} 进行中")
     } else if app.runner_status == RunnerStatus::Finished {
         format!("已完成 {iterations} 次迭代")

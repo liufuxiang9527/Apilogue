@@ -209,6 +209,28 @@ impl Default for AuthData {
     }
 }
 
+/// Last-used collection runner configuration (RUN-14).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RunnerConfigData {
+    pub collection_id: String,
+    pub iterations: usize,
+    pub data_path: String,
+    /// Delay between consecutive requests in milliseconds (0–60000).
+    pub delay_ms: u64,
+}
+
+impl Default for RunnerConfigData {
+    fn default() -> Self {
+        Self {
+            collection_id: String::new(),
+            iterations: 1,
+            data_path: String::new(),
+            delay_ms: 0,
+        }
+    }
+}
+
 /// Everything persisted between launches. All fields use `#[serde(default)]`
 /// so older files stay readable when new fields are added (DATA-02).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -248,6 +270,8 @@ pub struct AppStateData {
     pub open_tabs: Vec<String>,
     /// Id of the request currently loaded in the editor.
     pub active_request: Option<String>,
+    /// Last-used collection runner configuration (RUN-14).
+    pub runner: RunnerConfigData,
 }
 
 impl Default for AppStateData {
@@ -275,6 +299,7 @@ impl Default for AppStateData {
             collections: Vec::new(),
             open_tabs: Vec::new(),
             active_request: None,
+            runner: RunnerConfigData::default(),
         }
     }
 }
@@ -490,6 +515,12 @@ mod tests {
             }],
             open_tabs: vec!["req-create-user".into()],
             active_request: Some("req-create-user".into()),
+            runner: RunnerConfigData {
+                collection_id: "col-users".into(),
+                iterations: 3,
+                data_path: "C:\\tmp\\data.csv".into(),
+                delay_ms: 250,
+            },
             ..Default::default()
         }
     }
@@ -570,6 +601,10 @@ mod tests {
         assert!(loaded.collections[0].requests[0].test_script.contains("pm.test"));
         assert_eq!(loaded.open_tabs, vec!["req-create-user".to_string()]);
         assert_eq!(loaded.active_request.as_deref(), Some("req-create-user"));
+        assert_eq!(loaded.runner.collection_id, "col-users");
+        assert_eq!(loaded.runner.iterations, 3);
+        assert_eq!(loaded.runner.data_path, "C:\\tmp\\data.csv");
+        assert_eq!(loaded.runner.delay_ms, 250);
         let _ = fs::remove_dir_all(&dir);
     }
 
