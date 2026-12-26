@@ -505,6 +505,20 @@ fn main_area(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> An
                             this.export_dotenv_file(window, cx)
                         })),
                 )
+                .child(
+                    button(&t, BtnKind::Ghost, Some(Ic::Upload), "导入 Postman", 28., true)
+                        .id("env-import-postman")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.import_postman_environment_file(window, cx)
+                        })),
+                )
+                .child(
+                    button(&t, BtnKind::Ghost, Some(Ic::Download), "导出 Postman", 28., true)
+                        .id("env-export-postman")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.export_postman_environment_file(window, cx)
+                        })),
+                )
                 .child(if viewing_global {
                     div().into_any_element()
                 } else {

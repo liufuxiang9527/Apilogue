@@ -5,7 +5,10 @@ use crate::screens;
 use crate::theme::{tokens, ThemeMode, Tokens};
 use crate::ui::*;
 use apilogue_core::{
-    build_url_with_query, parse_query, Body, FormField, KeyValue, Method, RequestSpec,
+    build_url_with_query, export_postman_collection, export_postman_environment,
+    parse_postman_environment, parse_query, Body, FormField, KeyValue, Method, PostmanAuth,
+    PostmanBody, PostmanCollection, PostmanEnvValue, PostmanEnvironment, PostmanFormField,
+    PostmanRequest, RequestSpec,
 };
 use apilogue_storage::{
     AppStateData, AuthData, CollectionData, EnvironmentData, FormFieldData, HistoryEntry,
@@ -618,6 +621,8 @@ pub struct ApilogueApp {
     pub import_preview: Option<ImportPreview>,
     pub import_error: Option<String>,
     pub import_done: Option<ImportDone>,
+    /// Feedback from exporting a collection as Postman v2.1 on the import page.
+    pub collection_export_feedback: Option<(bool, String)>,
     /// Collection runner state (session only).
     pub runner_collection_id: Option<String>,
     pub runner_iterations_input: Entity<InputState>,
@@ -1223,6 +1228,7 @@ impl ApilogueApp {
             import_preview: None,
             import_error: None,
             import_done: None,
+            collection_export_feedback: None,
             runner_collection_id: None,
             runner_iterations_input,
             runner_data_path_input,
@@ -2133,6 +2139,56 @@ impl ApilogueApp {
         self.import_error = None;
         self.import_done = None;
         cx.notify();
+    }
+
+    /// Export a collection as Postman Collection v2.1 JSON via a save dialog (IO-03).
+    pub fn export_collection_postman(
+        &mut self,
+        collection_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Include unsaved edits of the active request in the exported snapshot.
+        self.sync_active_request_from_editor(cx);
+        let Some(collection) = self
+            .collections
+            .iter()
+            .find(|c| c.id == collection_id)
+            .cloned()
+        else {
+            self.collection_export_feedback = Some((false, "找不到要导出的集合".into()));
+            cx.notify();
+            return;
+        };
+        let collection_name = collection.name.clone();
+        let request_count = collection.requests.len();
+        let text = export_postman_collection(&collection_to_postman(&collection));
+        let file_name = postman_collection_file_name(&collection_name);
+        let directory = std::env::current_dir().unwrap_or_else(|_| self.data_dir.clone());
+        let rx = cx.prompt_for_new_path(&directory, Some(file_name.as_str()));
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    match std::fs::write(&path, text.as_bytes()) {
+                        Ok(_) => {
+                            this.collection_export_feedback = Some((
+                                true,
+                                format!(
+                                    "已导出集合「{collection_name}」（{request_count} 个请求）到 {}",
+                                    path.display()
+                                ),
+                            ));
+                        }
+                        Err(err) => {
+                            this.collection_export_feedback =
+                                Some((false, format!("导出集合失败：{err}")));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// Confirm the previewed Postman collection: create a new collection, an
@@ -3782,6 +3838,198 @@ impl ApilogueApp {
         .detach();
     }
 
+    /// Import a Postman Environment JSON file as a new environment and switch to it (IO-04).
+    pub fn import_postman_environment_file(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择 Postman Environment JSON".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let file_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.to_string_lossy().to_string());
+                let content = std::fs::read_to_string(&path);
+                let _ = this.update_in(cx, |this, window, cx| {
+                    match content {
+                        Err(err) => {
+                            this.env_feedback =
+                                Some((false, format!("读取环境文件失败：{err}")));
+                        }
+                        Ok(text) => match parse_postman_environment(&text) {
+                            Err(err) => {
+                                this.env_feedback = Some((false, err));
+                            }
+                            Ok(parsed) => {
+                                if parsed.values.is_empty() {
+                                    let mut msg = format!("{file_name} 中没有可导入的变量");
+                                    if parsed.skipped > 0 {
+                                        msg.push_str(&format!(
+                                            "（忽略 {} 条无效项）",
+                                            parsed.skipped
+                                        ));
+                                    }
+                                    this.env_feedback = Some((false, msg));
+                                } else {
+                                    let skipped = parsed.skipped;
+                                    let total = parsed.values.len();
+                                    let disabled =
+                                        parsed.values.iter().filter(|v| !v.enabled).count();
+                                    let secrets =
+                                        parsed.values.iter().filter(|v| v.secret).count();
+                                    let base_name = parsed.name.trim().to_string();
+                                    let mut name = if base_name.is_empty() {
+                                        "导入的环境".to_string()
+                                    } else {
+                                        base_name.clone()
+                                    };
+                                    let mut suffix = 2;
+                                    while this.environments.iter().any(|e| e.name == name) {
+                                        name = if base_name.is_empty() {
+                                            format!("导入的环境 ({suffix})")
+                                        } else {
+                                            format!("{base_name} ({suffix})")
+                                        };
+                                        suffix += 1;
+                                    }
+                                    let variables: Vec<VariableData> = parsed
+                                        .values
+                                        .into_iter()
+                                        .map(|v| VariableData {
+                                            key: v.key,
+                                            value: v.value,
+                                            description: "从 Postman 环境导入".into(),
+                                            secret: v.secret,
+                                            enabled: v.enabled,
+                                        })
+                                        .collect();
+                                    this.sync_viewed_scope(cx);
+                                    let env_id = new_id("env");
+                                    this.environments.push(EnvironmentData {
+                                        id: env_id.clone(),
+                                        name: name.clone(),
+                                        variables,
+                                    });
+                                    this.active_environment = env_id;
+                                    this.viewing_global = false;
+                                    this.rebuild_env_rows(window, cx);
+                                    this.persist(cx);
+                                    let mut msg = format!(
+                                        "已从 {file_name} 导入环境「{name}」：{total} 个变量"
+                                    );
+                                    if secrets > 0 {
+                                        msg.push_str(&format!("（{secrets} 个 Secret）"));
+                                    }
+                                    if disabled > 0 {
+                                        msg.push_str(&format!("，{disabled} 个禁用"));
+                                    }
+                                    if skipped > 0 {
+                                        msg.push_str(&format!("；忽略 {skipped} 条无效项"));
+                                    }
+                                    this.env_feedback = Some((true, msg));
+                                }
+                            }
+                        },
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Export the viewed scope (active environment or globals) as a Postman Environment JSON (IO-04).
+    pub fn export_postman_environment_file(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_viewed_scope(cx);
+        let is_global = self.viewing_global;
+        let scope_label = if is_global {
+            "全局变量".to_string()
+        } else {
+            self.active_env_name()
+        };
+        let vars: Vec<VariableData> = if is_global {
+            self.globals.clone()
+        } else {
+            self.environments
+                .iter()
+                .find(|e| e.id == self.active_environment)
+                .map(|e| e.variables.clone())
+                .unwrap_or_default()
+        };
+        if vars.is_empty() {
+            self.env_feedback = Some((
+                false,
+                format!("「{scope_label}」没有变量可导出为 Postman 环境"),
+            ));
+            cx.notify();
+            return;
+        }
+        let total = vars.len();
+        let disabled = vars.iter().filter(|v| !v.enabled).count();
+        let secrets = vars.iter().filter(|v| v.secret).count();
+        let env = PostmanEnvironment {
+            name: scope_label.clone(),
+            scope: if is_global {
+                "globals".into()
+            } else {
+                "environment".into()
+            },
+            values: vars
+                .iter()
+                .map(|v| PostmanEnvValue {
+                    key: v.key.clone(),
+                    value: v.value.clone(),
+                    secret: v.secret,
+                    enabled: v.enabled,
+                })
+                .collect(),
+            skipped: 0,
+        };
+        let text = export_postman_environment(&env);
+        let file_name = postman_environment_file_name(&scope_label);
+        let directory = std::env::current_dir().unwrap_or_else(|_| self.data_dir.clone());
+        let rx = cx.prompt_for_new_path(&directory, Some(file_name.as_str()));
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    match std::fs::write(&path, text.as_bytes()) {
+                        Ok(_) => {
+                            let mut msg =
+                                format!("已导出 {total} 个变量到 {}", path.display());
+                            if secrets > 0 {
+                                msg.push_str(&format!("（{secrets} 个 Secret 明文写入）"));
+                            }
+                            if disabled > 0 {
+                                msg.push_str(&format!("，{disabled} 个禁用变量保留 enabled=false"));
+                            }
+                            this.env_feedback = Some((true, msg));
+                        }
+                        Err(err) => {
+                            this.env_feedback =
+                                Some((false, format!("导出 Postman 环境失败：{err}")));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Append a new empty variable to the viewed scope.
     pub fn add_env_variable(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_viewed_scope(cx);
@@ -5392,12 +5640,17 @@ mod tests {
     // Import explicitly: `use super::*` would pull gpui's `test` macro into scope
     // and shadow the built-in `#[test]` attribute.
     use super::{
-        apply_auth, build_runner_report, compose_script, curl_name_from_url, default_collections,
-        default_open_tabs, header_exists, history_matches, history_request_name, merge_dotenv_vars,
-        next_tab_index, parse_headers_text, request_in, AuthKind, AuthLocation, HistoryEntry,
-        RunResult, VariableData,
+        apply_auth, build_runner_report, collection_to_postman, compose_script, curl_name_from_url,
+        default_collections, default_open_tabs, header_exists, history_matches, history_request_name,
+        merge_dotenv_vars, next_tab_index, parse_headers_text, postman_collection_file_name,
+        postman_environment_file_name, request_in, AuthKind, AuthLocation, HistoryEntry, RunResult,
+        VariableData,
     };
-    use apilogue_core::{parse_query, KeyValue, Method, RequestSpec};
+    use apilogue_core::{
+        parse_postman_collection, parse_query, KeyValue, Method, PostmanAuth, PostmanBody,
+        PostmanFormField, RequestSpec,
+    };
+    use apilogue_storage::{AuthData, CollectionData, FormFieldData, RequestData};
     use std::collections::{BTreeMap, HashSet};
 
     fn vars() -> BTreeMap<String, String> {
@@ -5755,6 +6008,154 @@ mod tests {
     }
 
     #[test]
+    fn collection_export_roundtrips_local_requests_scripts_bodies_and_auth() {
+        let collection = CollectionData {
+            id: "col-export".into(),
+            name: "导出测试".into(),
+            pre_request_script: "console.log('collection pre');".into(),
+            test_script: "tests[\"collection ok\"] = true;".into(),
+            requests: vec![
+                RequestData {
+                    id: "req-1".into(),
+                    name: "创建用户".into(),
+                    method: "POST".into(),
+                    url: "{{base_url}}/users?x=1".into(),
+                    headers_text: "Accept: application/json\n# 注释\nX-Tenant: {{tenant}}"
+                        .into(),
+                    body_text: "{\"name\":\"林知夏\"}".into(),
+                    body_mode: "raw".into(),
+                    form_fields: Vec::new(),
+                    binary_path: String::new(),
+                    pre_request_script: "pm.environment.set('a', 1);".into(),
+                    test_script: "pm.test('created', () => {});".into(),
+                    auth: AuthData {
+                        kind: "bearer".into(),
+                        token: "{{token}}".into(),
+                        ..AuthData::default()
+                    },
+                    timeout_ms: 12_000,
+                    follow_redirects: false,
+                },
+                RequestData {
+                    id: "req-2".into(),
+                    name: "上传表单".into(),
+                    method: "POST".into(),
+                    url: "https://upload.example.com/form".into(),
+                    headers_text: String::new(),
+                    body_text: String::new(),
+                    body_mode: "form_data".into(),
+                    form_fields: vec![
+                        FormFieldData::new("title", "报告", false, true),
+                        FormFieldData::new("attachment", "C:\\tmp\\a.pdf", true, false),
+                    ],
+                    binary_path: String::new(),
+                    pre_request_script: String::new(),
+                    test_script: String::new(),
+                    auth: AuthData {
+                        kind: "api_key".into(),
+                        api_key_name: "X-API-Key".into(),
+                        api_key_value: "{{api_key}}".into(),
+                        api_key_in: "query".into(),
+                        ..AuthData::default()
+                    },
+                    timeout_ms: 30_000,
+                    follow_redirects: true,
+                },
+            ],
+        };
+
+        let exported = apilogue_core::export_postman_collection(&collection_to_postman(&collection));
+        let root: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(
+            root["info"]["schema"],
+            "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+        );
+        assert_eq!(root["item"].as_array().unwrap().len(), 2);
+
+        let parsed = parse_postman_collection(&exported).unwrap();
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert_eq!(parsed.name, "导出测试");
+        assert_eq!(parsed.pre_request_script, "console.log('collection pre');");
+        assert_eq!(parsed.test_script, "tests[\"collection ok\"] = true;");
+        assert_eq!(parsed.requests.len(), 2);
+
+        let first = &parsed.requests[0];
+        assert_eq!(first.name, "创建用户");
+        assert_eq!(first.method, "POST");
+        assert_eq!(first.url, "{{base_url}}/users?x=1");
+        assert_eq!(
+            first.headers,
+            vec![
+                ("Accept".to_string(), "application/json".to_string()),
+                ("X-Tenant".to_string(), "{{tenant}}".to_string()),
+            ]
+        );
+        assert_eq!(
+            first.body,
+            PostmanBody::Raw {
+                content_type: "application/json".into(),
+                content: "{\"name\":\"林知夏\"}".into(),
+            }
+        );
+        assert_eq!(
+            first.auth,
+            Some(PostmanAuth::Bearer {
+                token: "{{token}}".into()
+            })
+        );
+        assert_eq!(first.timeout_ms, Some(12_000));
+        assert!(!first.follow_redirects);
+        assert_eq!(first.pre_request_script, "pm.environment.set('a', 1);");
+        assert_eq!(first.test_script, "pm.test('created', () => {});");
+
+        let second = &parsed.requests[1];
+        assert_eq!(
+            second.body,
+            PostmanBody::FormData {
+                fields: vec![
+                    PostmanFormField {
+                        key: "title".into(),
+                        value: "报告".into(),
+                        is_file: false,
+                        enabled: true,
+                    },
+                    PostmanFormField {
+                        key: "attachment".into(),
+                        value: "C:\\tmp\\a.pdf".into(),
+                        is_file: true,
+                        enabled: false,
+                    },
+                ]
+            }
+        );
+        assert_eq!(
+            second.auth,
+            Some(PostmanAuth::ApiKey {
+                key: "X-API-Key".into(),
+                value: "{{api_key}}".into(),
+                in_query: true,
+            })
+        );
+        assert!(second.follow_redirects);
+    }
+
+    #[test]
+    fn export_dialog_file_names_sanitize_illegal_characters() {
+        assert_eq!(
+            postman_collection_file_name("用户/服务: v2?"),
+            "用户_服务_ v2_.postman_collection.json"
+        );
+        assert_eq!(
+            postman_environment_file_name("  ..  "),
+            "apilogue-environment.postman_environment.json"
+        );
+        assert_eq!(
+            postman_environment_file_name("预发布环境"),
+            "预发布环境.postman_environment.json"
+        );
+    }
+
+    #[test]
     fn headers_text_parser_skips_comments_and_reports_malformed_lines() {
         let (headers, notes) =
             parse_headers_text("# comment\nAccept: application/json\nX-Tenant-Id: acme\nBadLine\n: no-name\n");
@@ -5767,6 +6168,133 @@ mod tests {
         );
         assert_eq!(notes.len(), 2);
     }
+}
+
+/// Map a locally stored collection into the core Postman model for export (IO-03).
+fn collection_to_postman(collection: &CollectionData) -> PostmanCollection {
+    PostmanCollection {
+        name: collection.name.clone(),
+        description: String::new(),
+        schema: String::new(),
+        folders: 0,
+        pre_request_script: collection.pre_request_script.clone(),
+        test_script: collection.test_script.clone(),
+        requests: collection.requests.iter().map(request_to_postman).collect(),
+        variables: Vec::new(),
+        auth: None,
+        warnings: Vec::new(),
+    }
+}
+
+fn request_to_postman(req: &RequestData) -> PostmanRequest {
+    let (headers, _) = parse_headers_text(&req.headers_text);
+    let body = match resolve_body_kind(&req.body_mode, &req.body_text) {
+        RequestBodyKind::None => PostmanBody::None,
+        RequestBodyKind::Raw => {
+            let content_type = if serde_json::from_str::<serde_json::Value>(&req.body_text).is_ok()
+            {
+                "application/json".to_string()
+            } else {
+                "text/plain; charset=utf-8".to_string()
+            };
+            PostmanBody::Raw {
+                content_type,
+                content: req.body_text.clone(),
+            }
+        }
+        RequestBodyKind::FormData => PostmanBody::FormData {
+            fields: req
+                .form_fields
+                .iter()
+                .map(|f| PostmanFormField {
+                    key: f.key.clone(),
+                    value: f.value.clone(),
+                    is_file: f.is_file,
+                    enabled: f.enabled,
+                })
+                .collect(),
+        },
+        RequestBodyKind::UrlEncoded => PostmanBody::UrlEncoded {
+            fields: req
+                .form_fields
+                .iter()
+                .map(|f| PostmanFormField {
+                    key: f.key.clone(),
+                    value: f.value.clone(),
+                    is_file: false,
+                    enabled: f.enabled,
+                })
+                .collect(),
+        },
+        RequestBodyKind::Binary => PostmanBody::File {
+            path: req.binary_path.clone(),
+        },
+    };
+    let auth = match req.auth.kind.as_str() {
+        "bearer" => PostmanAuth::Bearer {
+            token: req.auth.token.clone(),
+        },
+        "basic" => PostmanAuth::Basic {
+            username: req.auth.username.clone(),
+            password: req.auth.password.clone(),
+        },
+        "api_key" => PostmanAuth::ApiKey {
+            key: req.auth.api_key_name.clone(),
+            value: req.auth.api_key_value.clone(),
+            in_query: req.auth.api_key_in == "query",
+        },
+        _ => PostmanAuth::NoAuth,
+    };
+    PostmanRequest {
+        name: req.name.clone(),
+        folder: Vec::new(),
+        method: req.method.clone(),
+        url: req.url.clone(),
+        headers: headers
+            .into_iter()
+            .map(|h| (h.name, h.value))
+            .collect(),
+        body,
+        auth: Some(auth),
+        timeout_ms: Some(req.timeout_ms.max(1)),
+        follow_redirects: req.follow_redirects,
+        pre_request_script: req.pre_request_script.clone(),
+        test_script: req.test_script.clone(),
+    }
+}
+
+fn sanitize_file_stem(name: &str, fallback: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let stem = cleaned.trim().trim_matches('.').trim();
+    if stem.is_empty() {
+        fallback.to_string()
+    } else {
+        stem.to_string()
+    }
+}
+
+fn postman_collection_file_name(name: &str) -> String {
+    format!(
+        "{}.postman_collection.json",
+        sanitize_file_stem(name, "apilogue-collection")
+    )
+}
+
+fn postman_environment_file_name(name: &str) -> String {
+    format!(
+        "{}.postman_environment.json",
+        sanitize_file_stem(name, "apilogue-environment")
+    )
 }
 
 fn has_header(headers: &[KeyValue], name: &str) -> bool {

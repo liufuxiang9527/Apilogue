@@ -22,7 +22,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 .child(bold("导入与迁移", 18., t.text))
                 .child(
                     div().mt(px(4.)).child(normal(
-                        "导入 Postman Collection v2.0 / v2.1 JSON：先解析并预览兼容性，确认后写入本地集合并可随 WebDAV 同步",
+                        "导入 Postman Collection v2.0 / v2.1 JSON：先解析并预览兼容性，确认后写入本地集合并可随 WebDAV 同步；右侧可将本地集合导出为 Postman v2.1",
                         12.,
                         t.text_muted,
                     )),
@@ -37,7 +37,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
         .items_start()
         .gap(px(14.))
         .child(dialog_card(app, &t, cx))
-        .child(aside(app, &t));
+        .child(aside(app, &t, cx));
 
     col()
         .flex_1()
@@ -150,14 +150,17 @@ fn src_tab(t: &Tokens, ic: Ic, label: &'static str, active: bool) -> AnyElement 
 }
 
 fn count_scripts(collection: &PostmanCollection) -> usize {
-    collection
-        .requests
-        .iter()
-        .map(|r| {
-            usize::from(!r.pre_request_script.trim().is_empty())
-                + usize::from(!r.test_script.trim().is_empty())
-        })
-        .sum()
+    let collection_level = usize::from(!collection.pre_request_script.trim().is_empty())
+        + usize::from(!collection.test_script.trim().is_empty());
+    collection_level
+        + collection
+            .requests
+            .iter()
+            .map(|r| {
+                usize::from(!r.pre_request_script.trim().is_empty())
+                    + usize::from(!r.test_script.trim().is_empty())
+            })
+            .sum::<usize>()
 }
 
 fn ui_method(core: CoreMethod) -> Method {
@@ -445,8 +448,8 @@ fn compat_card(collection: &PostmanCollection, t: &Tokens) -> AnyElement {
     body = body.child(compat_row(
         Ic::Check,
         t.ok,
-        format!("脚本：Pre-request / Tests 共 {scripts} 段 — 原文保留到请求「脚本」标签"),
-        Some("执行引擎后续接入".into()),
+        format!("脚本：Pre-request / Tests 共 {scripts} 段 — 请求与集合脚本原文保留"),
+        Some("真实执行".into()),
         true,
         t,
     ));
@@ -872,7 +875,7 @@ fn side_head(t: &Tokens, ic: Ic, title: &'static str, right: Option<&'static str
     r.into_any_element()
 }
 
-fn aside(app: &ApilogueApp, t: &Tokens) -> AnyElement {
+fn aside(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let preview = app.import_preview.as_ref().map(|p| &p.collection);
     let done = app.import_done.as_ref();
     let req_count = preview
@@ -945,7 +948,7 @@ fn aside(app: &ApilogueApp, t: &Tokens) -> AnyElement {
         .child(rule("新集合：", "始终作为新集合导入，同名时自动追加序号，不覆盖已有集合。"))
         .child(rule("文件夹：", "展平为「文件夹 / 请求名」保留层级线索，文件夹折叠后续支持。"))
         .child(rule("变量：", "集合变量生成新环境「集合名 变量」，可用 {{变量}} 引用。"))
-        .child(rule("脚本：", "Pre-request / Tests 原文保留到请求「脚本」标签，执行引擎后续接入。"))
+        .child(rule("脚本：", "请求级与集合级 Pre-request / Tests 原文保留，发送与运行器按 集合 → 请求 真实执行。"))
         .child(div().h(px(12.)));
 
     let tip = row()
@@ -972,14 +975,91 @@ fn aside(app: &ApilogueApp, t: &Tokens) -> AnyElement {
         )
         .into_any_element();
 
-    col()
-        .flex_none()
+    let mut export_rows = col().px(px(8.)).pt(px(8.)).gap(px(2.));
+    if app.collections.is_empty() {
+        export_rows = export_rows.child(
+            div()
+                .px(px(6.))
+                .py(px(8.))
+                .child(normal("还没有集合可导出", 11.5, t.text_faint)),
+        );
+    } else {
+        for collection in &app.collections {
+            let cid = collection.id.clone();
+            let count_label = format!("{} 请求", collection.requests.len());
+            export_rows = export_rows.child(
+                row()
+                    .id(SharedString::from(format!("col-export-{}", collection.id)))
+                    .h(px(32.))
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.panel_3))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.export_collection_postman(&cid, window, cx)
+                    }))
+                    .child(icon(Ic::Folder, t.accent_text, 13.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .child(normal(collection.name.clone(), 11.5, t.text_2).truncate()),
+                    )
+                    .child(mono(
+                        count_label,
+                        10.,
+                        t.text_faint,
+                        FontWeight::MEDIUM,
+                    ))
+                    .child(icon(Ic::Download, t.text_muted, 13.)),
+            );
+        }
+    }
+    if let Some((ok, msg)) = &app.collection_export_feedback {
+        let color = if *ok { t.accent_text } else { t.danger_text };
+        export_rows = export_rows.child(
+            row()
+                .items_start()
+                .mt(px(6.))
+                .px(px(6.))
+                .gap(px(6.))
+                .child(icon(if *ok { Ic::Check } else { Ic::Alert }, color, 12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(paragraph(msg.clone(), 10.5, color)),
+                ),
+        );
+    }
+    let export_card = card(t)
+        .child(side_head(
+            t,
+            Ic::Download,
+            "导出集合（Postman v2.1）",
+            Some("点击下载"),
+        ))
+        .child(export_rows)
+        .child(div().h(px(10.)));
+
+    let content = col()
         .w(px(292.))
         .min_w(px(292.))
         .max_w(px(292.))
         .gap(px(12.))
         .child(pkg_card.into_any_element())
+        .child(export_card.into_any_element())
         .child(rule_card.into_any_element())
-        .child(tip)
+        .child(tip);
+
+    div()
+        .id("import-aside-scroll")
+        .flex_none()
+        .w(px(292.))
+        .h_full()
+        .overflow_y_scroll()
+        .child(content)
         .into_any_element()
 }

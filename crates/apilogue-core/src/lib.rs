@@ -11,6 +11,7 @@ mod curl;
 mod dotenv;
 mod model;
 mod postman;
+mod postman_env;
 mod query;
 mod runner_data;
 mod template;
@@ -19,8 +20,11 @@ pub use curl::{export_curl, parse_curl, CurlFormField, CurlRequest};
 pub use dotenv::{format_dotenv, parse_dotenv, DotEnvFile};
 pub use model::{guess_content_type, human_size, Body, FormField, KeyValue, Method, RequestSpec};
 pub use postman::{
-    parse_postman_collection, PostmanAuth, PostmanBody, PostmanCollection, PostmanFormField,
-    PostmanRequest, PostmanVariable,
+    export_postman_collection, parse_postman_collection, PostmanAuth, PostmanBody,
+    PostmanCollection, PostmanFormField, PostmanRequest, PostmanVariable,
+};
+pub use postman_env::{
+    export_postman_environment, parse_postman_environment, PostmanEnvValue, PostmanEnvironment,
 };
 pub use runner_data::{parse_runner_data, RunnerData};
 pub use query::{build_url_with_query, parse_query, split_url};

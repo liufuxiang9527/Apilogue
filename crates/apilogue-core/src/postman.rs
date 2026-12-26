@@ -6,7 +6,7 @@
 //! formdata / file / graphql), pre-request and test scripts, and warnings for
 //! anything that has to be downgraded.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PostmanCollection {
@@ -783,6 +783,204 @@ fn parse_scripts(value: Option<&Value>) -> (String, String) {
     (pre.join("\n\n"), test.join("\n\n"))
 }
 
+/// Serialize a flattened collection as a Postman Collection v2.1 document (IO-03).
+///
+/// Folders are flattened into item names (`folder / name`), while request
+/// scripts, auth, timeout, redirect behavior and all body kinds (raw / form-data
+/// / urlencoded / binary / graphql) are preserved so the output can be imported
+/// back by [`parse_postman_collection`] or by Postman itself.
+pub fn export_postman_collection(collection: &PostmanCollection) -> String {
+    let name = if collection.name.trim().is_empty() {
+        "Apilogue 导出集合"
+    } else {
+        collection.name.trim()
+    };
+    let mut root = serde_json::Map::new();
+    root.insert(
+        "info".into(),
+        json!({
+            "name": name,
+            "description": collection.description,
+            "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+        }),
+    );
+    if !collection.variables.is_empty() {
+        let variables: Vec<Value> = collection
+            .variables
+            .iter()
+            .map(|v| json!({ "key": v.key, "value": v.value, "type": "string" }))
+            .collect();
+        root.insert("variable".into(), Value::Array(variables));
+    }
+    let events = export_events(&collection.pre_request_script, &collection.test_script);
+    if !events.is_empty() {
+        root.insert("event".into(), Value::Array(events));
+    }
+    let items: Vec<Value> = collection.requests.iter().map(export_request_item).collect();
+    root.insert("item".into(), Value::Array(items));
+    serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_default()
+}
+
+fn export_events(pre: &str, test: &str) -> Vec<Value> {
+    let mut events = Vec::new();
+    if !pre.trim().is_empty() {
+        events.push(json!({
+            "listen": "prerequest",
+            "script": { "type": "text/javascript", "exec": [pre] }
+        }));
+    }
+    if !test.trim().is_empty() {
+        events.push(json!({
+            "listen": "test",
+            "script": { "type": "text/javascript", "exec": [test] }
+        }));
+    }
+    events
+}
+
+fn export_request_item(request: &PostmanRequest) -> Value {
+    let name = if request.folder.is_empty() {
+        request.name.clone()
+    } else {
+        display_name(&request.name, &request.folder)
+    };
+    let headers: Vec<Value> = request
+        .headers
+        .iter()
+        .map(|(key, value)| json!({ "key": key, "value": value, "type": "text" }))
+        .collect();
+    let mut req_obj = serde_json::Map::new();
+    req_obj.insert("method".into(), json!(request.method));
+    req_obj.insert("header".into(), Value::Array(headers));
+    req_obj.insert("url".into(), json!(request.url));
+    if let Some(body) = export_body(&request.body) {
+        req_obj.insert("body".into(), body);
+    }
+    if let Some(auth) = request.auth.as_ref().and_then(export_auth) {
+        req_obj.insert("auth".into(), auth);
+    }
+    if let Some(timeout_ms) = request.timeout_ms {
+        req_obj.insert("timeout".into(), json!(timeout_ms));
+    }
+
+    let mut item = serde_json::Map::new();
+    item.insert("name".into(), json!(name));
+    item.insert("request".into(), Value::Object(req_obj));
+    let events = export_events(&request.pre_request_script, &request.test_script);
+    if !events.is_empty() {
+        item.insert("event".into(), Value::Array(events));
+    }
+    if !request.follow_redirects {
+        item.insert(
+            "protocolProfileBehavior".into(),
+            json!({ "followRedirects": false }),
+        );
+    }
+    Value::Object(item)
+}
+
+fn export_body(body: &PostmanBody) -> Option<Value> {
+    match body {
+        PostmanBody::None => None,
+        PostmanBody::Raw {
+            content_type,
+            content,
+        } => {
+            let ct = content_type.to_ascii_lowercase();
+            let language = if ct.contains("json") {
+                "json"
+            } else if ct.contains("xml") {
+                "xml"
+            } else if ct.contains("html") {
+                "html"
+            } else if ct.contains("javascript") || ct.contains("ecmascript") {
+                "javascript"
+            } else {
+                "text"
+            };
+            Some(json!({
+                "mode": "raw",
+                "raw": content,
+                "options": { "raw": { "language": language } }
+            }))
+        }
+        PostmanBody::FormData { fields } => {
+            let entries: Vec<Value> = fields
+                .iter()
+                .map(|f| {
+                    if f.is_file {
+                        json!({
+                            "key": f.key,
+                            "type": "file",
+                            "src": f.value,
+                            "disabled": !f.enabled
+                        })
+                    } else {
+                        json!({
+                            "key": f.key,
+                            "value": f.value,
+                            "type": "text",
+                            "disabled": !f.enabled
+                        })
+                    }
+                })
+                .collect();
+            Some(json!({ "mode": "formdata", "formdata": entries }))
+        }
+        PostmanBody::UrlEncoded { fields } => {
+            let entries: Vec<Value> = fields
+                .iter()
+                .map(|f| {
+                    json!({
+                        "key": f.key,
+                        "value": f.value,
+                        "disabled": !f.enabled
+                    })
+                })
+                .collect();
+            Some(json!({ "mode": "urlencoded", "urlencoded": entries }))
+        }
+        PostmanBody::File { path } => Some(json!({
+            "mode": "file",
+            "file": { "src": path }
+        })),
+        PostmanBody::Graphql { query, variables } => Some(json!({
+            "mode": "graphql",
+            "graphql": { "query": query, "variables": variables }
+        })),
+    }
+}
+
+fn export_auth(auth: &PostmanAuth) -> Option<Value> {
+    match auth {
+        PostmanAuth::NoAuth => Some(json!({ "type": "noauth" })),
+        PostmanAuth::Bearer { token } => Some(json!({
+            "type": "bearer",
+            "bearer": [{ "key": "token", "value": token, "type": "string" }]
+        })),
+        PostmanAuth::Basic { username, password } => Some(json!({
+            "type": "basic",
+            "basic": [
+                { "key": "username", "value": username, "type": "string" },
+                { "key": "password", "value": password, "type": "string" }
+            ]
+        })),
+        PostmanAuth::ApiKey {
+            key,
+            value,
+            in_query,
+        } => Some(json!({
+            "type": "apikey",
+            "apikey": [
+                { "key": "key", "value": key, "type": "string" },
+                { "key": "value", "value": value, "type": "string" },
+                { "key": "in", "value": if *in_query { "query" } else { "header" }, "type": "string" }
+            ]
+        })),
+        PostmanAuth::Unsupported { kind } => Some(json!({ "type": kind })),
+    }
+}
+
 /* ----------------------------- tests ----------------------------- */
 
 #[cfg(test)]
@@ -1194,5 +1392,231 @@ mod tests {
         let c = parse_postman_collection(&doc.to_string()).unwrap();
         assert!(c.requests.is_empty());
         assert!(c.warnings.iter().any(|w| w.contains("没有可导入的请求")));
+    }
+
+    #[test]
+    fn export_postman_collection_roundtrips_requests_bodies_auth_and_scripts() {
+        let collection = PostmanCollection {
+            name: "导出集合".into(),
+            description: "用于迁移".into(),
+            schema: String::new(),
+            folders: 0,
+            pre_request_script: "console.log('collection pre');".into(),
+            test_script: "tests[\"collection ok\"] = true;".into(),
+            variables: vec![PostmanVariable {
+                key: "base_url".into(),
+                value: "https://api.example.com".into(),
+            }],
+            auth: None,
+            warnings: Vec::new(),
+            requests: vec![
+                PostmanRequest {
+                    name: "raw json".into(),
+                    folder: Vec::new(),
+                    method: "POST".into(),
+                    url: "{{base_url}}/users?x=1".into(),
+                    headers: vec![("Accept".into(), "application/json".into())],
+                    body: PostmanBody::Raw {
+                        content_type: "application/json".into(),
+                        content: "{\"a\":1}".into(),
+                    },
+                    auth: Some(PostmanAuth::Bearer {
+                        token: "{{token}}".into(),
+                    }),
+                    timeout_ms: Some(15_000),
+                    follow_redirects: false,
+                    pre_request_script: "pm.environment.set('a', 1);".into(),
+                    test_script: "pm.test('ok', () => {});".into(),
+                },
+                PostmanRequest {
+                    name: "form".into(),
+                    folder: vec!["folder".into()],
+                    method: "POST".into(),
+                    url: "https://example.com/form".into(),
+                    headers: Vec::new(),
+                    body: PostmanBody::FormData {
+                        fields: vec![
+                            PostmanFormField {
+                                key: "name".into(),
+                                value: "林知夏".into(),
+                                is_file: false,
+                                enabled: true,
+                            },
+                            PostmanFormField {
+                                key: "file".into(),
+                                value: "C:\\tmp\\a.txt".into(),
+                                is_file: true,
+                                enabled: false,
+                            },
+                        ],
+                    },
+                    auth: Some(PostmanAuth::ApiKey {
+                        key: "X-Key".into(),
+                        value: "v".into(),
+                        in_query: true,
+                    }),
+                    timeout_ms: None,
+                    follow_redirects: true,
+                    pre_request_script: String::new(),
+                    test_script: String::new(),
+                },
+                PostmanRequest {
+                    name: "urlencoded".into(),
+                    folder: Vec::new(),
+                    method: "PUT".into(),
+                    url: "https://example.com/encoded".into(),
+                    headers: Vec::new(),
+                    body: PostmanBody::UrlEncoded {
+                        fields: vec![PostmanFormField {
+                            key: "q".into(),
+                            value: "hello world".into(),
+                            is_file: false,
+                            enabled: true,
+                        }],
+                    },
+                    auth: Some(PostmanAuth::Basic {
+                        username: "alice".into(),
+                        password: "s3cret".into(),
+                    }),
+                    timeout_ms: Some(8_000),
+                    follow_redirects: true,
+                    pre_request_script: String::new(),
+                    test_script: String::new(),
+                },
+                PostmanRequest {
+                    name: "binary".into(),
+                    folder: Vec::new(),
+                    method: "POST".into(),
+                    url: "https://example.com/upload".into(),
+                    headers: Vec::new(),
+                    body: PostmanBody::File {
+                        path: "C:\\tmp\\blob.bin".into(),
+                    },
+                    auth: Some(PostmanAuth::NoAuth),
+                    timeout_ms: None,
+                    follow_redirects: true,
+                    pre_request_script: String::new(),
+                    test_script: String::new(),
+                },
+                PostmanRequest {
+                    name: "graphql".into(),
+                    folder: Vec::new(),
+                    method: "POST".into(),
+                    url: "https://example.com/graphql".into(),
+                    headers: Vec::new(),
+                    body: PostmanBody::Graphql {
+                        query: "{ viewer { id } }".into(),
+                        variables: "{\"id\":1}".into(),
+                    },
+                    auth: None,
+                    timeout_ms: None,
+                    follow_redirects: true,
+                    pre_request_script: String::new(),
+                    test_script: String::new(),
+                },
+            ],
+        };
+
+        let text = export_postman_collection(&collection);
+        let root: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            root["info"]["schema"],
+            "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+        );
+        assert_eq!(root["item"].as_array().unwrap().len(), 5);
+        assert_eq!(root["variable"][0]["key"], "base_url");
+
+        let parsed = parse_postman_collection(&text).unwrap();
+        assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+        assert_eq!(parsed.name, "导出集合");
+        assert_eq!(parsed.description, "用于迁移");
+        assert_eq!(parsed.pre_request_script, collection.pre_request_script);
+        assert_eq!(parsed.test_script, collection.test_script);
+        assert_eq!(parsed.variables, collection.variables);
+        assert_eq!(parsed.requests.len(), 5);
+
+        let raw = &parsed.requests[0];
+        assert_eq!(raw.name, "raw json");
+        assert_eq!(raw.url, "{{base_url}}/users?x=1");
+        assert_eq!(raw.headers, vec![("Accept".to_string(), "application/json".to_string())]);
+        assert_eq!(
+            raw.body,
+            PostmanBody::Raw {
+                content_type: "application/json".into(),
+                content: "{\"a\":1}".into()
+            }
+        );
+        assert_eq!(
+            raw.auth,
+            Some(PostmanAuth::Bearer {
+                token: "{{token}}".into()
+            })
+        );
+        assert_eq!(raw.timeout_ms, Some(15_000));
+        assert!(!raw.follow_redirects);
+        assert_eq!(raw.pre_request_script, "pm.environment.set('a', 1);");
+        assert_eq!(raw.test_script, "pm.test('ok', () => {});");
+
+        let form = &parsed.requests[1];
+        assert_eq!(form.name, "folder / form");
+        assert!(form.folder.is_empty());
+        assert_eq!(
+            form.body,
+            PostmanBody::FormData {
+                fields: vec![
+                    PostmanFormField {
+                        key: "name".into(),
+                        value: "林知夏".into(),
+                        is_file: false,
+                        enabled: true
+                    },
+                    PostmanFormField {
+                        key: "file".into(),
+                        value: "C:\\tmp\\a.txt".into(),
+                        is_file: true,
+                        enabled: false
+                    }
+                ]
+            }
+        );
+        assert_eq!(
+            form.auth,
+            Some(PostmanAuth::ApiKey {
+                key: "X-Key".into(),
+                value: "v".into(),
+                in_query: true
+            })
+        );
+
+        let encoded = &parsed.requests[2];
+        assert_eq!(
+            encoded.auth,
+            Some(PostmanAuth::Basic {
+                username: "alice".into(),
+                password: "s3cret".into()
+            })
+        );
+        assert_eq!(encoded.timeout_ms, Some(8_000));
+        assert_eq!(
+            encoded.body,
+            PostmanBody::UrlEncoded {
+                fields: vec![PostmanFormField {
+                    key: "q".into(),
+                    value: "hello world".into(),
+                    is_file: false,
+                    enabled: true
+                }]
+            }
+        );
+
+        assert_eq!(
+            parsed.requests[3].body,
+            PostmanBody::File {
+                path: "C:\\tmp\\blob.bin".into()
+            }
+        );
+        // Explicit `noauth` parses back as "no auth" (inherited-less).
+        assert_eq!(parsed.requests[3].auth, None);
+        assert_eq!(parsed.requests[4].body, collection.requests[4].body);
     }
 }
