@@ -1,10 +1,11 @@
 //! 01 · 请求工作区（深色主界面）
 
 use crate::app::{
-    ApilogueApp, AuthKind, AuthLocation, BodyMode, MainScreen, RenameTarget, RequestBodyKind,
-    RequestTab, ResponseState, ResponseTab, SettingsTab, SidebarTab, SyncStatus, View,
+    history_matches, ApilogueApp, AuthKind, AuthLocation, BodyMode, MainScreen, RenameTarget,
+    RequestBodyKind, RequestTab, ResponseState, ResponseTab, SettingsTab, SidebarTab, SyncStatus,
+    View,
 };
-use apilogue_storage::{CollectionData, RequestData};
+use apilogue_storage::{CollectionData, HistoryEntry, RequestData};
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
 use crate::ui::*;
@@ -274,7 +275,39 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
                     .into_any_element()
             });
 
-        let mut list = col().px(px(8.)).pb(px(8.));
+        let query = app.history_search_input.read(cx).value().to_string();
+        let search = row()
+            .flex_none()
+            .mx(px(10.))
+            .mb(px(6.))
+            .h(px(30.))
+            .px(px(8.))
+            .gap(px(6.))
+            .rounded(px(7.))
+            .bg(t.input)
+            .border_1()
+            .border_color(t.line)
+            .child(icon(Ic::Search, t.text_faint, 11.))
+            .child(
+                div().flex_1().min_w(px(0.)).child(
+                    Input::new(&app.history_search_input)
+                        .appearance(false)
+                        .bordered(false)
+                        .focus_bordered(false)
+                        .h(px(26.))
+                        .w_full()
+                        .text_size(px(11.5))
+                        .text_color(t.text),
+                ),
+            );
+
+        let filtered: Vec<(usize, &HistoryEntry)> = app
+            .history
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| history_matches(entry, &query))
+            .collect();
+        let mut list = col().px(px(8.)).pb(px(8.)).gap(px(1.));
         if app.history.is_empty() {
             list = list.child(
                 col()
@@ -285,8 +318,18 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
                     .child(normal("暂无请求历史", 11.5, t.text_faint))
                     .child(normal("发送请求后会自动记录", 10.5, t.text_faint)),
             );
+        } else if filtered.is_empty() {
+            list = list.child(
+                col()
+                    .items_center()
+                    .pt(px(70.))
+                    .gap(px(6.))
+                    .child(icon(Ic::Search, t.text_faint, 20.))
+                    .child(normal("没有匹配的历史记录", 11.5, t.text_faint))
+                    .child(normal("尝试修改关键词或清空搜索", 10.5, t.text_faint)),
+            );
         } else {
-            for (idx, entry) in app.history.iter().enumerate() {
+            for (idx, entry) in filtered {
                 let method = CoreMethod::from_name(&entry.method).unwrap_or(CoreMethod::Get);
                 let m_ui = ui_method(method);
                 let (status_txt, status_color) = match entry.status {
@@ -303,27 +346,57 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
                     sub = sub.child(normal(format!("{ms} ms"), 10.5, t.text_faint));
                 }
                 sub = sub.child(normal(entry.time.clone(), 10.5, t.text_faint));
+                let method_tag_el = method_tag(&t, m_ui, 17., 34., 9.);
+                let main = row()
+                    .id(("hist", idx))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .gap(px(8.))
+                    .items_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.restore_history(idx, window, cx);
+                    }))
+                    .child(method_tag_el)
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .child(normal(entry.url.clone(), 11.5, t.text_2).truncate()),
+                            )
+                            .child(sub),
+                    );
+                let save_id = SharedString::from(format!("hist-save-{idx}"));
+                let del_id = SharedString::from(format!("hist-del-{idx}"));
                 list = list.child(
                     row()
-                        .id(("hist", idx))
-                        .h(px(50.))
-                        .px(px(8.))
-                        .gap(px(8.))
+                        .h(px(52.))
+                        .px(px(4.))
+                        .gap(px(1.))
                         .rounded(px(7.))
-                        .cursor_pointer()
                         .hover(move |s| s.bg(t.panel))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.restore_history(idx, window, cx);
-                        }))
-                        .child(method_tag(&t, m_ui, 17., 34., 9.))
-                        .child(
-                            col()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .gap(px(3.))
-                                .child(normal(entry.url.clone(), 11.5, t.text_2).truncate())
-                                .child(sub),
-                        ),
+                        .child(main)
+                        .child(tree_btn(
+                            &t,
+                            cx,
+                            save_id,
+                            Ic::Save,
+                            t.text_faint,
+                            move |this, window, cx| this.save_history_as_request(idx, window, cx),
+                        ))
+                        .child(tree_btn(
+                            &t,
+                            cx,
+                            del_id,
+                            Ic::Trash,
+                            t.text_faint,
+                            move |this, _window, cx| this.delete_history_entry(idx, cx),
+                        )),
                 );
             }
         }
@@ -332,6 +405,7 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
             .flex_1()
             .min_h(px(0.))
             .child(head)
+            .child(search)
             .child(
                 div()
                     .id("history-list")
@@ -2155,7 +2229,14 @@ fn response_actions(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
                 .on_click(cx.listener(|this, _, _, cx| this.copy_response(cx)))
                 .child(icon_btn(Ic::Copy, t.text_muted, 13., 24., t.panel_2)),
         )
-        .child(icon_btn(Ic::Save, t.text_muted, 13., 24., t.panel_2))
+        .child(
+            div()
+                .id("res-save")
+                .rounded(px(7.))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| this.save_response_file(window, cx)))
+                .child(icon_btn(Ic::Save, t.text_muted, 13., 24., t.panel_2)),
+        )
         .child(icon_btn(Ic::More, t.text_muted, 13., 24., t.panel_2))
         .into_any_element()
 }
@@ -2546,7 +2627,7 @@ fn response_tools(
         )
         .child(
             row()
-                .w(px(150.))
+                .w(px(170.))
                 .h(px(26.))
                 .px(px(8.))
                 .gap(px(6.))
@@ -2555,7 +2636,18 @@ fn response_tools(
                 .border_1()
                 .border_color(t.line)
                 .child(icon(Ic::Search, t.text_faint, 11.))
-                .child(normal("搜索响应…", 11.5, t.text_faint)),
+                .child(
+                    div().flex_1().min_w(px(0.)).child(
+                        Input::new(&app.response_search_input)
+                            .appearance(false)
+                            .bordered(false)
+                            .focus_bordered(false)
+                            .h(px(24.))
+                            .w_full()
+                            .text_size(px(11.5))
+                            .text_color(t.text),
+                    ),
+                ),
         )
         .child(icon_btn(Ic::Link, t.text_muted, 13., 24., t.panel_2))
         .into_any_element()
@@ -2894,6 +2986,14 @@ fn body_to_lines(
     (lines, note)
 }
 
+fn code_line_text(line: &CodeLine) -> String {
+    let mut out = String::new();
+    for tok in &line.toks {
+        out.push_str(&tok.text);
+    }
+    out
+}
+
 fn raw_lines(text: &str, t: &Tokens) -> Vec<CodeLine> {
     text.lines()
         .map(|line| CodeLine {
@@ -2914,7 +3014,15 @@ fn code_scroll(t: &Tokens, lines: &[CodeLine], note: Option<&str>) -> AnyElement
             row()
                 .h(px(LINE_H))
                 .pl(px(16.))
-                .child(normal("（响应体为空）", 12., t.text_faint)),
+                .child(normal(
+                    if note.is_some() {
+                        "（无匹配行）"
+                    } else {
+                        "（响应体为空）"
+                    },
+                    12.,
+                    t.text_faint,
+                )),
         );
     }
     for (idx, line) in lines.iter().enumerate() {
@@ -3056,7 +3164,25 @@ fn success_panel(
         ResponseTab::Tests => tests_panel(app, &t),
         ResponseTab::Body => {
             let pretty = app.body_mode == BodyMode::Pretty;
-            let (lines, note) = body_to_lines(&data.body_text, &t, data.body_bytes_len, pretty);
+            let (lines, mut note) = body_to_lines(&data.body_text, &t, data.body_bytes_len, pretty);
+            let query = app.response_search_input.read(cx).value().trim().to_string();
+            let lines = if query.is_empty() {
+                lines
+            } else {
+                let total = lines.len();
+                let needle = query.to_lowercase();
+                let matched: Vec<CodeLine> = lines
+                    .into_iter()
+                    .filter(|line| code_line_text(line).to_lowercase().contains(&needle))
+                    .collect();
+                note = Some(format!(
+                    "搜索「{}」：匹配 {} / {} 行",
+                    query,
+                    matched.len(),
+                    total
+                ));
+                matched
+            };
             code_scroll(&t, &lines, note.as_deref())
         }
     };
@@ -3076,6 +3202,20 @@ fn success_panel(
             .gap(px(5.))
             .child(icon(Ic::Check, t.ok, 13.))
             .child(txt("已复制到剪贴板", 11., t.ok_text, FontWeight::SEMIBOLD))
+    } else if let Some(path) = &app.response_saved {
+        let name = std::path::Path::new(path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.clone());
+        row()
+            .gap(px(5.))
+            .child(icon(Ic::Check, t.ok, 13.))
+            .child(
+                div()
+                    .max_w(px(260.))
+                    .overflow_hidden()
+                    .child(txt(format!("已保存到 {name}"), 11., t.ok_text, FontWeight::SEMIBOLD).truncate()),
+            )
     } else {
         row()
             .gap(px(5.))

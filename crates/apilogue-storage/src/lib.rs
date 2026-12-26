@@ -24,6 +24,11 @@ pub struct HistoryEntry {
     pub ok: bool,
     /// Pre-formatted display time, e.g. `12-26 16:40`.
     pub time: String,
+    /// Snapshot of the request as sent (headers / body / auth / scripts /
+    /// settings) so history can restore the full request or save it as a new
+    /// request. Old history entries stay readable via `serde(default)`.
+    #[serde(default)]
+    pub request: Option<RequestData>,
 }
 
 /// One variable row inside an environment (or the global scope).
@@ -362,6 +367,22 @@ mod tests {
                 elapsed_ms: Some(12),
                 ok: true,
                 time: "12-26 16:40".into(),
+                request: Some(RequestData {
+                    id: "hist-req".into(),
+                    name: "历史请求".into(),
+                    method: "POST".into(),
+                    url: "{{base_url}}/v1/users".into(),
+                    headers_text: "Accept: application/json".into(),
+                    body_text: "{\"name\":\"林知夏\"}".into(),
+                    body_mode: "raw".into(),
+                    form_fields: vec![FormFieldData::new("name", "林知夏", false, true)],
+                    binary_path: String::new(),
+                    pre_request_script: "console.log('pre');".into(),
+                    test_script: "pm.test('ok', () => {});".into(),
+                    auth: AuthData::default(),
+                    timeout_ms: 12_345,
+                    follow_redirects: false,
+                }),
             }],
             active_environment: "dev".into(),
             environments: vec![EnvironmentData {
@@ -442,6 +463,12 @@ mod tests {
         assert_eq!(loaded, expected);
         assert_eq!(loaded.history.len(), 1);
         assert_eq!(loaded.history[0].status, Some(201));
+        let snapshot = loaded.history[0].request.as_ref().expect("history request snapshot");
+        assert_eq!(snapshot.method, "POST");
+        assert_eq!(snapshot.headers_text, "Accept: application/json");
+        assert_eq!(snapshot.form_fields[0].key, "name");
+        assert_eq!(snapshot.timeout_ms, 12_345);
+        assert!(!snapshot.follow_redirects);
         assert_eq!(loaded.active_environment, "dev");
         assert_eq!(loaded.environments.len(), 1);
         assert_eq!(loaded.environments[0].name, "开发环境");
@@ -510,6 +537,22 @@ mod tests {
     }
 
     #[test]
+    fn old_history_without_request_snapshot_still_loads() {
+        let dir = temp_dir("old-history");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            state_path(&dir),
+            br#"{"history":[{"method":"GET","url":"https://example.com/a","status":200,"elapsed_ms":5,"ok":true,"time":"01-02 03:04"}]}"#,
+        )
+        .unwrap();
+        let loaded = load_state(&dir).unwrap();
+        assert_eq!(loaded.history.len(), 1);
+        assert_eq!(loaded.history[0].url, "https://example.com/a");
+        assert!(loaded.history[0].request.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn missing_and_corrupted_files_do_not_panic() {
         let dir = temp_dir("corrupt");
         assert!(load_state(&dir).is_none());
@@ -563,6 +606,7 @@ mod tests {
                 elapsed_ms: Some(1),
                 ok: true,
                 time: "01-01 00:00".into(),
+                request: None,
             })
             .collect();
         save_state(&dir, &state).unwrap();

@@ -636,9 +636,14 @@ pub struct ApilogueApp {
     pub warnings: Vec<String>,
     /// Recent requests (newest first), persisted to the local data dir.
     pub history: Vec<HistoryEntry>,
+    pub history_search_input: Entity<InputState>,
     pub data_dir: PathBuf,
     /// Whether the response body was copied since the last send.
     pub copied: bool,
+    /// Response search query (filters Body lines in success state).
+    pub response_search_input: Entity<InputState>,
+    /// Path the response body was last saved to (shown in the response strip).
+    pub response_saved: Option<String>,
     /// All environments (persisted model; the active one is mirrored by `env_rows`).
     pub environments: Vec<EnvironmentData>,
     pub globals: Vec<VariableData>,
@@ -944,6 +949,28 @@ impl ApilogueApp {
                 _ => {}
             },
         );
+        let history_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索历史（方法 / URL / 状态）")
+        });
+        let history_search_sub = cx.subscribe_in(
+            &history_search_input,
+            window,
+            |_this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            },
+        );
+        let response_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索响应…")
+        });
+        let response_search_sub = cx.subscribe_in(
+            &response_search_input,
+            window,
+            |_this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            },
+        );
 
         let url_sub = cx.subscribe_in(
             &url_input,
@@ -1133,6 +1160,8 @@ impl ApilogueApp {
             import_sub,
             runner_iterations_sub,
             runner_data_sub,
+            history_search_sub,
+            response_search_sub,
         ];
         subscriptions.extend(script_subs);
         subscriptions.extend(form_subs);
@@ -1191,8 +1220,11 @@ impl ApilogueApp {
             script_error: None,
             warnings: Vec::new(),
             history: saved.history,
+            history_search_input,
             data_dir,
             copied: false,
+            response_search_input,
+            response_saved: None,
             environments,
             globals,
             active_environment,
@@ -3673,6 +3705,39 @@ impl ApilogueApp {
         }
     }
 
+    /// Snapshot of the current editor as a `RequestData` (used for history and
+    /// saving history entries as requests).
+    fn editor_request_snapshot(&self, cx: &App) -> RequestData {
+        let name = self
+            .active_request_names()
+            .map(|(_, n)| n)
+            .unwrap_or_else(|| "历史请求".to_string());
+        RequestData {
+            id: self.active_request.clone().unwrap_or_default(),
+            name,
+            method: self.method.as_str().to_string(),
+            url: self.url_input.read(cx).value().to_string(),
+            headers_text: self.headers_input.read(cx).value().to_string(),
+            body_text: self.body_input.read(cx).value().to_string(),
+            body_mode: self.request_body_kind.id().to_string(),
+            form_fields: self.current_form_fields(cx),
+            binary_path: self.binary_path_input.read(cx).value().to_string(),
+            pre_request_script: self.pre_script_input.read(cx).value().to_string(),
+            test_script: self.test_script_input.read(cx).value().to_string(),
+            auth: AuthData {
+                kind: self.auth_kind.id().to_string(),
+                token: self.auth_token_input.read(cx).value().to_string(),
+                username: self.auth_user_input.read(cx).value().to_string(),
+                password: self.auth_pass_input.read(cx).value().to_string(),
+                api_key_name: self.auth_key_name_input.read(cx).value().to_string(),
+                api_key_value: self.auth_key_value_input.read(cx).value().to_string(),
+                api_key_in: self.auth_location.id().to_string(),
+            },
+            timeout_ms: self.timeout_setting(cx).0,
+            follow_redirects: self.follow_redirects,
+        }
+    }
+
     fn push_history(
         &mut self,
         method: String,
@@ -3680,6 +3745,7 @@ impl ApilogueApp {
         status: Option<u16>,
         elapsed_ms: Option<u64>,
         ok: bool,
+        request: Option<RequestData>,
     ) {
         self.history.insert(
             0,
@@ -3690,26 +3756,138 @@ impl ApilogueApp {
                 elapsed_ms,
                 ok,
                 time: now_display(),
+                request,
             },
         );
         self.history.truncate(MAX_HISTORY);
     }
 
-    /// Restore a history entry into the request editor.
+    /// Restore a history entry into the request editor (full snapshot when
+    /// available, otherwise method + URL as in older state files).
     pub fn restore_history(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.history.get(index).cloned() else {
             return;
         };
-        if let Some(method) = Method::from_name(&entry.method) {
-            self.method = method;
+        if let Some(snapshot) = &entry.request {
+            let mut snapshot = snapshot.clone();
+            if snapshot.method.trim().is_empty() {
+                snapshot.method = entry.method.clone();
+            }
+            if snapshot.url.trim().is_empty() {
+                snapshot.url = entry.url.clone();
+            }
+            if Method::from_name(&snapshot.method).is_none() {
+                snapshot.method = "GET".into();
+            }
+            self.load_request_into_editor(&snapshot, window, cx);
+        } else {
+            if let Some(method) = Method::from_name(&entry.method) {
+                self.method = method;
+            }
+            let url = entry.url.clone();
+            self.url_input
+                .update(cx, |state, cx| state.set_value(url, window, cx));
+            self.rebuild_param_rows_from_url(window, cx);
         }
-        let url = entry.url.clone();
-        self.url_input
-            .update(cx, |state, cx| state.set_value(url, window, cx));
-        self.rebuild_param_rows_from_url(window, cx);
         self.warnings.clear();
         self.persist(cx);
         cx.notify();
+    }
+
+    /// Save a history entry as a new request in the active collection.
+    pub fn save_history_as_request(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.history.get(index).cloned() else {
+            return;
+        };
+        let mut request = entry.request.clone().unwrap_or_else(|| RequestData {
+            id: String::new(),
+            name: String::new(),
+            method: entry.method.clone(),
+            url: entry.url.clone(),
+            headers_text: "Accept: application/json".into(),
+            body_text: String::new(),
+            body_mode: "none".into(),
+            form_fields: Vec::new(),
+            binary_path: String::new(),
+            pre_request_script: String::new(),
+            test_script: String::new(),
+            auth: AuthData::default(),
+            timeout_ms: 30_000,
+            follow_redirects: true,
+        });
+        let id = new_id("req");
+        request.id = id.clone();
+        request.name = history_request_name(&entry.method, &entry.url);
+        if request.method.trim().is_empty() {
+            request.method = entry.method.clone();
+        }
+        if request.url.trim().is_empty() {
+            request.url = entry.url.clone();
+        }
+        if Method::from_name(&request.method).is_none() {
+            request.method = "GET".into();
+        }
+        let mut target = self
+            .active_request
+            .as_deref()
+            .and_then(|rid| self.collection_id_of_request(rid))
+            .or_else(|| self.collections.first().map(|c| c.id.clone()));
+        if target.is_none() {
+            self.add_collection(cx);
+            target = self.collections.last().map(|c| c.id.clone());
+        }
+        if let Some(cid) = target {
+            if let Some(col) = self.collections.iter_mut().find(|c| c.id == cid) {
+                col.requests.push(request);
+            }
+            self.collapsed_collections.retain(|c| c != &cid);
+        }
+        self.open_request(id, window, cx);
+    }
+
+    pub fn delete_history_entry(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.history.len() {
+            self.history.remove(index);
+            self.persist(cx);
+            cx.notify();
+        }
+    }
+
+    /// Save the current response body to a user-chosen file.
+    pub fn save_response_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ResponseState::Success(data) = &self.response else {
+            return;
+        };
+        let body = data.body_text.clone();
+        let is_json = data
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.to_ascii_lowercase().contains("json"))
+            || serde_json::from_str::<serde_json::Value>(&body).is_ok();
+        let suggested = if is_json { "response.json" } else { "response.txt" };
+        let directory = std::env::current_dir().unwrap_or_else(|_| self.data_dir.clone());
+        let rx = cx.prompt_for_new_path(&directory, Some(suggested));
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    match std::fs::write(&path, body.as_bytes()) {
+                        Ok(_) => {
+                            this.response_saved = Some(path.to_string_lossy().to_string());
+                        }
+                        Err(err) => {
+                            this.warnings = vec![format!("保存响应失败：{err}")];
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// Copy the current response body to the system clipboard.
@@ -3858,11 +4036,13 @@ impl ApilogueApp {
             return;
         }
         self.copied = false;
+        self.response_saved = None;
         self.test_results.clear();
         self.script_logs.clear();
         self.script_error = None;
 
         let raw_url = self.url_input.read(cx).value().to_string();
+        let history_request = self.editor_request_snapshot(cx);
         let pre_script = self.pre_script_input.read(cx).value().to_string();
         if !pre_script.trim().is_empty() {
             let script_req = self.script_request_snapshot(cx);
@@ -3885,7 +4065,14 @@ impl ApilogueApp {
                 let message = format!("Pre-request 脚本执行失败：{first_line}");
                 self.script_error = Some(format!("Pre-request 脚本错误：{err}"));
                 let method_str = self.method.as_str().to_string();
-                self.push_history(method_str, raw_url, None, None, false);
+                self.push_history(
+                    method_str,
+                    raw_url,
+                    None,
+                    None,
+                    false,
+                    Some(history_request.clone()),
+                );
                 self.response = ResponseState::Error(message);
                 self.persist(cx);
                 cx.notify();
@@ -3993,6 +4180,7 @@ impl ApilogueApp {
                         .as_ref()
                         .map(|bytes| String::from_utf8_lossy(bytes).to_string()),
                 };
+                let history_snapshot = history_request;
                 let background = cx.background_spawn(async move { apilogue_http::send(&prepared) });
                 cx.spawn_in(window, async move |this, cx| {
                     let result = background.await;
@@ -4035,7 +4223,14 @@ impl ApilogueApp {
                             Ok(data) => (Some(data.status), Some(data.elapsed_ms as u64), true),
                             Err(_) => (None, None, false),
                         };
-                        this.push_history(method_str, raw_url, status, elapsed, ok);
+                        this.push_history(
+                            method_str,
+                            raw_url,
+                            status,
+                            elapsed,
+                            ok,
+                            Some(history_snapshot),
+                        );
                         this.response = match result {
                             Ok(data) => ResponseState::Success(data),
                             Err(err) => ResponseState::Error(err.to_string()),
@@ -4049,7 +4244,14 @@ impl ApilogueApp {
             Err(err) => {
                 self.warnings = pre_warnings;
                 let method_str = self.method.as_str().to_string();
-                self.push_history(method_str, raw_url, None, None, false);
+                self.push_history(
+                    method_str,
+                    raw_url,
+                    None,
+                    None,
+                    false,
+                    Some(history_request.clone()),
+                );
                 self.response = ResponseState::Error(err.to_string());
                 self.persist(cx);
                 cx.notify();
@@ -4793,6 +4995,69 @@ fn execute_runner_request(
     }
 }
 
+pub fn history_matches(entry: &HistoryEntry, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    if entry.method.to_lowercase().contains(&q)
+        || entry.url.to_lowercase().contains(&q)
+        || entry.time.to_lowercase().contains(&q)
+    {
+        return true;
+    }
+    if let Some(code) = entry.status {
+        if code.to_string().contains(&q) {
+            return true;
+        }
+    }
+    if entry.ok && (q == "成功" || "success".contains(&q)) {
+        return true;
+    }
+    if !entry.ok && (q == "失败" || q == "error" || q == "fail") {
+        return true;
+    }
+    false
+}
+
+/// Suggested request name when saving a history entry: `METHOD target` where
+/// target is the last URL path segment or the host.
+fn history_request_name(method: &str, url: &str) -> String {
+    let method = method.trim().to_ascii_uppercase();
+    let no_query = url.trim().split(['?', '#']).next().unwrap_or("");
+    let without_scheme = no_query
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(no_query);
+    let path = without_scheme
+        .split_once('/')
+        .map(|(_, path)| path)
+        .unwrap_or("");
+    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or("").trim();
+    let target = if !last.is_empty() {
+        last
+    } else {
+        without_scheme
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("")
+    };
+    if target.is_empty() {
+        if method.is_empty() {
+            "历史请求".to_string()
+        } else {
+            format!("{method} 请求")
+        }
+    } else if method.is_empty() {
+        target.to_string()
+    } else {
+        format!("{method} {target}")
+    }
+}
+
 fn parse_headers_text(text: &str) -> (Vec<KeyValue>, Vec<String>) {
     let mut headers = Vec::new();
     let mut notes = Vec::new();
@@ -4828,8 +5093,8 @@ mod tests {
     // and shadow the built-in `#[test]` attribute.
     use super::{
         apply_auth, build_runner_report, curl_name_from_url, default_collections, default_open_tabs,
-        header_exists, next_tab_index, parse_headers_text, request_in, AuthKind, AuthLocation,
-        RunResult,
+        header_exists, history_matches, history_request_name, next_tab_index, parse_headers_text,
+        request_in, AuthKind, AuthLocation, HistoryEntry, RunResult,
     };
     use apilogue_core::{parse_query, KeyValue, Method, RequestSpec};
     use std::collections::{BTreeMap, HashSet};
@@ -5034,6 +5299,50 @@ mod tests {
         assert!(!header_exists(&headers, "authorization"));
         assert!(header_exists(&headers, "x-tenant-id"));
         assert!(!header_exists(&headers, "missing"));
+    }
+
+    fn history_entry(method: &str, url: &str, status: Option<u16>, ok: bool) -> HistoryEntry {
+        HistoryEntry {
+            method: method.into(),
+            url: url.into(),
+            status,
+            elapsed_ms: Some(12),
+            ok,
+            time: "12-26 16:40".into(),
+            request: None,
+        }
+    }
+
+    #[test]
+    fn history_search_matches_method_url_status_and_result() {
+        let get = history_entry("GET", "{{base_url}}/v1/users?page=2", Some(200), true);
+        let bad = history_entry("POST", "{{base_url}}/v1/orders", None, false);
+        assert!(history_matches(&get, ""));
+        assert!(history_matches(&get, "get"));
+        assert!(history_matches(&get, "USERS"));
+        assert!(history_matches(&get, "200"));
+        assert!(history_matches(&get, "成功"));
+        assert!(!history_matches(&get, "orders"));
+        assert!(history_matches(&bad, "post"));
+        assert!(history_matches(&bad, "失败"));
+        assert!(!history_matches(&bad, "201"));
+    }
+
+    #[test]
+    fn history_request_name_uses_path_segment_or_host() {
+        assert_eq!(
+            history_request_name("post", "{{base_url}}/v1/users?page=2"),
+            "POST users"
+        );
+        assert_eq!(
+            history_request_name("GET", "https://api.example.com/v1/orders/"),
+            "GET orders"
+        );
+        assert_eq!(
+            history_request_name("GET", "https://api.example.com"),
+            "GET api.example.com"
+        );
+        assert_eq!(history_request_name("", ""), "历史请求");
     }
 
     #[test]
