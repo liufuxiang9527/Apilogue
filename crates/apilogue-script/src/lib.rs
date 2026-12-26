@@ -46,6 +46,8 @@ pub struct ScriptVariables {
     pub globals: BTreeMap<String, String>,
     /// Collection variables (reserved; currently empty).
     pub collection: BTreeMap<String, String>,
+    /// Current runner data-file row (`pm.iterationData`).
+    pub iteration_data: BTreeMap<String, String>,
     /// Local (script-only) variables.
     pub local: BTreeMap<String, String>,
 }
@@ -167,6 +169,7 @@ pub fn run_script(
             "environment": vars.environment,
             "globals": vars.globals,
             "collection": vars.collection,
+            "iterationData": vars.iteration_data,
             "variables": vars.local,
         });
         let input_json = serde_json::to_string(&input).unwrap_or_else(|_| "{}".to_string());
@@ -319,6 +322,7 @@ mod tests {
                 ("region".into(), "cn".into()),
             ]),
             collection: BTreeMap::new(),
+            iteration_data: BTreeMap::new(),
             local: BTreeMap::new(),
         }
     }
@@ -412,6 +416,37 @@ mod tests {
                 VariableMutation { scope: "variables".into(), key: "local_only".into(), value: Some("x".into()) },
             ]
         );
+    }
+
+    #[test]
+    fn iteration_data_is_exposed_and_overrides_environment_in_variables() {
+        let mut vars_with_data = vars();
+        vars_with_data.iteration_data.insert("token".into(), "data-token".into());
+        vars_with_data.iteration_data.insert("email".into(), "row@example.com".into());
+        let out = run_script(
+            r#"
+            pm.test("iteration data", () => {
+                pm.expect(pm.iterationData.get("email")).to.equal("row@example.com");
+                pm.expect(pm.iterationData.has("email")).to.be.true;
+                pm.expect(pm.iterationData.get("missing")).to.be.undefined;
+                pm.expect(pm.variables.get("token")).to.equal("data-token");
+                pm.expect(pm.variables.get("tenant")).to.equal("acme");
+                pm.expect(pm.variables.replaceIn("{{email}} / {{token}}")).to.equal("row@example.com / data-token");
+            });
+            pm.variables.set("token", "local-token");
+            pm.test("local beats data", () => {
+                pm.expect(pm.variables.get("token")).to.equal("local-token");
+            });
+            "#,
+            ScriptPhase::Tests,
+            &req(),
+            Some(&resp()),
+            &vars_with_data,
+            3000,
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert!(out.tests[0].passed, "{:?}", out.tests[0].error);
+        assert!(out.tests[1].passed, "{:?}", out.tests[1].error);
     }
 
     #[test]

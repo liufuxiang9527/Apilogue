@@ -6,6 +6,7 @@ const __apilogue = (() => {
   const env = Object.assign({}, input.environment || {});
   const globals = Object.assign({}, input.globals || {});
   const collection = Object.assign({}, input.collection || {});
+  const iterationData = Object.assign({}, input.iterationData || {});
   const local = Object.assign({}, input.variables || {});
 
   const fmt = (v) => {
@@ -58,8 +59,9 @@ const __apilogue = (() => {
   const variablesApi = {
     get: (key) => {
       if (Object.prototype.hasOwnProperty.call(local, key)) return local[key];
-      if (Object.prototype.hasOwnProperty.call(collection, key)) return collection[key];
+      if (Object.prototype.hasOwnProperty.call(iterationData, key)) return iterationData[key];
       if (Object.prototype.hasOwnProperty.call(env, key)) return env[key];
+      if (Object.prototype.hasOwnProperty.call(collection, key)) return collection[key];
       if (Object.prototype.hasOwnProperty.call(globals, key)) return globals[key];
       return undefined;
     },
@@ -71,7 +73,7 @@ const __apilogue = (() => {
         const v = variablesApi.get(key);
         return v === undefined ? match : v;
       }),
-    toObject: () => Object.assign({}, globals, collection, env, local),
+    toObject: () => Object.assign({}, globals, collection, env, iterationData, local),
   };
 
   const makeHeaders = (pairs) => {
@@ -439,7 +441,11 @@ const __apilogue = (() => {
     globals: globalsApi,
     collectionVariables: collectionApi,
     variables: variablesApi,
-    iterationData: { get: () => undefined, has: () => false },
+    iterationData: {
+      get: (key) => (Object.prototype.hasOwnProperty.call(iterationData, key) ? iterationData[key] : undefined),
+      has: (key) => Object.prototype.hasOwnProperty.call(iterationData, key),
+      toObject: () => Object.assign({}, iterationData),
+    },
     request: request,
     response: buildResponse(input.response),
     test: runTest,

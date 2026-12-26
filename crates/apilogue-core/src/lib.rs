@@ -11,6 +11,7 @@ mod curl;
 mod model;
 mod postman;
 mod query;
+mod runner_data;
 mod template;
 
 pub use curl::{export_curl, parse_curl, CurlFormField, CurlRequest};
@@ -19,6 +20,7 @@ pub use postman::{
     parse_postman_collection, PostmanAuth, PostmanBody, PostmanCollection, PostmanFormField,
     PostmanRequest, PostmanVariable,
 };
+pub use runner_data::{parse_runner_data, RunnerData};
 pub use query::{build_url_with_query, parse_query, split_url};
 pub use template::{resolve_template, TemplateResult};
 

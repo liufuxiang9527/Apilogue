@@ -39,7 +39,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                                 .min_w(px(0.))
                                 .h_full()
                                 .gap(px(12.))
-                                .child(results_card(app, &t))
+                                .child(results_card(app, &t, cx))
                                 .child(console_card(app, &t, cx)),
                         ),
                 ),
@@ -170,6 +170,17 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
         .unwrap_or(1)
         .min(50);
     let env_name = app.active_env_name();
+    let data_ok = app
+        .runner_data_info
+        .as_ref()
+        .filter(|info| info.error.is_none());
+    let run_mode_text = match data_ok {
+        Some(info) => format!(
+            "数据文件 {}（{} 行，每行 1 次迭代）",
+            info.file_name, info.rows
+        ),
+        None => format!("迭代 {iterations} 次"),
+    };
 
     let (tone, status_text) = match app.runner_status {
         RunnerStatus::Idle => (Tone::Neutral, "未运行".to_string()),
@@ -209,7 +220,7 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
                 .child(bold("集合运行器", 17., t.text))
                 .child(normal(
                     format!(
-                        "{collection_name} · {req_count} 个请求 · 迭代 {iterations} 次 · 环境 {env_name} · Pre-request / Tests 真实执行",
+                        "{collection_name} · {req_count} 个请求 · {run_mode_text} · 环境 {env_name} · Pre-request / Tests 真实执行",
                     ),
                     11.5,
                     t.text_muted,
@@ -298,7 +309,95 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
         })));
     }
 
-    col().flex_none().gap(px(8.)).child(top).child(chips).into_any_element()
+    let data_input = Input::new(&app.runner_data_path_input)
+        .appearance(false)
+        .bordered(false)
+        .focus_bordered(false)
+        .h(px(26.))
+        .w_full()
+        .text_size(px(11.))
+        .font_family(MONO_FONT)
+        .text_color(t.text_2);
+    let info_el: AnyElement = match &app.runner_data_info {
+        Some(info) if info.error.is_some() => row()
+            .gap(px(5.))
+            .child(icon(Ic::Alert, t.danger_text, 12.))
+            .child(
+                div().flex_1().min_w(px(0.)).overflow_hidden().child(
+                    normal(
+                        info.error.clone().unwrap_or_default(),
+                        10.5,
+                        t.danger_text,
+                    )
+                    .truncate(),
+                ),
+            )
+            .into_any_element(),
+        Some(info) => row()
+            .gap(px(5.))
+            .child(icon(Ic::Check, t.ok, 12.))
+            .child(
+                div().flex_1().min_w(px(0.)).overflow_hidden().child(
+                    normal(
+                        format!(
+                            "{} · {} 行 · 列：{}",
+                            info.file_name,
+                            info.rows,
+                            info.columns.join(", ")
+                        ),
+                        10.5,
+                        t.text_muted,
+                    )
+                    .truncate(),
+                ),
+            )
+            .into_any_element(),
+        None => div()
+            .child(normal(
+                "未使用数据文件：按迭代次数运行；每行数据可通过 pm.iterationData 读取，也可在 {{变量}} 中直接引用列名",
+                10.5,
+                t.text_faint,
+            ))
+            .into_any_element(),
+    };
+    let data_row = row()
+        .flex_none()
+        .gap(px(8.))
+        .items_center()
+        .child(normal("数据文件", 11., t.text_faint))
+        .child(
+            row()
+                .flex_none()
+                .w(px(360.))
+                .h(px(28.))
+                .px(px(9.))
+                .gap(px(6.))
+                .rounded(px(7.))
+                .bg(t.input)
+                .border_1()
+                .border_color(t.line)
+                .child(icon(Ic::File, t.text_faint, 12.))
+                .child(div().flex_1().min_w(px(0.)).child(data_input)),
+        )
+        .child(
+            button(&t, BtnKind::Secondary, Some(Ic::Folder), "选择数据文件…", 28., true)
+                .id("runner-data-pick")
+                .on_click(cx.listener(|this, _, window, cx| this.pick_runner_data_file(window, cx))),
+        )
+        .child(
+            button(&t, BtnKind::Secondary, None, "加载", 28., true)
+                .id("runner-data-load")
+                .on_click(cx.listener(|this, _, _, cx| this.preview_runner_data(cx))),
+        )
+        .child(div().flex_1().min_w(px(0.)).child(info_el));
+
+    col()
+        .flex_none()
+        .gap(px(8.))
+        .child(top)
+        .child(chips)
+        .child(data_row)
+        .into_any_element()
 }
 
 /* ----------------------------- metrics ----------------------------- */
@@ -636,12 +735,46 @@ fn queue_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
                 .px(px(14.))
                 .py(px(9.))
                 .gap(px(8.))
-                .child(icon(Ic::Globe, t.text_faint, 13.))
-                .child(normal(format!("使用当前环境 · {}", app.active_env_name()), 11., t.text_faint))
-                .child(div().flex_1())
+                .child(icon(
+                    if app.runner_data_info.as_ref().is_some_and(|i| i.error.is_none()) {
+                        Ic::File
+                    } else {
+                        Ic::Globe
+                    },
+                    t.text_faint,
+                    13.,
+                ))
+                .child(
+                    div().flex_1().min_w(px(0.)).overflow_hidden().child(
+                        normal(
+                            queue_footer_text(app, current_iteration, running),
+                            11.,
+                            t.text_faint,
+                        )
+                        .truncate(),
+                    ),
+                )
                 .child(normal("脚本 / 断言真实执行", 11., t.text_faint)),
         )
         .into_any_element()
+}
+
+fn queue_footer_text(app: &ApilogueApp, current_iteration: usize, running: bool) -> String {
+    if let Some(info) = app
+        .runner_data_info
+        .as_ref()
+        .filter(|info| info.error.is_none())
+    {
+        if running || app.runner_done > 0 {
+            let row_no = current_iteration.max(1).min(info.rows.max(1));
+            return format!(
+                "数据文件 {} · 当前第 {}/{} 行",
+                info.file_name, row_no, info.rows
+            );
+        }
+        return format!("数据文件 {} · 共 {} 行", info.file_name, info.rows);
+    }
+    format!("使用当前环境 · {}", app.active_env_name())
 }
 
 /* ----------------------------- results ----------------------------- */
@@ -738,11 +871,42 @@ fn result_row(t: &Tokens, result: &RunResult) -> AnyElement {
         .into_any_element()
 }
 
-fn results_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
+fn results_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
     let total = app.runner_results.len();
     let passed = app.runner_results.iter().filter(|r| r.passed()).count();
     let failed = total.saturating_sub(passed);
+    let export_btn: AnyElement = if total == 0 {
+        div()
+            .h(px(24.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .rounded(px(6.))
+            .bg(t.bg_2)
+            .border_1()
+            .border_color(t.line)
+            .child(icon(Ic::Download, t.text_faint, 11.))
+            .child(normal("导出 JSON", 11., t.text_faint))
+            .into_any_element()
+    } else {
+        row()
+            .id("runner-export-report")
+            .h(px(24.))
+            .px(px(8.))
+            .gap(px(4.))
+            .rounded(px(6.))
+            .bg(t.panel)
+            .border_1()
+            .border_color(t.line)
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.panel_2))
+            .on_click(cx.listener(|this, _, window, cx| this.export_runner_report(window, cx)))
+            .child(icon(Ic::Download, t.text_muted, 11.))
+            .child(normal("导出 JSON", 11., t.text_2))
+            .into_any_element()
+    };
     let body: AnyElement = if total == 0 {
         col()
             .items_center()
@@ -789,6 +953,7 @@ fn results_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
                 .child(
                     row()
                         .gap(px(4.))
+                        .child(export_btn)
                         .child(fchip(&t, "全部", total.to_string(), Some(t.text_faint), true))
                         .child(fchip(&t, "通过", passed.to_string(), Some(t.ok), false))
                         .child(fchip(&t, "失败", failed.to_string(), Some(t.danger), false)),

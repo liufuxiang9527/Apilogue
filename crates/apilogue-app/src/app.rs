@@ -217,6 +217,15 @@ struct RunnerJobOutput {
     mutations: Vec<apilogue_script::VariableMutation>,
 }
 
+/// Parsed runner data-file summary shown in the runner header.
+#[derive(Clone, Debug, Default)]
+pub struct RunnerDataInfo {
+    pub file_name: String,
+    pub rows: usize,
+    pub columns: Vec<String>,
+    pub error: Option<String>,
+}
+
 /// What is currently being renamed inline in the collection tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenameTarget {
@@ -601,6 +610,9 @@ pub struct ApilogueApp {
     /// Collection runner state (session only).
     pub runner_collection_id: Option<String>,
     pub runner_iterations_input: Entity<InputState>,
+    pub runner_data_path_input: Entity<InputState>,
+    pub runner_data: Option<apilogue_core::RunnerData>,
+    pub runner_data_info: Option<RunnerDataInfo>,
     pub runner_status: RunnerStatus,
     pub runner_total: usize,
     pub runner_done: usize,
@@ -916,6 +928,22 @@ impl ApilogueApp {
                 _ => {}
             },
         );
+        let runner_data_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("可选：CSV / JSON 数据文件路径（每行一次迭代，pm.iterationData 读取）")
+        });
+        let runner_data_sub = cx.subscribe_in(
+            &runner_data_path_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    this.runner_data = None;
+                    this.runner_data_info = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
 
         let url_sub = cx.subscribe_in(
             &url_input,
@@ -1104,6 +1132,7 @@ impl ApilogueApp {
             binary_sub,
             import_sub,
             runner_iterations_sub,
+            runner_data_sub,
         ];
         subscriptions.extend(script_subs);
         subscriptions.extend(form_subs);
@@ -1140,6 +1169,9 @@ impl ApilogueApp {
             import_done: None,
             runner_collection_id: None,
             runner_iterations_input,
+            runner_data_path_input,
+            runner_data: None,
+            runner_data_info: None,
             runner_status: RunnerStatus::Idle,
             runner_total: 0,
             runner_done: 0,
@@ -2258,6 +2290,111 @@ impl ApilogueApp {
         self.runner_logs.truncate(200);
     }
 
+    fn load_runner_data_file(&mut self, path: &str) {
+        let path = path.trim();
+        if path.is_empty() {
+            self.runner_data = None;
+            self.runner_data_info = None;
+            return;
+        }
+        let file_name = std::path::Path::new(path)
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string());
+        let parsed = std::fs::read(path)
+            .map_err(|e| format!("无法读取数据文件 `{path}`：{e}"))
+            .and_then(|bytes| apilogue_core::parse_runner_data(&file_name, &bytes));
+        match parsed {
+            Ok(data) => {
+                self.runner_data_info = Some(RunnerDataInfo {
+                    file_name,
+                    rows: data.rows.len(),
+                    columns: data.columns.clone(),
+                    error: None,
+                });
+                self.runner_data = Some(data);
+            }
+            Err(err) => {
+                self.runner_data_info = Some(RunnerDataInfo {
+                    file_name,
+                    rows: 0,
+                    columns: Vec::new(),
+                    error: Some(err),
+                });
+                self.runner_data = None;
+            }
+        }
+    }
+
+    pub fn preview_runner_data(&mut self, cx: &mut Context<Self>) {
+        let path = self.runner_data_path_input.read(cx).value().to_string();
+        self.load_runner_data_file(&path);
+        cx.notify();
+    }
+
+    pub fn pick_runner_data_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择 CSV / JSON 数据文件".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let text = path.to_string_lossy().to_string();
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.runner_data_path_input
+                        .update(cx, |s, cx| s.set_value(text.clone(), window, cx));
+                    this.load_runner_data_file(&text);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn export_runner_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.runner_results.is_empty() {
+            self.push_runner_log(RunnerLogKind::Info, "暂无可导出的运行结果");
+            cx.notify();
+            return;
+        }
+        let collection_name = self
+            .runner_active_collection_id()
+            .and_then(|id| self.collections.iter().find(|c| c.id == id))
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        let report = build_runner_report(
+            &collection_name,
+            &self.active_env_name(),
+            self.runner_iterations,
+            &self.runner_results,
+        );
+        let directory = std::env::current_dir().unwrap_or_else(|_| self.data_dir.clone());
+        let rx = cx.prompt_for_new_path(&directory, Some("apilogue-runner-report.json"));
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    match std::fs::write(&path, report.as_bytes()) {
+                        Ok(_) => this.push_runner_log(
+                            RunnerLogKind::Ok,
+                            format!("报告已导出：{}", path.display()),
+                        ),
+                        Err(err) => this.push_runner_log(
+                            RunnerLogKind::Fail,
+                            format!("报告导出失败：{err}"),
+                        ),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn start_runner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.runner_status == RunnerStatus::Running {
             return;
@@ -2291,16 +2428,47 @@ impl ApilogueApp {
             cx.notify();
             return;
         }
-        let iterations = self
-            .runner_iterations_input
+        let data_path = self
+            .runner_data_path_input
             .read(cx)
             .value()
             .trim()
-            .parse::<usize>()
-            .ok()
-            .filter(|n| *n >= 1)
-            .unwrap_or(1)
-            .min(50);
+            .to_string();
+        self.load_runner_data_file(&data_path);
+        if let Some(err) = self
+            .runner_data_info
+            .as_ref()
+            .and_then(|info| info.error.clone())
+        {
+            self.runner_status = RunnerStatus::Idle;
+            self.runner_total = 0;
+            self.runner_done = 0;
+            self.push_runner_log(RunnerLogKind::Fail, format!("数据文件错误：{err}"));
+            cx.notify();
+            return;
+        }
+        let data_rows = self.runner_data.as_ref().map(|d| d.rows.len()).unwrap_or(0);
+        let data_info = self
+            .runner_data_info
+            .as_ref()
+            .filter(|info| info.error.is_none())
+            .cloned();
+        let (iterations, truncated) = if data_rows > 0 {
+            (data_rows.min(200), data_rows > 200)
+        } else {
+            (
+                self.runner_iterations_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n >= 1)
+                    .unwrap_or(1)
+                    .min(50),
+                false,
+            )
+        };
         self.runner_run_id = self.runner_run_id.wrapping_add(1);
         self.runner_iterations = iterations;
         self.runner_total = iterations * collection.requests.len();
@@ -2308,16 +2476,23 @@ impl ApilogueApp {
         self.runner_running_request = None;
         self.runner_status = RunnerStatus::Running;
         self.persist(cx);
-        self.push_runner_log(
-            RunnerLogKind::Info,
-            format!(
-                "开始运行 {} · {} 个请求 × {} 次迭代 · 环境 {}",
-                collection.name,
-                collection.requests.len(),
-                iterations,
-                self.active_env_name()
-            ),
+        let mut start_msg = format!(
+            "开始运行 {} · {} 个请求 × {} 次迭代",
+            collection.name,
+            collection.requests.len(),
+            iterations
         );
+        if let Some(info) = &data_info {
+            start_msg.push_str(&format!(
+                " · 数据文件 {}（{} 行）",
+                info.file_name, info.rows
+            ));
+        }
+        start_msg.push_str(&format!(" · 环境 {}", self.active_env_name()));
+        self.push_runner_log(RunnerLogKind::Info, start_msg);
+        if truncated {
+            self.push_runner_log(RunnerLogKind::Info, "数据文件超过 200 行，仅运行前 200 行");
+        }
         cx.notify();
         self.run_next_runner_job(window, cx);
     }
@@ -2366,14 +2541,23 @@ impl ApilogueApp {
         let request_id = request.id.clone();
         let run_id = self.runner_run_id;
         self.runner_running_request = Some(request_id);
+        let iteration_data = self
+            .runner_data
+            .as_ref()
+            .and_then(|data| data.rows.get(iteration.saturating_sub(1)).cloned())
+            .unwrap_or_default();
         let mut vars = self.active_variable_map(cx);
+        for (key, value) in &iteration_data {
+            vars.insert(key.clone(), value.clone());
+        }
         if let Ok(base) = std::env::var("APILOGUE_BASE_URL") {
             let base = base.trim();
             if !base.is_empty() {
                 vars.insert("base_url".to_string(), base.to_string());
             }
         }
-        let script_vars = self.script_variables(cx);
+        let mut script_vars = self.script_variables(cx);
+        script_vars.iteration_data = iteration_data;
         cx.notify();
         let task = cx.background_spawn(async move {
             execute_runner_request(request, iteration, vars, script_vars)
@@ -3578,6 +3762,7 @@ impl ApilogueApp {
             environment,
             globals,
             collection: BTreeMap::new(),
+            iteration_data: BTreeMap::new(),
             local: BTreeMap::new(),
         }
     }
@@ -4347,6 +4532,77 @@ fn apply_mutations_to_maps(
     }
 }
 
+fn build_runner_report(
+    collection_name: &str,
+    environment: &str,
+    iterations: usize,
+    results: &[RunResult],
+) -> String {
+    let total = results.len();
+    let passed = results.iter().filter(|r| r.passed()).count();
+    let tests_total: usize = results.iter().map(|r| r.tests.len()).sum();
+    let tests_passed: usize = results
+        .iter()
+        .map(|r| r.tests.iter().filter(|t| t.passed).count())
+        .sum();
+    let elapsed: Vec<u64> = results.iter().filter_map(|r| r.elapsed_ms).collect();
+    let avg_elapsed = if elapsed.is_empty() {
+        0
+    } else {
+        elapsed.iter().sum::<u64>() / elapsed.len() as u64
+    };
+    let format = time::macros::format_description!(
+        "[year]-[month]-[day] [hour]:[minute]:[second] UTC"
+    );
+    let exported_at = time::OffsetDateTime::now_utc()
+        .format(format)
+        .unwrap_or_default();
+    let result_values: Vec<serde_json::Value> = results
+        .iter()
+        .rev()
+        .map(|r| {
+            serde_json::json!({
+                "iteration": r.iteration,
+                "request": r.request_name,
+                "method": r.method,
+                "url": r.url,
+                "status": r.status,
+                "status_text": r.status_text,
+                "elapsed_ms": r.elapsed_ms,
+                "passed": r.passed(),
+                "error": r.error,
+                "assertions": r.tests.iter().map(|t| serde_json::json!({
+                    "name": t.name,
+                    "passed": t.passed,
+                    "error": t.error,
+                })).collect::<Vec<_>>(),
+                "logs": r.logs.iter().map(|l| serde_json::json!({
+                    "level": l.level,
+                    "message": l.message,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let report = serde_json::json!({
+        "app": "Apilogue",
+        "version": env!("CARGO_PKG_VERSION"),
+        "exported_at": exported_at,
+        "collection": collection_name,
+        "environment": environment,
+        "iterations": iterations,
+        "summary": {
+            "total": total,
+            "passed": passed,
+            "failed": total.saturating_sub(passed),
+            "assertions_total": tests_total,
+            "assertions_passed": tests_passed,
+            "avg_elapsed_ms": avg_elapsed,
+        },
+        "results": result_values,
+    });
+    serde_json::to_string_pretty(&report).unwrap_or_default()
+}
+
 fn execute_runner_request(
     request: RequestData,
     iteration: usize,
@@ -4571,8 +4827,9 @@ mod tests {
     // Import explicitly: `use super::*` would pull gpui's `test` macro into scope
     // and shadow the built-in `#[test]` attribute.
     use super::{
-        apply_auth, curl_name_from_url, default_collections, default_open_tabs, header_exists,
-        next_tab_index, parse_headers_text, request_in, AuthKind, AuthLocation,
+        apply_auth, build_runner_report, curl_name_from_url, default_collections, default_open_tabs,
+        header_exists, next_tab_index, parse_headers_text, request_in, AuthKind, AuthLocation,
+        RunResult,
     };
     use apilogue_core::{parse_query, KeyValue, Method, RequestSpec};
     use std::collections::{BTreeMap, HashSet};
@@ -4785,6 +5042,66 @@ mod tests {
         assert_eq!(next_tab_index(3, 1), Some(1));
         assert_eq!(next_tab_index(2, 5), Some(1));
         assert_eq!(next_tab_index(1, 0), Some(0));
+    }
+
+    #[test]
+    fn runner_report_json_sums_results_and_keeps_assertions() {
+        let ok = RunResult {
+            iteration: 1,
+            request_id: "r1".into(),
+            request_name: "查询用户".into(),
+            method: "GET".into(),
+            url: "https://api.example.com/users".into(),
+            status: Some(200),
+            status_text: "OK".into(),
+            elapsed_ms: Some(40),
+            ok: true,
+            error: None,
+            tests: vec![apilogue_script::TestResult {
+                name: "status 200".into(),
+                passed: true,
+                error: None,
+            }],
+            logs: vec![apilogue_script::ConsoleEntry {
+                level: "log".into(),
+                message: "hi".into(),
+            }],
+        };
+        let bad = RunResult {
+            iteration: 2,
+            request_id: "r2".into(),
+            request_name: "创建用户".into(),
+            method: "POST".into(),
+            url: "https://api.example.com/users".into(),
+            status: Some(200),
+            status_text: "OK".into(),
+            elapsed_ms: Some(80),
+            ok: true,
+            error: None,
+            tests: vec![apilogue_script::TestResult {
+                name: "status 201".into(),
+                passed: false,
+                error: Some("期望 200 等于 201".into()),
+            }],
+            logs: vec![],
+        };
+        // Results are stored newest-first; export should be chronological.
+        let report = build_runner_report("用户服务", "开发环境", 2, &[bad, ok]);
+        let value: serde_json::Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(value["collection"], "用户服务");
+        assert_eq!(value["environment"], "开发环境");
+        assert_eq!(value["summary"]["total"], 2);
+        assert_eq!(value["summary"]["passed"], 1);
+        assert_eq!(value["summary"]["failed"], 1);
+        assert_eq!(value["summary"]["assertions_total"], 2);
+        assert_eq!(value["summary"]["assertions_passed"], 1);
+        assert_eq!(value["summary"]["avg_elapsed_ms"], 60);
+        assert_eq!(value["results"][0]["request"], "查询用户");
+        assert_eq!(value["results"][0]["passed"], true);
+        assert_eq!(value["results"][0]["logs"][0]["message"], "hi");
+        assert_eq!(value["results"][1]["request"], "创建用户");
+        assert_eq!(value["results"][1]["passed"], false);
+        assert_eq!(value["results"][1]["assertions"][0]["passed"], false);
     }
 
     #[test]
