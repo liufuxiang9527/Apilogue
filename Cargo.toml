@@ -6,6 +6,7 @@ members = [
     "crates/apilogue-http",
     "crates/apilogue-storage",
     "crates/apilogue-sync",
+    "crates/apilogue-script",
 ]
 
 [workspace.package]

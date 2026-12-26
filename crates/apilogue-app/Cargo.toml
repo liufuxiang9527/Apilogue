@@ -10,6 +10,7 @@ apilogue-core = { path = "../apilogue-core" }
 apilogue-http = { path = "../apilogue-http" }
 apilogue-storage = { path = "../apilogue-storage" }
 apilogue-sync = { path = "../apilogue-sync" }
+apilogue-script = { path = "../apilogue-script" }
 base64 = "0.22"
 gpui-kit = "1.1.0"
 serde = { version = "1", features = ["derive"] }

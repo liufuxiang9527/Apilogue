@@ -67,6 +67,7 @@ pub enum ResponseTab {
     Body,
     Headers,
     Cookies,
+    Tests,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -553,6 +554,10 @@ pub struct ApilogueApp {
     pub body_mode: BodyMode,
     pub sidebar_tab: SidebarTab,
     pub response: ResponseState,
+    /// Test results / console output from the latest Pre-request + Tests run.
+    pub test_results: Vec<apilogue_script::TestResult>,
+    pub script_logs: Vec<apilogue_script::ConsoleEntry>,
+    pub script_error: Option<String>,
     /// Warnings from the last request preparation (undefined variables etc).
     pub warnings: Vec<String>,
     /// Recent requests (newest first), persisted to the local data dir.
@@ -842,7 +847,7 @@ impl ApilogueApp {
             window,
             |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { secondary, shift } if !*secondary && !*shift => {
-                    this.send_request(cx)
+                    this.send_request(window, cx)
                 }
                 InputEvent::Change => {
                     this.mark_dirty(cx);
@@ -1063,6 +1068,9 @@ impl ApilogueApp {
             body_mode: BodyMode::Pretty,
             sidebar_tab: SidebarTab::Collections,
             response: ResponseState::Sample,
+            test_results: Vec::new(),
+            script_logs: Vec::new(),
+            script_error: None,
             warnings: Vec::new(),
             history: saved.history,
             data_dir,
@@ -3180,14 +3188,174 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    fn script_variables(&self, cx: &App) -> apilogue_script::ScriptVariables {
+        let mut environment = BTreeMap::new();
+        let mut globals = BTreeMap::new();
+        if self.viewing_global {
+            for row in &self.env_rows {
+                let key = row.key.read(cx).value().trim().to_string();
+                if row.enabled && !key.is_empty() {
+                    globals.insert(key, row.value.read(cx).value().to_string());
+                }
+            }
+            if let Some(env) = self
+                .environments
+                .iter()
+                .find(|e| e.id == self.active_environment)
+            {
+                for v in &env.variables {
+                    if v.enabled && !v.key.trim().is_empty() {
+                        environment.insert(v.key.trim().to_string(), v.value.clone());
+                    }
+                }
+            }
+        } else {
+            for g in &self.globals {
+                if g.enabled && !g.key.trim().is_empty() {
+                    globals.insert(g.key.trim().to_string(), g.value.clone());
+                }
+            }
+            for row in &self.env_rows {
+                let key = row.key.read(cx).value().trim().to_string();
+                if row.enabled && !key.is_empty() {
+                    environment.insert(key, row.value.read(cx).value().to_string());
+                }
+            }
+        }
+        apilogue_script::ScriptVariables {
+            environment,
+            globals,
+            collection: BTreeMap::new(),
+            local: BTreeMap::new(),
+        }
+    }
+
+    fn script_request_snapshot(&self, cx: &App) -> apilogue_script::ScriptRequest {
+        let headers_text = self.headers_input.read(cx).value().to_string();
+        let (headers, _) = parse_headers_text(&headers_text);
+        let body = if self.request_body_kind == RequestBodyKind::Raw {
+            let text = self.body_input.read(cx).value().to_string();
+            if text.is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        } else {
+            None
+        };
+        apilogue_script::ScriptRequest {
+            method: self.method.as_str().to_string(),
+            url: self.url_input.read(cx).value().to_string(),
+            headers: headers.into_iter().map(|h| (h.name, h.value)).collect(),
+            body,
+        }
+    }
+
+    /// Apply variable mutations requested by a script (environment / globals).
+    fn apply_script_mutations(
+        &mut self,
+        mutations: &[apilogue_script::VariableMutation],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut changed = false;
+        let mut touched_env = false;
+        let mut touched_globals = false;
+        for m in mutations {
+            let key = m.key.trim().to_string();
+            if key.is_empty() {
+                continue;
+            }
+            match m.scope.as_str() {
+                "environment" => {
+                    if let Some(env) = self
+                        .environments
+                        .iter_mut()
+                        .find(|e| e.id == self.active_environment)
+                    {
+                        match &m.value {
+                            Some(value) => {
+                                if let Some(existing) = env.variables.iter_mut().find(|v| v.key == key)
+                                {
+                                    existing.value = value.clone();
+                                    existing.enabled = true;
+                                } else {
+                                    env.variables.push(var(&key, value, "由脚本设置", false, true));
+                                }
+                            }
+                            None => env.variables.retain(|v| v.key != key),
+                        }
+                        changed = true;
+                        touched_env = true;
+                    }
+                }
+                "globals" => {
+                    match &m.value {
+                        Some(value) => {
+                            if let Some(existing) = self.globals.iter_mut().find(|v| v.key == key) {
+                                existing.value = value.clone();
+                                existing.enabled = true;
+                            } else {
+                                self.globals.push(var(&key, value, "由脚本设置", false, true));
+                            }
+                        }
+                        None => self.globals.retain(|v| v.key != key),
+                    }
+                    changed = true;
+                    touched_globals = true;
+                }
+                _ => {}
+            }
+        }
+        if touched_env || touched_globals {
+            self.rebuild_env_rows(window, cx);
+        }
+        changed
+    }
+
     /// Prepare and execute the current request on GPUI's background executor.
-    pub fn send_request(&mut self, cx: &mut Context<Self>) {
+    /// Pre-request scripts run first (and may mutate variables); Tests scripts
+    /// run after the response arrives and record assertions / console output.
+    pub fn send_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.response, ResponseState::Loading) {
             return;
         }
         self.copied = false;
+        self.test_results.clear();
+        self.script_logs.clear();
+        self.script_error = None;
 
         let raw_url = self.url_input.read(cx).value().to_string();
+        let pre_script = self.pre_script_input.read(cx).value().to_string();
+        if !pre_script.trim().is_empty() {
+            let script_req = self.script_request_snapshot(cx);
+            let script_vars = self.script_variables(cx);
+            let outcome = apilogue_script::run_script(
+                &pre_script,
+                apilogue_script::ScriptPhase::PreRequest,
+                &script_req,
+                None,
+                &script_vars,
+                5000,
+            );
+            self.script_logs.extend(outcome.logs);
+            self.test_results.extend(outcome.tests);
+            if !outcome.mutations.is_empty() {
+                self.apply_script_mutations(&outcome.mutations, window, cx);
+            }
+            if let Some(err) = outcome.error {
+                let first_line = err.lines().next().unwrap_or(&err).to_string();
+                let message = format!("Pre-request 脚本执行失败：{first_line}");
+                self.script_error = Some(format!("Pre-request 脚本错误：{err}"));
+                let method_str = self.method.as_str().to_string();
+                self.push_history(method_str, raw_url, None, None, false);
+                self.response = ResponseState::Error(message);
+                self.persist(cx);
+                cx.notify();
+                return;
+            }
+        }
+
         let headers_text = self.headers_input.read(cx).value().to_string();
         let body_text = self.body_input.read(cx).value().to_string();
         let (headers, header_notes) = parse_headers_text(&headers_text);
@@ -3278,10 +3446,54 @@ impl ApilogueApp {
                 cx.notify();
 
                 let method_str = self.method.as_str().to_string();
+                let test_script = self.test_script_input.read(cx).value().to_string();
+                let test_request = apilogue_script::ScriptRequest {
+                    method: prepared.method.as_str().to_string(),
+                    url: prepared.url.clone(),
+                    headers: prepared.headers.clone(),
+                    body: prepared
+                        .body
+                        .as_ref()
+                        .map(|bytes| String::from_utf8_lossy(bytes).to_string()),
+                };
                 let background = cx.background_spawn(async move { apilogue_http::send(&prepared) });
-                cx.spawn(async move |this, cx| {
+                cx.spawn_in(window, async move |this, cx| {
                     let result = background.await;
-                    let _ = this.update(cx, |this, cx| {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        if let Ok(data) = &result {
+                            if !test_script.trim().is_empty() {
+                                let script_resp = apilogue_script::ScriptResponse {
+                                    code: data.status,
+                                    status: data.status_text.clone(),
+                                    headers: data.headers.clone(),
+                                    body: data.body_text.clone(),
+                                    response_time_ms: data.elapsed_ms as u64,
+                                    response_size: data.body_bytes_len,
+                                };
+                                let vars = this.script_variables(cx);
+                                let outcome = apilogue_script::run_script(
+                                    &test_script,
+                                    apilogue_script::ScriptPhase::Tests,
+                                    &test_request,
+                                    Some(&script_resp),
+                                    &vars,
+                                    5000,
+                                );
+                                this.script_logs.extend(outcome.logs);
+                                this.test_results.extend(outcome.tests);
+                                if !outcome.mutations.is_empty() {
+                                    this.apply_script_mutations(&outcome.mutations, window, cx);
+                                }
+                                if let Some(err) = outcome.error {
+                                    this.script_error = Some(format!("Tests 脚本错误：{err}"));
+                                    this.test_results.push(apilogue_script::TestResult {
+                                        name: "Tests 脚本执行错误".into(),
+                                        passed: false,
+                                        error: Some(err),
+                                    });
+                                }
+                            }
+                        }
                         let (status, elapsed, ok) = match &result {
                             Ok(data) => (Some(data.status), Some(data.elapsed_ms as u64), true),
                             Err(_) => (None, None, false),

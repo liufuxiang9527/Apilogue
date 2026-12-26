@@ -877,7 +877,7 @@ fn request_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
                 .bg(send_bg)
                 .cursor_pointer()
                 .hover(move |s| s.bg(send_height_bg))
-                .on_click(cx.listener(|this, _, _, cx| this.send_request(cx)))
+                .on_click(cx.listener(|this, _, window, cx| this.send_request(window, cx)))
                 .child(icon(send_ic, send_fg, 14.))
                 .child(bold(if loading { "发送中…" } else { "发送" }, 13., send_fg))
                 .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(alpha_hex(if t.is_dark { 0x04261c } else { 0xffffff }, 0.28)))
@@ -2277,7 +2277,187 @@ fn res_tab_id(tab: ResponseTab) -> &'static str {
         ResponseTab::Body => "rtab-body",
         ResponseTab::Headers => "rtab-headers",
         ResponseTab::Cookies => "rtab-cookies",
+        ResponseTab::Tests => "rtab-tests",
     }
+}
+
+fn tests_badge(app: &ApilogueApp) -> Option<String> {
+    if app.test_results.is_empty() {
+        None
+    } else {
+        let passed = app.test_results.iter().filter(|t| t.passed).count();
+        Some(format!("{}/{}", passed, app.test_results.len()))
+    }
+}
+
+fn test_result_chip(t: &Tokens, name: &str, passed: bool) -> AnyElement {
+    let (fg, bg, ic) = if passed {
+        (t.ok_text, t.ok_soft, Ic::Check)
+    } else {
+        (t.danger_text, t.danger_soft, Ic::Close)
+    };
+    row()
+        .flex_none()
+        .h(px(24.))
+        .px(px(8.))
+        .gap(px(5.))
+        .rounded(px(6.))
+        .bg(bg)
+        .child(icon(ic, fg, 11.))
+        .child(
+            div()
+                .max_w(px(190.))
+                .overflow_hidden()
+                .child(normal(name.to_string(), 11.5, fg).truncate()),
+        )
+        .into_any_element()
+}
+
+fn tests_panel(app: &ApilogueApp, t: &Tokens) -> AnyElement {
+    let passed = app.test_results.iter().filter(|r| r.passed).count();
+    let failed = app.test_results.len() - passed;
+    let mut content = col().w_full().px(px(12.)).py(px(10.)).gap(px(10.));
+
+    if app.test_results.is_empty() && app.script_logs.is_empty() && app.script_error.is_none() {
+        content = content.child(
+            col()
+                .items_center()
+                .py(px(36.))
+                .gap(px(6.))
+                .child(icon(Ic::Shield, t.text_faint, 20.))
+                .child(normal("尚无测试结果", 11.5, t.text_muted))
+                .child(normal(
+                    "在「脚本 › Tests」中编写 pm.test(...) 后发送请求即可查看断言结果",
+                    10.5,
+                    t.text_faint,
+                )),
+        );
+    } else {
+        if let Some(err) = &app.script_error {
+            content = content.child(
+                col()
+                    .gap(px(4.))
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .child(icon(Ic::Alert, t.warn, 12.))
+                            .child(semibold("脚本错误", 11.5, t.warn_text)),
+                    )
+                    .child(
+                        div()
+                            .p(px(8.))
+                            .rounded(px(7.))
+                            .bg(t.warn_soft)
+                            .border_1()
+                            .border_color(alpha_hex(0xfbbf24, 0.26))
+                            .child(paragraph(err.clone(), 11., t.warn_text)),
+                    ),
+            );
+        }
+        if !app.test_results.is_empty() {
+            let mut tests = col().w_full().gap(px(2.)).child(
+                row()
+                    .gap(px(8.))
+                    .pb(px(4.))
+                    .child(icon(Ic::Shield, t.text_muted, 13.))
+                    .child(semibold("测试结果", 11.5, t.text_2))
+                    .child(div().flex_1())
+                    .child(normal(format!("{passed} 通过"), 11., t.ok_text))
+                    .child(normal(
+                        format!("{failed} 失败"),
+                        11.,
+                        if failed > 0 { t.danger_text } else { t.text_faint },
+                    )),
+            );
+            for result in &app.test_results {
+                let (fg, ic) = if result.passed {
+                    (t.ok, Ic::Check)
+                } else {
+                    (t.danger, Ic::Close)
+                };
+                let mut body = col()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .gap(px(2.))
+                    .child(normal(
+                        result.name.clone(),
+                        11.5,
+                        if result.passed { t.text_2 } else { t.danger_text },
+                    ));
+                if let Some(err) = &result.error {
+                    body = body.child(paragraph(err.clone(), 10.5, t.danger_text));
+                }
+                tests = tests.child(
+                    row()
+                        .items_start()
+                        .gap(px(8.))
+                        .py(px(4.))
+                        .border_t_1()
+                        .border_color(t.line)
+                        .child(div().mt(px(2.)).child(icon(ic, fg, 12.)))
+                        .child(body),
+                );
+            }
+            content = content.child(tests);
+        }
+        if !app.script_logs.is_empty() {
+            content = content
+                .child(div().h(px(1.)).w_full().bg(t.line))
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .child(icon(Ic::Terminal, t.text_muted, 12.))
+                        .child(semibold("Console", 11.5, t.text_2))
+                        .child(div().flex_1())
+                        .child(normal(format!("{} 条", app.script_logs.len()), 10.5, t.text_faint)),
+                );
+            let mut logs = col().w_full().gap(px(4.));
+            for entry in &app.script_logs {
+                let color = match entry.level.as_str() {
+                    "error" => t.danger_text,
+                    "warn" => t.warn_text,
+                    "info" => t.accent_text,
+                    _ => t.text_muted,
+                };
+                logs = logs.child(
+                    row()
+                        .items_start()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .w(px(42.))
+                                .flex_none()
+                                .child(mono(entry.level.clone(), 10., color, FontWeight::SEMIBOLD)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(paragraph(entry.message.clone(), 11., t.text_2).font_family(MONO_FONT)),
+                        ),
+                );
+            }
+            content = content.child(logs);
+        }
+    }
+
+    div()
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .bg(t.code_bg)
+        .border_1()
+        .border_color(t.line)
+        .rounded(px(10.))
+        .overflow_hidden()
+        .child(
+            div()
+                .id("tests-panel-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .child(content),
+        )
+        .into_any_element()
 }
 
 fn res_tab_btn(
@@ -2851,11 +3031,20 @@ fn success_panel(
             "Cookies",
             Some(cookie_count.to_string()),
         ))
+        .child(res_tab_btn(
+            app,
+            &t,
+            cx,
+            ResponseTab::Tests,
+            "测试",
+            tests_badge(app),
+        ))
         .child(response_tools(app, &t, cx));
 
     let editor: AnyElement = match app.response_tab {
         ResponseTab::Headers => headers_panel(&t, &data.headers),
         ResponseTab::Cookies => cookies_panel(&t, &data.headers),
+        ResponseTab::Tests => tests_panel(app, &t),
         ResponseTab::Body => {
             let pretty = app.body_mode == BodyMode::Pretty;
             let (lines, note) = body_to_lines(&data.body_text, &t, data.body_bytes_len, pretty);
@@ -2885,13 +3074,40 @@ fn success_panel(
             .child(txt("响应", 11., t.text_faint, FontWeight::SEMIBOLD))
     };
 
-    let strip = row()
+    let mut strip = row()
         .h(px(30.))
         .mt(px(8.))
         .gap(px(8.))
-        .child(strip_left)
-        .child(info_chip(&t, format!("Content-Type: {ct_short}")))
-        .child(info_chip(&t, format!("解码 · {}", data.charset)))
+        .child(strip_left);
+    if app.test_results.is_empty() {
+        strip = strip
+            .child(info_chip(&t, format!("Content-Type: {ct_short}")))
+            .child(info_chip(&t, format!("解码 · {}", data.charset)));
+    } else {
+        let passed = app.test_results.iter().filter(|r| r.passed).count();
+        let failed = app.test_results.len() - passed;
+        for result in app.test_results.iter().take(3) {
+            strip = strip.child(test_result_chip(&t, &result.name, result.passed));
+        }
+        if app.test_results.len() > 3 {
+            strip = strip.child(normal(
+                format!("+{}", app.test_results.len() - 3),
+                11.,
+                t.text_faint,
+            ));
+        }
+        strip = strip.child(
+            row()
+                .gap(px(10.))
+                .child(normal(format!("{passed} 通过"), 11., t.text_faint))
+                .child(normal(
+                    format!("{failed} 失败"),
+                    11.,
+                    if failed > 0 { t.danger_text } else { t.text_faint },
+                )),
+        );
+    }
+    strip = strip
         .child(div().flex_1())
         .child(normal(format!("{} 个响应头", data.headers.len()), 11., t.text_faint));
 
@@ -2933,15 +3149,7 @@ fn sample_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
         .child(res_tab_btn(app, &t, cx, ResponseTab::Body, "Body", None))
         .child(res_tab_btn(app, &t, cx, ResponseTab::Headers, "Headers", Some("8".to_string())))
         .child(res_tab_btn(app, &t, cx, ResponseTab::Cookies, "Cookies", Some("2".to_string())))
-        .child(
-            div()
-                .id("res-tests-tab")
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.go(View::Main(MainScreen::Runner), cx)
-                }))
-                .child(res_tab_dyn(&t, "测试", Some("3/3".to_string()), false)),
-        )
+        .child(res_tab_btn(app, &t, cx, ResponseTab::Tests, "测试", None))
         .child(res_tab_dyn(&t, "耗时", None, false))
         .child(response_tools(app, &t, cx));
 
@@ -2981,6 +3189,7 @@ fn sample_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
         }
         ResponseTab::Headers => code_placeholder(&t, "发送请求后在此查看真实响应 Headers"),
         ResponseTab::Cookies => code_placeholder(&t, "发送请求后在此查看响应 Set-Cookie"),
+        ResponseTab::Tests => tests_panel(app, &t),
     };
 
     let mut tests = row()

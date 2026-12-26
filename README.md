@@ -2,7 +2,7 @@
 
 对标 Postman 的本地优先、离线可用的桌面端 API 调试工具，使用 **Rust + GPUI** 构建。
 
-> 当前阶段：**静态 UI 原型 + 集合与多标签页 + 核心请求链路 + 环境变量管理 + WebDAV 同步核心 + 本地持久化**。7 个界面已按 `docs/design/` 设计稿实现；主工作区已可管理集合树（新增 / 复制 / 重命名 / 删除集合与请求）、多标签页打开与切换、导入 / 导出 cURL 命令、在各自请求中编辑 URL / Query 参数表 / Headers / 请求体（无 / raw / form-data / x-www-form-urlencoded / binary）/ 授权 / 请求设置 / Pre-request 与 Tests 脚本并真实发送 HTTP 请求、切换响应 Body/Headers/Cookies 与 Pretty/Raw、记录请求历史；「环境与变量」页已可新建 / 复制 / 重命名 / 删除 / 切换环境，编辑多环境与全局变量并驱动 `{{变量}}` 替换；「导入与迁移」页已可真实读取 **Postman Collection v2.0 / v2.1** JSON，先预览兼容性再导入集合、请求与集合变量环境；WebDAV 设置页可配置服务器、测试连接并执行上传 / 下载 / 双向同步（含集合同步）；数据持久化到本地。脚本执行引擎、集合 Runner、OpenAPI 导入等尚未实现。
+> 当前阶段：**静态 UI 原型 + 集合与多标签页 + 核心请求链路 + 环境变量管理 + WebDAV 同步核心 + 本地持久化**。7 个界面已按 `docs/design/` 设计稿实现；主工作区已可管理集合树（新增 / 复制 / 重命名 / 删除集合与请求）、多标签页打开与切换、导入 / 导出 cURL 命令、在各自请求中编辑 URL / Query 参数表 / Headers / 请求体（无 / raw / form-data / x-www-form-urlencoded / binary）/ 授权 / 请求设置 / Pre-request 与 Tests 脚本并真实发送 HTTP 请求（脚本由内置 QuickJS 沙箱真实执行：变量读写、断言、Console、`pm.sendRequest`）、切换响应 Body/Headers/Cookies/测试与 Pretty/Raw、记录请求历史；「环境与变量」页已可新建 / 复制 / 重命名 / 删除 / 切换环境，编辑多环境与全局变量并驱动 `{{变量}}` 替换；「导入与迁移」页已可真实读取 **Postman Collection v2.0 / v2.1** JSON，先预览兼容性再导入集合、请求与集合变量环境；WebDAV 设置页可配置服务器、测试连接并执行上传 / 下载 / 双向同步（含集合同步）；数据持久化到本地。脚本执行引擎、集合 Runner、OpenAPI 导入等尚未实现。
 
 ## 文档
 
@@ -19,7 +19,7 @@
 # $env:CARGO_HTTP_PROXY = "http://127.0.0.1:7890"
 cargo run -p apilogue-app
 
-# 单元测试（核心模型 / 请求体构建 / cURL 解析导出 / Postman v2.1 解析 / HTTP 传输 / 本地存储 / WebDAV 同步 / 授权与设置辅助 / 集合种子数据，共 78 个）
+# 单元测试（核心模型 / 请求体构建 / cURL 解析导出 / Postman v2.1 解析 / JS 脚本沙箱 / HTTP 传输 / 本地存储 / WebDAV 同步 / 授权与设置辅助 / 集合种子数据，共 88 个）
 cargo test --workspace
 ```
 
@@ -60,6 +60,22 @@ cargo test --workspace
 - 右侧「实时预览」按当前环境实时解析 `{{base_url}}/{{api_version}}/users`；未定义变量以黄色提示；「变量引用」按当前 URL/Headers/Body 统计各变量引用次数（未引用显示「未使用」）。
 - 变量作用域：Global（全局共享）→ Environment（当前激活环境中已启用的变量覆盖同名全局变量）。
 
+### 脚本执行与测试结果（SCR-03 / 04 / 06 / 07 / 10 / 12 / 14）
+
+- 新增独立 crate **`apilogue-script`**：基于 **QuickJS（rquickjs 0.15，纯预生成绑定 + cc 编译，无需 clang/bindgen）**，每次执行创建隔离的运行时与上下文，默认 **5000 ms 执行超时**（中断回调强制停止，返回「脚本执行超时」）。
+- **执行时机**：发送请求前运行 `Pre-request Script`（修改后的变量立即参与 `{{变量}}` 替换与请求准备）；收到响应后运行 `Tests · Post-response` 脚本；两者均按请求保存、同步。
+- **脚本 API（`prelude.js` 注入 `pm` / `console` / Chai 风格 `expect`）**：
+  - `pm.test(name, fn)` 记录通过 / 失败与错误信息；支持同步 `done` 回调（异步等待暂不支持，未同步调用 `done()` 会判失败）；`pm.test.skip`。
+  - `pm.expect(actual)`：`to/be/is/that/and/have/with/not/deep/own...` 链式断言，覆盖 `equal/eql/above/least/below/most/within/closeTo/include/match/string/property/ownProperty/lengthOf/oneOf/members/keys/a/an/satisfy/throw` 及 `true/false/null/undefined/NaN/ok/exist/empty` 等 getter；支持 `.property('a').deep.eql(...)` 切换断言目标。
+  - `pm.response`：`code/status/responseTime/responseSize/text()/json()/headers.get/has/all/toObject`，以及 `pm.response.to.have.status(code)`、`.to.have.header(name)`、`.to.have.jsonBody()`、`.to.be.ok/success/clientError/serverError/error/withBody`。
+  - `pm.request`：`method/url(raw、toString)/headers.get/has/body`。
+  - 变量作用域：`pm.environment.get/set/unset/has/clear`、`pm.globals.*`、`pm.collectionVariables.*`、`pm.variables.*`（含 `replaceIn(template)`，优先级 local > collection > environment > globals）；脚本对 environment / globals 的 set / unset 在请求前后都会**写回本地状态并持久化**（重建变量表，随 WebDAV 同步）；`pm.iterationData.get` 占位返回 undefined。
+  - `console.log/info/warn/error/debug` 捕获为 Console 日志；未捕获异常与语法错误记录完整错误信息（含位置/堆栈）。
+  - `pm.sendRequest(urlOrReq, callback)`：同步执行辅助 HTTP 请求（支持字符串 URL 或 `{ method, url, header/headers, body }` 对象，回调 `(err, res)`，`res` 提供 `code/status/headers/text()/json()/responseTime/responseSize`）。
+- **错误处理**：Pre-request 脚本抛错或超时会**中止本次发送**（不发出请求），响应区显示 `Pre-request 脚本执行失败：…` 并记录失败历史；Tests 脚本抛错时保留已有断言结果并追加「Tests 脚本执行错误」失败项。
+- **响应面板**：新增 `测试` 标签（徽章 `通过数/总数`），展示每条断言（通过绿 / 失败红 + 失败原因）、脚本错误与 Console 日志；响应底部状态条在存在测试结果时展示前 3 条测试 chip、通过 / 失败计数。
+- 当前限制：暂不支持 `async/await`、Promise 等待、`setTimeout`、`require()`（lodash / CryptoJS 等）与集合 / 文件夹级脚本继承，这些属于后续 P1 兼容性迭代。
+
 ### Postman Collection 导入已可用（IO-01）
 
 - 入口：工作区侧栏集合标题右侧上传图标 →「导入与迁移」页；或 `APILOGUE_START=import`。
@@ -93,7 +109,7 @@ cargo test --workspace
     - API Key：可设置 Key 名称/值，并选择添加到请求 Header 或 URL Query 参数；
     - 若 Headers 中已手动填写 `Authorization`（或同名 Header），不覆盖并给出黄色警告；授权字段含未定义变量时不会注入并提示。
   - `设置`：可编辑超时时间（毫秒，默认 30000，非法值回退上次有效值并提示）、开关「跟随 3xx 重定向（最多 10 次）」；关闭后 3xx 响应直接返回（可查看 Location 等响应头）。
-  - `脚本`：左右两栏代码编辑器，分别为 `Pre-request Script`（发送前执行）与 `Tests · Post-response`（响应后执行），JavaScript 原文按请求保存/同步；当前仅存储与编辑，执行引擎将在后续接入（常见 `pm.test` / `pm.*` 脚本由 Postman 导入原样保留）；标签徽章显示 `pre` / `tests` / `2`。
+  - `脚本`：左右两栏代码编辑器，分别为 `Pre-request Script`（发送前执行，可使用 QuickJS 沙箱运行）与 `Tests · Post-response`（响应后执行断言），JavaScript 按请求保存 / 同步并由 `apilogue-script` 真实执行（`pm.test` / `pm.expect` / `pm.response` / `pm.environment` / `pm.sendRequest` / `console` 等）；标签徽章显示 `pre` / `tests` / `2`，执行结果显示在响应区「测试」标签与底部测试条。
 - **cURL 导入 / 导出与请求复制**：
   - 请求工具栏「复制为 cURL」将当前请求（方法 / URL / Headers / 请求体 / 授权 / 超时 / 重定向）导出为 POSIX 单引号转义的 `curl` 命令写入剪贴板，按钮短暂显示「已复制 cURL」；raw 导出 `--data-raw`，form-data 导出 `-F`（文件字段 `name=@path`），urlencoded 导出逐项 `--data-urlencode`，binary 导出 `--data-binary '@path'`；Bearer Token 导出为 `Authorization` 头，Basic Auth 导出为 `-u`，API Key 按 Header / Query 位置导出，非默认超时导出 `--max-time`，关闭重定向时不加 `-L`。
   - 集合标题终端图标打开「导入 cURL」弹窗：粘贴命令（支持 `-X/--request`、`-H/--header`、`-d/--data/--data-raw`、`--data-binary`（`@file` → binary）、`--data-urlencode`（→ urlencoded）、`-F/--form`（`name=value` / `name=@path` → form-data）、`--json`、`--url`、`-G/--get`、`-u/--user`、`-A/-e/-b`、`-I/--head`、`-L/--location`、`-m/--max-time`、`-XPOST` 紧贴参数、POSIX `\` / PowerShell `` ` `` / cmd `^` 续行符、`$ ` 与 `PS> ` 提示符），解析后作为新请求保存到当前集合并打开其标签（名称取 URL 最后路径段 / 主机名）；Basic Auth `-u` 写入授权标签；无效输入在弹窗内给出可读错误。
@@ -176,6 +192,9 @@ apilogue/
 │  └─ src/lib.rs                # 数据目录、load/save、损坏回退、schema 版本（7 个单测）
 ├─ crates/apilogue-sync/        # WebDAV 同步核心（reqwest blocking + sha2）
 │  └─ src/lib.rs                # PROPFIND/MKCOL/PUT/GET、manifest+SHA-256、上传/下载/双向同步（8 个单测，内置 Mock WebDAV）
+├─ crates/apilogue-script/      # JavaScript 脚本沙箱（rquickjs 0.15 / QuickJS）
+│  ├─ src/lib.rs                # run_script、超时中断、pm.sendRequest 原生桥、结果收集（10 个单测）
+│  └─ src/prelude.js            # pm / expect / console 注入脚本
 ├─ crates/apilogue-app/         # GPUI 桌面应用
 │  ├─ build.rs                  # 扫描 themes/*.json 生成主题注册表（新增主题只加 JSON）
 │  ├─ themes/midnight.json      # 深邃午夜（默认，深色）
@@ -194,6 +213,6 @@ apilogue/
 
 ## 当前范围说明
 
-- 已实现：7 个页面的静态布局与视觉、页面导航、深/亮主题实时切换（含持久化）、更新弹窗开关；**集合树与多标签页**（示例集合、集合/请求增删改、展开折叠、标签打开/切换/关闭、每个请求独立配置与自动保存、集合与标签持久化）；**主工作区真实请求链路**（URL / Query Params 表格 / Headers / 请求体类型（无 / raw / form-data 文本与文件 / x-www-form-urlencoded / binary 文件）/ 授权 / 请求设置编辑、方法切换、变量替换与未定义变量警告、发送/加载/成功/错误状态、真实响应头/耗时/大小/版本、charset 解码、响应 Body/Headers/Cookies 与 Pretty/Raw 切换、复制响应体、JSON 高亮与滚动）；**环境与变量管理**（多环境新建 / 复制 / 重命名 / 删除 / 切换、全局变量编辑、变量增删改、启用/Secret、掩码切换、实时预览与引用统计，驱动请求变量解析）；**cURL 导入 / 导出与请求复制**（弹窗粘贴解析、复制为 cURL、复制请求副本）；**Postman Collection v2.0 / v2.1 导入**（文件读取与预览、兼容性报告、请求体/认证/集合变量/脚本映射、新集合写入）；**脚本编辑与存储**（Pre-request / Tests 原文持久化与同步，执行引擎待接入）；**WebDAV 同步核心**（连接配置、连接测试、上传 / 下载 / 双向同步、manifest + SHA-256 校验、状态与日志、集合同步）；**请求历史**（记录 / 恢复 / 清空）与**本地持久化**（原子写入、损坏回退）。
-- 尚未实现（后续迭代）：脚本执行引擎与断言（rquickjs）、集合运行器、`.env` 导入/导出、响应搜索与 Preview、保存响应到文件、集合文件夹嵌套 / 拖拽排序 / 右键菜单 / 搜索过滤、删除确认与回收站、OpenAPI / 配置文件导入导出、在线更新逻辑等。
+- 已实现：7 个页面的静态布局与视觉、页面导航、深/亮主题实时切换（含持久化）、更新弹窗开关；**集合树与多标签页**（示例集合、集合/请求增删改、展开折叠、标签打开/切换/关闭、每个请求独立配置与自动保存、集合与标签持久化）；**主工作区真实请求链路**（URL / Query Params 表格 / Headers / 请求体类型（无 / raw / form-data 文本与文件 / x-www-form-urlencoded / binary 文件）/ 授权 / 请求设置编辑、方法切换、变量替换与未定义变量警告、发送/加载/成功/错误状态、真实响应头/耗时/大小/版本、charset 解码、响应 Body/Headers/Cookies 与 Pretty/Raw 切换、复制响应体、JSON 高亮与滚动）；**环境与变量管理**（多环境新建 / 复制 / 重命名 / 删除 / 切换、全局变量编辑、变量增删改、启用/Secret、掩码切换、实时预览与引用统计，驱动请求变量解析）；**cURL 导入 / 导出与请求复制**（弹窗粘贴解析、复制为 cURL、复制请求副本）；**Postman Collection v2.0 / v2.1 导入**（文件读取与预览、兼容性报告、请求体/认证/集合变量/脚本映射、新集合写入）；**脚本执行与断言**（`apilogue-script` QuickJS 沙箱：Pre-request 变量改写与中止、Tests 断言、Console、`pm.sendRequest`、5s 超时、响应「测试」标签与底部测试条）；**WebDAV 同步核心**（连接配置、连接测试、上传 / 下载 / 双向同步、manifest + SHA-256 校验、状态与日志、集合同步）；**请求历史**（记录 / 恢复 / 清空）与**本地持久化**（原子写入、损坏回退）。
+- 尚未实现（后续迭代）：异步脚本（async/await / Promise / setTimeout）与 `require()` 兼容模块、集合/文件夹级脚本继承、集合运行器、`.env` 导入/导出、响应搜索与 Preview、保存响应到文件、集合文件夹嵌套 / 拖拽排序 / 右键菜单 / 搜索过滤、删除确认与回收站、OpenAPI / 配置文件导入导出、在线更新逻辑等。
 - 主题系统已按 M18 资源化：`crates/apilogue-app/themes/<id>.json` 提供 Token 与语法配色，由 `build.rs` 自动嵌入注册表；新增主题只需添加 JSON 文件（并在设置页加入对应入口/卡片）。
