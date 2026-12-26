@@ -1,0 +1,792 @@
+//! `.apilogue` configuration bundle export / import (IO-10 / IO-11 / IO-18).
+//!
+//! A bundle is a single JSON document containing collections, environments,
+//! globals, workspace settings and (optionally) history. Export redacts
+//! credentials and secret values by default; import supports merge, replace
+//! and save-as-copy modes and always validates the whole document before any
+//! mutation is applied.
+
+use crate::{
+    AppStateData, AuthData, CollectionData, EnvironmentData, FormFieldData, HistoryEntry,
+    VariableData, WebDavData, MAX_HISTORY,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const BUNDLE_FORMAT: &str = "apilogue-bundle";
+pub const BUNDLE_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BundleSettings {
+    pub theme: String,
+    pub active_environment: String,
+    pub method: String,
+    pub url: String,
+    pub headers_text: String,
+    pub body_text: String,
+    pub body_mode: String,
+    pub form_fields: Vec<FormFieldData>,
+    pub binary_path: String,
+    pub pre_request_script: String,
+    pub test_script: String,
+    pub auth: AuthData,
+    pub timeout_ms: u64,
+    pub follow_redirects: bool,
+    pub webdav: WebDavData,
+    pub open_tabs: Vec<String>,
+    pub active_request: Option<String>,
+}
+
+impl Default for BundleSettings {
+    fn default() -> Self {
+        Self {
+            theme: "midnight".into(),
+            active_environment: String::new(),
+            method: "POST".into(),
+            url: String::new(),
+            headers_text: String::new(),
+            body_text: String::new(),
+            body_mode: String::new(),
+            form_fields: Vec::new(),
+            binary_path: String::new(),
+            pre_request_script: String::new(),
+            test_script: String::new(),
+            auth: AuthData::default(),
+            timeout_ms: 30_000,
+            follow_redirects: true,
+            webdav: WebDavData::default(),
+            open_tabs: Vec::new(),
+            active_request: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BundleData {
+    pub format: String,
+    pub version: u32,
+    pub app_version: String,
+    /// Unix milliseconds when the bundle was exported.
+    pub exported_at: u64,
+    pub includes_history: bool,
+    pub includes_credentials: bool,
+    pub collections: Vec<CollectionData>,
+    pub environments: Vec<EnvironmentData>,
+    pub globals: Vec<VariableData>,
+    pub settings: BundleSettings,
+    pub history: Vec<HistoryEntry>,
+}
+
+impl Default for BundleData {
+    fn default() -> Self {
+        Self {
+            format: BUNDLE_FORMAT.into(),
+            version: BUNDLE_VERSION,
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            exported_at: 0,
+            includes_history: false,
+            includes_credentials: false,
+            collections: Vec::new(),
+            environments: Vec::new(),
+            globals: Vec::new(),
+            settings: BundleSettings::default(),
+            history: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BundleExportOptions {
+    pub include_history: bool,
+    pub include_credentials: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BundleImportMode {
+    /// Append non-conflicting collections / environments / variables and new history.
+    Merge,
+    /// Replace local configuration and settings with the bundle.
+    Replace,
+    /// Add copies of bundle collections / environments with fresh ids and names.
+    Copy,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BundleApplySummary {
+    pub collections_added: usize,
+    pub collections_skipped: usize,
+    pub requests_added: usize,
+    pub environments_added: usize,
+    pub environments_skipped: usize,
+    pub globals_added: usize,
+    pub globals_skipped: usize,
+    pub history_added: usize,
+    pub settings_replaced: bool,
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Build a bundle from the current persisted state.
+pub fn bundle_from_state(state: &AppStateData, options: BundleExportOptions) -> BundleData {
+    let mut bundle = BundleData {
+        exported_at: now_millis(),
+        includes_history: options.include_history,
+        includes_credentials: options.include_credentials,
+        collections: state.collections.clone(),
+        environments: state.environments.clone(),
+        globals: state.globals.clone(),
+        settings: BundleSettings {
+            theme: state.theme.clone(),
+            active_environment: state.active_environment.clone(),
+            method: state.method.clone(),
+            url: state.url.clone(),
+            headers_text: state.headers_text.clone(),
+            body_text: state.body_text.clone(),
+            body_mode: state.body_mode.clone(),
+            form_fields: state.form_fields.clone(),
+            binary_path: state.binary_path.clone(),
+            pre_request_script: state.pre_request_script.clone(),
+            test_script: state.test_script.clone(),
+            auth: state.auth.clone(),
+            timeout_ms: state.timeout_ms,
+            follow_redirects: state.follow_redirects,
+            webdav: state.webdav.clone(),
+            open_tabs: state.open_tabs.clone(),
+            active_request: state.active_request.clone(),
+        },
+        history: if options.include_history {
+            state.history.clone()
+        } else {
+            Vec::new()
+        },
+        ..BundleData::default()
+    };
+    bundle.version = BUNDLE_VERSION;
+    bundle.format = BUNDLE_FORMAT.into();
+    if !options.include_credentials {
+        scrub_bundle_credentials(&mut bundle);
+    }
+    bundle
+}
+
+fn is_template_reference(value: &str) -> bool {
+    value.contains("{{") && value.contains("}}")
+}
+
+fn scrub_auth(auth: &mut AuthData) {
+    for field in [
+        &mut auth.token,
+        &mut auth.password,
+        &mut auth.api_key_value,
+    ] {
+        if !field.trim().is_empty() && !is_template_reference(field) {
+            field.clear();
+        }
+    }
+}
+
+fn scrub_bundle_credentials(bundle: &mut BundleData) {
+    scrub_auth(&mut bundle.settings.auth);
+    for collection in &mut bundle.collections {
+        for request in &mut collection.requests {
+            scrub_auth(&mut request.auth);
+        }
+    }
+    bundle.settings.webdav.password.clear();
+    for env in &mut bundle.environments {
+        for var in &mut env.variables {
+            if var.secret {
+                var.value.clear();
+            }
+        }
+    }
+    for var in &mut bundle.globals {
+        if var.secret {
+            var.value.clear();
+        }
+    }
+}
+
+/// Serialize a bundle as pretty JSON (`.apilogue` file content).
+pub fn bundle_to_json(bundle: &BundleData) -> Result<String, String> {
+    serde_json::to_string_pretty(bundle).map_err(|e| format!("序列化数据包失败：{e}"))
+}
+
+/// Parse and validate an `.apilogue` JSON document.
+pub fn parse_bundle_json(text: &str) -> Result<BundleData, String> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|e| format!("数据包不是合法 JSON：{e}"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "不是有效的 Apilogue 数据包：顶层应为 JSON 对象".to_string())?;
+    let format = obj.get("format").and_then(Value::as_str).unwrap_or("");
+    if format != BUNDLE_FORMAT {
+        return Err(format!(
+            "不是 Apilogue 配置数据包（format 应为 \"{BUNDLE_FORMAT}\"）"
+        ));
+    }
+    let version = obj
+        .get("version")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "数据包缺少有效的 version 字段".to_string())?;
+    if version == 0 {
+        return Err("数据包 version 必须从 1 开始".into());
+    }
+    if version > BUNDLE_VERSION as u64 {
+        return Err(format!(
+            "数据包版本 {version} 高于当前支持版本 {BUNDLE_VERSION}，请升级 Apilogue 后再导入"
+        ));
+    }
+    let bundle: BundleData = serde_json::from_value(value)
+        .map_err(|e| format!("数据包字段格式无效：{e}"))?;
+    if bundle.collections.is_empty()
+        && bundle.environments.is_empty()
+        && bundle.globals.is_empty()
+    {
+        return Err("数据包中没有任何集合、环境或全局变量".into());
+    }
+    Ok(bundle)
+}
+
+fn unique_copy_name(existing: &[String], base: &str) -> String {
+    if !existing.iter().any(|n| n == base) {
+        return base.to_string();
+    }
+    let mut n = 2;
+    loop {
+        let candidate = format!("{base} ({n})");
+        if !existing.iter().any(|x| x == &candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn unique_global_key(existing: &[VariableData], base: &str) -> String {
+    if !existing.iter().any(|g| g.key == base) {
+        return base.to_string();
+    }
+    let mut n = 2;
+    loop {
+        let candidate = format!("{base}_{n}");
+        if !existing.iter().any(|g| g.key == candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Apply a validated bundle to `state` in memory (no disk IO). Callers persist
+/// the state afterwards; parse/validation failures happen before this point, so
+/// a rejected bundle never mutates local data.
+pub fn apply_bundle(
+    state: &mut AppStateData,
+    bundle: &BundleData,
+    mode: BundleImportMode,
+    next_id: &mut dyn FnMut(&str) -> String,
+) -> BundleApplySummary {
+    let mut summary = BundleApplySummary::default();
+    match mode {
+        BundleImportMode::Merge => {
+            for collection in &bundle.collections {
+                if state.collections.iter().any(|c| c.id == collection.id) {
+                    summary.collections_skipped += 1;
+                    continue;
+                }
+                summary.collections_added += 1;
+                summary.requests_added += collection.requests.len();
+                state.collections.push(collection.clone());
+            }
+            for env in &bundle.environments {
+                if state.environments.iter().any(|e| e.id == env.id) {
+                    summary.environments_skipped += 1;
+                    continue;
+                }
+                summary.environments_added += 1;
+                state.environments.push(env.clone());
+            }
+            for global in &bundle.globals {
+                if state.globals.iter().any(|g| g.key == global.key) {
+                    summary.globals_skipped += 1;
+                    continue;
+                }
+                summary.globals_added += 1;
+                state.globals.push(global.clone());
+            }
+            for entry in &bundle.history {
+                if state.history.iter().any(|h| h == entry) {
+                    continue;
+                }
+                state.history.push(entry.clone());
+                summary.history_added += 1;
+            }
+            state.history.truncate(MAX_HISTORY);
+        }
+        BundleImportMode::Replace => {
+            state.collections = bundle.collections.clone();
+            state.environments = bundle.environments.clone();
+            state.globals = bundle.globals.clone();
+            let s = &bundle.settings;
+            state.theme = s.theme.clone();
+            state.method = s.method.clone();
+            state.url = s.url.clone();
+            state.headers_text = s.headers_text.clone();
+            state.body_text = s.body_text.clone();
+            state.body_mode = s.body_mode.clone();
+            state.form_fields = s.form_fields.clone();
+            state.binary_path = s.binary_path.clone();
+            state.pre_request_script = s.pre_request_script.clone();
+            state.test_script = s.test_script.clone();
+            state.auth = s.auth.clone();
+            state.timeout_ms = s.timeout_ms.max(1);
+            state.follow_redirects = s.follow_redirects;
+            state.webdav = s.webdav.clone();
+            state.open_tabs = s.open_tabs.clone();
+            state.active_request = s.active_request.clone();
+            state.active_environment = if state
+                .environments
+                .iter()
+                .any(|e| e.id == s.active_environment)
+            {
+                s.active_environment.clone()
+            } else {
+                state
+                    .environments
+                    .first()
+                    .map(|e| e.id.clone())
+                    .unwrap_or_default()
+            };
+            if bundle.includes_history {
+                summary.history_added = bundle.history.len();
+                state.history = bundle.history.clone();
+            }
+            summary.collections_added = bundle.collections.len();
+            summary.requests_added = bundle.collections.iter().map(|c| c.requests.len()).sum();
+            summary.environments_added = bundle.environments.len();
+            summary.globals_added = bundle.globals.len();
+            summary.settings_replaced = true;
+        }
+        BundleImportMode::Copy => {
+            for collection in &bundle.collections {
+                let mut copy = collection.clone();
+                copy.id = next_id("col");
+                let base = format!("{}（副本）", collection.name);
+                let names: Vec<String> = state
+                    .collections
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .collect();
+                copy.name = unique_copy_name(&names, &base);
+                for request in &mut copy.requests {
+                    request.id = next_id("req");
+                }
+                summary.collections_added += 1;
+                summary.requests_added += copy.requests.len();
+                state.collections.push(copy);
+            }
+            for env in &bundle.environments {
+                let mut copy = env.clone();
+                copy.id = next_id("env");
+                let base = format!("{}（副本）", env.name);
+                let names: Vec<String> =
+                    state.environments.iter().map(|e| e.name.clone()).collect();
+                copy.name = unique_copy_name(&names, &base);
+                summary.environments_added += 1;
+                state.environments.push(copy);
+            }
+            for global in &bundle.globals {
+                let mut copy = global.clone();
+                let base = if copy.key.trim().is_empty() {
+                    "变量".to_string()
+                } else {
+                    copy.key.clone()
+                };
+                copy.key = unique_global_key(&state.globals, &base);
+                summary.globals_added += 1;
+                state.globals.push(copy);
+            }
+        }
+    }
+    summary
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AuthData, HistoryEntry, MAX_HISTORY};
+
+    fn request(id: &str, auth: AuthData) -> crate::RequestData {
+        crate::RequestData {
+            id: id.into(),
+            name: format!("请求 {id}"),
+            method: "POST".into(),
+            url: "{{base_url}}/users".into(),
+            auth,
+            ..Default::default()
+        }
+    }
+
+    fn sample_state() -> AppStateData {
+        AppStateData {
+            theme: "daylight".into(),
+            method: "PUT".into(),
+            url: "{{base_url}}/v1/users".into(),
+            headers_text: "Accept: application/json".into(),
+            body_text: "{\"a\":1}".into(),
+            body_mode: "raw".into(),
+            form_fields: vec![FormFieldData::new("a", "1", false, true)],
+            binary_path: "C:\\tmp\\a.bin".into(),
+            pre_request_script: "console.log('pre');".into(),
+            test_script: "pm.test('ok', () => {});".into(),
+            auth: AuthData {
+                kind: "bearer".into(),
+                token: "{{token}}".into(),
+                ..AuthData::default()
+            },
+            timeout_ms: 12_000,
+            follow_redirects: false,
+            webdav: WebDavData {
+                base_url: "https://dav.example.com/dav/".into(),
+                remote_dir: "Apilogue".into(),
+                username: "alice".into(),
+                password: "dav-password".into(),
+            },
+            environments: vec![EnvironmentData {
+                id: "dev".into(),
+                name: "开发环境".into(),
+                variables: vec![
+                    VariableData {
+                        key: "base_url".into(),
+                        value: "https://api.example.com".into(),
+                        description: String::new(),
+                        secret: false,
+                        enabled: true,
+                    },
+                    VariableData {
+                        key: "token".into(),
+                        value: "super-secret".into(),
+                        description: String::new(),
+                        secret: true,
+                        enabled: true,
+                    },
+                ],
+            }],
+            globals: vec![VariableData {
+                key: "global_secret".into(),
+                value: "keep-me".into(),
+                description: String::new(),
+                secret: true,
+                enabled: true,
+            }],
+            active_environment: "dev".into(),
+            collections: vec![CollectionData {
+                id: "col-users".into(),
+                name: "用户服务".into(),
+                pre_request_script: "cpre();".into(),
+                test_script: "ctest();".into(),
+                requests: vec![request(
+                    "req-1",
+                    AuthData {
+                        kind: "basic".into(),
+                        username: "alice".into(),
+                        password: "request-password".into(),
+                        token: "request-template".into(),
+                        api_key_value: "{{api_key}}".into(),
+                        ..AuthData::default()
+                    },
+                )],
+            }],
+            open_tabs: vec!["req-1".into()],
+            active_request: Some("req-1".into()),
+            history: vec![HistoryEntry {
+                method: "POST".into(),
+                url: "https://api.example.com/users".into(),
+                status: Some(201),
+                elapsed_ms: Some(12),
+                time: "2026-12-26T08:00:00Z".into(),
+                ok: true,
+                request: None,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn bundle_export_redacts_credentials_and_secret_values_by_default() {
+        let state = sample_state();
+        let bundle = bundle_from_state(&state, BundleExportOptions::default());
+        assert!(!bundle.includes_credentials);
+        assert!(!bundle.includes_history);
+        assert!(bundle.history.is_empty());
+        assert_eq!(bundle.app_version, env!("CARGO_PKG_VERSION"));
+        assert!(bundle.exported_at > 0);
+
+        // Template references are kept; literal secrets are cleared.
+        assert_eq!(bundle.settings.auth.token, "{{token}}");
+        assert_eq!(bundle.settings.webdav.username, "alice");
+        assert_eq!(bundle.settings.webdav.password, "");
+        let req_auth = &bundle.collections[0].requests[0].auth;
+        assert_eq!(req_auth.username, "alice");
+        assert_eq!(req_auth.password, "");
+        assert_eq!(req_auth.token, "");
+        assert_eq!(req_auth.api_key_value, "{{api_key}}");
+        let env_vars = &bundle.environments[0].variables;
+        assert_eq!(env_vars[0].value, "https://api.example.com");
+        assert_eq!(env_vars[1].value, "");
+        assert!(env_vars[1].secret);
+        assert_eq!(bundle.globals[0].value, "");
+
+        let full = bundle_from_state(
+            &state,
+            BundleExportOptions {
+                include_history: true,
+                include_credentials: true,
+            },
+        );
+        assert!(full.includes_credentials && full.includes_history);
+        assert_eq!(full.history.len(), 1);
+        assert_eq!(full.environments[0].variables[1].value, "super-secret");
+        assert_eq!(full.settings.webdav.password, "dav-password");
+        assert_eq!(full.collections[0].requests[0].auth.password, "request-password");
+    }
+
+    #[test]
+    fn bundle_json_roundtrips_and_reports_clear_errors() {
+        let state = sample_state();
+        let bundle = bundle_from_state(
+            &state,
+            BundleExportOptions {
+                include_history: true,
+                include_credentials: true,
+            },
+        );
+        let json = bundle_to_json(&bundle).unwrap();
+        let parsed = parse_bundle_json(&json).unwrap();
+        assert_eq!(parsed, bundle);
+
+        assert!(parse_bundle_json("{ not json").unwrap_err().contains("JSON"));
+        assert!(parse_bundle_json("[]").unwrap_err().contains("顶层"));
+        assert!(parse_bundle_json(r#"{"format":"other","version":1}"#)
+            .unwrap_err()
+            .contains("format"));
+        assert!(parse_bundle_json(r#"{"format":"apilogue-bundle"}"#)
+            .unwrap_err()
+            .contains("version"));
+        assert!(parse_bundle_json(r#"{"format":"apilogue-bundle","version":99}"#)
+            .unwrap_err()
+            .contains("高于当前支持版本"));
+        assert!(parse_bundle_json(r#"{"format":"apilogue-bundle","version":1}"#)
+            .unwrap_err()
+            .contains("没有任何集合"));
+    }
+
+    #[test]
+    fn merge_bundle_skips_conflicts_and_appends_new_items_and_history() {
+        let mut state = sample_state();
+        let mut bundle = bundle_from_state(
+            &state,
+            BundleExportOptions {
+                include_history: true,
+                include_credentials: true,
+            },
+        );
+        bundle.collections.push(CollectionData {
+            id: "col-new".into(),
+            name: "新集合".into(),
+            pre_request_script: String::new(),
+            test_script: String::new(),
+            requests: vec![request("req-a", AuthData::default()), request("req-b", AuthData::default())],
+        });
+        bundle.environments.push(EnvironmentData {
+            id: "prod".into(),
+            name: "生产环境".into(),
+            variables: Vec::new(),
+        });
+        bundle.globals.push(VariableData {
+            key: "region".into(),
+            value: "cn".into(),
+            description: String::new(),
+            secret: false,
+            enabled: true,
+        });
+        bundle.history.push(HistoryEntry {
+            method: "GET".into(),
+            url: "https://api.example.com/ping".into(),
+            status: Some(200),
+            elapsed_ms: Some(3),
+            time: "2026-12-26T08:01:00Z".into(),
+            ok: true,
+            request: None,
+        });
+
+        let before_settings = state.clone();
+        let mut seq = 0;
+        let mut next_id = |prefix: &str| {
+            seq += 1;
+            format!("{prefix}-{seq}")
+        };
+        let summary = apply_bundle(&mut state, &bundle, BundleImportMode::Merge, &mut next_id);
+        assert_eq!(summary.collections_added, 1);
+        assert_eq!(summary.collections_skipped, 1);
+        assert_eq!(summary.requests_added, 2);
+        assert_eq!(summary.environments_added, 1);
+        assert_eq!(summary.environments_skipped, 1);
+        assert_eq!(summary.globals_added, 1);
+        assert_eq!(summary.globals_skipped, 1);
+        assert_eq!(summary.history_added, 1);
+        assert!(!summary.settings_replaced);
+        assert_eq!(state.collections.len(), 2);
+        assert_eq!(state.environments.len(), 2);
+        assert_eq!(state.globals.len(), 2);
+        assert_eq!(state.history.len(), 2);
+        // Merge keeps local workspace settings and active environment.
+        assert_eq!(state.url, before_settings.url);
+        assert_eq!(state.active_environment, "dev");
+    }
+
+    #[test]
+    fn replace_bundle_restores_settings_and_respects_included_history() {
+        let mut state = sample_state();
+        state.history.clear();
+        let bundle = bundle_from_state(
+            &sample_state(),
+            BundleExportOptions {
+                include_history: false,
+                include_credentials: true,
+            },
+        );
+        let mut seq = 0;
+        let mut next_id = |prefix: &str| {
+            seq += 1;
+            format!("{prefix}-{seq}")
+        };
+        let summary = apply_bundle(&mut state, &bundle, BundleImportMode::Replace, &mut next_id);
+        assert!(summary.settings_replaced);
+        assert_eq!(summary.collections_added, 1);
+        assert_eq!(summary.history_added, 0);
+        // History was not part of the bundle → local history preserved.
+        state.history = vec![HistoryEntry {
+            method: "GET".into(),
+            url: "local-kept".into(),
+            status: Some(200),
+            elapsed_ms: Some(1),
+            time: "local".into(),
+            ok: true,
+            request: None,
+        }];
+        let bundle_with_history = bundle_from_state(
+            &sample_state(),
+            BundleExportOptions {
+                include_history: true,
+                include_credentials: true,
+            },
+        );
+        let summary = apply_bundle(
+            &mut state,
+            &bundle_with_history,
+            BundleImportMode::Replace,
+            &mut next_id,
+        );
+        assert_eq!(summary.history_added, 1);
+        assert_eq!(state.history.len(), 1);
+        assert_eq!(state.theme, "daylight");
+        assert_eq!(state.method, "PUT");
+        assert_eq!(state.url, "{{base_url}}/v1/users");
+        assert_eq!(state.timeout_ms, 12_000);
+        assert!(!state.follow_redirects);
+        assert_eq!(state.webdav.base_url, "https://dav.example.com/dav/");
+        assert_eq!(state.active_environment, "dev");
+        assert_eq!(state.pre_request_script, "console.log('pre');");
+    }
+
+    #[test]
+    fn copy_bundle_assigns_fresh_ids_and_unique_names_and_global_keys() {
+        let mut state = sample_state();
+        let bundle = bundle_from_state(
+            &state,
+            BundleExportOptions {
+                include_history: false,
+                include_credentials: true,
+            },
+        );
+        let mut seq = 0;
+        let mut next_id = |prefix: &str| {
+            seq += 1;
+            format!("{prefix}-copy-{seq}")
+        };
+        let summary = apply_bundle(&mut state, &bundle, BundleImportMode::Copy, &mut next_id);
+        assert_eq!(summary.collections_added, 1);
+        assert_eq!(summary.requests_added, 1);
+        assert_eq!(summary.environments_added, 1);
+        assert_eq!(summary.globals_added, 1);
+        assert!(!summary.settings_replaced);
+        assert_eq!(state.collections.len(), 2);
+        let copy = &state.collections[1];
+        assert_eq!(copy.name, "用户服务（副本）");
+        assert_eq!(copy.id, "col-copy-1");
+        assert_ne!(copy.requests[0].id, "req-1");
+        assert_eq!(copy.requests[0].id, "req-copy-2");
+        assert_eq!(copy.pre_request_script, "cpre();");
+        assert_eq!(state.environments.len(), 2);
+        assert_eq!(state.environments[1].name, "开发环境（副本）");
+        assert_ne!(state.environments[1].id, "dev");
+        assert_eq!(state.globals.len(), 2);
+        assert_eq!(state.globals[1].key, "global_secret_2");
+        assert_eq!(state.active_environment, "dev");
+
+        // A second copy gets a numbered name instead of colliding.
+        let summary = apply_bundle(&mut state, &bundle, BundleImportMode::Copy, &mut next_id);
+        assert_eq!(summary.collections_added, 1);
+        assert_eq!(state.collections[2].name, "用户服务（副本） (2)");
+        assert_eq!(state.environments[2].name, "开发环境（副本） (2)");
+        assert_eq!(state.globals[2].key, "global_secret_3");
+    }
+
+    #[test]
+    fn merge_history_is_capped_at_max_history() {
+        let mut state = sample_state();
+        state.history = (0..MAX_HISTORY)
+            .map(|i| HistoryEntry {
+                method: "GET".into(),
+                url: format!("local-{i}"),
+                status: Some(200),
+                elapsed_ms: Some(1),
+                time: "t".into(),
+                ok: true,
+                request: None,
+            })
+            .collect();
+        let mut bundle = BundleData::default();
+        bundle.history = vec![HistoryEntry {
+            method: "GET".into(),
+            url: "bundle-1".into(),
+            status: Some(200),
+            elapsed_ms: Some(1),
+            time: "t".into(),
+            ok: true,
+            request: None,
+        }];
+        bundle.environments.push(EnvironmentData {
+            id: "b".into(),
+            name: "B".into(),
+            variables: Vec::new(),
+        });
+        let mut seq = 0;
+        let mut next_id = |prefix: &str| {
+            seq += 1;
+            format!("{prefix}-{seq}")
+        };
+        let summary = apply_bundle(&mut state, &bundle, BundleImportMode::Merge, &mut next_id);
+        assert_eq!(summary.history_added, 1);
+        assert_eq!(state.history.len(), MAX_HISTORY);
+    }
+}
+

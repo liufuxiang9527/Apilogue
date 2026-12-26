@@ -7,6 +7,7 @@ use crate::ui::*;
 use apilogue_core::{
     Method as CoreMethod, PostmanAuth, PostmanBody, PostmanCollection,
 };
+use apilogue_storage::BundleImportMode;
 use gpui_kit::component::input::Input;
 use gpui_kit::*;
 
@@ -1044,12 +1045,66 @@ fn aside(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEle
         .child(export_rows)
         .child(div().h(px(10.)));
 
+    let mut bundle_body = col()
+        .px(px(12.))
+        .pt(px(8.))
+        .gap(px(8.))
+        .child(paragraph(
+            "备份 / 迁移集合、环境、全局变量与工作区设置；导入前可预览并选择合并、覆盖或另存为副本。",
+            10.5,
+            t.text_muted,
+        ))
+        .child(
+            row()
+                .gap(px(8.))
+                .child(
+                    button(&t, BtnKind::Secondary, Some(Ic::Download), "导出数据包", 28., true)
+                        .id("bundle-export-open")
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.open_bundle_export(cx)),
+                        ),
+                )
+                .child(
+                    button(&t, BtnKind::Secondary, Some(Ic::Upload), "导入数据包", 28., true)
+                        .id("bundle-import-open")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.import_bundle_file(window, cx)
+                        })),
+                ),
+        );
+    if let Some((ok, msg)) = &app.bundle_feedback {
+        let color = if *ok { t.accent_text } else { t.danger_text };
+        bundle_body = bundle_body.child(
+            row()
+                .items_start()
+                .px(px(2.))
+                .gap(px(6.))
+                .child(icon(if *ok { Ic::Check } else { Ic::Alert }, color, 12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(paragraph(msg.clone(), 10.5, color)),
+                ),
+        );
+    }
+    let bundle_card = card(t)
+        .child(side_head(
+            t,
+            Ic::Package,
+            "配置数据包 .apilogue",
+            Some("备份 / 迁移"),
+        ))
+        .child(bundle_body)
+        .child(div().h(px(10.)));
+
     let content = col()
         .w(px(292.))
         .min_w(px(292.))
         .max_w(px(292.))
         .gap(px(12.))
         .child(pkg_card.into_any_element())
+        .child(bundle_card.into_any_element())
         .child(export_card.into_any_element())
         .child(rule_card.into_any_element())
         .child(tip);
@@ -1061,5 +1116,422 @@ fn aside(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEle
         .h_full()
         .overflow_y_scroll()
         .child(content)
+        .into_any_element()
+}
+
+/* ----------------------------- config bundle (.apilogue) ----------------------------- */
+
+/// Modal for choosing what to include when exporting a `.apilogue` bundle (IO-10).
+pub fn bundle_export_modal(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let request_count: usize = app.collections.iter().map(|c| c.requests.len()).sum();
+    let history_count = app.history.len();
+
+    let checkbox = |checked: bool| -> AnyElement {
+        if checked {
+            div()
+                .flex_none()
+                .size(px(16.))
+                .rounded(px(4.))
+                .bg(t.accent)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(Ic::Check, t.on_accent, 10.))
+                .into_any_element()
+        } else {
+            div()
+                .flex_none()
+                .size(px(16.))
+                .rounded(px(4.))
+                .bg(t.input)
+                .border_1()
+                .border_color(t.line_3)
+                .into_any_element()
+        }
+    };
+
+    let header = row()
+        .justify_between()
+        .px(px(16.))
+        .pt(px(14.))
+        .pb(px(10.))
+        .child(
+            row()
+                .gap(px(10.))
+                .child(icon_box(Ic::Package, t.accent_text, 16., 32., 9., t.accent_soft))
+                .child(
+                    col()
+                        .gap(px(2.))
+                        .child(bold("导出配置数据包", 14., t.text))
+                        .child(normal(
+                            "集合 / 环境 / 全局变量 / 工作区设置 · .apilogue JSON",
+                            11.,
+                            t.text_muted,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .id("bundle-export-close-x")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.close_bundle_export(cx)))
+                .child(icon_btn(Ic::Close, t.text_muted, 12., 24., t.panel_2)),
+        );
+
+    let toggle_card = |checked: bool| -> Div {
+        row()
+            .items_start()
+            .gap(px(10.))
+            .p(px(10.))
+            .rounded(px(9.))
+            .bg(t.panel_2)
+            .border_1()
+            .border_color(t.line)
+            .hover(move |s| s.border_color(t.accent_line))
+            .child(checkbox(checked))
+    };
+
+    let history_row = toggle_card(app.bundle_export_include_history)
+        .id("bundle-toggle-history")
+        .cursor_pointer()
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_bundle_export_history(cx)))
+        .child(
+            col()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(2.))
+                .child(semibold("包含历史记录", 12., t.text))
+                .child(paragraph(
+                    format!(
+                        "当前有 {history_count} 条请求历史；默认不导出，避免把业务数据带入备份。"
+                    ),
+                    10.5,
+                    t.text_muted,
+                )),
+        );
+
+    let credentials_row = toggle_card(app.bundle_export_include_credentials)
+        .id("bundle-toggle-credentials")
+        .cursor_pointer()
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_bundle_export_credentials(cx)))
+        .child(
+            col()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(2.))
+                .child(semibold("包含凭据（明文）", 12., t.text))
+                .child(paragraph(
+                    "默认剔除 Auth Token / 密码 / API Key、Secret 变量值与 WebDAV 密码；仅在本机迁移且确认文件安全时开启。",
+                    10.5,
+                    t.text_muted,
+                )),
+        );
+
+    let credential_note: AnyElement = if app.bundle_export_include_credentials {
+        row()
+            .items_start()
+            .gap(px(7.))
+            .p(px(10.))
+            .rounded(px(9.))
+            .bg(t.danger_soft)
+            .border_1()
+            .border_color(alpha_hex(0xf87171, 0.28))
+            .child(icon(Ic::Alert, t.danger_text, 13.))
+            .child(
+                div().flex_1().min_w(px(0.)).child(paragraph(
+                    "将明文包含凭据：工作区与请求 Auth 的 Token / 密码 / API Key、标记为 Secret 的环境与全局变量值、WebDAV 密码。请妥善保管导出文件。",
+                    10.5,
+                    t.danger_text,
+                )),
+            )
+            .into_any_element()
+    } else {
+        row()
+            .items_start()
+            .gap(px(7.))
+            .p(px(10.))
+            .rounded(px(9.))
+            .bg(t.panel_2)
+            .border_1()
+            .border_color(t.line)
+            .child(icon(Ic::Info, t.text_faint, 13.))
+            .child(
+                div().flex_1().min_w(px(0.)).child(paragraph(
+                    "默认安全导出：Auth 字面量凭据与 Secret 变量值会清空（{{变量}} 引用保留），WebDAV 密码不导出。",
+                    10.5,
+                    t.text_muted,
+                )),
+            )
+            .into_any_element()
+    };
+
+    let summary = row()
+        .gap(px(8.))
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(px(9.))
+        .bg(t.code_bg)
+        .border_1()
+        .border_color(t.line)
+        .child(paragraph(
+            format!(
+                "将导出：集合 {} · 请求 {} · 环境 {} · 全局变量 {}",
+                app.collections.len(),
+                request_count,
+                app.environments.len(),
+                app.globals.len()
+            ),
+            11.5,
+            t.text_2,
+        ));
+
+    let footer = row()
+        .justify_end()
+        .gap(px(8.))
+        .px(px(16.))
+        .pt(px(12.))
+        .pb(px(14.))
+        .child(
+            button(&t, BtnKind::Secondary, None, "取消", 32., false)
+                .id("bundle-export-cancel")
+                .on_click(cx.listener(|this, _, _, cx| this.close_bundle_export(cx))),
+        )
+        .child(
+            button(&t, BtnKind::Primary, Some(Ic::Download), "导出 .apilogue", 32., false)
+                .id("bundle-export-save")
+                .on_click(cx.listener(|this, _, window, cx| this.export_bundle_file(window, cx))),
+        );
+
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x040912a6))
+        .child(
+            col()
+                .w(px(620.))
+                .rounded(px(14.))
+                .bg(t.panel)
+                .border_1()
+                .border_color(t.line)
+                .overflow_hidden()
+                .child(header)
+                .child(
+                    col()
+                        .px(px(16.))
+                        .pt(px(8.))
+                        .gap(px(10.))
+                        .child(summary)
+                        .child(history_row)
+                        .child(credentials_row)
+                        .child(credential_note),
+                )
+                .child(footer),
+        )
+        .into_any_element()
+}
+
+/// Modal shown after a `.apilogue` bundle parsed successfully; chooses IO-11 import mode.
+pub fn bundle_import_modal(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let Some(pending) = &app.pending_bundle else {
+        return div().into_any_element();
+    };
+    let bundle = &pending.bundle;
+    let requests: usize = bundle.collections.iter().map(|c| c.requests.len()).sum();
+    let env_vars: usize = bundle.environments.iter().map(|e| e.variables.len()).sum();
+
+    let header = row()
+        .justify_between()
+        .px(px(16.))
+        .pt(px(14.))
+        .pb(px(10.))
+        .child(
+            row()
+                .gap(px(10.))
+                .child(icon_box(Ic::Package, t.accent_text, 16., 32., 9., t.accent_soft))
+                .child(
+                    col()
+                        .gap(px(2.))
+                        .child(bold("导入配置数据包", 14., t.text))
+                        .child(normal(
+                            format!("{} · 请选择导入方式", pending.file_name),
+                            11.,
+                            t.text_muted,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .id("bundle-import-close-x")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.close_pending_bundle(cx)))
+                .child(icon_btn(Ic::Close, t.text_muted, 12., 24., t.panel_2)),
+        );
+
+    let stats = row()
+        .gap(px(8.))
+        .child(stat_box(&t, bundle.collections.len().to_string(), "集合", false))
+        .child(stat_box(&t, requests.to_string(), "请求", false))
+        .child(stat_box(&t, format!("{}", bundle.environments.len()), "环境", false))
+        .child(stat_box(&t, bundle.globals.len().to_string(), "全局变量", false));
+
+    let meta = col()
+        .gap(px(3.))
+        .child(normal(
+            format!(
+                "数据包版本 v{} · 导出应用 Apilogue {} · 环境变量 {} 个{}",
+                bundle.version,
+                if bundle.app_version.trim().is_empty() {
+                    "未知版本"
+                } else {
+                    bundle.app_version.as_str()
+                },
+                env_vars,
+                if bundle.includes_history {
+                    format!(" · 历史记录 {} 条", bundle.history.len())
+                } else {
+                    " · 不含历史记录".to_string()
+                }
+            ),
+            11.,
+            t.text_muted,
+        ))
+        .child(normal(
+            if bundle.includes_credentials {
+                "包含明文凭据：Auth / Secret 变量 / WebDAV 密码会随数据包恢复。".to_string()
+            } else {
+                "数据包已剔除凭据：Auth 字面量与 Secret 变量值可能为空，导入后请按需补填。".to_string()
+            },
+            11.,
+            if bundle.includes_credentials {
+                t.warn_text
+            } else {
+                t.text_muted
+            },
+        ));
+
+    let modes = col()
+        .gap(px(6.))
+        .p(px(10.))
+        .rounded(px(9.))
+        .bg(t.panel_2)
+        .border_1()
+        .border_color(t.line)
+        .child(
+            row()
+                .items_start()
+                .gap(px(8.))
+                .child(icon(Ic::Layers, t.accent_text, 13.))
+                .child(
+                    div().flex_1().min_w(px(0.)).child(paragraph(
+                        "合并导入：追加 id 不冲突的集合与环境，跳过重复项，保留本地工作区设置；数据包含历史时追加不重复的历史。",
+                        11.,
+                        t.text_muted,
+                    )),
+                ),
+        )
+        .child(
+            row()
+                .items_start()
+                .gap(px(8.))
+                .child(icon(Ic::Copy, t.accent_text, 13.))
+                .child(
+                    div().flex_1().min_w(px(0.)).child(paragraph(
+                        "另存为副本：为导入的集合与环境生成新 id 与「（副本）」名称，请求 id 重新生成；全局变量重名自动加后缀；不改本地设置。",
+                        11.,
+                        t.text_muted,
+                    )),
+                ),
+        )
+        .child(
+            row()
+                .items_start()
+                .gap(px(8.))
+                .child(icon(Ic::Alert, t.warn_text, 13.))
+                .child(
+                    div().flex_1().min_w(px(0.)).child(paragraph(
+                        "覆盖本地：用数据包完全替换集合、环境、全局变量、工作区设置与外观主题；仅当数据包含历史记录时替换本地历史。",
+                        11.,
+                        t.text_muted,
+                    )),
+                ),
+        );
+
+    let footer = row()
+        .justify_between()
+        .gap(px(8.))
+        .px(px(16.))
+        .pt(px(12.))
+        .pb(px(14.))
+        .child(
+            button(&t, BtnKind::Ghost, None, "取消", 32., false)
+                .id("bundle-import-cancel")
+                .on_click(cx.listener(|this, _, _, cx| this.close_pending_bundle(cx))),
+        )
+        .child(
+            row()
+                .gap(px(8.))
+                .child(
+                    button(&t, BtnKind::Secondary, Some(Ic::Copy), "另存为副本", 32., false)
+                        .id("bundle-apply-copy")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.apply_pending_bundle(BundleImportMode::Copy, window, cx)
+                        })),
+                )
+                .child(
+                    button(&t, BtnKind::DangerSoft, Some(Ic::Alert), "覆盖本地", 32., false)
+                        .id("bundle-apply-replace")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.apply_pending_bundle(BundleImportMode::Replace, window, cx)
+                        })),
+                )
+                .child(
+                    button(&t, BtnKind::Primary, Some(Ic::Layers), "合并导入", 32., false)
+                        .id("bundle-apply-merge")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.apply_pending_bundle(BundleImportMode::Merge, window, cx)
+                        })),
+                ),
+        );
+
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x040912a6))
+        .child(
+            col()
+                .w(px(690.))
+                .rounded(px(14.))
+                .bg(t.panel)
+                .border_1()
+                .border_color(t.line)
+                .overflow_hidden()
+                .child(header)
+                .child(
+                    col()
+                        .px(px(16.))
+                        .pt(px(8.))
+                        .gap(px(10.))
+                        .child(stats)
+                        .child(meta)
+                        .child(modes),
+                )
+                .child(footer),
+        )
         .into_any_element()
 }

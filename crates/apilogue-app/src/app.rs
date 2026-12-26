@@ -11,14 +11,19 @@ use apilogue_core::{
     PostmanRequest, RequestSpec,
 };
 use apilogue_storage::{
-    AppStateData, AuthData, CollectionData, EnvironmentData, FormFieldData, HistoryEntry,
-    RequestData, VariableData, WebDavData, MAX_HISTORY,
+    apply_bundle, bundle_from_state, bundle_to_json, parse_bundle_json, AppStateData, AuthData,
+    BundleApplySummary, BundleData, BundleExportOptions, BundleImportMode, CollectionData,
+    EnvironmentData, FormFieldData, HistoryEntry, RequestData, VariableData, WebDavData,
+    MAX_HISTORY,
 };
 use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::*;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+/// User-facing application version shown in the status bar and `.apilogue` bundles.
+pub const APP_VERSION: &str = "0.6.2";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MainScreen {
@@ -167,6 +172,13 @@ pub struct ImportDone {
     pub scripts: usize,
     pub warnings: Vec<String>,
     pub first_request_id: Option<String>,
+}
+
+/// Parsed `.apilogue` bundle waiting for the user to choose an import mode.
+#[derive(Clone, Debug)]
+pub struct BundlePending {
+    pub file_name: String,
+    pub bundle: BundleData,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -623,6 +635,12 @@ pub struct ApilogueApp {
     pub import_done: Option<ImportDone>,
     /// Feedback from exporting a collection as Postman v2.1 on the import page.
     pub collection_export_feedback: Option<(bool, String)>,
+    /// `.apilogue` configuration bundle export / import state.
+    pub show_bundle_export: bool,
+    pub bundle_export_include_history: bool,
+    pub bundle_export_include_credentials: bool,
+    pub bundle_feedback: Option<(bool, String)>,
+    pub pending_bundle: Option<BundlePending>,
     /// Collection runner state (session only).
     pub runner_collection_id: Option<String>,
     pub runner_iterations_input: Entity<InputState>,
@@ -1229,6 +1247,11 @@ impl ApilogueApp {
             import_error: None,
             import_done: None,
             collection_export_feedback: None,
+            show_bundle_export: false,
+            bundle_export_include_history: false,
+            bundle_export_include_credentials: false,
+            bundle_feedback: None,
+            pending_bundle: None,
             runner_collection_id: None,
             runner_iterations_input,
             runner_data_path_input,
@@ -2447,6 +2470,230 @@ impl ApilogueApp {
         {
             self.open_request(id, window, cx);
         }
+        cx.notify();
+    }
+
+    /* ----------------------------- config bundle (.apilogue) ----------------------------- */
+
+    pub fn open_bundle_export(&mut self, cx: &mut Context<Self>) {
+        self.bundle_export_include_history = false;
+        self.bundle_export_include_credentials = false;
+        self.show_bundle_export = true;
+        cx.notify();
+    }
+
+    pub fn close_bundle_export(&mut self, cx: &mut Context<Self>) {
+        self.show_bundle_export = false;
+        cx.notify();
+    }
+
+    pub fn toggle_bundle_export_history(&mut self, cx: &mut Context<Self>) {
+        self.bundle_export_include_history = !self.bundle_export_include_history;
+        cx.notify();
+    }
+
+    pub fn toggle_bundle_export_credentials(&mut self, cx: &mut Context<Self>) {
+        self.bundle_export_include_credentials = !self.bundle_export_include_credentials;
+        cx.notify();
+    }
+
+    /// Export all local configuration as a `.apilogue` JSON bundle (IO-10).
+    pub fn export_bundle_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.current_state_data(cx);
+        let include_history = self.bundle_export_include_history;
+        let include_credentials = self.bundle_export_include_credentials;
+        let collections = state.collections.len();
+        let requests: usize = state.collections.iter().map(|c| c.requests.len()).sum();
+        let environments = state.environments.len();
+        let globals = state.globals.len();
+        let history = state.history.len();
+        let mut bundle = bundle_from_state(
+            &state,
+            BundleExportOptions {
+                include_history,
+                include_credentials,
+            },
+        );
+        bundle.app_version = APP_VERSION.to_string();
+        let json = match bundle_to_json(&bundle) {
+            Ok(json) => json,
+            Err(err) => {
+                self.show_bundle_export = false;
+                self.bundle_feedback = Some((false, err));
+                cx.notify();
+                return;
+            }
+        };
+        let directory = std::env::current_dir().unwrap_or_else(|_| self.data_dir.clone());
+        let rx = cx.prompt_for_new_path(&directory, Some("apilogue-backup.apilogue"));
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    match std::fs::write(&path, json.as_bytes()) {
+                        Ok(_) => {
+                            this.show_bundle_export = false;
+                            let mut msg = format!(
+                                "已导出配置数据包到 {}（集合 {collections}，请求 {requests}，环境 {environments}，全局变量 {globals}",
+                                path.display()
+                            );
+                            if include_history {
+                                msg.push_str(&format!("，历史 {history} 条"));
+                            }
+                            if include_credentials {
+                                msg.push_str("；已包含明文凭据");
+                            } else {
+                                msg.push_str("；已剔除凭据");
+                            }
+                            msg.push('）');
+                            this.bundle_feedback = Some((true, msg));
+                        }
+                        Err(err) => {
+                            this.show_bundle_export = false;
+                            this.bundle_feedback =
+                                Some((false, format!("导出配置数据包失败：{err}")));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Pick and validate a `.apilogue` bundle; shows a preview modal on success.
+    pub fn import_bundle_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择 Apilogue 配置数据包 (.apilogue)".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let file_name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.to_string_lossy().to_string());
+                let content = std::fs::read_to_string(&path);
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    match content {
+                        Err(err) => {
+                            this.bundle_feedback =
+                                Some((false, format!("读取配置数据包失败：{err}")));
+                        }
+                        Ok(text) => match parse_bundle_json(&text) {
+                            Err(err) => {
+                                this.bundle_feedback = Some((false, err));
+                            }
+                            Ok(bundle) => {
+                                this.bundle_feedback = None;
+                                this.pending_bundle = Some(BundlePending { file_name, bundle });
+                            }
+                        },
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn close_pending_bundle(&mut self, cx: &mut Context<Self>) {
+        self.pending_bundle = None;
+        cx.notify();
+    }
+
+    /// Apply the previewed bundle using the chosen import mode (IO-11).
+    pub fn apply_pending_bundle(
+        &mut self,
+        mode: BundleImportMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_bundle.take() else {
+            return;
+        };
+        let bundle = pending.bundle;
+        let mut state = self.current_state_data(cx);
+        let summary = apply_bundle(&mut state, &bundle, mode, &mut |prefix| new_id(prefix));
+        match mode {
+            BundleImportMode::Merge | BundleImportMode::Copy => {
+                self.collections = state.collections;
+                self.environments = state.environments;
+                self.globals = state.globals;
+                self.history = state.history;
+                if !self
+                    .environments
+                    .iter()
+                    .any(|e| e.id == self.active_environment)
+                {
+                    self.active_environment = self
+                        .environments
+                        .first()
+                        .map(|e| e.id.clone())
+                        .unwrap_or_default();
+                }
+                self.viewing_global = false;
+                self.rename_target = None;
+                self.rebuild_env_rows(window, cx);
+                self.warnings.clear();
+                self.persist(cx);
+            }
+            BundleImportMode::Replace => {
+                let collections_empty = state.collections.is_empty();
+                let globals_empty = state.globals.is_empty();
+                self.history = state.history.clone();
+                self.theme = if state.theme == "daylight" {
+                    ThemeMode::Light
+                } else {
+                    ThemeMode::Dark
+                };
+                let webdav = state.webdav.clone();
+                self.webdav_url_input
+                    .update(cx, |s, cx| s.set_value(webdav.base_url, window, cx));
+                self.webdav_dir_input
+                    .update(cx, |s, cx| s.set_value(webdav.remote_dir, window, cx));
+                self.webdav_user_input
+                    .update(cx, |s, cx| s.set_value(webdav.username, window, cx));
+                self.webdav_pass_input
+                    .update(cx, |s, cx| s.set_value(webdav.password, window, cx));
+                let snapshot = apilogue_sync::SyncSnapshot {
+                    url: state.url.clone(),
+                    method: state.method.clone(),
+                    headers_text: state.headers_text.clone(),
+                    body_text: state.body_text.clone(),
+                    body_mode: state.body_mode.clone(),
+                    form_fields: state.form_fields.clone(),
+                    binary_path: state.binary_path.clone(),
+                    pre_request_script: state.pre_request_script.clone(),
+                    test_script: state.test_script.clone(),
+                    auth: state.auth.clone(),
+                    timeout_ms: state.timeout_ms,
+                    follow_redirects: state.follow_redirects,
+                    active_environment: state.active_environment.clone(),
+                    environments: state.environments.clone(),
+                    globals: state.globals.clone(),
+                    collections: state.collections.clone(),
+                };
+                self.apply_sync_snapshot(snapshot, window, cx);
+                if globals_empty {
+                    self.globals.clear();
+                }
+                if collections_empty {
+                    self.collections.clear();
+                    self.open_tabs.clear();
+                    self.active_request = None;
+                    self.dirty = false;
+                }
+                self.rename_target = None;
+                self.rebuild_env_rows(window, cx);
+                self.persist(cx);
+            }
+        }
+        self.bundle_feedback = Some((true, describe_bundle_summary(mode, &summary)));
         cx.notify();
     }
 
@@ -4154,7 +4401,9 @@ impl ApilogueApp {
     }
 
     /// Save the editable workspace state to the local data directory.
-    pub fn persist(&mut self, cx: &App) {
+    /// Build the serializable snapshot of all in-memory app state, syncing the
+    /// active editor back into the saved request and viewed variable scope.
+    fn current_state_data(&mut self, cx: &App) -> AppStateData {
         self.sync_active_request_from_editor(cx);
         self.dirty = false;
         let mut environments = self.environments.clone();
@@ -4167,7 +4416,7 @@ impl ApilogueApp {
         {
             env.variables = self.current_env_variables(cx);
         }
-        let state = AppStateData {
+        AppStateData {
             schema_version: apilogue_storage::STATE_SCHEMA_VERSION,
             theme: match self.theme {
                 ThemeMode::Dark => "midnight".to_string(),
@@ -4201,7 +4450,11 @@ impl ApilogueApp {
             collections: self.collections.clone(),
             open_tabs: self.open_tabs.clone(),
             active_request: self.active_request.clone(),
-        };
+        }
+    }
+
+    pub fn persist(&mut self, cx: &App) {
+        let state = self.current_state_data(cx);
         if let Err(err) = apilogue_storage::save_state(&self.data_dir, &state) {
             eprintln!("apilogue: failed to save local state: {err}");
         }
@@ -5021,7 +5274,7 @@ impl ApilogueApp {
                 this.show_update = true;
                 cx.notify();
             }))
-            .child(normal("v0.6.2", 11., faint));
+            .child(normal(format!("v{APP_VERSION}"), 11., faint));
 
         div()
             .flex_none()
@@ -5077,6 +5330,16 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let bundle_export = if self.show_bundle_export {
+            Some(screens::import::bundle_export_modal(self, &t, cx))
+        } else {
+            None
+        };
+        let bundle_import = if self.pending_bundle.is_some() {
+            Some(screens::import::bundle_import_modal(self, &t, cx))
+        } else {
+            None
+        };
 
         let mut root = div()
             .relative()
@@ -5098,6 +5361,12 @@ impl Render for ApilogueApp {
             root = root.child(modal);
         }
         if let Some(modal) = collection_scripts {
+            root = root.child(modal);
+        }
+        if let Some(modal) = bundle_export {
+            root = root.child(modal);
+        }
+        if let Some(modal) = bundle_import {
             root = root.child(modal);
         }
         root
@@ -5641,11 +5910,12 @@ mod tests {
     // and shadow the built-in `#[test]` attribute.
     use super::{
         apply_auth, build_runner_report, collection_to_postman, compose_script, curl_name_from_url,
-        default_collections, default_open_tabs, header_exists, history_matches, history_request_name,
-        merge_dotenv_vars, next_tab_index, parse_headers_text, postman_collection_file_name,
-        postman_environment_file_name, request_in, AuthKind, AuthLocation, HistoryEntry, RunResult,
-        VariableData,
+        default_collections, default_open_tabs, describe_bundle_summary, header_exists,
+        history_matches, history_request_name, merge_dotenv_vars, next_tab_index,
+        parse_headers_text, postman_collection_file_name, postman_environment_file_name, request_in,
+        AuthKind, AuthLocation, HistoryEntry, RunResult, VariableData,
     };
+    use apilogue_storage::BundleApplySummary;
     use apilogue_core::{
         parse_postman_collection, parse_query, KeyValue, Method, PostmanAuth, PostmanBody,
         PostmanFormField, RequestSpec,
@@ -6140,6 +6410,35 @@ mod tests {
     }
 
     #[test]
+    fn bundle_summary_messages_describe_each_import_mode() {
+        let summary = BundleApplySummary {
+            collections_added: 2,
+            collections_skipped: 1,
+            requests_added: 5,
+            environments_added: 1,
+            environments_skipped: 2,
+            globals_added: 3,
+            globals_skipped: 1,
+            history_added: 4,
+            settings_replaced: true,
+        };
+        let merge = describe_bundle_summary(apilogue_storage::BundleImportMode::Merge, &summary);
+        assert!(merge.contains("集合 +2（跳过 1）"));
+        assert!(merge.contains("请求 +5"));
+        assert!(merge.contains("环境 +1（跳过 2）"));
+        assert!(merge.contains("全局变量 +3（跳过 1）"));
+        assert!(merge.contains("历史 +4 条"));
+        let copy = describe_bundle_summary(apilogue_storage::BundleImportMode::Copy, &summary);
+        assert!(copy.contains("已另存为副本"));
+        assert!(copy.contains("集合 +2（5 个请求）"));
+        let replace =
+            describe_bundle_summary(apilogue_storage::BundleImportMode::Replace, &summary);
+        assert!(replace.contains("覆盖本地配置"));
+        assert!(replace.contains("工作区设置已恢复"));
+        assert!(replace.contains("历史 4 条"));
+    }
+
+    #[test]
     fn export_dialog_file_names_sanitize_illegal_characters() {
         assert_eq!(
             postman_collection_file_name("用户/服务: v2?"),
@@ -6295,6 +6594,50 @@ fn postman_environment_file_name(name: &str) -> String {
         "{}.postman_environment.json",
         sanitize_file_stem(name, "apilogue-environment")
     )
+}
+
+fn describe_bundle_summary(mode: BundleImportMode, summary: &BundleApplySummary) -> String {
+    match mode {
+        BundleImportMode::Merge => {
+            let mut msg = format!(
+                "已合并配置数据包：集合 +{}（跳过 {}），请求 +{}，环境 +{}（跳过 {}），全局变量 +{}（跳过 {}）",
+                summary.collections_added,
+                summary.collections_skipped,
+                summary.requests_added,
+                summary.environments_added,
+                summary.environments_skipped,
+                summary.globals_added,
+                summary.globals_skipped
+            );
+            if summary.history_added > 0 {
+                msg.push_str(&format!("，历史 +{} 条", summary.history_added));
+            }
+            msg
+        }
+        BundleImportMode::Copy => format!(
+            "已另存为副本：集合 +{}（{} 个请求），环境 +{}，全局变量 +{}",
+            summary.collections_added,
+            summary.requests_added,
+            summary.environments_added,
+            summary.globals_added
+        ),
+        BundleImportMode::Replace => {
+            let mut msg = format!(
+                "已用配置数据包覆盖本地配置：集合 {}（{} 个请求），环境 {}，全局变量 {}",
+                summary.collections_added,
+                summary.requests_added,
+                summary.environments_added,
+                summary.globals_added
+            );
+            if summary.settings_replaced {
+                msg.push_str("，工作区设置已恢复");
+            }
+            if summary.history_added > 0 {
+                msg.push_str(&format!("，历史 {} 条", summary.history_added));
+            }
+            msg
+        }
+    }
 }
 
 fn has_header(headers: &[KeyValue], name: &str) -> bool {

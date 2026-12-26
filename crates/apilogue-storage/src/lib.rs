@@ -10,6 +10,14 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+mod bundle;
+
+pub use bundle::{
+    apply_bundle, bundle_from_state, bundle_to_json, parse_bundle_json, BundleApplySummary,
+    BundleData, BundleExportOptions, BundleImportMode, BundleSettings, BUNDLE_FORMAT,
+    BUNDLE_VERSION,
+};
+
 pub const STATE_FILE: &str = "state.json";
 pub const STATE_SCHEMA_VERSION: u32 = 1;
 pub const MAX_HISTORY: usize = 50;
