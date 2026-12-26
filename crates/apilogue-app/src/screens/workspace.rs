@@ -1,7 +1,8 @@
 //! 01 · 请求工作区（深色主界面）
 
 use crate::app::{
-    history_matches, ApilogueApp, AuthKind, AuthLocation, BodyMode, MainScreen, RenameTarget,
+    format_raw_headers, history_matches, html_preview_text, ApilogueApp, AuthKind, AuthLocation,
+    BodyMode, MainScreen, RenameTarget,
     RequestBodyKind, RequestTab, ResponseState, ResponseTab, ScriptTarget, SettingsTab,
     SidebarTab, SyncStatus, View,
 };
@@ -2770,6 +2771,7 @@ fn body_mode_btn(
     let id = match mode {
         BodyMode::Pretty => "body-pretty",
         BodyMode::Raw => "body-raw",
+        BodyMode::Preview => "body-preview",
     };
     let el = row()
         .id(id)
@@ -2809,13 +2811,13 @@ fn response_tools(
                 .bg(t.input)
                 .child(body_mode_btn(t, cx, BodyMode::Pretty, "Pretty", app.body_mode == BodyMode::Pretty))
                 .child(body_mode_btn(t, cx, BodyMode::Raw, "Raw", app.body_mode == BodyMode::Raw))
-                .child(
-                    row()
-                        .h(px(22.))
-                        .px(px(9.))
-                        .justify_center()
-                        .child(normal("Preview", 11., t.text_faint)),
-                ),
+                .child(body_mode_btn(
+                    t,
+                    cx,
+                    BodyMode::Preview,
+                    "Preview",
+                    app.body_mode == BodyMode::Preview,
+                )),
         )
         .child(
             row()
@@ -2861,35 +2863,142 @@ fn code_placeholder(t: &Tokens, text: &'static str) -> AnyElement {
         .into_any_element()
 }
 
-fn headers_panel(t: &Tokens, headers: &[(String, String)]) -> AnyElement {
+fn headers_view_btn(
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    raw: bool,
+    label: &'static str,
+    active: bool,
+) -> AnyElement {
+    let id = if raw {
+        "headers-view-raw"
+    } else {
+        "headers-view-list"
+    };
+    let el = row()
+        .id(id)
+        .h(px(22.))
+        .px(px(9.))
+        .rounded(px(5.))
+        .justify_center()
+        .cursor_pointer();
+    let el = if active {
+        el.bg(t.panel_3)
+            .child(txt(label, 11., t.text, FontWeight::SEMIBOLD))
+    } else {
+        el.child(normal(label, 11., t.text_muted))
+    };
+    el.on_click(cx.listener(move |this, _, _, cx| {
+        this.response_headers_raw = raw;
+        cx.notify();
+    }))
+    .into_any_element()
+}
+
+fn headers_panel(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    headers: &[(String, String)],
+    raw_text: &str,
+) -> AnyElement {
     let t = *t;
-    let mut list = col().py(px(6.));
-    if headers.is_empty() {
-        list = list.child(
+    let toolbar = row()
+        .flex_none()
+        .justify_between()
+        .px(px(12.))
+        .py(px(8.))
+        .border_b_1()
+        .border_color(t.line)
+        .child(normal(
+            if app.response_headers_raw {
+                "原始响应头（状态行 + Headers）"
+            } else {
+                "响应头列表"
+            },
+            11.,
+            t.text_muted,
+        ))
+        .child(
             row()
-                .h(px(34.))
-                .pl(px(14.))
-                .child(normal("（无响应头）", 12., t.text_faint)),
-        );
-    }
-    for (name, value) in headers {
-        list = list.child(
-            row()
-                .px(px(12.))
-                .py(px(6.))
-                .gap(px(12.))
-                .border_b_1()
+                .p(px(2.))
+                .gap(px(2.))
+                .rounded(px(7.))
+                .border_1()
                 .border_color(t.line)
-                .child(div().w(px(210.)).flex_none().child(mono(name.clone(), 11.5, t.syn_key, FontWeight::MEDIUM)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .child(mono(value.clone(), 11.5, t.code_fg, FontWeight::NORMAL).text_ellipsis()),
-                ),
+                .bg(t.input)
+                .child(headers_view_btn(&t, cx, false, "列表", !app.response_headers_raw))
+                .child(headers_view_btn(&t, cx, true, "原始", app.response_headers_raw)),
         );
-    }
+    let content: AnyElement = if app.response_headers_raw {
+        let mut body = col().px(px(12.)).py(px(10.)).w_full();
+        for (idx, line) in raw_text.lines().enumerate() {
+            body = body.child(
+                row()
+                    .flex_none()
+                    .gap(px(12.))
+                    .child(mono(
+                        format!("{:>2}", idx + 1),
+                        10.5,
+                        t.text_faint,
+                        FontWeight::MEDIUM,
+                    ))
+                    .child(mono(line.to_string(), 11.5, t.code_fg, FontWeight::NORMAL)),
+            );
+        }
+        div()
+            .id("response-headers-raw-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .overflow_y_scroll()
+            .child(body)
+            .into_any_element()
+    } else {
+        let mut list = col().py(px(6.));
+        if headers.is_empty() {
+            list = list.child(
+                row()
+                    .h(px(34.))
+                    .pl(px(14.))
+                    .child(normal("（无响应头）", 12., t.text_faint)),
+            );
+        }
+        for (name, value) in headers {
+            list = list.child(
+                row()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .gap(px(12.))
+                    .border_b_1()
+                    .border_color(t.line)
+                    .child(div().w(px(210.)).flex_none().child(mono(
+                        name.clone(),
+                        11.5,
+                        t.syn_key,
+                        FontWeight::MEDIUM,
+                    )))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .child(
+                                mono(value.clone(), 11.5, t.code_fg, FontWeight::NORMAL)
+                                    .text_ellipsis(),
+                            ),
+                    ),
+            );
+        }
+        div()
+            .id("response-headers-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .overflow_y_scroll()
+            .child(list)
+            .into_any_element()
+    };
     div()
         .id("response-headers")
         .flex_1()
@@ -2900,14 +3009,164 @@ fn headers_panel(t: &Tokens, headers: &[(String, String)]) -> AnyElement {
         .border_color(t.line)
         .rounded(px(10.))
         .overflow_hidden()
+        .child(toolbar)
+        .child(content)
+        .into_any_element()
+}
+
+fn preview_note(t: &Tokens, text: &str) -> AnyElement {
+    row()
+        .flex_none()
+        .items_start()
+        .gap(px(6.))
+        .px(px(10.))
+        .py(px(7.))
+        .rounded(px(8.))
+        .bg(t.panel_2)
+        .border_1()
+        .border_color(t.line)
+        .child(icon(Ic::Shield, t.accent_text, 12.))
         .child(
-            div()
-                .id("response-headers-scroll")
-                .size_full()
-                .overflow_y_scroll()
-                .child(list),
+            div().flex_1().min_w(px(0.)).child(paragraph(text.to_string(), 10.5, t.text_muted)),
         )
         .into_any_element()
+}
+
+fn preview_panel(
+    app: &ApilogueApp,
+    t: &Tokens,
+    data: &HttpResponseData,
+) -> AnyElement {
+    let t = *t;
+    let content_type = data
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if content_type.starts_with("text/html") || content_type.starts_with("application/xhtml") {
+        let text = html_preview_text(&data.body_text);
+        if text.trim().is_empty() {
+            return code_placeholder(&t, "HTML 内容为空，或仅包含 script / style / 注释");
+        }
+        let preview: String = text.chars().take(40_000).collect();
+        let mut body = col().w_full().gap(px(6.));
+        for line in preview.lines() {
+            body = body.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .child(paragraph(line.to_string(), 12.5, t.code_fg)),
+            );
+        }
+        return col()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .gap(px(8.))
+            .child(preview_note(
+                &t,
+                "HTML 安全预览：仅提取文本排版，已跳过 script / style，不执行脚本、不加载外部资源",
+            ))
+            .child(
+                div()
+                    .id("response-preview-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .rounded(px(10.))
+                    .bg(t.code_bg)
+                    .border_1()
+                    .border_color(t.line)
+                    .overflow_y_scroll()
+                    .child(div().p(px(14.)).child(body)),
+            )
+            .into_any_element();
+    }
+
+    if content_type.starts_with("image/") && !content_type.contains("svg") {
+        let supported = content_type.starts_with("image/png")
+            || content_type.starts_with("image/jpeg")
+            || content_type.starts_with("image/jpg")
+            || content_type.starts_with("image/gif")
+            || content_type.starts_with("image/webp");
+        if !supported {
+            return code_placeholder(
+                &t,
+                "该图片格式暂不支持内嵌预览，请切换到 Raw 查看字节或保存响应体",
+            );
+        }
+        let Some(path) = &app.response_preview_image else {
+            return code_placeholder(&t, "图片响应未能准备预览文件（可能为空响应体）");
+        };
+        return col()
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .gap(px(8.))
+            .child(preview_note(
+                &t,
+                &format!(
+                    "图片预览 · {} · {} 字节（本地临时副本，仅用于预览）",
+                    content_type.split(';').next().unwrap_or(&content_type).trim(),
+                    data.body_bytes_len
+                ),
+            ))
+            .child(
+                div()
+                    .id("response-preview-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .rounded(px(10.))
+                    .bg(t.code_bg)
+                    .border_1()
+                    .border_color(t.line)
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .size_full()
+                            .p(px(14.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                img(path.clone())
+                                    .id("response-preview-img")
+                                    .max_w(px(960.))
+                                    .max_h(px(460.))
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    ),
+            )
+            .into_any_element();
+    }
+
+    if content_type.contains("svg") {
+        return code_placeholder(
+            &t,
+            "SVG 预览暂不支持（出于安全不执行脚本 / 外部引用），请切换到 Raw 查看源码",
+        );
+    }
+    if content_type.contains("pdf") {
+        return code_placeholder(&t, "PDF 预览暂不支持，可保存响应体后使用系统阅读器打开");
+    }
+    if content_type.is_empty()
+        || content_type.starts_with("text/")
+        || content_type.contains("json")
+        || content_type.contains("xml")
+    {
+        let (lines, mut note) = body_to_lines(&data.body_text, &t, data.body_bytes_len, true);
+        note = Some(
+            note.unwrap_or_else(|| "预览：文本 / JSON 按 Pretty 展示".to_string()),
+        );
+        return code_scroll(&t, &lines, note.as_deref());
+    }
+    code_placeholder(
+        &t,
+        "该 Content-Type 暂不支持内嵌预览，请切换到 Pretty / Raw 或保存响应体",
+    )
 }
 
 fn cookies_panel(t: &Tokens, headers: &[(String, String)]) -> AnyElement {
@@ -3350,32 +3609,43 @@ fn success_panel(
         ))
         .child(response_tools(app, &t, cx));
 
+    let raw_headers = format_raw_headers(
+        &data.http_version,
+        data.status,
+        &data.status_text,
+        &data.headers,
+    );
     let editor: AnyElement = match app.response_tab {
-        ResponseTab::Headers => headers_panel(&t, &data.headers),
+        ResponseTab::Headers => headers_panel(app, &t, cx, &data.headers, &raw_headers),
         ResponseTab::Cookies => cookies_panel(&t, &data.headers),
         ResponseTab::Tests => tests_panel(app, &t),
         ResponseTab::Body => {
-            let pretty = app.body_mode == BodyMode::Pretty;
-            let (lines, mut note) = body_to_lines(&data.body_text, &t, data.body_bytes_len, pretty);
-            let query = app.response_search_input.read(cx).value().trim().to_string();
-            let lines = if query.is_empty() {
-                lines
+            if app.body_mode == BodyMode::Preview {
+                preview_panel(app, &t, &data)
             } else {
-                let total = lines.len();
-                let needle = query.to_lowercase();
-                let matched: Vec<CodeLine> = lines
-                    .into_iter()
-                    .filter(|line| code_line_text(line).to_lowercase().contains(&needle))
-                    .collect();
-                note = Some(format!(
-                    "搜索「{}」：匹配 {} / {} 行",
-                    query,
-                    matched.len(),
-                    total
-                ));
-                matched
-            };
-            code_scroll(&t, &lines, note.as_deref())
+                let pretty = app.body_mode == BodyMode::Pretty;
+                let (lines, mut note) =
+                    body_to_lines(&data.body_text, &t, data.body_bytes_len, pretty);
+                let query = app.response_search_input.read(cx).value().trim().to_string();
+                let lines = if query.is_empty() {
+                    lines
+                } else {
+                    let total = lines.len();
+                    let needle = query.to_lowercase();
+                    let matched: Vec<CodeLine> = lines
+                        .into_iter()
+                        .filter(|line| code_line_text(line).to_lowercase().contains(&needle))
+                        .collect();
+                    note = Some(format!(
+                        "搜索「{}」：匹配 {} / {} 行",
+                        query,
+                        matched.len(),
+                        total
+                    ));
+                    matched
+                };
+                code_scroll(&t, &lines, note.as_deref())
+            }
         }
     };
 
@@ -3496,7 +3766,9 @@ fn sample_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
 
     let editor: AnyElement = match app.response_tab {
         ResponseTab::Body => {
-            if app.body_mode == BodyMode::Raw {
+            if app.body_mode == BodyMode::Preview {
+                code_placeholder(&t, "发送请求后可在此预览 HTML / 图片响应")
+            } else if app.body_mode == BodyMode::Raw {
                 let (lines, note) =
                     body_to_lines(SAMPLE_RESPONSE_RAW, &t, SAMPLE_RESPONSE_RAW.len(), false);
                 code_scroll(&t, &lines, note.as_deref())

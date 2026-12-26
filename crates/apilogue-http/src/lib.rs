@@ -23,6 +23,8 @@ pub struct HttpResponseData {
     pub body_bytes_len: usize,
     pub headers: Vec<(String, String)>,
     pub body_text: String,
+    /// Raw (decompressed) response body bytes, kept for binary previews (RES-04).
+    pub body_bytes: Vec<u8>,
     /// Charset actually used to decode `body_text`, e.g. `UTF-8` or `GBK`.
     pub charset: String,
 }
@@ -139,6 +141,7 @@ pub fn send(req: &PreparedRequest) -> Result<HttpResponseData, HttpError> {
         body_bytes_len: bytes.len(),
         headers: response_headers,
         body_text,
+        body_bytes: bytes.to_vec(),
         charset,
     })
 }

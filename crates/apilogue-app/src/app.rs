@@ -82,6 +82,7 @@ pub enum ResponseTab {
 pub enum BodyMode {
     Pretty,
     Raw,
+    Preview,
 }
 
 pub const DEFAULT_HEADERS_TEXT: &str = "Accept: application/json\nX-Tenant-Id: {{tenant_id}}";
@@ -742,6 +743,10 @@ pub struct ApilogueApp {
     pub copied: bool,
     /// Response search query (filters Body lines in success state).
     pub response_search_input: Entity<InputState>,
+    /// Whether the response Headers tab shows the raw header block (RES-05).
+    pub response_headers_raw: bool,
+    /// Temp file holding the latest image response body for preview (RES-04).
+    pub response_preview_image: Option<PathBuf>,
     /// Global search / command palette overlay (COL-09).
     pub show_search: bool,
     pub search_input: Entity<InputState>,
@@ -1399,6 +1404,8 @@ impl ApilogueApp {
             data_dir,
             copied: false,
             response_search_input,
+            response_headers_raw: false,
+            response_preview_image: None,
             show_search: false,
             search_input,
             response_saved: None,
@@ -5450,6 +5457,7 @@ impl ApilogueApp {
         }
         self.copied = false;
         self.response_saved = None;
+        self.response_preview_image = None;
         self.test_results.clear();
         self.script_logs.clear();
         self.script_error = None;
@@ -5649,6 +5657,10 @@ impl ApilogueApp {
                             ok,
                             Some(history_snapshot),
                         );
+                        this.response_preview_image = match &result {
+                            Ok(data) => this.prepare_image_preview(data),
+                            Err(_) => None,
+                        };
                         this.response = match result {
                             Ok(data) => ResponseState::Success(data),
                             Err(err) => ResponseState::Error(err.to_string()),
@@ -5675,6 +5687,34 @@ impl ApilogueApp {
                 cx.notify();
             }
         }
+    }
+
+    /// Write an image response body to a temp file under the data dir so the
+    /// Preview tab can render it with GPUI's image element (RES-04).
+    fn prepare_image_preview(&self, data: &apilogue_http::HttpResponseData) -> Option<PathBuf> {
+        let content_type = data
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.to_ascii_lowercase())?;
+        let ext = if content_type.starts_with("image/png") {
+            "png"
+        } else if content_type.starts_with("image/jpeg") || content_type.starts_with("image/jpg") {
+            "jpg"
+        } else if content_type.starts_with("image/gif") {
+            "gif"
+        } else if content_type.starts_with("image/webp") {
+            "webp"
+        } else {
+            return None;
+        };
+        if data.body_bytes.is_empty() {
+            return None;
+        }
+        let _ = std::fs::create_dir_all(&self.data_dir);
+        let path = self.data_dir.join(format!("response-preview.{ext}"));
+        std::fs::write(&path, &data.body_bytes).ok()?;
+        Some(path)
     }
 
     pub fn t(&self) -> Tokens {
@@ -6272,6 +6312,181 @@ fn build_runner_report(
         "results": result_values,
     });
     serde_json::to_string_pretty(&report).unwrap_or_default()
+}
+
+/// Build the raw HTTP header block shown in the response "原始" Headers view
+/// (status line + headers in received order, CRLF terminated).
+pub fn format_raw_headers(
+    http_version: &str,
+    status: u16,
+    status_text: &str,
+    headers: &[(String, String)],
+) -> String {
+    let mut out = String::new();
+    let version = if http_version.trim().is_empty() {
+        "HTTP/1.1"
+    } else {
+        http_version.trim()
+    };
+    out.push_str(version);
+    out.push(' ');
+    out.push_str(&status.to_string());
+    if !status_text.trim().is_empty() {
+        out.push(' ');
+        out.push_str(status_text.trim());
+    }
+    out.push_str("\r\n");
+    for (name, value) in headers {
+        out.push_str(name);
+        out.push_str(": ");
+        out.push_str(value);
+        out.push_str("\r\n");
+    }
+    out
+}
+
+fn decode_html_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let Some(semi) = after.find(';') else {
+            out.push_str(after);
+            return out;
+        };
+        if semi > 12 {
+            out.push('&');
+            rest = &rest[pos + 1..];
+            continue;
+        }
+        let entity = &after[1..semi];
+        let decoded: Option<String> = match entity {
+            "amp" => Some("&".into()),
+            "lt" => Some("<".into()),
+            "gt" => Some(">".into()),
+            "quot" => Some("\"".into()),
+            "apos" | "#39" => Some("'".into()),
+            "nbsp" => Some(" ".into()),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => u32::from_str_radix(&entity[2..], 16)
+                .ok()
+                .and_then(char::from_u32)
+                .map(|c| c.to_string()),
+            _ if entity.starts_with('#') => entity[1..]
+                .parse::<u32>()
+                .ok()
+                .and_then(char::from_u32)
+                .map(|c| c.to_string()),
+            _ => None,
+        };
+        if let Some(value) = decoded {
+            out.push_str(&value);
+            rest = &after[semi + 1..];
+        } else {
+            out.push('&');
+            rest = &rest[pos + 1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn append_preview_text(segment: &str, out: &mut String) {
+    let decoded = decode_html_entities(segment);
+    for ch in decoded.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() && !out.ends_with([' ', '\n']) {
+                out.push(' ');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+}
+
+/// Safe HTML preview text (RES-04): strips tags, skips `script` / `style`
+/// contents entirely (never executed or rendered), decodes common entities and
+/// keeps block-level line breaks.
+pub fn html_preview_text(html: &str) -> String {
+    let mut out = String::new();
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        append_preview_text(&rest[..start], &mut out);
+        let Some(end_rel) = rest[start..].find('>') else {
+            append_preview_text(&rest[start..], &mut out);
+            rest = "";
+            break;
+        };
+        let tag = &rest[start + 1..start + end_rel];
+        let lower = tag.trim_start().to_ascii_lowercase();
+        let closing = lower.starts_with('/');
+        let name = lower
+            .trim_start_matches('/')
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        let after_open = &rest[start + end_rel + 1..];
+        if !closing && (name == "script" || name == "style") {
+            let lower_after = after_open.to_ascii_lowercase();
+            let needle = format!("</{name}");
+            if let Some(rel) = lower_after.find(&needle) {
+                let close_part = &after_open[rel..];
+                rest = match close_part.find('>') {
+                    Some(gt) => &close_part[gt + 1..],
+                    None => "",
+                };
+            } else {
+                rest = "";
+            }
+            continue;
+        }
+        let block = matches!(
+            name,
+            "p" | "div"
+                | "li"
+                | "tr"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "ul"
+                | "ol"
+                | "table"
+                | "pre"
+                | "blockquote"
+                | "section"
+                | "article"
+                | "header"
+                | "footer"
+        );
+        if name == "br" || name == "hr" {
+            out.push('\n');
+        } else if !closing && name == "li" {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str("• ");
+        } else if !closing && matches!(name, "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+        } else if !closing && (name == "td" || name == "th") {
+            if !out.is_empty() && !out.ends_with([' ', '\n']) {
+                out.push(' ');
+            }
+        } else if closing && block {
+            out.push('\n');
+        }
+        rest = after_open;
+    }
+    append_preview_text(rest, &mut out);
+    out.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn xml_escape(text: &str) -> String {
@@ -7097,7 +7312,8 @@ mod tests {
         apply_auth, build_runner_html_report, build_runner_junit_report, build_runner_report,
         collection_to_postman, compose_script, curl_name_from_url,
         default_collections, default_open_tabs, describe_bundle_summary, ensure_import_folder,
-        folder_path_names, header_exists, history_matches, history_request_name,
+        folder_path_names, format_raw_headers, header_exists, history_matches, history_request_name,
+        html_preview_text,
         inherited_scripts_for_request, merge_dotenv_vars, next_tab_index, parse_headers_text,
         parse_runner_delay, postman_collection_file_name, postman_environment_file_name, request_in,
         search_workspace, AuthKind, AuthLocation, HistoryEntry, RunResult, SearchAction, SearchKind,
@@ -7423,6 +7639,51 @@ mod tests {
         assert_eq!(value["results"][1]["request"], "创建用户");
         assert_eq!(value["results"][1]["passed"], false);
         assert_eq!(value["results"][1]["assertions"][0]["passed"], false);
+    }
+
+    #[test]
+    fn raw_headers_and_html_preview_helpers_are_safe_and_readable() {
+        let raw = format_raw_headers(
+            "HTTP/2",
+            204,
+            "",
+            &[
+                ("Content-Type".into(), "text/plain".into()),
+                ("Set-Cookie".into(), "sid=1; Path=/".into()),
+            ],
+        );
+        assert_eq!(
+            raw,
+            "HTTP/2 204\r\nContent-Type: text/plain\r\nSet-Cookie: sid=1; Path=/\r\n"
+        );
+        assert_eq!(
+            format_raw_headers("", 200, "OK", &[]),
+            "HTTP/1.1 200 OK\r\n"
+        );
+
+        let html = r#"<html><head><title>页面</title><style>body{color:red}</style>
+<script>alert('xss')</script></head><body>
+<h1>标题 &amp; 1</h1><p>第一段&nbsp;文本<br>换行</p>
+<ul><li>项目 <b>一</b></li><li>项目二</li></ul>
+<table><tr><td>A</td><td>B</td></tr></table>
+<a href="https://example.com">链接</a><!-- comment -->
+</body></html>"#;
+        let text = html_preview_text(html);
+        assert!(text.contains("标题 & 1"), "{text}");
+        assert!(text.contains("第一段 文本\n换行"), "{text}");
+        assert!(text.contains("• 项目 一"), "{text}");
+        assert!(text.contains("• 项目二"), "{text}");
+        assert!(text.contains("A B"), "{text}");
+        assert!(text.contains("链接"), "{text}");
+        assert!(!text.contains("xss"), "{text}");
+        assert!(!text.contains("color:red"), "{text}");
+        assert!(!text.contains("comment"), "{text}");
+        assert_eq!(
+            html_preview_text("<p>&#20320;&#x597D; &lt;x&gt; &#x1F600;</p>"),
+            "你好 <x> 😀"
+        );
+        assert_eq!(html_preview_text("<div>只有标签</div>"), "只有标签");
+        assert_eq!(html_preview_text("<script>only()</script>"), "");
     }
 
     #[test]
