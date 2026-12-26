@@ -1,7 +1,56 @@
 'use strict';
 
 const __apilogue = (() => {
-  const state = { tests: [], logs: [], mutations: [], error: null };
+  const state = { tests: [], logs: [], mutations: [], error: null, _completed: false };
+  const pendingTests = [];
+  const timers = [];
+  let timerSeq = 1;
+
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    const id = timerSeq++;
+    timers.push({ id: id, fn: fn, args: args, due: Date.now() + Math.max(0, Number(ms) || 0), interval: null });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    const idx = timers.findIndex((t) => t.id === id);
+    if (idx >= 0) timers.splice(idx, 1);
+  };
+  globalThis.setInterval = (fn, ms, ...args) => {
+    const id = timerSeq++;
+    const delay = Math.max(1, Number(ms) || 0);
+    timers.push({ id: id, fn: fn, args: args, due: Date.now() + delay, interval: delay });
+    return id;
+  };
+  globalThis.clearInterval = globalThis.clearTimeout;
+  globalThis.__apilogueNextTimerDelay = () => {
+    if (timers.length === 0) return -1;
+    let min = Infinity;
+    for (const t of timers) {
+      if (t.due < min) min = t.due;
+    }
+    const diff = min - Date.now();
+    return diff > 0 ? Math.ceil(diff) : 0;
+  };
+  globalThis.__apilogueRunDueTimers = () => {
+    const now = Date.now();
+    const due = timers.filter((t) => t.due <= now).sort((a, b) => a.due - b.due);
+    for (const t of due) {
+      if (!timers.includes(t)) continue;
+      if (t.interval == null) {
+        const idx = timers.indexOf(t);
+        if (idx >= 0) timers.splice(idx, 1);
+      } else {
+        t.due = now + t.interval;
+      }
+      try {
+        t.fn(...t.args);
+      } catch (e) {
+        if (!state.error) state.error = e && e.message ? String(e.message) : String(e);
+        return;
+      }
+    }
+  };
+
   const input = JSON.parse(__apilogueInput);
   const env = Object.assign({}, input.environment || {});
   const globals = Object.assign({}, input.globals || {});
@@ -294,26 +343,38 @@ const __apilogue = (() => {
   /* ----------------------------- pm.test / pm.response ----------------------------- */
 
   function runTest(name, fn) {
-    const entry = { name: String(name), passed: true, error: null };
+    const entry = { name: String(name), passed: true, error: null, _pending: false, _settled: false };
+    const settle = (err) => {
+      if (entry._settled) return;
+      entry._settled = true;
+      entry._pending = false;
+      if (err) {
+        entry.passed = false;
+        entry.error = err && err.message ? String(err.message) : String(err);
+      }
+    };
+    state.tests.push(entry);
     try {
       if (typeof fn !== 'function') throw new Error('pm.test 需要传入函数');
       if (fn.length >= 1) {
-        let called = false;
-        let doneErr = null;
-        fn((err) => {
-          called = true;
-          doneErr = err || null;
-        });
-        if (!called) throw new Error('异步测试必须同步调用 done()（当前沙箱暂不支持异步等待）');
-        if (doneErr) throw doneErr;
+        entry._pending = true;
+        fn((err) => settle(err || null));
       } else {
-        fn();
+        const ret = fn();
+        if (ret && typeof ret.then === 'function') {
+          entry._pending = true;
+          ret.then(
+            () => settle(null),
+            (err) => settle(err || new Error('异步测试失败'))
+          );
+        } else {
+          settle(null);
+        }
       }
     } catch (e) {
-      entry.passed = false;
-      entry.error = e && e.message ? String(e.message) : String(e);
+      settle(e);
     }
-    state.tests.push(entry);
+    if (entry._pending && !entry._settled) pendingTests.push(entry);
   }
   runTest.skip = () => {};
 
@@ -398,18 +459,25 @@ const __apilogue = (() => {
         else body = JSON.stringify(req.body);
       }
     }
+    const hasCallback = typeof callback === 'function';
     let parsed;
     try {
       parsed = nativeSend(method, url, headers, body);
     } catch (e) {
-      throw new Error(`pm.sendRequest 调用失败：${e && e.message ? e.message : String(e)}`);
-    }
-    if (parsed.error) {
-      if (typeof callback === 'function') {
-        callback(new Error(String(parsed.error)), null);
+      const err = new Error(`pm.sendRequest 调用失败：${e && e.message ? e.message : String(e)}`);
+      if (hasCallback) {
+        callback(err, null);
         return;
       }
-      throw new Error(String(parsed.error));
+      return Promise.reject(err);
+    }
+    if (parsed.error) {
+      const err = new Error(String(parsed.error));
+      if (hasCallback) {
+        callback(err, null);
+        return;
+      }
+      return Promise.reject(err);
     }
     const headersApi = makeHeaders(parsed.headers || []);
     const text = parsed.body == null ? '' : String(parsed.body);
@@ -422,7 +490,11 @@ const __apilogue = (() => {
       text: () => text,
       json: () => JSON.parse(text),
     };
-    if (typeof callback === 'function') callback(null, response);
+    if (hasCallback) {
+      callback(null, response);
+      return;
+    }
+    return Promise.resolve(response);
   }
 
   const reqData = input.request || {};
@@ -455,6 +527,24 @@ const __apilogue = (() => {
   };
   globalThis.pm = pmApi;
   globalThis.__apilogueState = state;
-  globalThis.__apilogueCollect = () => JSON.stringify(state);
+  globalThis.__apilogueCollect = () => {
+    if (!state._completed && !state.error) {
+      state.error = '脚本存在未完成的异步操作（await Promise 未结算）';
+    }
+    for (const entry of pendingTests) {
+      if (!entry._settled) {
+        entry._settled = true;
+        entry._pending = false;
+        entry.passed = false;
+        entry.error = entry.error || '异步测试未完成：done() 未被调用或 Promise 未结算';
+      }
+    }
+    return JSON.stringify({
+      tests: state.tests.map((t) => ({ name: t.name, passed: t.passed, error: t.error })),
+      logs: state.logs,
+      mutations: state.mutations,
+      error: state.error,
+    });
+  };
   return state;
 })();

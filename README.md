@@ -19,7 +19,7 @@
 # $env:CARGO_HTTP_PROXY = "http://127.0.0.1:7890"
 cargo run -p apilogue-app
 
-# 单元测试（核心模型 / 请求体构建 / cURL 解析导出 / Postman v2.1 解析 / 运行器数据文件 / JS 脚本沙箱 / HTTP 传输 / 本地存储 / WebDAV 同步 / 授权与设置辅助 / 集合种子数据 / 报告与历史辅助，共 101 个）
+# 单元测试（核心模型 / 请求体构建 / cURL 解析导出 / Postman v2.1 解析 / 运行器数据文件 / JS 脚本沙箱（含异步）/ HTTP 传输 / 本地存储 / WebDAV 同步 / 授权与设置辅助 / 集合种子数据 / 报告与历史辅助，共 105 个）
 cargo test --workspace
 ```
 
@@ -84,16 +84,17 @@ cargo test --workspace
 - 新增独立 crate **`apilogue-script`**：基于 **QuickJS（rquickjs 0.15，纯预生成绑定 + cc 编译，无需 clang/bindgen）**，每次执行创建隔离的运行时与上下文，默认 **5000 ms 执行超时**（中断回调强制停止，返回「脚本执行超时」）。
 - **执行时机**：发送请求前运行 `Pre-request Script`（修改后的变量立即参与 `{{变量}}` 替换与请求准备）；收到响应后运行 `Tests · Post-response` 脚本；两者均按请求保存、同步。
 - **脚本 API（`prelude.js` 注入 `pm` / `console` / Chai 风格 `expect`）**：
-  - `pm.test(name, fn)` 记录通过 / 失败与错误信息；支持同步 `done` 回调（异步等待暂不支持，未同步调用 `done()` 会判失败）；`pm.test.skip`。
+  - `pm.test(name, fn)` 记录通过 / 失败与错误信息；支持回调式 `done`（可同步或异步调用，如 `setTimeout(() => done(), 10)`）以及返回 Promise / `async` 测试函数（自动等待结算，未完成或未调用 `done()` 在脚本结束时判失败）；`pm.test.skip`。
   - `pm.expect(actual)`：`to/be/is/that/and/have/with/not/deep/own...` 链式断言，覆盖 `equal/eql/above/least/below/most/within/closeTo/include/match/string/property/ownProperty/lengthOf/oneOf/members/keys/a/an/satisfy/throw` 及 `true/false/null/undefined/NaN/ok/exist/empty` 等 getter；支持 `.property('a').deep.eql(...)` 切换断言目标。
   - `pm.response`：`code/status/responseTime/responseSize/text()/json()/headers.get/has/all/toObject`，以及 `pm.response.to.have.status(code)`、`.to.have.header(name)`、`.to.have.jsonBody()`、`.to.be.ok/success/clientError/serverError/error/withBody`。
   - `pm.request`：`method/url(raw、toString)/headers.get/has/body`。
   - 变量作用域：`pm.environment.get/set/unset/has/clear`、`pm.globals.*`、`pm.collectionVariables.*`、`pm.variables.*`（含 `replaceIn(template)`，优先级 local > iterationData > environment > collection > globals）、`pm.iterationData.get/has/toObject`（来自运行器 CSV / JSON 数据文件当前行）；脚本对 environment / globals 的 set / unset 在请求前后都会**写回本地状态并持久化**（重建变量表，随 WebDAV 同步）。
   - `console.log/info/warn/error/debug` 捕获为 Console 日志；未捕获异常与语法错误记录完整错误信息（含位置/堆栈）。
-  - `pm.sendRequest(urlOrReq, callback)`：同步执行辅助 HTTP 请求（支持字符串 URL 或 `{ method, url, header/headers, body }` 对象，回调 `(err, res)`，`res` 提供 `code/status/headers/text()/json()/responseTime/responseSize`）。
+  - `pm.sendRequest(urlOrReq, callback?)`：执行辅助 HTTP 请求（支持字符串 URL 或 `{ method, url, header/headers, body }` 对象）；传回调时按 `(err, res)` 调用，不传回调时返回 **Promise** 可 `await`（失败 reject）；`res` 提供 `code/status/headers/text()/json()/responseTime/responseSize`。
+- **异步脚本（SCR-17）**：用户脚本在 async 包装中执行，支持 **顶层 `await`、`async/await`、Promise 微任务、`setTimeout / clearTimeout / setInterval / clearInterval`**；执行器通过 QuickJS job 队列（`drain_jobs`）与真实定时器等待推进异步流程，整体受 5000 ms 执行超时约束（含定时器等待）；异步测试未结算或顶层 `await` 永不完成会返回可读错误（`异步测试未完成…` / `脚本存在未完成的异步操作…`），单个脚本异步循环上限 5000 轮防止死循环。
 - **错误处理**：Pre-request 脚本抛错或超时会**中止本次发送**（不发出请求），响应区显示 `Pre-request 脚本执行失败：…` 并记录失败历史；Tests 脚本抛错时保留已有断言结果并追加「Tests 脚本执行错误」失败项。
 - **响应面板**：新增 `测试` 标签（徽章 `通过数/总数`），展示每条断言（通过绿 / 失败红 + 失败原因）、脚本错误与 Console 日志；响应底部状态条在存在测试结果时展示前 3 条测试 chip、通过 / 失败计数。
-- 当前限制：暂不支持 `async/await`、Promise 等待、`setTimeout`、`require()`（lodash / CryptoJS 等）与集合 / 文件夹级脚本继承，这些属于后续 P1 兼容性迭代。
+- 当前限制：暂不支持 `require()`（lodash / CryptoJS 等 npm 兼容模块）、集合 / 文件夹级脚本继承与 `pm.execution.setNextRequest`，这些属于后续 P1 兼容性迭代。
 
 ### Postman Collection 导入已可用（IO-01）
 
@@ -215,7 +216,7 @@ apilogue/
 ├─ crates/apilogue-sync/        # WebDAV 同步核心（reqwest blocking + sha2）
 │  └─ src/lib.rs                # PROPFIND/MKCOL/PUT/GET、manifest+SHA-256、上传/下载/双向同步（8 个单测，内置 Mock WebDAV）
 ├─ crates/apilogue-script/      # JavaScript 脚本沙箱（rquickjs 0.15 / QuickJS）
-│  ├─ src/lib.rs                # run_script、超时中断、pm.sendRequest 原生桥、iterationData、结果收集（11 个单测）
+│  ├─ src/lib.rs                # run_script、异步 job/定时器驱动、超时中断、pm.sendRequest 原生桥、iterationData、结果收集（15 个单测）
 │  └─ src/prelude.js            # pm / expect / console 注入脚本
 ├─ crates/apilogue-app/         # GPUI 桌面应用
 │  ├─ build.rs                  # 扫描 themes/*.json 生成主题注册表（新增主题只加 JSON）
@@ -236,5 +237,5 @@ apilogue/
 ## 当前范围说明
 
 - 已实现：7 个页面的静态布局与视觉、页面导航、深/亮主题实时切换（含持久化）、更新弹窗开关；**集合树与多标签页**（示例集合、集合/请求增删改、展开折叠、标签打开/切换/关闭、每个请求独立配置与自动保存、集合与标签持久化）；**主工作区真实请求链路**（URL / Query Params 表格 / Headers / 请求体类型（无 / raw / form-data 文本与文件 / x-www-form-urlencoded / binary 文件）/ 授权 / 请求设置编辑、方法切换、变量替换与未定义变量警告、发送/加载/成功/错误状态、真实响应头/耗时/大小/版本、charset 解码、响应 Body/Headers/Cookies 与 Pretty/Raw 切换、复制响应体、JSON 高亮与滚动）；**环境与变量管理**（多环境新建 / 复制 / 重命名 / 删除 / 切换、全局变量编辑、变量增删改、启用/Secret、掩码切换、实时预览与引用统计，驱动请求变量解析）；**cURL 导入 / 导出与请求复制**（弹窗粘贴解析、复制为 cURL、复制请求副本）；**Postman Collection v2.0 / v2.1 导入**（文件读取与预览、兼容性报告、请求体/认证/集合变量/脚本映射、新集合写入）；**脚本执行与断言**（`apilogue-script` QuickJS 沙箱：Pre-request 变量改写与中止、Tests 断言、Console、`pm.sendRequest`、5s 超时、响应「测试」标签与底部测试条）；**集合运行器**（集合选择、1–50 次迭代或 CSV/JSON 数据文件每行一次迭代、`pm.iterationData` 与 `{{列名}}`、开始 / 停止、实时队列与进度、结果明细、断言统计、Console、脚本变量改写持久化、导出 JSON 报告）；**WebDAV 同步核心**（连接配置、连接测试、上传 / 下载 / 双向同步、manifest + SHA-256 校验、状态与日志、集合同步）；**请求历史**（请求快照记录 / 搜索 / 完整恢复 / 另存为请求 / 单条删除 / 清空）、**响应增强**（Body 搜索过滤、保存响应体到文件）与**本地持久化**（原子写入、损坏回退）。
-- 尚未实现（后续迭代）：异步脚本（async/await / Promise / setTimeout）与 `require()` 兼容模块、集合/文件夹级脚本继承、运行器 HTML/JUnit 报告与非 UTF-8 数据文件、`.env` 导入/导出、响应 Preview（HTML/图片）/原文 Headers 视图、集合文件夹嵌套 / 拖拽排序 / 右键菜单 / 搜索过滤、删除确认与回收站、OpenAPI / 配置文件导入导出、在线更新逻辑等。
+- 尚未实现（后续迭代）：`require()` 兼容模块（lodash / CryptoJS 等）、集合/文件夹级脚本继承、运行器 HTML/JUnit 报告与非 UTF-8 数据文件、`.env` 导入/导出、响应 Preview（HTML/图片）/原文 Headers 视图、集合文件夹嵌套 / 拖拽排序 / 右键菜单 / 搜索过滤、删除确认与回收站、OpenAPI / 配置文件导入导出、在线更新逻辑等。
 - 主题系统已按 M18 资源化：`crates/apilogue-app/themes/<id>.json` 提供 Token 与语法配色，由 `build.rs` 自动嵌入注册表；新增主题只需添加 JSON 文件（并在设置页加入对应入口/卡片）。

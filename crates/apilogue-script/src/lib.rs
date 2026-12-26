@@ -188,14 +188,58 @@ pub fn run_script(
             return;
         }
 
+        // Run the user script inside an async wrapper so top-level `await`,
+        // promises, timers and async `pm.test` bodies all work. The wrapper's
+        // rejection is stored on the collector instead of escaping.
         let wrapped = format!(
-            "try {{\n{}\n}} catch (e) {{\n  __apilogueState.error = (e && e.message) ? (String(e.message) + (e.stack ? '\\n' + String(e.stack) : '')) : ((e && e.stack) ? String(e.stack) : String(e));\n}}\n",
+            "Promise.resolve().then(async () => {{\n{}\n}}).then(() => {{\n  __apilogueState._completed = true;\n}}, e => {{\n  __apilogueState.error = (e && e.message) ? (String(e.message) + (e.stack ? '\\n' + String(e.stack) : '')) : ((e && e.stack) ? String(e.stack) : String(e));\n  __apilogueState._completed = true;\n}});\n",
             script
         );
-        let eval_err = ctx
-            .eval::<(), _>(wrapped)
-            .err()
-            .map(|e| format!("{e}"));
+        let mut async_error = ctx.eval::<(), _>(wrapped).err().map(|e| format!("{e}"));
+        if async_error.is_none() {
+            let mut cycles = 0usize;
+            loop {
+                if timed_out.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Err(job_err) = ctx.drain_jobs() {
+                    if !timed_out.load(Ordering::SeqCst) {
+                        async_error = Some(format!("{job_err}"));
+                    }
+                    break;
+                }
+                if timed_out.load(Ordering::SeqCst) {
+                    break;
+                }
+                let delay: i64 = ctx.eval("__apilogueNextTimerDelay()").unwrap_or(-1);
+                if delay < 0 {
+                    break;
+                }
+                cycles += 1;
+                if cycles > 5000 {
+                    async_error = Some("脚本产生过多异步任务（已中止）".to_string());
+                    break;
+                }
+                if delay > 0 {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        timed_out.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    let wait = Duration::from_millis(delay as u64).min(remaining);
+                    std::thread::sleep(wait);
+                    if Instant::now() >= deadline {
+                        timed_out.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
+                if let Err(e) = ctx.eval::<(), _>("__apilogueRunDueTimers()") {
+                    async_error = Some(format!("{e}"));
+                    break;
+                }
+            }
+        }
         let collected: String = ctx
             .eval::<String, _>("__apilogueCollect()")
             .unwrap_or_else(|_| "{}".to_string());
@@ -203,8 +247,8 @@ pub fn run_script(
             outcome.tests = raw.tests;
             outcome.logs = raw.logs;
             outcome.mutations = raw.mutations;
-            outcome.error = raw.error.filter(|e| !e.trim().is_empty()).or(eval_err);
-        } else if let Some(err) = eval_err {
+            outcome.error = raw.error.filter(|e| !e.trim().is_empty()).or(async_error);
+        } else if let Some(err) = async_error {
             outcome.error = Some(err);
         }
     });
@@ -553,6 +597,125 @@ mod tests {
         assert!(out.tests[1].error.as_deref().unwrap().contains("bad"));
         assert!(!out.tests[2].passed);
         assert!(out.tests[2].error.as_deref().unwrap().contains("done"));
+    }
+
+    #[test]
+    fn async_await_settimeout_and_async_tests_work() {
+        let started = Instant::now();
+        let out = run_tests(
+            r#"
+            const order = [];
+            async function work() {
+                await new Promise((resolve) => setTimeout(() => {
+                    order.push("timer");
+                    resolve();
+                }, 25));
+                order.push("after-await");
+                return 42;
+            }
+            setTimeout(() => {
+                pm.test("done called asynchronously", (done) => {
+                    setTimeout(() => {
+                        pm.expect(pm.response.code).to.equal(201);
+                        done();
+                    }, 10);
+                });
+            }, 5);
+            const value = await work();
+            pm.test("async test resolves", async () => {
+                pm.expect(value).to.equal(42);
+                pm.expect(order).to.eql(["timer", "after-await"]);
+            });
+            "#,
+        );
+        assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
+        assert_eq!(out.tests.len(), 2, "{:?}", out.tests);
+        for test in &out.tests {
+            assert!(test.passed, "test {} failed: {:?}", test.name, test.error);
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(25), "elapsed {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "elapsed {elapsed:?}");
+    }
+
+    #[test]
+    fn async_test_failures_and_unsettled_promises_are_reported() {
+        let out = run_tests(
+            r#"
+            pm.test("async failure", async () => {
+                await new Promise((r) => setTimeout(r, 5));
+                pm.expect(1).to.equal(2);
+            });
+            pm.test("done error async", (done) => {
+                setTimeout(() => done(new Error("async boom")), 5);
+            });
+            pm.test("pending promise", async () => {
+                await new Promise(() => {});
+            });
+            "#,
+        );
+        assert_eq!(out.tests.len(), 3, "{:?}", out.tests);
+        assert!(!out.tests[0].passed);
+        assert!(out.tests[0].error.as_deref().unwrap().contains("等于"));
+        assert!(!out.tests[1].passed);
+        assert!(out.tests[1].error.as_deref().unwrap().contains("async boom"));
+        // A pending test promise never settles; the script itself completes
+        // because the test was not awaited at top level.
+        assert!(!out.tests[2].passed);
+        assert!(out.tests[2].error.as_deref().unwrap().contains("未完成"));
+    }
+
+    #[test]
+    fn top_level_unsettled_await_reports_incomplete_script() {
+        let out = run_tests("await new Promise(() => {});");
+        assert!(
+            out.error.as_deref().unwrap_or("").contains("未完成"),
+            "error was {:?}",
+            out.error
+        );
+    }
+
+    #[test]
+    fn promise_send_request_resolves_and_rejects() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = "{\"ok\":true}";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+        let script = format!(
+            r#"
+            const res = await pm.sendRequest("http://{addr}/async-aux");
+            pm.test("awaited sendRequest", () => {{
+                pm.expect(res.code).to.equal(200);
+                pm.expect(res.json().ok).to.be.true;
+            }});
+            let rejected = false;
+            try {{
+                await pm.sendRequest("http://127.0.0.1:1/refused");
+            }} catch (e) {{
+                rejected = true;
+            }}
+            pm.test("rejected sendRequest caught", () => {{
+                pm.expect(rejected).to.be.true;
+            }});
+            "#,
+            addr = addr
+        );
+        let out = run_tests(&script);
+        let _ = handle.join();
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.tests.len(), 2);
+        assert!(out.tests[0].passed, "{:?}", out.tests[0].error);
+        assert!(out.tests[1].passed, "{:?}", out.tests[1].error);
     }
 
     #[test]
