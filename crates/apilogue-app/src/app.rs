@@ -4,10 +4,11 @@ use crate::icons::{icon, Ic};
 use crate::screens;
 use crate::theme::{tokens, ThemeMode, Tokens};
 use crate::ui::*;
-use apilogue_core::{Body, KeyValue, Method, RequestSpec};
+use apilogue_core::{Body, KeyValue, Method, RequestSpec, parse_query, build_url_with_query};
 use apilogue_storage::{
-    AppStateData, EnvironmentData, HistoryEntry, VariableData, MAX_HISTORY,
+    AppStateData, AuthData, EnvironmentData, HistoryEntry, VariableData, MAX_HISTORY,
 };
+use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::*;
 use std::collections::BTreeMap;
@@ -72,6 +73,66 @@ pub enum BodyMode {
 }
 
 pub const DEFAULT_HEADERS_TEXT: &str = "Accept: application/json\nX-Tenant-Id: {{tenant_id}}";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AuthKind {
+    None,
+    Bearer,
+    Basic,
+    ApiKey,
+}
+
+impl AuthKind {
+    pub fn id(self) -> &'static str {
+        match self {
+            AuthKind::None => "none",
+            AuthKind::Bearer => "bearer",
+            AuthKind::Basic => "basic",
+            AuthKind::ApiKey => "api_key",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "bearer" => AuthKind::Bearer,
+            "basic" => AuthKind::Basic,
+            "api_key" => AuthKind::ApiKey,
+            _ => AuthKind::None,
+        }
+    }
+
+    pub fn badge(self) -> Option<&'static str> {
+        match self {
+            AuthKind::None => None,
+            AuthKind::Bearer => Some("Bearer"),
+            AuthKind::Basic => Some("Basic"),
+            AuthKind::ApiKey => Some("API Key"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AuthLocation {
+    Header,
+    Query,
+}
+
+impl AuthLocation {
+    pub fn id(self) -> &'static str {
+        match self {
+            AuthLocation::Header => "header",
+            AuthLocation::Query => "query",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        if id == "query" {
+            AuthLocation::Query
+        } else {
+            AuthLocation::Header
+        }
+    }
+}
 
 /// Editable row of the environment variable table (entities hold the current text).
 pub struct EnvVarRow {
@@ -194,6 +255,18 @@ pub struct ApilogueApp {
     pub viewing_global: bool,
     /// Editable Query Params rows (two-way synced with `url_input`).
     pub param_rows: Vec<ParamRow>,
+    /// Authorization tab state.
+    pub auth_kind: AuthKind,
+    pub auth_location: AuthLocation,
+    pub auth_token_input: Entity<InputState>,
+    pub auth_user_input: Entity<InputState>,
+    pub auth_pass_input: Entity<InputState>,
+    pub auth_key_name_input: Entity<InputState>,
+    pub auth_key_value_input: Entity<InputState>,
+    /// Request settings tab state.
+    pub timeout_input: Entity<InputState>,
+    pub timeout_ms: u64,
+    pub follow_redirects: bool,
     _subscriptions: Vec<Subscription>,
     _env_subscriptions: Vec<Subscription>,
     _param_subscriptions: Vec<Subscription>,
@@ -293,6 +366,64 @@ impl ApilogueApp {
             },
         );
 
+        // Authorization + request settings inputs.
+        let saved_auth = saved.auth.clone();
+        let saved_timeout = saved.timeout_ms.max(1);
+        let saved_follow = saved.follow_redirects;
+        let auth_kind = AuthKind::from_id(&saved_auth.kind);
+        let auth_location = AuthLocation::from_id(&saved_auth.api_key_in);
+        let auth_token_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_auth.token.clone())
+                .placeholder("Bearer Token，支持 {{变量}}")
+        });
+        let auth_user_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_auth.username.clone())
+                .placeholder("用户名，支持 {{变量}}")
+        });
+        let auth_pass_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_auth.password.clone())
+                .placeholder("密码，支持 {{变量}}")
+        });
+        let auth_key_name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_auth.api_key_name.clone())
+                .placeholder("例如 X-API-Key")
+        });
+        let auth_key_value_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_auth.api_key_value.clone())
+                .placeholder("Key 值，支持 {{变量}}")
+        });
+        let timeout_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_timeout.to_string())
+                .placeholder("30000")
+        });
+        let mut form_subs = Vec::new();
+        for input in [
+            &auth_token_input,
+            &auth_user_input,
+            &auth_pass_input,
+            &auth_key_name_input,
+            &auth_key_value_input,
+            &timeout_input,
+        ] {
+            form_subs.push(cx.subscribe_in(
+                input,
+                window,
+                |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::Blur => this.persist(cx),
+                    _ => {}
+                },
+            ));
+        }
+        let mut subscriptions = vec![url_sub, headers_sub, body_sub];
+        subscriptions.extend(form_subs);
+
         let mut environments = saved.environments;
         if environments.is_empty() {
             environments = default_environments();
@@ -331,13 +462,57 @@ impl ApilogueApp {
             reveal_secrets: false,
             viewing_global: false,
             param_rows: Vec::new(),
-            _subscriptions: vec![url_sub, headers_sub, body_sub],
+            auth_kind,
+            auth_location,
+            auth_token_input,
+            auth_user_input,
+            auth_pass_input,
+            auth_key_name_input,
+            auth_key_value_input,
+            timeout_input,
+            timeout_ms: saved_timeout,
+            follow_redirects: saved_follow,
+            _subscriptions: subscriptions,
             _env_subscriptions: Vec::new(),
             _param_subscriptions: Vec::new(),
         };
         app.rebuild_env_rows(window, cx);
         app.rebuild_param_rows_from_url(window, cx);
         app
+    }
+
+    /* ----------------------------- auth / request settings ----------------------------- */
+
+    pub fn set_auth_kind(&mut self, kind: AuthKind, cx: &mut Context<Self>) {
+        self.auth_kind = kind;
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn set_auth_location(&mut self, location: AuthLocation, cx: &mut Context<Self>) {
+        self.auth_location = location;
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_follow_redirects(&mut self, cx: &mut Context<Self>) {
+        self.follow_redirects = !self.follow_redirects;
+        self.persist(cx);
+        cx.notify();
+    }
+
+    fn timeout_setting(&self, cx: &App) -> (u64, Option<String>) {
+        let raw = self.timeout_input.read(cx).value().to_string();
+        match raw.trim().parse::<u64>() {
+            Ok(ms) if ms > 0 => (ms, None),
+            _ => (
+                self.timeout_ms.max(1),
+                Some(format!(
+                    "超时设置无效，已使用 {} ms",
+                    self.timeout_ms.max(1)
+                )),
+            ),
+        }
     }
 
     /* ----------------------------- query params ----------------------------- */
@@ -696,6 +871,17 @@ impl ApilogueApp {
             active_environment: self.active_environment.clone(),
             environments,
             globals,
+            auth: AuthData {
+                kind: self.auth_kind.id().to_string(),
+                token: self.auth_token_input.read(cx).value().to_string(),
+                username: self.auth_user_input.read(cx).value().to_string(),
+                password: self.auth_pass_input.read(cx).value().to_string(),
+                api_key_name: self.auth_key_name_input.read(cx).value().to_string(),
+                api_key_value: self.auth_key_value_input.read(cx).value().to_string(),
+                api_key_in: self.auth_location.id().to_string(),
+            },
+            timeout_ms: self.timeout_setting(cx).0,
+            follow_redirects: self.follow_redirects,
         };
         if let Err(err) = apilogue_storage::save_state(&self.data_dir, &state) {
             eprintln!("apilogue: failed to save local state: {err}");
@@ -778,7 +964,9 @@ impl ApilogueApp {
                 content: body_text,
             });
         }
-        spec.timeout_ms = Some(30_000);
+        let (timeout_ms, timeout_warning) = self.timeout_setting(cx);
+        spec.timeout_ms = Some(timeout_ms);
+        spec.follow_redirects = self.follow_redirects;
 
         let mut vars = self.active_variable_map(cx);
         // Developer/demo override, e.g. point {{base_url}} at a local test server.
@@ -789,9 +977,26 @@ impl ApilogueApp {
             }
         }
 
+        let mut pre_warnings = header_notes;
+        if let Some(w) = timeout_warning {
+            pre_warnings.push(w);
+        }
+        apply_auth(
+            &mut spec,
+            self.auth_kind,
+            self.auth_location,
+            &self.auth_token_input.read(cx).value(),
+            &self.auth_user_input.read(cx).value(),
+            &self.auth_pass_input.read(cx).value(),
+            &self.auth_key_name_input.read(cx).value(),
+            &self.auth_key_value_input.read(cx).value(),
+            &vars,
+            &mut pre_warnings,
+        );
+
         match apilogue_core::prepare(&spec, &vars) {
             Ok((prepared, mut warnings)) => {
-                warnings.extend(header_notes);
+                warnings.extend(pre_warnings);
                 self.warnings = warnings;
                 self.response = ResponseState::Loading;
                 self.persist(cx);
@@ -818,7 +1023,7 @@ impl ApilogueApp {
                 .detach();
             }
             Err(err) => {
-                self.warnings = header_notes;
+                self.warnings = pre_warnings;
                 let method_str = self.method.as_str().to_string();
                 self.push_history(method_str, raw_url, None, None, false);
                 self.response = ResponseState::Error(err.to_string());
@@ -1160,4 +1365,271 @@ fn parse_headers_text(text: &str) -> (Vec<KeyValue>, Vec<String>) {
 fn now_display() -> String {
     let format = time::macros::format_description!("[month]-[day] [hour]:[minute]");
     time::OffsetDateTime::now_utc().format(format).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    // Import explicitly: `use super::*` would pull gpui's `test` macro into scope
+    // and shadow the built-in `#[test]` attribute.
+    use super::{apply_auth, parse_headers_text, AuthKind, AuthLocation};
+    use apilogue_core::{parse_query, KeyValue, Method, RequestSpec};
+    use std::collections::BTreeMap;
+
+    fn vars() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("token".to_string(), "t-123".to_string()),
+            ("user".to_string(), "alice".to_string()),
+            ("pass".to_string(), "s3cret".to_string()),
+            ("tenant".to_string(), "acme".to_string()),
+        ])
+    }
+
+    fn base_spec() -> RequestSpec {
+        RequestSpec::new(Method::Get, "{{base_url}}/users?page=1")
+    }
+
+    #[test]
+    fn bearer_auth_resolves_variables_and_adds_header() {
+        let mut spec = base_spec();
+        let mut warnings = Vec::new();
+        apply_auth(
+            &mut spec,
+            AuthKind::Bearer,
+            AuthLocation::Header,
+            "{{token}}",
+            "",
+            "",
+            "",
+            "",
+            &vars(),
+            &mut warnings,
+        );
+        assert!(warnings.is_empty());
+        assert_eq!(
+            spec.headers,
+            vec![KeyValue::new("Authorization", "Bearer t-123")]
+        );
+    }
+
+    #[test]
+    fn basic_auth_encodes_credentials_as_base64() {
+        let mut spec = base_spec();
+        let mut warnings = Vec::new();
+        apply_auth(
+            &mut spec,
+            AuthKind::Basic,
+            AuthLocation::Header,
+            "",
+            "{{user}}",
+            "{{pass}}",
+            "",
+            "",
+            &vars(),
+            &mut warnings,
+        );
+        assert!(warnings.is_empty());
+        // base64("alice:s3cret") == "YWxpY2U6czNjcmV0"
+        assert_eq!(
+            spec.headers,
+            vec![KeyValue::new("Authorization", "Basic YWxpY2U6czNjcmV0")]
+        );
+    }
+
+    #[test]
+    fn api_key_can_be_added_as_header_or_query() {
+        let mut spec = base_spec();
+        let mut warnings = Vec::new();
+        apply_auth(
+            &mut spec,
+            AuthKind::ApiKey,
+            AuthLocation::Header,
+            "",
+            "",
+            "",
+            "X-API-Key",
+            "{{token}}",
+            &vars(),
+            &mut warnings,
+        );
+        assert!(warnings.is_empty());
+        assert_eq!(spec.headers, vec![KeyValue::new("X-API-Key", "t-123")]);
+
+        let mut spec = base_spec();
+        let mut warnings = Vec::new();
+        apply_auth(
+            &mut spec,
+            AuthKind::ApiKey,
+            AuthLocation::Query,
+            "",
+            "",
+            "",
+            "api_key",
+            "{{tenant}}",
+            &vars(),
+            &mut warnings,
+        );
+        assert!(warnings.is_empty());
+        assert!(spec.headers.is_empty());
+        assert!(spec.url.contains("page=1"), "url={}", spec.url);
+        assert!(spec.url.contains("api_key=acme"), "url={}", spec.url);
+        assert_eq!(parse_query(&spec.url).len(), 2);
+    }
+
+    #[test]
+    fn manual_authorization_header_takes_precedence() {
+        let mut spec = base_spec();
+        spec.headers
+            .push(KeyValue::new("authorization", "Token manual"));
+        let mut warnings = Vec::new();
+        apply_auth(
+            &mut spec,
+            AuthKind::Bearer,
+            AuthLocation::Header,
+            "{{token}}",
+            "",
+            "",
+            "",
+            "",
+            &vars(),
+            &mut warnings,
+        );
+        assert_eq!(spec.headers.len(), 1);
+        assert_eq!(spec.headers[0].value, "Token manual");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("Authorization"));
+    }
+
+    #[test]
+    fn missing_auth_variable_is_reported_and_empty_token_is_skipped() {
+        let mut spec = base_spec();
+        let mut warnings = Vec::new();
+        apply_auth(
+            &mut spec,
+            AuthKind::Bearer,
+            AuthLocation::Header,
+            "{{nope}}",
+            "",
+            "",
+            "",
+            "",
+            &vars(),
+            &mut warnings,
+        );
+        assert!(spec.headers.is_empty());
+        assert!(warnings.iter().any(|w| w.contains("nope")));
+    }
+
+    #[test]
+    fn headers_text_parser_skips_comments_and_reports_malformed_lines() {
+        let (headers, notes) =
+            parse_headers_text("# comment\nAccept: application/json\nX-Tenant-Id: acme\nBadLine\n: no-name\n");
+        assert_eq!(
+            headers,
+            vec![
+                KeyValue::new("Accept", "application/json"),
+                KeyValue::new("X-Tenant-Id", "acme"),
+            ]
+        );
+        assert_eq!(notes.len(), 2);
+    }
+}
+
+fn has_header(headers: &[KeyValue], name: &str) -> bool {
+    headers
+        .iter()
+        .any(|h| h.enabled && h.name.trim().eq_ignore_ascii_case(name))
+}
+
+/// Resolve variables in an auth field; returns `(text, all_variables_defined)`.
+fn resolve_field(
+    raw: &str,
+    label: &str,
+    vars: &BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
+) -> (String, bool) {
+    let resolved = apilogue_core::resolve_template(raw, vars);
+    let complete = resolved.missing.is_empty();
+    for missing in resolved.missing {
+        warnings.push(format!("{label} 中的变量 `{missing}` 未定义"));
+    }
+    (resolved.text, complete)
+}
+
+/// Apply the Authorization tab configuration onto the request spec.
+/// Existing manual `Authorization` headers take precedence (with a warning).
+#[allow(clippy::too_many_arguments)]
+fn apply_auth(
+    spec: &mut RequestSpec,
+    kind: AuthKind,
+    location: AuthLocation,
+    token: &str,
+    username: &str,
+    password: &str,
+    key_name: &str,
+    key_value: &str,
+    vars: &BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
+) {
+    match kind {
+        AuthKind::None => {}
+        AuthKind::Bearer => {
+            let (token, complete) = resolve_field(token, "Bearer Token", vars, warnings);
+            if !complete {
+                warnings.push("Bearer Token 存在未定义变量，未添加 Authorization".into());
+                return;
+            }
+            let token = token.trim();
+            if token.is_empty() {
+                warnings.push("Bearer Token 为空，未添加 Authorization".into());
+            } else if has_header(&spec.headers, "authorization") {
+                warnings.push("Headers 中已存在 Authorization，本次未应用授权配置".into());
+            } else {
+                spec.headers
+                    .push(KeyValue::new("Authorization", format!("Bearer {token}")));
+            }
+        }
+        AuthKind::Basic => {
+            let (user, user_ok) = resolve_field(username, "Basic 用户名", vars, warnings);
+            let (pass, pass_ok) = resolve_field(password, "Basic 密码", vars, warnings);
+            if !user_ok || !pass_ok {
+                warnings.push("Basic Auth 凭据存在未定义变量，未添加 Authorization".into());
+                return;
+            }
+            let encoded = base64::engine::general_purpose::STANDARD
+                .encode(format!("{user}:{pass}").as_bytes());
+            if has_header(&spec.headers, "authorization") {
+                warnings.push("Headers 中已存在 Authorization，本次未应用授权配置".into());
+            } else {
+                spec.headers
+                    .push(KeyValue::new("Authorization", format!("Basic {encoded}")));
+            }
+        }
+        AuthKind::ApiKey => {
+            let (name, name_ok) = resolve_field(key_name, "API Key 名称", vars, warnings);
+            let (value, value_ok) = resolve_field(key_value, "API Key 值", vars, warnings);
+            if !name_ok || !value_ok {
+                warnings.push("API Key 存在未定义变量，未添加授权".into());
+                return;
+            }
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                warnings.push("API Key 名称为空，未添加授权".into());
+                return;
+            }
+            match location {
+                AuthLocation::Header => {
+                    if has_header(&spec.headers, &name) {
+                        warnings.push(format!("Headers 中已存在 `{name}`，本次未应用 API Key"));
+                    } else {
+                        spec.headers.push(KeyValue::new(name, value));
+                    }
+                }
+                AuthLocation::Query => {
+                    let mut params = parse_query(&spec.url);
+                    params.push(KeyValue::new(name, value));
+                    spec.url = build_url_with_query(&spec.url, &params);
+                }
+            }
+        }
+    }
 }

@@ -2,7 +2,7 @@
 
 对标 Postman 的本地优先、离线可用的桌面端 API 调试工具，使用 **Rust + GPUI** 构建。
 
-> 当前阶段：**静态 UI 原型 + 核心请求链路 + 环境变量管理 + 本地持久化**。7 个界面已按 `docs/design/` 设计稿实现；主工作区已可编辑 URL / Query 参数表 / Headers / Body、真实发送 HTTP 请求、切换响应 Body/Headers/Cookies 与 Pretty/Raw、记录请求历史；「环境与变量」页已可管理多环境与全局变量并驱动 `{{变量}}` 替换；数据持久化到本地。脚本、集合 Runner、WebDAV 同步、导入解析等仍为静态展示。
+> 当前阶段：**静态 UI 原型 + 核心请求链路 + 环境变量管理 + 本地持久化**。7 个界面已按 `docs/design/` 设计稿实现；主工作区已可编辑 URL / Query 参数表 / Headers / Body / 授权 / 请求设置、真实发送 HTTP 请求、切换响应 Body/Headers/Cookies 与 Pretty/Raw、记录请求历史；「环境与变量」页已可管理多环境与全局变量并驱动 `{{变量}}` 替换；数据持久化到本地。脚本、集合 Runner、WebDAV 同步、导入解析等仍为静态展示。
 
 ## 文档
 
@@ -19,7 +19,7 @@
 # $env:CARGO_HTTP_PROXY = "http://127.0.0.1:7890"
 cargo run -p apilogue-app
 
-# 单元测试（核心模型 / HTTP 传输 / 本地存储，共 30 个）
+# 单元测试（核心模型 / HTTP 传输 / 本地存储 / 授权与设置辅助，共 39 个）
 cargo test --workspace
 ```
 
@@ -43,7 +43,13 @@ cargo test --workspace
   - `Body`：多行代码编辑器，可编辑任意文本/JSON，`raw · JSON` / `raw · Text` 徽章自动识别；发送时 JSON 自动补 `Content-Type: application/json`，其他文本补 `Content-Type: text/plain; charset=utf-8`。
   - `Headers`：每行一个 `Name: Value` 的文本编辑器（`#` 开头为注释、支持 `{{变量}}`），数量徽章实时统计；无法解析的行会被忽略并给出黄色警告。
   - `参数`（Query Params）：可编辑表格（启用勾选 / 参数名 / 参数值 / 删除 / 添加参数），**与 URL 查询字符串双向实时同步**：改表格立即重写 URL 的 `?a=1&b=2`（自动编解码、保留 `{{变量}}` 占位符），改 URL 立即重建表格；禁用/删除参数会从 URL 移除；徽章实时统计参数数量。
-  - `授权` / `脚本` / `设置`：保留设计稿标签，当前显示占位说明。
+  - `授权`：可选 `无授权 / Bearer Token / Basic Auth / API Key`；字段均支持 `{{变量}}`：
+    - Bearer：自动添加 `Authorization: Bearer <token>`（默认 Token 为 `{{token}}`，即当前环境的 `token`）；
+    - Basic：自动生成 `Authorization: Basic <base64(用户名:密码)>`；
+    - API Key：可设置 Key 名称/值，并选择添加到请求 Header 或 URL Query 参数；
+    - 若 Headers 中已手动填写 `Authorization`（或同名 Header），不覆盖并给出黄色警告；授权字段含未定义变量时不会注入并提示。
+  - `设置`：可编辑超时时间（毫秒，默认 30000，非法值回退上次有效值并提示）、开关「跟随 3xx 重定向（最多 10 次）」；关闭后 3xx 响应直接返回（可查看 Location 等响应头）。
+  - `脚本`：保留设计稿标签，当前显示占位说明。
 - **响应区**：
   - 实时展示状态码（2xx 绿 / 3xx 黄 / 4xx·5xx 红）、耗时、大小、HTTP 版本。
   - 标签可切换：`Body`（Pretty / Raw 切换；JSON 自动格式化 + 语法高亮 + 滚动；非 JSON 原文；空/过大响应提示）、`Headers`（真实响应头列表）、`Cookies`（解析 `Set-Cookie` 的名称/值与属性）。
@@ -51,7 +57,7 @@ cargo test --workspace
   - 自动按 `Content-Type` 的 charset 解码（支持 GBK/GB18030 等）；网络失败/超时/非法 URL 显示可读错误。
 - **请求历史与本地持久化**：
   - 每次发送都会记录到左侧「历史」（最新在前，最多 50 条，含方法 / URL / 状态码 / 耗时 / 时间）；点击历史条目可恢复 URL 与方法，支持一键清空。
-  - 主题、方法、URL（含 Query Params）、Headers、Body、环境与变量（含当前激活环境）、全局变量与历史自动保存到本地 `state.json`（Windows 默认 `%APPDATA%\Apilogue\state.json`，可用 `APILOGUE_DATA_DIR` 指定目录），写入采用临时文件 + `fsync` + 原子重命名；损坏的状态文件会被忽略而不是阻止启动。
+  - 主题、方法、URL（含 Query Params）、Headers、Body、授权配置、超时/重定向设置、环境与变量（含当前激活环境）、全局变量与历史自动保存到本地 `state.json`（Windows 默认 `%APPDATA%\Apilogue\state.json`，可用 `APILOGUE_DATA_DIR` 指定目录），写入采用临时文件 + `fsync` + 原子重命名；损坏的状态文件会被忽略而不是阻止启动。
 - 开发演示：用 `APILOGUE_BASE_URL` 可临时覆盖 `{{base_url}}`，例如指向本机测试服务：
 
 ```powershell
@@ -110,9 +116,9 @@ powershell -ExecutionPolicy Bypass -File scripts/shot.ps1 -Start workspace -Them
 ```
 apilogue/
 ├─ crates/apilogue-core/        # 无 UI / 无网络的核心层
-│  └─ src/{lib,model,template,query}.rs # 请求模型、{{变量}} 替换、Query 解析/构造、请求准备与校验、默认演示数据（16 个单测）
+│  └─ src/{lib,model,template,query}.rs # 请求模型、{{变量}} 替换、Query 解析/构造、请求准备与校验、默认演示数据（17 个单测）
 ├─ crates/apilogue-http/        # HTTP 传输层（reqwest blocking）
-│  └─ src/lib.rs                # 发送、超时、错误分类、charset 解码、响应解析（7 个单测）
+│  └─ src/lib.rs                # 发送、超时、重定向开关、错误分类、charset 解码、响应解析（9 个单测）
 ├─ crates/apilogue-storage/     # 本地持久化（状态文件、原子写入、历史、环境）
 │  └─ src/lib.rs                # 数据目录、load/save、损坏回退、schema 版本（7 个单测）
 ├─ crates/apilogue-app/         # GPUI 桌面应用
@@ -125,13 +131,14 @@ apilogue/
 │     ├─ theme.rs               # 主题注册表 / Token 解析
 │     ├─ ui.rs                  # 共享 UI 原语（按钮、标签、方法徽章、卡片…）
 │     ├─ icons.rs               # 内联 SVG 图标（与设计稿一致）
-│     └─ screens/               # 7 个页面 + 共用设置侧栏
+│     ├─ screens/               # 7 个页面 + 共用设置侧栏
+│     └─ (app.rs 内含授权注入 / Headers 解析等 6 个单元测试)
 ├─ scripts/shot.ps1             # 启动指定界面并抓图（Windows）
 └─ docs/                        # 需求、设计规范、设计稿源文件与导出图
 ```
 
 ## 当前范围说明
 
-- 已实现：7 个页面的静态布局与视觉、页面导航、深/亮主题实时切换（含持久化）、更新弹窗开关；**主工作区真实请求链路**（URL / Query Params 表格 / Headers / Body 编辑、方法切换、变量替换与未定义变量警告、发送/加载/成功/错误状态、真实响应头/耗时/大小/版本、charset 解码、响应 Body/Headers/Cookies 与 Pretty/Raw 切换、复制响应体、JSON 高亮与滚动）；**环境与变量管理**（多环境切换、全局变量编辑、变量增删改、启用/Secret、掩码切换、实时预览与引用统计，驱动请求变量解析）；**请求历史**（记录 / 恢复 / 清空）与**本地持久化**（原子写入、损坏回退）。
-- 尚未实现（后续迭代）：`.env` 导入/导出、授权/脚本/请求设置的可视化编辑、响应搜索与 Preview、保存响应到文件、集合 CRUD、脚本与断言、集合运行器逻辑、WebDAV 同步、导入解析、在线更新逻辑等。
+- 已实现：7 个页面的静态布局与视觉、页面导航、深/亮主题实时切换（含持久化）、更新弹窗开关；**主工作区真实请求链路**（URL / Query Params 表格 / Headers / Body / 授权 / 请求设置编辑、方法切换、变量替换与未定义变量警告、发送/加载/成功/错误状态、真实响应头/耗时/大小/版本、charset 解码、响应 Body/Headers/Cookies 与 Pretty/Raw 切换、复制响应体、JSON 高亮与滚动）；**环境与变量管理**（多环境切换、全局变量编辑、变量增删改、启用/Secret、掩码切换、实时预览与引用统计，驱动请求变量解析）；**请求历史**（记录 / 恢复 / 清空）与**本地持久化**（原子写入、损坏回退）。
+- 尚未实现（后续迭代）：`.env` 导入/导出、脚本标签页（Pre-request/Tests）、响应搜索与 Preview、保存响应到文件、集合 CRUD、脚本与断言、集合运行器逻辑、WebDAV 同步、导入解析、在线更新逻辑等。
 - 主题系统已按 M18 资源化：`crates/apilogue-app/themes/<id>.json` 提供 Token 与语法配色，由 `build.rs` 自动嵌入注册表；新增主题只需添加 JSON 文件（并在设置页加入对应入口/卡片）。

@@ -46,6 +46,35 @@ pub struct EnvironmentData {
     pub variables: Vec<VariableData>,
 }
 
+/// Authorization configuration of the workspace request.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AuthData {
+    /// `none` | `bearer` | `basic` | `api_key`.
+    pub kind: String,
+    pub token: String,
+    pub username: String,
+    pub password: String,
+    pub api_key_name: String,
+    pub api_key_value: String,
+    /// `header` | `query`.
+    pub api_key_in: String,
+}
+
+impl Default for AuthData {
+    fn default() -> Self {
+        Self {
+            kind: "none".into(),
+            token: "{{token}}".into(),
+            username: String::new(),
+            password: String::new(),
+            api_key_name: "X-API-Key".into(),
+            api_key_value: "{{token}}".into(),
+            api_key_in: "header".into(),
+        }
+    }
+}
+
 /// Everything persisted between launches. All fields use `#[serde(default)]`
 /// so older files stay readable when new fields are added (DATA-02).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -64,6 +93,12 @@ pub struct AppStateData {
     pub environments: Vec<EnvironmentData>,
     /// Global variables (lowest user-defined scope).
     pub globals: Vec<VariableData>,
+    /// Authorization configuration of the workspace request.
+    pub auth: AuthData,
+    /// Request timeout in milliseconds (default 30 000).
+    pub timeout_ms: u64,
+    /// Whether 3xx redirects are followed (default true).
+    pub follow_redirects: bool,
 }
 
 impl Default for AppStateData {
@@ -79,6 +114,9 @@ impl Default for AppStateData {
             active_environment: String::new(),
             environments: Vec::new(),
             globals: Vec::new(),
+            auth: AuthData::default(),
+            timeout_ms: 30_000,
+            follow_redirects: true,
         }
     }
 }
@@ -227,6 +265,13 @@ mod tests {
                 secret: false,
                 enabled: true,
             }],
+            auth: AuthData {
+                kind: "bearer".into(),
+                token: "{{token}}".into(),
+                ..Default::default()
+            },
+            timeout_ms: 12_345,
+            follow_redirects: false,
             ..Default::default()
         }
     }
@@ -249,6 +294,10 @@ mod tests {
         assert_eq!(loaded.environments[0].variables[1].key, "token");
         assert!(loaded.environments[0].variables[1].secret);
         assert_eq!(loaded.globals[0].value, "Apilogue/0.6");
+        assert_eq!(loaded.auth.kind, "bearer");
+        assert_eq!(loaded.auth.token, "{{token}}");
+        assert_eq!(loaded.timeout_ms, 12_345);
+        assert!(!loaded.follow_redirects);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -261,6 +310,13 @@ mod tests {
         assert!(loaded.environments.is_empty());
         assert!(loaded.active_environment.is_empty());
         assert!(loaded.globals.is_empty());
+        // Request settings fall back to safe defaults when missing from old files.
+        assert_eq!(loaded.auth.kind, "none");
+        assert_eq!(loaded.auth.token, "{{token}}");
+        assert_eq!(loaded.auth.api_key_name, "X-API-Key");
+        assert_eq!(loaded.auth.api_key_in, "header");
+        assert_eq!(loaded.timeout_ms, 30_000);
+        assert!(loaded.follow_redirects);
         let _ = fs::remove_dir_all(&dir);
     }
 

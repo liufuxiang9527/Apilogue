@@ -24,6 +24,7 @@ pub struct PreparedRequest {
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
     pub timeout: Duration,
+    pub follow_redirects: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,6 +145,7 @@ pub fn prepare(
             headers,
             body,
             timeout: Duration::from_millis(timeout_ms),
+            follow_redirects: request.follow_redirects,
         },
         warnings,
     ))
@@ -266,6 +268,18 @@ mod tests {
             r#"{"name":"林知夏"}"#
         );
         assert_eq!(prepared.timeout, Duration::from_millis(30_000));
+        assert!(prepared.follow_redirects, "redirects are followed by default");
+    }
+
+    #[test]
+    fn prepare_propagates_timeout_and_redirect_setting() {
+        let req = RequestSpec::new(Method::Get, "https://example.com/")
+            .with_timeout_ms(1500)
+            .with_follow_redirects(false);
+        let (prepared, warnings) = prepare(&req, &BTreeMap::new()).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(prepared.timeout, Duration::from_millis(1500));
+        assert!(!prepared.follow_redirects);
     }
 
     #[test]

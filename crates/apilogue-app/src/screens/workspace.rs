@@ -1,8 +1,8 @@
 ﻿//! 01 · 请求工作区（深色主界面）
 
 use crate::app::{
-    ApilogueApp, BodyMode, MainScreen, RequestTab, ResponseState, ResponseTab, SettingsTab,
-    SidebarTab, View,
+    ApilogueApp, AuthKind, AuthLocation, BodyMode, MainScreen, RequestTab, ResponseState,
+    ResponseTab, SettingsTab, SidebarTab, View,
 };
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
@@ -605,13 +605,14 @@ fn request_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
     };
 
     let current_tab = app.request_tab;
+    let auth_badge = app.auth_kind.badge().map(|s| s.to_string());
     let tabs = row()
         .h(px(34.))
         .border_b_1()
         .border_color(t.line)
         .mb(px(10.))
         .child(req_tab_btn(&t, cx, current_tab, RequestTab::Params, "参数", Some(params_count.to_string())))
-        .child(req_tab_btn(&t, cx, current_tab, RequestTab::Auth, "授权", None))
+        .child(req_tab_btn(&t, cx, current_tab, RequestTab::Auth, "授权", auth_badge))
         .child(req_tab_btn(&t, cx, current_tab, RequestTab::Headers, "Headers", Some(headers_count.to_string())))
         .child(req_tab_btn(&t, cx, current_tab, RequestTab::Body, "Body", body_badge))
         .child(req_tab_btn(&t, cx, current_tab, RequestTab::Script, "脚本", None))
@@ -639,24 +640,14 @@ fn request_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
         RequestTab::Body => body_editor(app, &t, cx),
         RequestTab::Headers => headers_editor(app, &t, headers_count),
         RequestTab::Params => params_editor(app, &t, cx),
-        RequestTab::Auth => placeholder_editor(
-            &t,
-            Ic::Lock,
-            "授权",
-            "Bearer / Basic / API Key 等授权配置将在后续迭代开放；当前可在 Headers 中手动填写 Authorization。",
-        ),
+        RequestTab::Auth => auth_editor(app, &t, cx),
         RequestTab::Script => placeholder_editor(
             &t,
             Ic::Terminal,
             "脚本",
             "Pre-request / Tests 脚本将在后续迭代开放。",
         ),
-        RequestTab::Settings => placeholder_editor(
-            &t,
-            Ic::Settings,
-            "设置",
-            "当前固定：超时 30 s · 最多跟随 10 次重定向 · 自动校验 TLS 证书。",
-        ),
+        RequestTab::Settings => settings_editor(app, &t, cx),
     };
 
     col()
@@ -936,6 +927,355 @@ fn params_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
                     10.5,
                     t.text_faint,
                 )),
+        )
+        .into_any_element()
+}
+
+fn form_input(
+    entity: &Entity<gpui_kit::component::input::InputState>,
+    t: &Tokens,
+    mono_font: bool,
+) -> Div {
+    let input = Input::new(entity)
+        .appearance(false)
+        .bordered(false)
+        .focus_bordered(false)
+        .h(px(32.))
+        .w_full()
+        .text_size(px(12.))
+        .text_color(t.text);
+    let input = if mono_font {
+        input.font_family(MONO_FONT)
+    } else {
+        input
+    };
+    row()
+        .h(px(34.))
+        .px(px(9.))
+        .rounded(px(8.))
+        .bg(t.input)
+        .border_1()
+        .border_color(t.line)
+        .child(div().flex_1().min_w(px(0.)).child(input))
+}
+
+fn field_label(t: &Tokens, label: &'static str) -> Div {
+    normal(label, 11., t.text_muted)
+}
+
+fn hint_text(t: &Tokens, text: &'static str) -> AnyElement {
+    row()
+        .items_start()
+        .gap(px(6.))
+        .child(icon(Ic::Info, t.text_faint, 12.))
+        .child(div().flex_1().min_w(px(0.)).child(paragraph(text, 11., t.text_faint)))
+        .into_any_element()
+}
+
+fn auth_kind_chip(
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    current: AuthKind,
+    kind: AuthKind,
+    label: &'static str,
+) -> AnyElement {
+    let active = current == kind;
+    let id = match kind {
+        AuthKind::None => "auth-none",
+        AuthKind::Bearer => "auth-bearer",
+        AuthKind::Basic => "auth-basic",
+        AuthKind::ApiKey => "auth-apikey",
+    };
+    let base = row()
+        .h(px(30.))
+        .px(px(10.))
+        .gap(px(6.))
+        .rounded(px(7.))
+        .border_1()
+        .cursor_pointer();
+    let el = if active {
+        base.bg(t.accent_soft)
+            .border_color(t.accent_line)
+            .child(icon(Ic::Check, t.accent_text, 11.))
+            .child(semibold(label, 12., t.text))
+    } else {
+        base.bg(t.input)
+            .border_color(t.line)
+            .child(normal(label, 12., t.text_muted))
+    };
+    el.id(id)
+        .on_click(cx.listener(move |this, _, _, cx| this.set_auth_kind(kind, cx)))
+        .into_any_element()
+}
+
+fn auth_location_chip(
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    current: AuthLocation,
+    location: AuthLocation,
+    label: &'static str,
+) -> AnyElement {
+    let active = current == location;
+    let id = match location {
+        AuthLocation::Header => "auth-loc-header",
+        AuthLocation::Query => "auth-loc-query",
+    };
+    let base = row()
+        .h(px(34.))
+        .px(px(10.))
+        .justify_center()
+        .rounded(px(8.))
+        .border_1()
+        .cursor_pointer();
+    let el = if active {
+        base.bg(t.accent_soft)
+            .border_color(t.accent_line)
+            .child(semibold(label, 11.5, t.accent_text))
+    } else {
+        base.bg(t.input)
+            .border_color(t.line)
+            .child(normal(label, 11.5, t.text_muted))
+    };
+    el.id(id)
+        .on_click(cx.listener(move |this, _, _, cx| this.set_auth_location(location, cx)))
+        .into_any_element()
+}
+
+fn auth_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let t = *t;
+    let mut form = col()
+        .w_full()
+        .px(px(16.))
+        .py(px(14.))
+        .gap(px(12.))
+        .child(
+            row()
+                .gap(px(8.))
+                .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::None, "无授权"))
+                .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::Bearer, "Bearer Token"))
+                .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::Basic, "Basic Auth"))
+                .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::ApiKey, "API Key")),
+        );
+
+    match app.auth_kind {
+        AuthKind::None => {
+            form = form.child(
+                row()
+                    .items_start()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(9.))
+                    .bg(t.panel)
+                    .border_1()
+                    .border_color(t.line)
+                    .child(icon(Ic::Shield, t.text_faint, 15.))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(2.))
+                            .child(semibold("当前请求不携带授权信息", 12., t.text_2))
+                            .child(paragraph(
+                                "可在 Headers 中手动填写 Authorization；选择上方授权类型后，发送请求时会自动注入。",
+                                11.,
+                                t.text_faint,
+                            )),
+                    ),
+            );
+        }
+        AuthKind::Bearer => {
+            form = form
+                .child(
+                    col()
+                        .gap(px(6.))
+                        .child(field_label(&t, "Token"))
+                        .child(div().w(px(460.)).max_w(px(460.)).child(form_input(&app.auth_token_input, &t, true))),
+                )
+                .child(hint_text(
+                    &t,
+                    "支持 {{变量}}；发送时自动添加 Authorization: Bearer <token>；若 Headers 中已包含 Authorization 则跳过授权配置并提示。",
+                ));
+        }
+        AuthKind::Basic => {
+            form = form
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "用户名"))
+                                .child(form_input(&app.auth_user_input, &t, true)),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "密码"))
+                                .child(form_input(&app.auth_pass_input, &t, true)),
+                        ),
+                )
+                .child(hint_text(
+                    &t,
+                    "支持 {{变量}}；发送时自动添加 Authorization: Basic <base64(用户名:密码)>；若 Headers 中已包含 Authorization 则跳过授权配置并提示。",
+                ));
+        }
+        AuthKind::ApiKey => {
+            form = form
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Key 名称"))
+                                .child(form_input(&app.auth_key_name_input, &t, true)),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Key 值"))
+                                .child(form_input(&app.auth_key_value_input, &t, true)),
+                        )
+                        .child(
+                            col()
+                                .flex_none()
+                                .gap(px(6.))
+                                .child(field_label(&t, "添加到"))
+                                .child(
+                                    row()
+                                        .gap(px(6.))
+                                        .child(auth_location_chip(
+                                            &t,
+                                            cx,
+                                            app.auth_location,
+                                            AuthLocation::Header,
+                                            "Header",
+                                        ))
+                                        .child(auth_location_chip(
+                                            &t,
+                                            cx,
+                                            app.auth_location,
+                                            AuthLocation::Query,
+                                            "Query Param",
+                                        )),
+                                ),
+                        ),
+                )
+                .child(hint_text(
+                    &t,
+                    "支持 {{变量}}；Header 方式追加到请求头，Query 方式追加到 URL 查询参数；若 Headers 中已存在同名头则跳过并提示。",
+                ));
+        }
+    }
+
+    div()
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .bg(t.code_bg)
+        .border_1()
+        .border_color(t.line)
+        .rounded(px(10.))
+        .overflow_hidden()
+        .child(
+            div()
+                .id("auth-form-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .child(form),
+        )
+        .into_any_element()
+}
+
+fn settings_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let t = *t;
+    let follow_check = if app.follow_redirects {
+        div()
+            .flex_none()
+            .size(px(15.))
+            .rounded(px(4.))
+            .bg(t.accent)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon(Ic::Check, t.on_accent, 10.))
+    } else {
+        div()
+            .flex_none()
+            .size(px(15.))
+            .rounded(px(4.))
+            .bg(t.input)
+            .border_1()
+            .border_color(t.line_3)
+    };
+
+    let form = col()
+        .w_full()
+        .px(px(16.))
+        .py(px(14.))
+        .gap(px(14.))
+        .child(
+            row()
+                .gap(px(7.))
+                .child(icon(Ic::Settings, t.text_muted, 14.))
+                .child(bold("请求设置", 12.5, t.text)),
+        )
+        .child(
+            col()
+                .gap(px(6.))
+                .child(field_label(&t, "超时时间（毫秒）"))
+                .child(div().w(px(220.)).child(form_input(&app.timeout_input, &t, true)))
+                .child(hint_text(
+                    &t,
+                    "默认 30000 ms；请求总耗时超过该值判定为超时；非法值或 0 会回退上次有效值并提示。",
+                )),
+        )
+        .child(div().w_full().h(px(1.)).bg(t.line))
+        .child(
+            row()
+                .id("setting-follow-redirects")
+                .gap(px(8.))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_follow_redirects(cx)))
+                .child(follow_check)
+                .child(normal("跟随 3xx 重定向（最多 10 次）", 12., t.text)),
+        )
+        .child(hint_text(
+            &t,
+            "关闭后 3xx 响应将直接返回、不再自动跳转；开启时会跟随 Location 并返回最终响应。",
+        ))
+        .child(div().w_full().h(px(1.)).bg(t.line))
+        .child(hint_text(
+            &t,
+            "自动解压 gzip / deflate / br（默认开启） · TLS 证书校验始终开启 · HTTP 版本由服务器协商。",
+        ));
+
+    div()
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .bg(t.code_bg)
+        .border_1()
+        .border_color(t.line)
+        .rounded(px(10.))
+        .overflow_hidden()
+        .child(
+            div()
+                .id("settings-form-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .child(form),
         )
         .into_any_element()
 }

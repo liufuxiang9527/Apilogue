@@ -60,11 +60,17 @@ impl fmt::Display for HttpError {
 
 impl std::error::Error for HttpError {}
 
-fn client() -> &'static Client {
-    static CLIENT: OnceLock<Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
+fn client(follow_redirects: bool) -> &'static Client {
+    static FOLLOW: OnceLock<Client> = OnceLock::new();
+    static NO_FOLLOW: OnceLock<Client> = OnceLock::new();
+    let slot = if follow_redirects { &FOLLOW } else { &NO_FOLLOW };
+    slot.get_or_init(|| {
         Client::builder()
-            .redirect(Policy::limited(MAX_REDIRECTS))
+            .redirect(if follow_redirects {
+                Policy::limited(MAX_REDIRECTS)
+            } else {
+                Policy::none()
+            })
             .user_agent(concat!("Apilogue/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("failed to build HTTP client")
@@ -93,7 +99,7 @@ pub fn send(req: &PreparedRequest) -> Result<HttpResponseData, HttpError> {
         headers.append(header_name, header_value);
     }
 
-    let mut builder = client()
+    let mut builder = client(req.follow_redirects)
         .request(method, &req.url)
         .headers(headers)
         .timeout(req.timeout);
@@ -329,7 +335,58 @@ mod tests {
             headers: vec![("Accept".into(), "application/json".into())],
             body: None,
             timeout: Duration::from_secs(5),
+            follow_redirects: true,
         }
+    }
+
+    #[test]
+    fn redirects_are_followed_by_default() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let mut targets = Vec::new();
+            for response in [
+                raw_response("HTTP/1.1 302 Found", &[("Location", "/final")], b""),
+                raw_response(
+                    "HTTP/1.1 200 OK",
+                    &[("Content-Type", "text/plain")],
+                    b"done",
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let captured = read_request(&mut stream);
+                targets.push(captured.target);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+            targets
+        });
+
+        let res = send(&base_request(Method::Get, format!("http://{addr}/start"))).unwrap();
+        let targets = handle.join().unwrap();
+        assert_eq!(targets, vec!["/start".to_string(), "/final".to_string()]);
+        assert_eq!(res.status, 200);
+        assert_eq!(res.body_text, "done");
+    }
+
+    #[test]
+    fn redirects_can_be_disabled() {
+        let (base, _rx, handle) = one_shot_server(raw_response(
+            "HTTP/1.1 302 Found",
+            &[("Location", "/final")],
+            b"",
+        ));
+        let mut req = base_request(Method::Get, format!("{base}/start"));
+        req.follow_redirects = false;
+        let res = send(&req).unwrap();
+        let _ = _rx.recv_timeout(Duration::from_secs(2));
+        handle.join().unwrap();
+        assert_eq!(res.status, 302);
+        assert_eq!(res.status_text, "Found");
+        assert!(res
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("location") && v == "/final"));
     }
 
     #[test]

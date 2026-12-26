@@ -85,6 +85,8 @@ pub struct RequestSpec {
     pub body: Option<Body>,
     /// `None` → default 30 s.
     pub timeout_ms: Option<u64>,
+    /// Whether 3xx redirects are followed (default `true`).
+    pub follow_redirects: bool,
 }
 
 impl RequestSpec {
@@ -95,7 +97,13 @@ impl RequestSpec {
             headers: Vec::new(),
             body: None,
             timeout_ms: None,
+            follow_redirects: true,
         }
+    }
+
+    pub fn with_follow_redirects(mut self, follow: bool) -> Self {
+        self.follow_redirects = follow;
+        self
     }
 
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {

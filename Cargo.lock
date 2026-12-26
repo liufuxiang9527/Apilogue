@@ -291,6 +291,7 @@ dependencies = [
  "apilogue-core",
  "apilogue-http",
  "apilogue-storage",
+ "base64 0.22.1",
  "gpui-kit",
  "serde",
  "serde_json",
