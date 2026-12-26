@@ -1,18 +1,20 @@
-//! 04 · 集合运行器与测试
+//! 04 · 集合运行器与测试（顺序执行集合请求 + 脚本/断言 + 实时结果）
 
-use crate::app::{ApilogueApp, MainScreen, View};
+use crate::app::{ApilogueApp, MainScreen, RunResult, RunnerLogKind, RunnerStatus, View};
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
 use crate::ui::*;
+use apilogue_core::Method as CoreMethod;
+use gpui_kit::component::input::Input;
 use gpui_kit::*;
 
-pub fn render(_app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
     col()
         .flex_1()
         .min_h(px(0.))
         .w_full()
-        .child(tabstrip(&t, cx))
+        .child(tabstrip(app, &t, cx))
         .child(
             col()
                 .flex_1()
@@ -22,33 +24,49 @@ pub fn render(_app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                 .pt(px(14.))
                 .pb(px(14.))
                 .gap(px(12.))
-                .child(runner_head(&t))
-                .child(stat_cards(&t))
+                .child(header(app, &t, cx))
+                .child(stat_cards(app, &t))
                 .child(
                     row()
                         .flex_1()
                         .min_h(px(0.))
                         .items_start()
                         .gap(px(12.))
-                        .child(queue_card(&t))
+                        .child(queue_card(app, &t))
                         .child(
                             col()
                                 .flex_1()
                                 .min_w(px(0.))
                                 .h_full()
                                 .gap(px(12.))
-                                .child(results_card(&t))
-                                .child(console_card(&t)),
+                                .child(results_card(app, &t))
+                                .child(console_card(app, &t, cx)),
                         ),
                 ),
         )
         .into_any_element()
 }
 
+fn ui_method(core: CoreMethod) -> Method {
+    match core {
+        CoreMethod::Get => Method::Get,
+        CoreMethod::Post => Method::Post,
+        CoreMethod::Put => Method::Put,
+        CoreMethod::Patch => Method::Patch,
+        CoreMethod::Delete | CoreMethod::Head | CoreMethod::Options => Method::Del,
+    }
+}
+
 /* ----------------------------- tabs ----------------------------- */
 
-fn tabstrip(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+fn tabstrip(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
+    let collection_name = app
+        .runner_active_collection_id()
+        .and_then(|id| app.collections.iter().find(|c| c.id == id))
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| "集合运行器".to_string());
+    let env_name = app.active_env_name();
     row()
         .flex_none()
         .h(px(40.))
@@ -67,9 +85,13 @@ fn tabstrip(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
                 .border_r_1()
                 .border_color(t.line)
                 .bg(t.bg)
-                .cursor_pointer()
                 .child(icon(Ic::Play, t.accent_text, 13.))
-                .child(semibold("集合运行器 · 用户服务", 12.5, t.text))
+                .child(
+                    div()
+                        .max_w(px(280.))
+                        .overflow_hidden()
+                        .child(semibold(format!("集合运行器 · {collection_name}"), 12.5, t.text).truncate()),
+                )
                 .child(icon(Ic::Close, t.text_muted, 10.))
                 .child(
                     div()
@@ -85,8 +107,7 @@ fn tabstrip(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
             row()
                 .id("runner-tab-workspace")
                 .h_full()
-                .pl(px(14.))
-                .pr(px(10.))
+                .px(px(14.))
                 .gap(px(8.))
                 .border_r_1()
                 .border_color(t.line)
@@ -96,22 +117,14 @@ fn tabstrip(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
                     this.go(View::Main(MainScreen::Workspace), cx)
                 }))
                 .child(method_tag(&t, Method::Post, 17., 34., 9.))
-                .child(normal("创建用户", 12.5, t.text_muted))
+                .child(normal("请求工作区", 12.5, t.text_muted))
                 .child(icon(Ic::Close, t.text_faint, 10.)),
-        )
-        .child(
-            div()
-                .w(px(36.))
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(Ic::Plus, t.text_muted, 13.)),
         )
         .child(div().flex_1())
         .child(
             div().pr(px(12.)).child(
                 row()
+                    .id("runner-env-select")
                     .h(px(28.))
                     .px(px(9.))
                     .gap(px(7.))
@@ -119,71 +132,185 @@ fn tabstrip(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
                     .border_1()
                     .border_color(t.line)
                     .bg(t.panel)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.panel_2))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.go(View::Main(MainScreen::Environment), cx)
+                    }))
                     .child(dot(7., t.accent))
                     .child(normal("环境", 12., t.text_muted))
-                    .child(semibold("开发环境", 12., t.text))
+                    .child(semibold(env_name, 12., t.text))
                     .child(icon(Ic::ChevDown, t.text_muted, 10.)),
             ),
         )
         .into_any_element()
 }
 
-/* ----------------------------- head + metrics ----------------------------- */
+/* ----------------------------- head ----------------------------- */
 
-fn runner_head(t: &Tokens) -> AnyElement {
-    row()
+fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let t = *t;
+    let running = app.runner_status == RunnerStatus::Running;
+    let active_id = app.runner_active_collection_id();
+    let collection = active_id
+        .as_ref()
+        .and_then(|id| app.collections.iter().find(|c| &c.id == id));
+    let collection_name = collection
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| "未选择集合".to_string());
+    let req_count = collection.map(|c| c.requests.len()).unwrap_or(0);
+    let iterations = app
+        .runner_iterations_input
+        .read(cx)
+        .value()
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|n| *n >= 1)
+        .unwrap_or(1)
+        .min(50);
+    let env_name = app.active_env_name();
+
+    let (tone, status_text) = match app.runner_status {
+        RunnerStatus::Idle => (Tone::Neutral, "未运行".to_string()),
+        RunnerStatus::Running => (
+            Tone::Ok,
+            format!("运行中 · {}/{}", app.runner_done, app.runner_total),
+        ),
+        RunnerStatus::Finished => (Tone::Ok, "已完成".to_string()),
+        RunnerStatus::Stopped => (Tone::Warn, "已停止".to_string()),
+    };
+    let status_icon = match app.runner_status {
+        RunnerStatus::Running => Ic::Refresh,
+        RunnerStatus::Finished => Ic::Check,
+        RunnerStatus::Stopped => Ic::Stop,
+        RunnerStatus::Idle => Ic::Pause,
+    };
+
+    let iter_input = Input::new(&app.runner_iterations_input)
+        .appearance(false)
+        .bordered(false)
+        .focus_bordered(false)
+        .h(px(26.))
+        .w_full()
+        .text_size(px(11.5))
+        .font_family(MONO_FONT)
+        .text_color(t.text);
+
+    let top = row()
         .flex_none()
+        .items_start()
         .gap(px(12.))
         .child(
             col()
-                .gap(px(3.))
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(4.))
                 .child(bold("集合运行器", 17., t.text))
-                .child(
-                    row()
-                        .gap(px(8.))
-                        .child(normal("用户服务", 11.5, t.text_muted))
-                        .child(normal("·", 11.5, t.text_faint))
-                        .child(normal("5 个请求", 11.5, t.text_muted))
-                        .child(normal("·", 11.5, t.text_faint))
-                        .child(normal("数据文件", 11.5, t.text_muted))
-                        .child(mono("users.csv", 11.5, t.text_2, FontWeight::MEDIUM))
-                        .child(normal("（5 行）", 11.5, t.text_muted))
-                        .child(normal("·", 11.5, t.text_faint))
-                        .child(normal("请求间隔 200 ms", 11.5, t.text_muted)),
-                ),
+                .child(normal(
+                    format!(
+                        "{collection_name} · {req_count} 个请求 · 迭代 {iterations} 次 · 环境 {env_name} · Pre-request / Tests 真实执行",
+                    ),
+                    11.5,
+                    t.text_muted,
+                )),
         )
-        .child(div().flex_1())
         .child(
             row()
-                .gap(px(10.))
+                .flex_none()
+                .gap(px(8.))
+                .pt(px(2.))
                 .child(
                     row()
                         .h(px(30.))
-                        .px(px(10.))
-                        .gap(px(7.))
+                        .px(px(9.))
+                        .gap(px(6.))
                         .rounded(px(8.))
                         .bg(t.panel)
                         .border_1()
                         .border_color(t.line)
                         .child(normal("迭代", 11.5, t.text_muted))
-                        .child(mono("3 / 5", 11.5, t.text, FontWeight::SEMIBOLD)),
+                        .child(div().w(px(38.)).child(iter_input)),
+                )
+                .child(pill(&t, tone, Some(status_icon), status_text))
+                .child(
+                    button(
+                        &t,
+                        BtnKind::Primary,
+                        Some(Ic::Play),
+                        if running { "运行中…" } else { "开始运行" },
+                        30.,
+                        true,
+                    )
+                    .id("runner-start")
+                    .on_click(cx.listener(|this, _, window, cx| this.start_runner(window, cx))),
                 )
                 .child(
-                    div()
-                        .w(px(150.))
-                        .h(px(6.))
-                        .rounded(px(3.))
-                        .bg(t.panel_2)
-                        .overflow_hidden()
-                        .child(div().w(px(93.)).h_full().rounded(px(3.)).bg(t.accent)),
-                )
-                .child(button(t, BtnKind::Secondary, Some(Ic::Pause), "暂停", 28., true))
-                .child(button(t, BtnKind::DangerSoft, Some(Ic::Stop), "停止", 28., true)),
-        )
-        .into_any_element()
+                    button(&t, BtnKind::DangerSoft, Some(Ic::Stop), "停止", 30., true)
+                        .id("runner-stop")
+                        .on_click(cx.listener(|this, _, _, cx| this.stop_runner(cx))),
+                ),
+        );
+
+    let mut chips = row().flex_none().flex_wrap().gap(px(6.)).items_center();
+    chips = chips.child(normal("运行集合", 11., t.text_faint));
+    if app.collections.is_empty() {
+        chips = chips.child(normal("暂无集合", 11.5, t.text_faint));
+    }
+    for (idx, col) in app.collections.iter().enumerate() {
+        let active = active_id.as_deref() == Some(col.id.as_str());
+        let cid = col.id.clone();
+        let base = row()
+            .id(("runner-col", idx))
+            .h(px(26.))
+            .px(px(9.))
+            .gap(px(5.))
+            .rounded(px(7.))
+            .border_1()
+            .cursor_pointer();
+        let el = if active {
+            base.bg(t.accent_soft)
+                .border_color(t.accent_line)
+                .child(icon(Ic::Folder, t.accent_text, 12.))
+                .child(semibold(col.name.clone(), 11.5, t.accent_text))
+                .child(mono(
+                    col.requests.len().to_string(),
+                    10.,
+                    t.accent_text,
+                    FontWeight::SEMIBOLD,
+                ))
+        } else {
+            base.bg(t.panel)
+                .border_color(t.line)
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.panel_2))
+                .child(icon(Ic::Folder, t.text_faint, 12.))
+                .child(normal(col.name.clone(), 11.5, t.text_muted))
+                .child(mono(
+                    col.requests.len().to_string(),
+                    10.,
+                    t.text_faint,
+                    FontWeight::MEDIUM,
+                ))
+        };
+        chips = chips.child(el.on_click(cx.listener(move |this, _, _, cx| {
+            this.set_runner_collection(cid.clone(), cx)
+        })));
+    }
+
+    col().flex_none().gap(px(8.)).child(top).child(chips).into_any_element()
 }
 
-fn metric(t: &Tokens, ic: Ic, label: &'static str, value: &'static str, small: &'static str, color: Rgba) -> AnyElement {
+/* ----------------------------- metrics ----------------------------- */
+
+fn metric(
+    t: &Tokens,
+    ic: Ic,
+    label: &'static str,
+    value: String,
+    small: String,
+    color: Rgba,
+) -> AnyElement {
     card(t)
         .flex_1()
         .min_w(px(0.))
@@ -206,21 +333,65 @@ fn metric(t: &Tokens, ic: Ic, label: &'static str, value: &'static str, small: &
         .into_any_element()
 }
 
-fn stat_cards(t: &Tokens) -> AnyElement {
+fn stat_cards(app: &ApilogueApp, t: &Tokens) -> AnyElement {
+    let passed = app.runner_results.iter().filter(|r| r.passed()).count();
+    let failed = app.runner_results.len().saturating_sub(passed);
+    let tests_total: usize = app.runner_results.iter().map(|r| r.tests.len()).sum();
+    let tests_passed: usize = app
+        .runner_results
+        .iter()
+        .map(|r| r.tests.iter().filter(|x| x.passed).count())
+        .sum();
+    let elapsed: Vec<u64> = app
+        .runner_results
+        .iter()
+        .filter_map(|r| r.elapsed_ms)
+        .collect();
+    let avg = if elapsed.is_empty() {
+        0
+    } else {
+        elapsed.iter().sum::<u64>() / elapsed.len() as u64
+    };
+    let last_failed = app
+        .runner_results
+        .iter()
+        .find(|r| !r.passed())
+        .map(|r| r.request_name.clone())
+        .unwrap_or_else(|| "无".to_string());
     row()
         .flex_none()
         .gap(px(12.))
-        .child(metric(t, Ic::Check, "通过请求", "9", "已执行 10", t.ok_text))
-        .child(metric(t, Ic::Alert, "失败请求", "1", "删除用户", t.danger_text))
-        .child(metric(t, Ic::Shield, "断言通过", "18", "/ 20", t.accent_text))
-        .child(metric(t, Ic::Zap, "平均耗时", "86", "ms", t.text))
+        .child(metric(
+            t,
+            Ic::Check,
+            "通过请求",
+            passed.to_string(),
+            format!("已执行 {}", app.runner_results.len()),
+            t.ok_text,
+        ))
+        .child(metric(
+            t,
+            Ic::Alert,
+            "失败请求",
+            failed.to_string(),
+            last_failed,
+            if failed > 0 { t.danger_text } else { t.text_faint },
+        ))
+        .child(metric(
+            t,
+            Ic::Shield,
+            "断言通过",
+            tests_passed.to_string(),
+            format!("/ {tests_total}"),
+            t.accent_text,
+        ))
+        .child(metric(t, Ic::Zap, "平均耗时", avg.to_string(), "ms".to_string(), t.text))
         .into_any_element()
 }
 
 /* ----------------------------- queue ----------------------------- */
 
 fn st_icon(t: &Tokens, kind: u8) -> Div {
-    // 0 = pass, 1 = fail, 2 = running, 3 = pending
     match kind {
         0 => div()
             .flex_none()
@@ -259,57 +430,136 @@ fn st_icon(t: &Tokens, kind: u8) -> Div {
     }
 }
 
-fn queue_row(
-    t: &Tokens,
-    m: Method,
-    name: &'static str,
-    sub: &'static str,
-    kind: u8,
-) -> AnyElement {
-    let mut r = row().h(px(50.)).px(px(8.)).gap(px(9.)).rounded(px(8.));
-    if kind == 2 {
-        r = r.bg(t.accent_soft);
-    }
-    r.child(method_tag(t, m, 17., 34., 9.))
-        .child(
-            col()
-                .flex_1()
-                .min_w(px(0.))
-                .gap(px(2.))
-                .child(txt(name, 12.5, t.text, FontWeight::MEDIUM))
-                .child(normal(sub, 10.5, t.text_faint)),
-        )
-        .child(st_icon(t, kind))
-        .into_any_element()
-}
-
-fn queue_card(t: &Tokens) -> AnyElement {
-    let chip = |label: &'static str, kind: u8| -> Div {
-        let base = div()
-            .flex_none()
-            .size(px(28.))
-            .rounded(px(7.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .border_1();
-        match kind {
-            0 => base.bg(t.accent_soft).border_color(t.accent_line).child(mono(label, 11., t.accent_text, FontWeight::SEMIBOLD)),
-            1 => base.bg(t.danger_soft).border_color(alpha_hex(0xf87171, 0.30)).child(mono(label, 11., t.danger_text, FontWeight::SEMIBOLD)),
-            2 => base.bg(t.accent).border_color(t.accent).child(mono(label, 11., t.on_accent, FontWeight::BOLD)),
-            _ => base.bg(t.input).border_color(t.line).child(mono(label, 11., t.text_muted, FontWeight::SEMIBOLD)),
-        }
+fn queue_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
+    let t = *t;
+    let active_id = app.runner_active_collection_id();
+    let collection = active_id
+        .as_ref()
+        .and_then(|id| app.collections.iter().find(|c| &c.id == id));
+    let req_count = collection.map(|c| c.requests.len()).unwrap_or(0);
+    let running = app.runner_status == RunnerStatus::Running;
+    let iterations = app.runner_iterations;
+    let current_iteration = if req_count == 0 {
+        0
+    } else if running {
+        (app.runner_done / req_count + 1).min(iterations.max(1))
+    } else if app.runner_done > 0 {
+        ((app.runner_done - 1) / req_count + 1).min(iterations.max(1))
+    } else {
+        0
     };
 
     let mut list = col().px(px(8.)).pt(px(4.)).pb(px(6.)).gap(px(1.));
-    list = list
-        .child(queue_row(t, Method::Get, "获取用户列表", "迭代 3 · 断言 2/2 · 41 ms", 0))
-        .child(queue_row(t, Method::Post, "创建用户", "迭代 3 · 断言 3/3 · 124 ms", 0))
-        .child(queue_row(t, Method::Get, "获取用户详情", "迭代 3 · 运行中…", 2))
-        .child(queue_row(t, Method::Del, "删除用户", "迭代 3 · 等待执行", 3))
-        .child(queue_row(t, Method::Post, "刷新 Token", "迭代 3 · 等待执行", 3));
+    match collection {
+        None => {
+            list = list.child(
+                col()
+                    .items_center()
+                    .pt(px(60.))
+                    .gap(px(6.))
+                    .child(icon(Ic::Play, t.text_faint, 20.))
+                    .child(normal("还没有集合", 11.5, t.text_faint))
+                    .child(normal("先在工作区创建集合与请求", 10.5, t.text_faint)),
+            );
+        }
+        Some(coll) if coll.requests.is_empty() => {
+            list = list.child(
+                col()
+                    .items_center()
+                    .pt(px(60.))
+                    .gap(px(6.))
+                    .child(icon(Ic::Play, t.text_faint, 20.))
+                    .child(normal("集合中没有请求", 11.5, t.text_faint))
+                    .child(normal("在工作区为该集合添加请求后即可运行", 10.5, t.text_faint)),
+            );
+        }
+        Some(coll) => {
+            for req in &coll.requests {
+                let core = CoreMethod::from_name(&req.method).unwrap_or(CoreMethod::Get);
+                let m = ui_method(core);
+                let latest = app
+                    .runner_results
+                    .iter()
+                    .find(|r| r.request_id == req.id);
+                let is_running = running && app.runner_running_request.as_deref() == Some(req.id.as_str());
+                let (kind, sub) = if let Some(result) = latest {
+                    let tp = result.tests.iter().filter(|x| x.passed).count();
+                    let tt = result.tests.len();
+                    let sub = if let Some(err) = &result.error {
+                        format!(
+                            "迭代 {} · {}",
+                            result.iteration,
+                            err.lines().next().unwrap_or(err)
+                        )
+                    } else {
+                        format!(
+                            "迭代 {} · HTTP {} · 断言 {}/{} · {} ms",
+                            result.iteration,
+                            result.status
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "—".into()),
+                            tp,
+                            tt,
+                            result
+                                .elapsed_ms
+                                .map(|ms| ms.to_string())
+                                .unwrap_or_else(|| "—".into())
+                        )
+                    };
+                    (if result.passed() { 0 } else { 1 }, sub)
+                } else if is_running {
+                    (2, format!("迭代 {current_iteration} · 运行中…"))
+                } else {
+                    (3, "等待执行".to_string())
+                };
+                let mut r = row()
+                    .h(px(50.))
+                    .px(px(8.))
+                    .gap(px(9.))
+                    .rounded(px(8.));
+                if kind == 2 {
+                    r = r.bg(t.accent_soft);
+                }
+                list = list.child(
+                    r.child(method_tag(&t, m, 17., 34., 9.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .child(txt(req.name.clone(), 12.5, t.text, FontWeight::MEDIUM).truncate()),
+                                )
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .child(normal(sub, 10.5, t.text_faint).truncate()),
+                                ),
+                        )
+                        .child(st_icon(&t, kind)),
+                );
+            }
+        }
+    }
 
-    card(t)
+    let progress_width = if app.runner_total == 0 {
+        0.0
+    } else {
+        150.0 * app.runner_done as f32 / app.runner_total as f32
+    };
+    let progress_text = if running {
+        format!("迭代 {current_iteration} / {iterations} 进行中")
+    } else if app.runner_status == RunnerStatus::Finished {
+        format!("已完成 {iterations} 次迭代")
+    } else if app.runner_status == RunnerStatus::Stopped {
+        format!("已停止 · 完成 {}/{}", app.runner_done, app.runner_total)
+    } else {
+        format!("准备运行 · 共 {} 个请求", req_count)
+    };
+
+    card(&t)
         .flex_none()
         .w(px(372.))
         .h_full()
@@ -332,25 +582,53 @@ fn queue_card(t: &Tokens) -> AnyElement {
                 .child(
                     row()
                         .gap(px(5.))
-                        .child(dot(6., t.accent))
-                        .child(normal("实时", 11., t.accent_text)),
+                        .child(dot(6., if running { t.accent } else { t.text_faint }))
+                        .child(normal(if running { "实时" } else { "就绪" }, 11., t.text_faint)),
                 ),
         )
         .child(
-            row()
+            col()
+                .flex_none()
                 .gap(px(6.))
                 .px(px(14.))
                 .pt(px(10.))
-                .pb(px(6.))
-                .child(chip("1", 0))
-                .child(chip("2", 1))
-                .child(chip("3", 2))
-                .child(chip("4", 3))
-                .child(chip("5", 3))
-                .child(div().ml(px(4.)).child(normal("迭代 3 进行中", 11., t.text_faint))),
+                .pb(px(8.))
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .child(normal(progress_text, 11., t.text_muted))
+                        .child(div().flex_1())
+                        .child(mono(
+                            format!("{}/{}", app.runner_done, app.runner_total),
+                            10.5,
+                            t.text_faint,
+                            FontWeight::MEDIUM,
+                        )),
+                )
+                .child(
+                    div()
+                        .w(px(150.))
+                        .h(px(5.))
+                        .rounded(px(3.))
+                        .bg(t.panel_2)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w(px(progress_width))
+                                .h_full()
+                                .rounded(px(3.))
+                                .bg(t.accent),
+                        ),
+                ),
         )
-        .child(list)
-        .child(div().flex_1())
+        .child(
+            div()
+                .id("runner-queue-scroll")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .child(list),
+        )
         .child(
             row()
                 .border_t_1()
@@ -358,17 +636,17 @@ fn queue_card(t: &Tokens) -> AnyElement {
                 .px(px(14.))
                 .py(px(9.))
                 .gap(px(8.))
-                .child(icon(Ic::File, t.text_faint, 13.))
-                .child(normal("当前数据行 #3 · tenant = acme-labs", 11., t.text_faint))
+                .child(icon(Ic::Globe, t.text_faint, 13.))
+                .child(normal(format!("使用当前环境 · {}", app.active_env_name()), 11., t.text_faint))
                 .child(div().flex_1())
-                .child(normal("查看数据文件", 11., t.text_muted)),
+                .child(normal("脚本 / 断言真实执行", 11., t.text_faint)),
         )
         .into_any_element()
 }
 
 /* ----------------------------- results ----------------------------- */
 
-fn fchip(t: &Tokens, label: &'static str, count: &'static str, dot_color: Option<Rgba>, active: bool) -> Div {
+fn fchip(t: &Tokens, label: &'static str, count: String, dot_color: Option<Rgba>, active: bool) -> Div {
     let mut el = row().h(px(24.)).px(px(8.)).gap(px(5.)).rounded(px(6.));
     if active {
         el = el.bg(t.panel_2);
@@ -380,39 +658,116 @@ fn fchip(t: &Tokens, label: &'static str, count: &'static str, dot_color: Option
         .child(mono(count, 10., if active { t.text } else { t.text_faint }, FontWeight::SEMIBOLD))
 }
 
-fn tres(
-    t: &Tokens,
-    pass: bool,
-    name: &'static str,
-    sub: &'static str,
-    right: AnyElement,
-) -> AnyElement {
-    let mut r = row().px(px(8.)).py(px(8.)).gap(px(9.)).rounded(px(7.));
+fn result_row(t: &Tokens, result: &RunResult) -> AnyElement {
+    let pass = result.passed();
+    let tp = result.tests.iter().filter(|x| x.passed).count();
+    let tt = result.tests.len();
+    let elapsed_text = result
+        .elapsed_ms
+        .map(|ms| format!("{ms} ms"))
+        .unwrap_or_else(|| "—".to_string());
+    let sub = format!(
+        "迭代 {} · HTTP {} · 断言 {}/{} · {}",
+        result.iteration,
+        result
+            .status
+            .map(|c| format!("{} {}", c, result.status_text.trim()))
+            .unwrap_or_else(|| "未发送".to_string()),
+        tp,
+        tt,
+        elapsed_text
+    );
+    let mut info = col()
+        .flex_1()
+        .min_w(px(0.))
+        .gap(px(2.))
+        .child(
+            row()
+                .gap(px(7.))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .child(txt(
+                            result.request_name.clone(),
+                            12.,
+                            if pass { t.text } else { t.danger_text },
+                            FontWeight::MEDIUM,
+                        ).truncate()),
+                )
+                .child(mono(
+                    format!("迭代 {}", result.iteration),
+                    10.,
+                    t.text_faint,
+                    FontWeight::NORMAL,
+                )),
+        )
+        .child(
+            div()
+                .overflow_hidden()
+                .child(normal(sub, 10.5, t.text_faint).truncate()),
+        );
+    if let Some(err) = &result.error {
+        info = info.child(paragraph(err.clone(), 10.5, t.danger_text));
+    }
+    for failed in result.tests.iter().filter(|x| !x.passed).take(3) {
+        let detail = match &failed.error {
+            Some(err) => format!("{}：{}", failed.name, err.lines().next().unwrap_or(err)),
+            None => failed.name.clone(),
+        };
+        info = info.child(
+            row()
+                .items_start()
+                .gap(px(4.))
+                .child(div().mt(px(3.)).child(dot(5., t.danger)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(paragraph(detail, 10.5, t.danger_text)),
+                ),
+        );
+    }
+    let mut r = row().items_start().px(px(8.)).py(px(8.)).gap(px(9.)).rounded(px(7.));
     if !pass {
         r = r.bg(t.danger_soft);
     }
     r.child(st_icon(t, if pass { 0 } else { 1 }))
-        .child(
-            col()
-                .flex_1()
-                .min_w(px(0.))
-                .gap(px(1.))
-                .child(txt(name, 12., if pass { t.text } else { t.danger_text }, FontWeight::MEDIUM))
-                .child(normal(sub, 10.5, t.text_faint)),
-        )
-        .child(right)
+        .child(info)
+        .child(mono(elapsed_text, 10.5, t.text_faint, FontWeight::MEDIUM))
         .into_any_element()
 }
 
-fn results_card(t: &Tokens) -> AnyElement {
-    let dur = |s: &'static str| -> AnyElement { mono(s, 10.5, t.text_faint, FontWeight::MEDIUM).into_any_element() };
-    let err = col()
-        .items_end()
-        .gap(px(1.))
-        .child(mono("expected 200 but got 204", 10.5, t.danger_text, FontWeight::MEDIUM))
-        .child(normal("实际状态码 204 No Content", 10., t.text_faint));
+fn results_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
+    let t = *t;
+    let total = app.runner_results.len();
+    let passed = app.runner_results.iter().filter(|r| r.passed()).count();
+    let failed = total.saturating_sub(passed);
+    let body: AnyElement = if total == 0 {
+        col()
+            .items_center()
+            .pt(px(54.))
+            .pb(px(40.))
+            .gap(px(6.))
+            .child(icon(Ic::Shield, t.text_faint, 20.))
+            .child(normal("尚无运行结果", 11.5, t.text_muted))
+            .child(normal("选择集合并点击「开始运行」执行请求与断言", 10.5, t.text_faint))
+            .into_any_element()
+    } else {
+        let mut list = col().px(px(8.)).pt(px(6.)).pb(px(8.)).gap(px(2.)).w_full();
+        for result in &app.runner_results {
+            list = list.child(result_row(&t, result));
+        }
+        div()
+            .id("runner-results-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .child(list)
+            .into_any_element()
+    };
 
-    card(t)
+    card(&t)
         .flex_1()
         .min_h(px(0.))
         .flex()
@@ -429,76 +784,82 @@ fn results_card(t: &Tokens) -> AnyElement {
                     row()
                         .gap(px(7.))
                         .child(icon(Ic::Shield, t.text_muted, 14.))
-                        .child(bold("测试结果", 12.5, t.text)),
+                        .child(bold("结果明细", 12.5, t.text)),
                 )
                 .child(
                     row()
                         .gap(px(4.))
-                        .child(fchip(t, "全部", "20", Some(t.text_faint), true))
-                        .child(fchip(t, "通过", "18", Some(t.ok), false))
-                        .child(fchip(t, "失败", "2", Some(t.danger), false)),
+                        .child(fchip(&t, "全部", total.to_string(), Some(t.text_faint), true))
+                        .child(fchip(&t, "通过", passed.to_string(), Some(t.ok), false))
+                        .child(fchip(&t, "失败", failed.to_string(), Some(t.danger), false)),
                 ),
         )
-        .child(
-            col()
-                .px(px(8.))
-                .pt(px(6.))
-                .pb(px(8.))
-                .gap(px(1.))
-                .child(tres(t, true, "状态码为 201", "创建用户 · 迭代 3", dur("1.2 ms")))
-                .child(tres(t, true, "响应包含 id", "创建用户 · 迭代 3", dur("0.4 ms")))
-                .child(tres(t, true, "响应时间 < 500 ms", "创建用户 · 迭代 3", dur("0.1 ms")))
-                .child(tres(
-                    t,
-                    false,
-                    "状态码为 200",
-                    "删除用户 · 迭代 2 · 断言脚本第 4 行",
-                    err.into_any_element(),
-                ))
-                .child(tres(t, true, "响应体为空", "删除用户 · 迭代 2", dur("0.3 ms")))
-                .child(tres(t, true, "返回列表长度大于 0", "获取用户列表 · 迭代 3", dur("1.0 ms"))),
-        )
+        .child(body)
         .into_any_element()
 }
 
 /* ----------------------------- console ----------------------------- */
 
-fn console_card(t: &Tokens) -> AnyElement {
-    struct Line {
-        time: &'static str,
-        glyph: &'static str,
-        glyph_color: Rgba,
-        msg: &'static str,
-        msg_color: Rgba,
-    }
-    let lines = [
-        Line { time: "14:31:58", glyph: "▶", glyph_color: t.text_muted, msg: "开始运行 用户服务 · 5 次迭代", msg_color: t.text_muted },
-        Line { time: "14:31:58", glyph: "·", glyph_color: t.text_muted, msg: "数据文件 users.csv · 5 行", msg_color: t.text_muted },
-        Line { time: "14:32:01", glyph: "→", glyph_color: t.m_post, msg: "POST https://api.apilogue.dev/v1/users", msg_color: t.text_2 },
-        Line { time: "14:32:01", glyph: " ", glyph_color: t.text_muted, msg: "setVariable(\"user_id\", \"usr_8f3a2c\")", msg_color: t.text_muted },
-        Line { time: "14:32:02", glyph: "✓", glyph_color: t.ok_text, msg: "3 项断言通过 (124 ms)", msg_color: t.ok_text },
-        Line { time: "14:32:02", glyph: "→", glyph_color: t.m_post, msg: "GET https://api.apilogue.dev/v1/users/usr_8f3a2c", msg_color: t.text_2 },
-        Line { time: "14:32:03", glyph: "✓", glyph_color: t.ok_text, msg: "2 项断言通过 (36 ms)", msg_color: t.ok_text },
-        Line { time: "14:32:04", glyph: "✗", glyph_color: t.danger_text, msg: "删除用户: expected 200 but got 204", msg_color: t.danger_text },
-        Line { time: "14:32:05", glyph: "⟳", glyph_color: t.text_muted, msg: "开始迭代 3 / 5", msg_color: t.text_muted },
-        Line { time: "14:32:05", glyph: "→", glyph_color: t.m_post, msg: "GET https://api.apilogue.dev/v1/users", msg_color: t.text_2 },
-        Line { time: "14:32:06", glyph: "✓", glyph_color: t.ok_text, msg: "2 项断言通过 (41 ms)", msg_color: t.ok_text },
-        Line { time: "14:32:07", glyph: "→", glyph_color: t.m_post, msg: "POST https://api.apilogue.dev/v1/users", msg_color: t.text_2 },
-    ];
+fn console_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let t = *t;
+    let clear: AnyElement = if app.runner_logs.is_empty() {
+        div().into_any_element()
+    } else {
+        row()
+            .id("runner-console-clear")
+            .gap(px(4.))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| this.clear_runner_logs(cx)))
+            .child(icon(Ic::Trash, t.text_faint, 11.))
+            .child(normal("清空", 11., t.text_faint))
+            .into_any_element()
+    };
 
-    let mut body = col().px(px(14.)).pt(px(8.)).pb(px(10.));
-    for l in lines {
-        body = body.child(
-            row()
-                .h(px(21.))
-                .gap(px(8.))
-                .child(mono(l.time, 11., t.text_faint, FontWeight::NORMAL))
-                .child(div().w(px(10.)).child(mono(l.glyph, 11., l.glyph_color, FontWeight::BOLD)))
-                .child(mono(l.msg, 11., l.msg_color, FontWeight::NORMAL)),
-        );
-    }
+    let body: AnyElement = if app.runner_logs.is_empty() {
+        col()
+            .items_center()
+            .pt(px(30.))
+            .pb(px(24.))
+            .gap(px(5.))
+            .child(icon(Ic::Terminal, t.text_faint, 18.))
+            .child(normal("尚无运行日志", 11.5, t.text_faint))
+            .child(normal("开始运行后显示请求、脚本 Console 与断言结果", 10.5, t.text_faint))
+            .into_any_element()
+    } else {
+        let mut lines = col().px(px(14.)).pt(px(8.)).pb(px(10.)).gap(px(1.)).w_full();
+        for entry in &app.runner_logs {
+            let (glyph, color) = match entry.kind {
+                RunnerLogKind::Info => ("·", t.text_muted),
+                RunnerLogKind::Request => ("→", t.m_post),
+                RunnerLogKind::Ok => ("✓", t.ok_text),
+                RunnerLogKind::Fail => ("✗", t.danger_text),
+                RunnerLogKind::Script => ("»", t.accent_text),
+            };
+            lines = lines.child(
+                row()
+                    .h(px(21.))
+                    .gap(px(8.))
+                    .child(mono(entry.time.clone(), 11., t.text_faint, FontWeight::NORMAL))
+                    .child(div().w(px(10.)).child(mono(glyph, 11., color, FontWeight::BOLD)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .child(mono(entry.message.clone(), 11., color, FontWeight::NORMAL).truncate()),
+                    ),
+            );
+        }
+        div()
+            .id("runner-console-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .child(lines)
+            .into_any_element()
+    };
 
-    card(t)
+    card(&t)
         .flex_1()
         .min_h(px(0.))
         .flex()
@@ -515,14 +876,15 @@ fn console_card(t: &Tokens) -> AnyElement {
                     row()
                         .gap(px(7.))
                         .child(icon(Ic::Terminal, t.text_muted, 14.))
-                        .child(bold("Console", 12.5, t.text)),
+                        .child(bold("Console", 12.5, t.text))
+                        .child(mono(
+                            app.runner_logs.len().to_string(),
+                            10.,
+                            t.text_faint,
+                            FontWeight::MEDIUM,
+                        )),
                 )
-                .child(
-                    row()
-                        .gap(px(4.))
-                        .child(icon(Ic::Trash, t.text_faint, 11.))
-                        .child(normal("清空", 11., t.text_faint)),
-                ),
+                .child(clear),
         )
         .child(body)
         .into_any_element()

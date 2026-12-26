@@ -166,6 +166,57 @@ pub struct ImportDone {
     pub first_request_id: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RunnerStatus {
+    Idle,
+    Running,
+    Finished,
+    Stopped,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RunnerLogKind {
+    Info,
+    Request,
+    Ok,
+    Fail,
+    Script,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunnerLog {
+    pub time: String,
+    pub kind: RunnerLogKind,
+    pub message: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunResult {
+    pub iteration: usize,
+    pub request_id: String,
+    pub request_name: String,
+    pub method: String,
+    pub url: String,
+    pub status: Option<u16>,
+    pub status_text: String,
+    pub elapsed_ms: Option<u64>,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub tests: Vec<apilogue_script::TestResult>,
+    pub logs: Vec<apilogue_script::ConsoleEntry>,
+}
+
+impl RunResult {
+    pub fn passed(&self) -> bool {
+        self.ok && self.error.is_none() && self.tests.iter().all(|t| t.passed)
+    }
+}
+
+struct RunnerJobOutput {
+    result: RunResult,
+    mutations: Vec<apilogue_script::VariableMutation>,
+}
+
 /// What is currently being renamed inline in the collection tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenameTarget {
@@ -547,6 +598,17 @@ pub struct ApilogueApp {
     pub import_preview: Option<ImportPreview>,
     pub import_error: Option<String>,
     pub import_done: Option<ImportDone>,
+    /// Collection runner state (session only).
+    pub runner_collection_id: Option<String>,
+    pub runner_iterations_input: Entity<InputState>,
+    pub runner_status: RunnerStatus,
+    pub runner_total: usize,
+    pub runner_done: usize,
+    pub runner_iterations: usize,
+    pub runner_run_id: u64,
+    pub runner_running_request: Option<String>,
+    pub runner_results: Vec<RunResult>,
+    pub runner_logs: Vec<RunnerLog>,
     /// Request method, cycled by clicking the method selector.
     pub method: Method,
     pub request_tab: RequestTab,
@@ -841,6 +903,19 @@ impl ApilogueApp {
                 _ => {}
             },
         );
+        let runner_iterations_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("1")
+                .placeholder("1")
+        });
+        let runner_iterations_sub = cx.subscribe_in(
+            &runner_iterations_input,
+            window,
+            |_this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            },
+        );
 
         let url_sub = cx.subscribe_in(
             &url_input,
@@ -1028,6 +1103,7 @@ impl ApilogueApp {
             body_sub,
             binary_sub,
             import_sub,
+            runner_iterations_sub,
         ];
         subscriptions.extend(script_subs);
         subscriptions.extend(form_subs);
@@ -1062,6 +1138,16 @@ impl ApilogueApp {
             import_preview: None,
             import_error: None,
             import_done: None,
+            runner_collection_id: None,
+            runner_iterations_input,
+            runner_status: RunnerStatus::Idle,
+            runner_total: 0,
+            runner_done: 0,
+            runner_iterations: 1,
+            runner_run_id: 0,
+            runner_running_request: None,
+            runner_results: Vec::new(),
+            runner_logs: Vec::new(),
             method,
             request_tab: RequestTab::Body,
             response_tab: ResponseTab::Body,
@@ -2136,6 +2222,272 @@ impl ApilogueApp {
             self.open_request(id, window, cx);
         }
         cx.notify();
+    }
+
+    /* ----------------------------- collection runner ----------------------------- */
+
+    pub fn runner_active_collection_id(&self) -> Option<String> {
+        self.runner_collection_id
+            .clone()
+            .filter(|id| self.collections.iter().any(|c| &c.id == id))
+            .or_else(|| self.collections.first().map(|c| c.id.clone()))
+    }
+
+    pub fn set_runner_collection(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.runner_status == RunnerStatus::Running {
+            return;
+        }
+        self.runner_collection_id = Some(id);
+        cx.notify();
+    }
+
+    pub fn clear_runner_logs(&mut self, cx: &mut Context<Self>) {
+        self.runner_logs.clear();
+        cx.notify();
+    }
+
+    fn push_runner_log(&mut self, kind: RunnerLogKind, message: impl Into<String>) {
+        self.runner_logs.insert(
+            0,
+            RunnerLog {
+                time: now_hms(),
+                kind,
+                message: message.into(),
+            },
+        );
+        self.runner_logs.truncate(200);
+    }
+
+    pub fn start_runner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.runner_status == RunnerStatus::Running {
+            return;
+        }
+        let Some(cid) = self.runner_active_collection_id() else {
+            self.runner_results.clear();
+            self.runner_logs.clear();
+            self.push_runner_log(RunnerLogKind::Info, "还没有集合，请先在工作区创建集合与请求");
+            cx.notify();
+            return;
+        };
+        let Some(collection) = self
+            .collections
+            .iter()
+            .find(|c| c.id == cid)
+            .cloned()
+        else {
+            return;
+        };
+        self.runner_collection_id = Some(cid);
+        self.runner_results.clear();
+        self.runner_logs.clear();
+        if collection.requests.is_empty() {
+            self.runner_status = RunnerStatus::Idle;
+            self.runner_total = 0;
+            self.runner_done = 0;
+            self.push_runner_log(
+                RunnerLogKind::Info,
+                format!("集合「{}」中没有可运行的请求", collection.name),
+            );
+            cx.notify();
+            return;
+        }
+        let iterations = self
+            .runner_iterations_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n >= 1)
+            .unwrap_or(1)
+            .min(50);
+        self.runner_run_id = self.runner_run_id.wrapping_add(1);
+        self.runner_iterations = iterations;
+        self.runner_total = iterations * collection.requests.len();
+        self.runner_done = 0;
+        self.runner_running_request = None;
+        self.runner_status = RunnerStatus::Running;
+        self.persist(cx);
+        self.push_runner_log(
+            RunnerLogKind::Info,
+            format!(
+                "开始运行 {} · {} 个请求 × {} 次迭代 · 环境 {}",
+                collection.name,
+                collection.requests.len(),
+                iterations,
+                self.active_env_name()
+            ),
+        );
+        cx.notify();
+        self.run_next_runner_job(window, cx);
+    }
+
+    pub fn stop_runner(&mut self, cx: &mut Context<Self>) {
+        if self.runner_status != RunnerStatus::Running {
+            return;
+        }
+        self.runner_status = RunnerStatus::Stopped;
+        self.runner_running_request = None;
+        self.runner_run_id = self.runner_run_id.wrapping_add(1);
+        self.push_runner_log(RunnerLogKind::Info, "已停止运行");
+        cx.notify();
+    }
+
+    fn run_next_runner_job(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.runner_status != RunnerStatus::Running {
+            return;
+        }
+        let Some(cid) = self.runner_active_collection_id() else {
+            self.runner_status = RunnerStatus::Stopped;
+            return;
+        };
+        let Some(collection) = self
+            .collections
+            .iter()
+            .find(|c| c.id == cid)
+            .cloned()
+        else {
+            return;
+        };
+        if collection.requests.is_empty() || self.runner_done >= self.runner_total {
+            self.runner_status = RunnerStatus::Finished;
+            self.runner_running_request = None;
+            cx.notify();
+            return;
+        }
+        if self.runner_collection_id.as_deref() != Some(collection.id.as_str()) {
+            self.runner_status = RunnerStatus::Stopped;
+            return;
+        }
+        let job_index = self.runner_done;
+        let req_index = job_index % collection.requests.len();
+        let iteration = job_index / collection.requests.len() + 1;
+        let request = collection.requests[req_index].clone();
+        let request_id = request.id.clone();
+        let run_id = self.runner_run_id;
+        self.runner_running_request = Some(request_id);
+        let mut vars = self.active_variable_map(cx);
+        if let Ok(base) = std::env::var("APILOGUE_BASE_URL") {
+            let base = base.trim();
+            if !base.is_empty() {
+                vars.insert("base_url".to_string(), base.to_string());
+            }
+        }
+        let script_vars = self.script_variables(cx);
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            execute_runner_request(request, iteration, vars, script_vars)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let output = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.runner_run_id != run_id || this.runner_status != RunnerStatus::Running {
+                    return;
+                }
+                if !output.mutations.is_empty() {
+                    this.apply_script_mutations(&output.mutations, window, cx);
+                }
+                this.runner_done += 1;
+                let result = output.result;
+                let time = now_hms();
+                this.runner_logs.insert(
+                    0,
+                    RunnerLog {
+                        time: time.clone(),
+                        kind: RunnerLogKind::Request,
+                        message: format!("{} {}", result.method, result.url),
+                    },
+                );
+                for entry in &result.logs {
+                    this.runner_logs.insert(
+                        0,
+                        RunnerLog {
+                            time: time.clone(),
+                            kind: RunnerLogKind::Script,
+                            message: format!("[{}] {}", entry.level, entry.message),
+                        },
+                    );
+                }
+                this.runner_logs.truncate(200);
+                let passed_tests = result.tests.iter().filter(|t| t.passed).count();
+                let total_tests = result.tests.len();
+                let elapsed_text = result
+                    .elapsed_ms
+                    .map(|ms| format!("{ms} ms"))
+                    .unwrap_or_else(|| "—".to_string());
+                let status_text = result
+                    .status
+                    .map(|code| code.to_string())
+                    .unwrap_or_else(|| "—".to_string());
+                if let Some(err) = &result.error {
+                    this.push_runner_log(
+                        RunnerLogKind::Fail,
+                        format!(
+                            "✗ {} · 迭代 {} · {}",
+                            result.request_name,
+                            result.iteration,
+                            err.lines().next().unwrap_or(err)
+                        ),
+                    );
+                }
+                if result.passed() {
+                    this.push_runner_log(
+                        RunnerLogKind::Ok,
+                        format!(
+                            "✓ {} · 迭代 {} · HTTP {} · {} · 断言 {}/{}",
+                            result.request_name,
+                            result.iteration,
+                            status_text,
+                            elapsed_text,
+                            passed_tests,
+                            total_tests
+                        ),
+                    );
+                } else {
+                    this.push_runner_log(
+                        RunnerLogKind::Fail,
+                        format!(
+                            "✗ {} · 迭代 {} · HTTP {} · 断言 {}/{}",
+                            result.request_name,
+                            result.iteration,
+                            status_text,
+                            passed_tests,
+                            total_tests
+                        ),
+                    );
+                }
+                this.runner_results.insert(0, result);
+                this.runner_running_request = None;
+                this.persist(cx);
+                if this.runner_done >= this.runner_total {
+                    this.runner_status = RunnerStatus::Finished;
+                    let passed = this.runner_results.iter().filter(|r| r.passed()).count();
+                    let failed = this.runner_results.len() - passed;
+                    let total_tests: usize = this.runner_results.iter().map(|r| r.tests.len()).sum();
+                    let passed_asserts: usize = this
+                        .runner_results
+                        .iter()
+                        .map(|r| r.tests.iter().filter(|t| t.passed).count())
+                        .sum();
+                    this.push_runner_log(
+                        if failed == 0 {
+                            RunnerLogKind::Ok
+                        } else {
+                            RunnerLogKind::Fail
+                        },
+                        format!(
+                            "运行完成：{} 通过 / {} 失败 · 断言 {}/{}",
+                            passed, failed, passed_asserts, total_tests
+                        ),
+                    );
+                    cx.notify();
+                } else {
+                    cx.notify();
+                    this.run_next_runner_job(window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /* ----------------------------- webdav sync ----------------------------- */
@@ -3693,9 +4045,25 @@ impl ApilogueApp {
         let mut left = row().gap(px(7.));
         match self.view {
             View::Main(MainScreen::Runner) => {
+                let (prefix, text) = match self.runner_status {
+                    RunnerStatus::Idle => ("就绪", "未运行".to_string()),
+                    RunnerStatus::Running => (
+                        "运行中",
+                        format!("已执行 {} / {}", self.runner_done, self.runner_total),
+                    ),
+                    RunnerStatus::Finished => {
+                        let passed = self.runner_results.iter().filter(|r| r.passed()).count();
+                        let failed = self.runner_results.len().saturating_sub(passed);
+                        ("已完成", format!("{passed} 通过 / {failed} 失败"))
+                    }
+                    RunnerStatus::Stopped => (
+                        "已停止",
+                        format!("已执行 {} / {}", self.runner_done, self.runner_total),
+                    ),
+                };
                 left = left
                     .child(icon(Ic::Play, muted, 11.))
-                    .child(normal("运行中 · 迭代 3 / 5", 11., muted));
+                    .child(normal(format!("集合运行器{prefix} · {text}"), 11., muted));
             }
             View::Main(MainScreen::Import) => {
                 left = left
@@ -3867,6 +4235,306 @@ fn curl_name_from_url(url: &str) -> String {
         return host.to_string();
     }
     "cURL 导入".to_string()
+}
+
+fn runner_body_from_request(request: &RequestData) -> Option<Body> {
+    match request.body_mode.as_str() {
+        "none" => None,
+        "form_data" => {
+            let fields: Vec<FormField> = request
+                .form_fields
+                .iter()
+                .map(|f| FormField {
+                    name: f.key.clone(),
+                    value: f.value.clone(),
+                    is_file: f.is_file,
+                    enabled: f.enabled,
+                })
+                .collect();
+            if fields
+                .iter()
+                .any(|f| f.enabled && !f.name.trim().is_empty())
+            {
+                Some(Body::FormData { fields })
+            } else {
+                None
+            }
+        }
+        "urlencoded" => {
+            let fields: Vec<FormField> = request
+                .form_fields
+                .iter()
+                .map(|f| FormField {
+                    name: f.key.clone(),
+                    value: f.value.clone(),
+                    is_file: false,
+                    enabled: f.enabled,
+                })
+                .collect();
+            if fields
+                .iter()
+                .any(|f| f.enabled && !f.name.trim().is_empty())
+            {
+                Some(Body::UrlEncoded { fields })
+            } else {
+                None
+            }
+        }
+        "binary" => Some(Body::Binary {
+            content_type: apilogue_core::guess_content_type(&request.binary_path).to_string(),
+            path: request.binary_path.clone(),
+        }),
+        _ => {
+            if request.body_text.trim().is_empty() {
+                None
+            } else {
+                let content_type =
+                    if serde_json::from_str::<serde_json::Value>(&request.body_text).is_ok() {
+                        "application/json".to_string()
+                    } else {
+                        "text/plain; charset=utf-8".to_string()
+                    };
+                Some(Body::Raw {
+                    content_type,
+                    content: request.body_text.clone(),
+                })
+            }
+        }
+    }
+}
+
+fn apply_mutations_to_maps(
+    mutations: &[apilogue_script::VariableMutation],
+    vars: &mut BTreeMap<String, String>,
+    script_vars: &mut apilogue_script::ScriptVariables,
+) {
+    for m in mutations {
+        let key = m.key.trim().to_string();
+        if key.is_empty() {
+            continue;
+        }
+        match m.scope.as_str() {
+            "environment" => match &m.value {
+                Some(value) => {
+                    script_vars.environment.insert(key.clone(), value.clone());
+                    vars.insert(key, value.clone());
+                }
+                None => {
+                    script_vars.environment.remove(&key);
+                    if let Some(global) = script_vars.globals.get(&key) {
+                        vars.insert(key, global.clone());
+                    } else {
+                        vars.remove(&key);
+                    }
+                }
+            },
+            "globals" => match &m.value {
+                Some(value) => {
+                    script_vars.globals.insert(key.clone(), value.clone());
+                    if !script_vars.environment.contains_key(&key) {
+                        vars.insert(key, value.clone());
+                    }
+                }
+                None => {
+                    script_vars.globals.remove(&key);
+                    if !script_vars.environment.contains_key(&key) {
+                        vars.remove(&key);
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+}
+
+fn execute_runner_request(
+    request: RequestData,
+    iteration: usize,
+    mut vars: BTreeMap<String, String>,
+    mut script_vars: apilogue_script::ScriptVariables,
+) -> RunnerJobOutput {
+    let mut mutations: Vec<apilogue_script::VariableMutation> = Vec::new();
+    let mut logs: Vec<apilogue_script::ConsoleEntry> = Vec::new();
+    let mut tests: Vec<apilogue_script::TestResult> = Vec::new();
+    let (headers, _) = parse_headers_text(&request.headers_text);
+
+    if !request.pre_request_script.trim().is_empty() {
+        let pre_req = apilogue_script::ScriptRequest {
+            method: request.method.clone(),
+            url: request.url.clone(),
+            headers: headers
+                .iter()
+                .map(|h| (h.name.clone(), h.value.clone()))
+                .collect(),
+            body: if request.body_mode == "raw" || request.body_mode.is_empty() {
+                if request.body_text.is_empty() {
+                    None
+                } else {
+                    Some(request.body_text.clone())
+                }
+            } else {
+                None
+            },
+        };
+        let outcome = apilogue_script::run_script(
+            &request.pre_request_script,
+            apilogue_script::ScriptPhase::PreRequest,
+            &pre_req,
+            None,
+            &script_vars,
+            5000,
+        );
+        logs.extend(outcome.logs);
+        tests.extend(outcome.tests);
+        mutations.extend(outcome.mutations.clone());
+        apply_mutations_to_maps(&outcome.mutations, &mut vars, &mut script_vars);
+        if let Some(err) = outcome.error {
+            let first = err.lines().next().unwrap_or(&err).to_string();
+            return RunnerJobOutput {
+                result: RunResult {
+                    iteration,
+                    request_id: request.id.clone(),
+                    request_name: request.name.clone(),
+                    method: request.method.clone(),
+                    url: request.url.clone(),
+                    status: None,
+                    status_text: String::new(),
+                    elapsed_ms: None,
+                    ok: false,
+                    error: Some(format!("Pre-request 脚本执行失败：{first}")),
+                    tests,
+                    logs,
+                },
+                mutations,
+            };
+        }
+    }
+
+    let method = Method::from_name(&request.method).unwrap_or(Method::Get);
+    let mut spec = RequestSpec::new(method, request.url.clone());
+    spec.headers = headers;
+    spec.body = runner_body_from_request(&request);
+    spec.timeout_ms = Some(request.timeout_ms.max(1));
+    spec.follow_redirects = request.follow_redirects;
+    let mut warnings = Vec::new();
+    let auth = &request.auth;
+    apply_auth(
+        &mut spec,
+        AuthKind::from_id(&auth.kind),
+        AuthLocation::from_id(&auth.api_key_in),
+        &auth.token,
+        &auth.username,
+        &auth.password,
+        &auth.api_key_name,
+        &auth.api_key_value,
+        &vars,
+        &mut warnings,
+    );
+    let prepared = match apilogue_core::prepare(&spec, &vars) {
+        Ok((prepared, _)) => prepared,
+        Err(err) => {
+            return RunnerJobOutput {
+                result: RunResult {
+                    iteration,
+                    request_id: request.id.clone(),
+                    request_name: request.name.clone(),
+                    method: request.method.clone(),
+                    url: request.url.clone(),
+                    status: None,
+                    status_text: String::new(),
+                    elapsed_ms: None,
+                    ok: false,
+                    error: Some(err.to_string()),
+                    tests,
+                    logs,
+                },
+                mutations,
+            }
+        }
+    };
+    let resolved_url = prepared.url.clone();
+    let test_request = apilogue_script::ScriptRequest {
+        method: prepared.method.as_str().to_string(),
+        url: prepared.url.clone(),
+        headers: prepared.headers.clone(),
+        body: prepared
+            .body
+            .as_ref()
+            .map(|bytes| String::from_utf8_lossy(bytes).to_string()),
+    };
+    match apilogue_http::send(&prepared) {
+        Err(err) => RunnerJobOutput {
+            result: RunResult {
+                iteration,
+                request_id: request.id.clone(),
+                request_name: request.name.clone(),
+                method: request.method.clone(),
+                url: resolved_url,
+                status: None,
+                status_text: String::new(),
+                elapsed_ms: None,
+                ok: false,
+                error: Some(err.to_string()),
+                tests,
+                logs,
+            },
+            mutations,
+        },
+        Ok(data) => {
+            let mut result = RunResult {
+                iteration,
+                request_id: request.id.clone(),
+                request_name: request.name.clone(),
+                method: request.method.clone(),
+                url: resolved_url,
+                status: Some(data.status),
+                status_text: data.status_text.clone(),
+                elapsed_ms: Some(data.elapsed_ms as u64),
+                ok: true,
+                error: None,
+                tests: Vec::new(),
+                logs: Vec::new(),
+            };
+            if !request.test_script.trim().is_empty() {
+                let script_resp = apilogue_script::ScriptResponse {
+                    code: data.status,
+                    status: data.status_text.clone(),
+                    headers: data.headers.clone(),
+                    body: data.body_text.clone(),
+                    response_time_ms: data.elapsed_ms as u64,
+                    response_size: data.body_bytes_len,
+                };
+                let outcome = apilogue_script::run_script(
+                    &request.test_script,
+                    apilogue_script::ScriptPhase::Tests,
+                    &test_request,
+                    Some(&script_resp),
+                    &script_vars,
+                    5000,
+                );
+                logs.extend(outcome.logs);
+                tests.extend(outcome.tests);
+                mutations.extend(outcome.mutations);
+                if let Some(err) = outcome.error {
+                    tests.push(apilogue_script::TestResult {
+                        name: "Tests 脚本执行错误".into(),
+                        passed: false,
+                        error: Some(err.clone()),
+                    });
+                    result.error = Some(format!(
+                        "Tests 脚本错误：{}",
+                        err.lines().next().unwrap_or(&err)
+                    ));
+                }
+            }
+            result.tests = tests;
+            result.logs = logs;
+            RunnerJobOutput {
+                result,
+                mutations,
+            }
+        }
+    }
 }
 
 fn parse_headers_text(text: &str) -> (Vec<KeyValue>, Vec<String>) {

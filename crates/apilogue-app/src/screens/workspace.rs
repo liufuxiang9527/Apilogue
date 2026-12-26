@@ -365,6 +365,15 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
                 row()
                     .child(
                         div()
+                            .id("runner-open")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.go(View::Main(MainScreen::Runner), cx)
+                            }))
+                            .child(icon_btn(Ic::Play, t.text_muted, 12., 24., t.panel_2)),
+                    )
+                    .child(
+                        div()
                             .id("import-open")
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
