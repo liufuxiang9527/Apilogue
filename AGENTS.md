@@ -2,15 +2,19 @@
 
 ## 仓库现状
 
-- 处于**静态 UI 原型**阶段：`docs/` 是需求与设计稿；`crates/apilogue-app/` 是 Rust + GPUI 实现的 7 个静态页面（mock 数据，无网络/无持久化/无测试/无 CI）。
-- 只有 `crates/apilogue-app` 一个 binary crate；`docs/FEATURES.md` §5 的 `apilogue-core/http/script/...` 分 crate 方案仍只是规划。
-- 当前仅「页面导航、深/浅主题切换、更新弹窗开关」可交互；其余按钮是静态 hover。不要误以为请求、变量替换、WebDAV 等已实现。
+- 处于**静态 UI 原型 + 核心请求链路**阶段：`docs/` 是需求与设计稿；代码有 3 个 crate：
+  - `crates/apilogue-app`：Rust + GPUI 的 7 个页面（`screens/*.rs` 对应设计稿 01–07）；
+  - `crates/apilogue-core`：无 UI/无网络 —— 请求模型、`{{变量}}` 替换、请求准备/校验、演示数据（11 个单测）；
+  - `crates/apilogue-http`：reqwest blocking 传输 —— 发送、超时、错误分类、charset 解码（7 个单测）。
+- `docs/FEATURES.md` §5 里的 `apilogue-script / storage / sync / updater / cli` 仍未创建。
+- 可交互范围：页面导航、深/浅主题切换、更新弹窗开关；**主工作区**（01）的 URL 输入（可编辑，支持 `{{变量}}` 与回车发送）、方法按钮循环切换、发送请求、Loading/成功/错误响应展示（真实 JSON 高亮 + 滚动、charset 解码、状态/耗时/大小/版本）。其余页面与按钮仍是静态展示（响应 Headers/Raw 标签、环境编辑、WebDAV、Runner、导入等未接真实逻辑）。
 
 ## 构建与运行
 
 - 工具链：Rust stable **≥ 1.101**（`gpui-macros 0.3` 需要 `trim_prefix_suffix`，1.96 会 E0658）；Windows 需 MSVC BuildTools。
 - 本机首次 `cargo fetch/build` 若访问 crates.io 超时，先设 `$env:CARGO_HTTP_PROXY='http://127.0.0.1:7890'`（系统代理端口）；依赖现已缓存。
-- 命令：`cargo build -p apilogue-app`、`cargo run -p apilogue-app`（dev profile 为依赖开 `opt-level=3`，见根 `Cargo.toml`）。
+- 命令：`cargo build -p apilogue-app`、`cargo run -p apilogue-app`（dev profile 为依赖开 `opt-level=3`，见根 `Cargo.toml`）；测试：`cargo test -p apilogue-core -p apilogue-http`（18 个单测，含本地 TCP mock server 的真实 HTTP 收发/超时/GBK 解码）。
+- 演示真实发送：`APILOGUE_BASE_URL=http://127.0.0.1:<port>` 可覆盖内置环境变量 `{{base_url}}`（默认 `https://api.apilogue.dev` 是示例域名，直接发会连接失败——正常）；请求体目前固定为 `apilogue_core::DEFAULT_BODY_JSON` 加 `Accept`/`X-Tenant-Id` 头（暂无 Headers/Body 编辑器）。
 - 视觉回归：`powershell -ExecutionPolicy Bypass -File scripts/shot.ps1 -Start <workspace|env|runner|import|webdav|appearance|update> -Theme <dark|light> -Out <png>`；它启动 exe 并用 `PrintWindow` 截图（必须先 `cargo build`）。
 - 直达调试：`APILOGUE_START`、`APILOGUE_THEME` 环境变量可指定初始界面 / 主题（见 `app.rs::new`）。
 
@@ -22,6 +26,9 @@
 - `src/ui.rs`：共享原语（`txt/mono/paragraph/button/pill/tag/method_tag/icon_btn/card/section_label/...`）。所有组件颜色取 `Tokens` 字段，不要硬编码色值（极少数主题色板/预览缩略图除外）。
 - `src/icons.rs`：自绘内联 SVG（`Ic` 枚举 → `Icon::default().data(svg)`），与 `docs/design/mockups/icons.js` 对应；不要用 emoji 当图标。
 - `src/screens/*.rs`：每个文件对应一张设计稿（`workspace`=01、`environment`=02、`webdav`=03、`runner`=04、`import`=05、`update`=06、`appearance`=07）；`settings_common.rs` 提供设置页侧栏与 `page_head`。
+- 请求链路：`app.rs::send_request` → `apilogue_core::prepare(&RequestSpec, &vars)`（返回 `PreparedRequest` + 未定义变量 warnings）→ `cx.background_spawn(async move { apilogue_http::send(&prepared) })` → `cx.spawn` 里 `this.update(cx, ...)` 写回 `ResponseState::{Sample,Loading,Success,Error}` → `workspace.rs::response_panel` 按状态分发。
+- 注意 `apilogue-http` 用的是 **reqwest::blocking**（内部自带 Tokio runtime），不要改成 async reqwest 直接 `.await` 在 GPUI 执行器里（会因缺少 Tokio reactor 报错/panic）；如要换 async 需配独立 Tokio runtime。
+- `workspace.rs` 里 `Input::new(&app.url_input)` 来自 `gpui_kit::component::input`；`InputState` 在 `ApilogueApp::new(window, cx)` 创建，回车发送通过 `cx.subscribe_in` 监听 `InputEvent::PressEnter`。动态响应体在 `workspace.rs`：`body_to_lines`（JSON→行/Token 或原始文本）→ `code_scroll`（`overflow_y_scroll`，大响应截断上限 `MAX_BODY_CHARS`/`MAX_RENDER_LINES`）。
 
 ## GPUI 易踩坑
 
@@ -32,6 +39,9 @@
 - 字体：界面 `Microsoft YaHei UI`（根节点 `font_family` 继承），等宽 `Consolas`（`ui.rs::MONO_FONT`）；图标尺寸通过 `Icon::with_size(px(…))`。
 - 多段富文本一行内混排用多个 `row()` 子节点（或 `paragraph(format!(...))` 整段），不要在一个 `txt()` 里拼接多色。
 - 写颜色透明度用 `rgba(0xRRGGBBAA)` / `alpha_hex(0xRRGGBB, a)`，`Tokens` 里已是 `Rgba`（可 `.into()` 为 `Hsla`）。
+- 点击发送等异步提交统一在 `cx.background_spawn`（阻塞任务）→ `cx.spawn(async move |this, cx| { let r = task.await; this.update(cx, |this, cx| { ...; cx.notify(); }); })` 模式，见 `app.rs::send_request`。
+- GPUI `Input` 要用 `.appearance(false).bordered(false).focus_bordered(false)` 嵌进自定义容器，并显式设置 `.text_size/.font_family/.text_color`；其 `InputState::value(cx)` 读取当前文本。
+- `apilogue-core` 未定义模板变量时保留 `{{name}}` 并在 URL 解析时被 percent-encode（`{{x}}` → `%7B%7Bx%7D%7D`），同时返回 warning；修改相关逻辑时同步更新 `apilogue-core` 单测。
 
 ## 需求单一来源
 

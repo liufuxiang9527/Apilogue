@@ -25,7 +25,7 @@ fn main() {
                     ..Default::default()
                 },
                 cx,
-                |_, cx| cx.new(|_| ApilogueApp::new()),
+                |window, cx| cx.new(|cx| ApilogueApp::new(window, cx)),
             )
             .detach_and_log_err(cx);
         });

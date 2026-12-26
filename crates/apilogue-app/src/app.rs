@@ -4,6 +4,8 @@ use crate::icons::{icon, Ic};
 use crate::screens;
 use crate::theme::{tokens, ThemeMode, Tokens};
 use crate::ui::*;
+use apilogue_core::Method;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -26,14 +28,31 @@ pub enum View {
     Settings(SettingsTab),
 }
 
+/// State of the response viewer in the workspace screen.
+pub enum ResponseState {
+    /// Initial design mock shown before the first real request is sent.
+    Sample,
+    Loading,
+    Success(apilogue_http::HttpResponseData),
+    Error(String),
+}
+
 pub struct ApilogueApp {
     pub view: View,
     pub theme: ThemeMode,
     pub show_update: bool,
+    /// Editable request URL (defaults to `{{base_url}}/{{api_version}}/users`).
+    pub url_input: Entity<InputState>,
+    /// Request method, cycled by clicking the method selector.
+    pub method: Method,
+    pub response: ResponseState,
+    /// Warnings from the last request preparation (undefined variables etc).
+    pub warnings: Vec<String>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl ApilogueApp {
-    pub fn new() -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // Optional developer switches for previewing a specific screen while the
         // prototype is still static (ignored when unset).
         let start = std::env::var("APILOGUE_START").unwrap_or_default();
@@ -50,10 +69,81 @@ impl ApilogueApp {
         } else {
             ThemeMode::Dark
         };
+        let default_url = apilogue_core::default_request().url;
+        let url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(default_url)
+                .placeholder("输入请求 URL，例如 https://api.example.com/v1/users")
+        });
+        let enter_sub = cx.subscribe_in(
+            &url_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
+                if matches!(
+                    event,
+                    InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false
+                    }
+                ) {
+                    this.send_request(cx);
+                }
+            },
+        );
         Self {
             view,
             theme,
             show_update: start == "update",
+            url_input,
+            method: Method::Post,
+            response: ResponseState::Sample,
+            warnings: Vec::new(),
+            _subscriptions: vec![enter_sub],
+        }
+    }
+
+    /// Prepare and execute the current request on GPUI's background executor.
+    pub fn send_request(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.response, ResponseState::Loading) {
+            return;
+        }
+        let mut spec = apilogue_core::default_request();
+        spec.method = self.method;
+        spec.url = self.url_input.read(cx).value().to_string();
+
+        let mut vars = apilogue_core::default_variables();
+        // Developer/demo override, e.g. point {{base_url}} at a local test server.
+        if let Ok(base) = std::env::var("APILOGUE_BASE_URL") {
+            let base = base.trim();
+            if !base.is_empty() {
+                vars.insert("base_url".to_string(), base.to_string());
+            }
+        }
+
+        match apilogue_core::prepare(&spec, &vars) {
+            Ok((prepared, warnings)) => {
+                self.warnings = warnings;
+                self.response = ResponseState::Loading;
+                cx.notify();
+
+                let background = cx.background_spawn(async move { apilogue_http::send(&prepared) });
+                cx.spawn(async move |this, cx| {
+                    let result = background.await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.response = match result {
+                            Ok(data) => ResponseState::Success(data),
+                            Err(err) => ResponseState::Error(err.to_string()),
+                        };
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(err) => {
+                self.warnings.clear();
+                self.response = ResponseState::Error(err.to_string());
+                cx.notify();
+            }
         }
     }
 

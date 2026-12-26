@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/apilogue-app"]
+members = [
+    "crates/apilogue-app",
+    "crates/apilogue-core",
+    "crates/apilogue-http",
+]
 
 [workspace.package]
 version = "0.1.0"
