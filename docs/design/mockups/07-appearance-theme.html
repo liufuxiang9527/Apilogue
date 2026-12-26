@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Apilogue · 外观与语言（主题）</title>
+<link rel="stylesheet" href="styles.css">
+<script src="icons.js"></script>
+<style>
+  .appear-grid { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 318px; gap: 14px; }
+  .appear-col { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+  .appear-card { padding-bottom: 14px; }
+
+  /* --- theme picker cards --- */
+  .theme-cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; padding: 12px 16px 0; }
+  .tcard { border: 1px solid var(--line); border-radius: 11px; background: var(--bg-2); padding: 8px; display: flex; flex-direction: column; gap: 8px; }
+  .tcard.on { border-color: var(--accent-line); background: linear-gradient(180deg, var(--accent-soft), var(--bg-2) 74%); box-shadow: 0 0 0 1px var(--accent-line), 0 12px 28px -20px rgba(52, 211, 153, 0.55); }
+  .tprev { height: 138px; border-radius: 8px; overflow: hidden; position: relative; border: 1px solid var(--line); }
+  .tprev.dark { --pv-bg: #0b1322; --pv-panel: #111c30; --pv-line: rgba(148, 163, 184, 0.2); --pv-dim: #2a3b57; --pv-a: #34d399; --pv-b: #fbbf24; --pv-k: #93c5fd; --pv-s: #86efac; }
+  .tprev.light { --pv-bg: #eef2f7; --pv-panel: #ffffff; --pv-line: rgba(15, 23, 42, 0.12); --pv-dim: #cdd8e6; --pv-a: #059669; --pv-b: #b45309; --pv-k: #1d4ed8; --pv-s: #047857; }
+  .mpv { width: 100%; height: 100%; background: var(--pv-bg); display: flex; flex-direction: column; padding: 7px 8px 8px; gap: 6px; }
+  .mpv-top { display: flex; align-items: center; gap: 4px; height: 9px; }
+  .mpv-dot { width: 5px; height: 5px; border-radius: 50%; flex: none; }
+  .mpv-ln { height: 3px; border-radius: 2px; display: block; flex: none; }
+  .mpv-top .ml { margin-left: 14px; }
+  .mpv-top .sp { margin-left: 34%; height: 8px; border-radius: 3px; }
+  .mpv-body { flex: 1; min-height: 0; display: flex; gap: 5px; }
+  .mpv-side { width: 26%; border-radius: 4px; padding: 5px 4px; display: flex; flex-direction: column; gap: 5px; border: 1px solid var(--pv-line); }
+  .mpv-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+  .mpv-url { height: 17px; border-radius: 4px; display: flex; align-items: center; gap: 3px; padding: 0 4px; }
+  .mpv-chip { width: 12px; height: 7px; border-radius: 2px; flex: none; }
+  .mpv-send { margin-left: auto; width: 16px; height: 9px; border-radius: 3px; flex: none; }
+  .mpv-code { flex: 1; border-radius: 4px; padding: 7px 6px; display: flex; flex-direction: column; gap: 6px; }
+  .mpv-cr { display: flex; gap: 4px; align-items: center; }
+  .auto-layer { position: absolute; inset: 0; }
+  .auto-layer.l { clip-path: inset(0 50% 0 0); }
+  .auto-layer.r { clip-path: inset(0 0 0 50%); }
+
+  .tmeta { display: flex; align-items: center; gap: 8px; padding: 0 2px 2px; }
+  .tmeta .tn { font-size: 12.5px; font-weight: 600; color: var(--text); line-height: 1.3; }
+  .tmeta .ts { font-size: 10.5px; color: var(--text-faint); margin-top: 2px; }
+  .tcheck { margin-left: auto; width: 18px; height: 18px; border-radius: 50%; border: 1.5px solid var(--line-3); display: inline-grid; place-items: center; flex: none; color: transparent; }
+  .tcheck .ic { width: 11px; height: 11px; stroke-width: 2.6; }
+  .tcard.on .tcheck { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  .tcard.more { border-style: dashed; border-color: var(--line-2); background: transparent; align-items: center; justify-content: center; text-align: center; gap: 6px; }
+  .tcard.more .plus { width: 32px; height: 32px; border-radius: 10px; display: grid; place-items: center; border: 1px dashed var(--line-3); color: var(--text-muted); background: var(--panel); }
+  .tcard.more .tn { font-size: 12px; font-weight: 600; color: var(--text-2); }
+  .tcard.more .ts { font-size: 10.5px; color: var(--text-faint); line-height: 1.5; }
+  .theme-note { display: flex; align-items: center; gap: 7px; padding: 10px 16px 0; font-size: 11.5px; color: var(--text-muted); }
+  .theme-note .ic { width: 13px; height: 13px; color: var(--text-faint); flex: none; }
+  .theme-note code { font: 500 10.5px var(--font-mono); color: var(--accent-text); background: var(--accent-soft); padding: 1px 5px; border-radius: 4px; }
+
+  /* --- display & language tile grid --- */
+  .tile-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 18px; padding: 12px 16px 0; }
+  .tile label { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-muted); margin-bottom: 6px; }
+  .tile label .ic { width: 12px; height: 12px; color: var(--text-faint); }
+  .tile .desc { margin-top: 5px; font-size: 10.5px; color: var(--text-faint); }
+  .stepper { height: 34px; display: inline-flex; align-items: center; border: 1px solid var(--line); border-radius: 8px; background: var(--input); overflow: hidden; }
+  .stepper span { width: 30px; height: 100%; display: grid; place-items: center; color: var(--text-muted); }
+  .stepper b { width: 48px; text-align: center; font: 600 12px var(--font-mono); color: var(--text); border-left: 1px solid var(--line); border-right: 1px solid var(--line); line-height: 32px; }
+  .select { height: 34px; display: flex; align-items: center; gap: 8px; padding: 0 10px; background: var(--input); border: 1px solid var(--line); border-radius: 8px; font-size: 12px; color: var(--text); }
+  .select .ic { color: var(--text-faint); }
+  .select .trail { margin-left: auto; }
+
+  /* --- live preview --- */
+  .live-grid { display: grid; grid-template-columns: 1.15fr 1fr; gap: 14px; padding: 12px 16px 0; }
+  .live-controls { display: flex; flex-direction: column; gap: 9px; }
+  .live-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .live-row .m { height: 20px; min-width: 40px; font-size: 9.5px; }
+  .live-input { height: 36px; display: flex; align-items: center; padding: 0 10px; background: var(--panel); border: 1px solid var(--accent-line); border-radius: 8px; box-shadow: 0 0 0 3px var(--accent-soft); font: 12px var(--font-mono); color: var(--text); }
+  .live-input .var { color: var(--accent-text); background: var(--accent-soft); padding: 1px 3px; border-radius: 4px; font-weight: 600; }
+  .live-input .slash { color: var(--text-faint); }
+  .live-code { background: var(--code-bg); border: 1px solid var(--line); border-radius: 9px; padding: 9px 12px; font: 11.5px/1.7 var(--font-mono); color: var(--code-fg); white-space: pre; }
+  .live-code .k { color: var(--syn-key); } .live-code .s { color: var(--syn-str); } .live-code .n { color: var(--syn-num); } .live-code .b { color: var(--syn-bool); } .live-code .u { color: var(--syn-punc); }
+
+  /* --- right column --- */
+  .sw-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px 12px; padding: 10px 16px 0; }
+  .sw { display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--text-2); }
+  .sw i { width: 15px; height: 15px; border-radius: 5px; border: 1px solid var(--line-2); flex: none; }
+  .sw code { margin-left: auto; font: 500 10px var(--font-mono); color: var(--text-faint); }
+  .syn-row { display: flex; align-items: center; gap: 7px; padding: 11px 16px 0; margin-top: 10px; border-top: 1px solid var(--line); margin-left: 16px; margin-right: 16px; padding-left: 0; padding-right: 0; font-size: 11px; color: var(--text-muted); }
+  .syn-tok { font: 600 10.5px var(--font-mono); padding: 2px 6px; border-radius: 5px; background: var(--code-bg); border: 1px solid var(--line); }
+  .arch-row { display: flex; gap: 9px; padding: 8px 14px 0; font-size: 11.5px; color: var(--text-muted); line-height: 1.55; }
+  .arch-n { width: 18px; height: 18px; border-radius: 6px; background: var(--accent-soft); color: var(--accent-text); font: 700 10px var(--font-mono); display: grid; place-items: center; flex: none; margin-top: 1px; }
+  .arch-row b { color: var(--text-2); font-weight: 600; }
+  .arch-row code { font: 500 10.5px var(--font-mono); color: var(--accent-text); }
+  .plan-row { display: flex; align-items: center; gap: 8px; padding: 7px 14px 0; font-size: 12px; color: var(--text-2); }
+  .plan-dots { display: inline-flex; gap: 3px; flex: none; }
+  .plan-dots i { width: 9px; height: 9px; border-radius: 50%; border: 1px solid var(--line-2); display: block; }
+  .plan-row .ptag { margin-left: auto; font: 600 9.5px var(--font-mono); padding: 2px 6px; border-radius: 4px; background: var(--panel-2); color: var(--text-faint); }
+  .plan-row .ptag.next { background: var(--accent-soft); color: var(--accent-text); }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="window">
+    <header class="titlebar">
+      <div class="tb-left">
+        <div class="logo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19.5 12 4.5l7 15M8.1 13.6h7.8"/></svg>
+        </div>
+        <span class="wordmark">Apilogue</span>
+        <span class="tb-divider"></span>
+        <span class="pill-soft">个人工作区 <svg class="ic xs" style="opacity:.6"><use href="#i-chev-down"/></svg></span>
+      </div>
+      <div class="tb-search">
+        <svg class="ic sm"><use href="#i-search"/></svg>
+        <span>搜索设置项或命令…</span>
+        <span class="kbd"><kbd>Ctrl</kbd><kbd>K</kbd></span>
+      </div>
+      <div class="tb-right">
+        <span class="tb-status"><span class="dot ok"></span>已同步 · 14:32</span>
+        <span class="tb-lang"><svg class="ic sm"><use href="#i-globe"/></svg>简体中文</span>
+        <button class="icon-btn" style="color:var(--accent-text)"><svg class="ic"><use href="#i-settings"/></svg></button>
+        <div class="win-ctrls">
+          <button class="win-btn"><svg class="ic sm"><use href="#i-min"/></svg></button>
+          <button class="win-btn"><svg class="ic sm"><use href="#i-max"/></svg></button>
+          <button class="win-btn close"><svg class="ic sm"><use href="#i-close"/></svg></button>
+        </div>
+      </div>
+    </header>
+
+    <div class="settings">
+      <nav class="settings-nav">
+        <div class="nav-label">应用</div>
+        <div class="nav-item"><svg class="ic"><use href="#i-settings"/></svg>通用</div>
+        <div class="nav-item on"><svg class="ic"><use href="#i-sun"/></svg>外观与语言</div>
+        <div class="nav-item"><svg class="ic"><use href="#i-wifi"/></svg>代理与网络</div>
+        <div class="nav-gap"></div>
+        <div class="nav-label">数据</div>
+        <div class="nav-item"><svg class="ic"><use href="#i-cloud"/></svg>WebDAV 同步<span class="nav-badge"></span></div>
+        <div class="nav-item"><svg class="ic"><use href="#i-download"/></svg>在线更新</div>
+        <div class="nav-item"><svg class="ic"><use href="#i-database"/></svg>数据与备份</div>
+        <div class="nav-gap"></div>
+        <div class="nav-label">其他</div>
+        <div class="nav-item"><svg class="ic"><use href="#i-info"/></svg>关于 Apilogue</div>
+        <div class="nav-foot"><span class="dot ok"></span>本地模式 · 无云端账号</div>
+      </nav>
+
+      <main class="settings-main">
+        <div class="page-head">
+          <div>
+            <h1>外观与语言</h1>
+            <div class="sub">切换主题、语言与显示设置会立即生效并保存在本地，无需重启</div>
+          </div>
+          <div class="head-actions">
+            <span class="pill neutral"><svg class="ic"><use href="#i-sun"/></svg>当前：深邃午夜 · 深色</span>
+          </div>
+        </div>
+
+        <div class="appear-grid">
+          <!-- left column -->
+          <div class="appear-col">
+            <section class="card appear-card">
+              <div class="card-head">
+                <span class="ct"><svg class="ic"><use href="#i-sun"/></svg>主题</span>
+                <span class="cd">内置 2 套 + 跟随系统 · 更多主题可扩展</span>
+              </div>
+              <div class="theme-cards">
+                <!-- dark -->
+                <div class="tcard on">
+                  <div class="tprev dark">
+                    <div class="mpv">
+                      <div class="mpv-top"><i class="mpv-dot" style="background:var(--pv-a)"></i><i class="mpv-ln" style="width:26px;background:var(--pv-dim)"></i><i class="mpv-ln sp" style="width:44%;background:var(--pv-panel)"></i></div>
+                      <div class="mpv-body">
+                        <div class="mpv-side">
+                          <i class="mpv-ln" style="width:82%;background:var(--pv-a);opacity:.75"></i>
+                          <i class="mpv-ln" style="width:66%;background:var(--pv-dim)"></i>
+                          <i class="mpv-ln" style="width:76%;background:var(--pv-dim)"></i>
+                          <i class="mpv-ln" style="width:52%;background:var(--pv-dim)"></i>
+                          <i class="mpv-ln" style="width:70%;background:var(--pv-dim)"></i>
+                        </div>
+                        <div class="mpv-main">
+                          <div class="mpv-url" style="background:var(--pv-panel);border:1px solid var(--pv-line)"><i class="mpv-chip" style="background:var(--pv-b)"></i><i class="mpv-ln" style="width:38%;background:var(--pv-dim)"></i><i class="mpv-send" style="background:var(--pv-a)"></i></div>
+                          <div class="mpv-code" style="background:var(--pv-panel);border:1px solid var(--pv-line)">
+                            <div class="mpv-cr"><i class="mpv-ln" style="width:24%;background:var(--pv-k)"></i><i class="mpv-ln" style="width:40%;background:var(--pv-s)"></i></div>
+                            <div class="mpv-cr"><i class="mpv-ln" style="width:30%;background:var(--pv-k)"></i><i class="mpv-ln" style="width:26%;background:var(--pv-s)"></i></div>
+                            <div class="mpv-cr"><i class="mpv-ln" style="width:18%;background:var(--pv-k)"></i><i class="mpv-ln" style="width:30%;background:var(--pv-b)"></i></div>
+                            <div class="mpv-cr"><i class="mpv-ln" style="width:14%;background:var(--pv-dim)"></i><i class="mpv-ln" style="width:42%;background:var(--pv-s)"></i></div>
+                            <div class="mpv-cr"><i class="mpv-ln" style="width:22%;background:var(--pv-dim)"></i><i class="mpv-ln" style="width:34%;background:var(--pv-dim)"></i></div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="tmeta">
+                    <div><div class="tn">深邃午夜</div><div class="ts">深色 · 默认</div></div>
+                    <span class="tcheck"><svg class="ic"><use href="#i-check"/></svg></span>
+                  </div>
+                </div>
+
+                <!-- light -->
+                <div class="tcard">
+                  <div class="tprev light">
+                    <div class="mpv">
+                      <div class="mpv-top"><i class="mpv-dot" style="background:var(--pv-a)"></i><i class="mpv-ln" style="width:26px;background:var(--pv-dim)"></i><i class="mpv-ln sp" style="width:44%;background:var(--pv-panel)"></i></div>
+                      <div class="mpv-body">
+                        <div class="mpv-side">
+                          <i class="mpv-ln" style="width:82%;background:var(--pv-a);opacity:.75"></i>
+                          <i class="mpv-ln" style="width:66%;background:var(--pv-dim)"></i>
+                          <i class="mpv-ln" style="width:76%;background:var(--pv-dim)"></i>
+                          <i class="mpv-ln" style="width:52%;background:var(--pv-dim)"></i>
+                          <i class="mpv-ln" style="width:70%;background:var(--pv-dim)"></i>
+                        </div>
+                        <div class="mpv-main">
+                          <div class="mpv-url" style="background:var(--pv-panel);border:1px solid var(--pv-line)"><i class="mpv-chip" style="background:var(--pv-b)"></i><i class="mpv-ln" style="width:38%;background:var(--pv-dim)"></i><i class="mpv-send" style="background:var(--pv-a)"></i></div>
+                          <div class="mpv-code" style="background:var(--pv-panel);border:1px solid var(--pv-line)">
+                            <div class="mpv-cr"><i class="mpv-ln" style="width:24%;background:var(--pv-k)"></i><i class="mpv-ln" style="width:40%;background:var(--pv-s)"></i></div>
+                            <div class="mpv-cr"><i class="mpv-ln" style="width:30%;background:var(--pv-k)"></i><i class="mpv-ln" style="width:26%;background:var(--pv-s)"></i></div>
+                            <div class="mpv-cr"><i class="mpv-ln" style="width:18%;background:var(--pv-k)"></i><i class="mpv-ln" style="width:30%;background:var(--pv-b)"></i></div>
+                            <div class="mpv-cr"><i class="mpv-ln" style="width:14%;background:var(--pv-dim)"></i><i class="mpv-ln" style="width:42%;background:var(--pv-s)"></i></div>
+                            <div class="mpv-cr"><i class="mpv-ln" style="width:22%;background:var(--pv-dim)"></i><i class="mpv-ln" style="width:34%;background:var(--pv-dim)"></i></div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="tmeta">
+                    <div><div class="tn">晨光白</div><div class="ts">亮色</div></div>
+                    <span class="tcheck"><svg class="ic"><use href="#i-check"/></svg></span>
+                  </div>
+                </div>
+
+                <!-- auto -->
+                <div class="tcard">
+                  <div class="tprev">
+                    <div class="auto-layer l">
+                      <div class="tprev dark" style="border:0;border-radius:0;height:100%">
+                        <div class="mpv">
+                          <div class="mpv-top"><i class="mpv-dot" style="background:var(--pv-a)"></i><i class="mpv-ln" style="width:26px;background:var(--pv-dim)"></i><i class="mpv-ln sp" style="width:44%;background:var(--pv-panel)"></i></div>
+                          <div class="mpv-body">
+                            <div class="mpv-side">
+                              <i class="mpv-ln" style="width:82%;background:var(--pv-a);opacity:.75"></i>
+                              <i class="mpv-ln" style="width:66%;background:var(--pv-dim)"></i>
+                              <i class="mpv-ln" style="width:76%;background:var(--pv-dim)"></i>
+                              <i class="mpv-ln" style="width:52%;background:var(--pv-dim)"></i>
+                              <i class="mpv-ln" style="width:70%;background:var(--pv-dim)"></i>
+                            </div>
+                            <div class="mpv-main">
+                              <div class="mpv-url" style="background:var(--pv-panel);border:1px solid var(--pv-line)"><i class="mpv-chip" style="background:var(--pv-b)"></i><i class="mpv-ln" style="width:38%;background:var(--pv-dim)"></i><i class="mpv-send" style="background:var(--pv-a)"></i></div>
+                              <div class="mpv-code" style="background:var(--pv-panel);border:1px solid var(--pv-line)">
+                                <div class="mpv-cr"><i class="mpv-ln" style="width:24%;background:var(--pv-k)"></i><i class="mpv-ln" style="width:40%;background:var(--pv-s)"></i></div>
+                                <div class="mpv-cr"><i class="mpv-ln" style="width:30%;background:var(--pv-k)"></i><i class="mpv-ln" style="width:26%;background:var(--pv-s)"></i></div>
+                                <div class="mpv-cr"><i class="mpv-ln" style="width:18%;background:var(--pv-k)"></i><i class="mpv-ln" style="width:30%;background:var(--pv-b)"></i></div>
+                                <div class="mpv-cr"><i class="mpv-ln" style="width:14%;background:var(--pv-dim)"></i><i class="mpv-ln" style="width:42%;background:var(--pv-s)"></i></div>
+                                <div class="mpv-cr"><i class="mpv-ln" style="width:22%;background:var(--pv-dim)"></i><i class="mpv-ln" style="width:34%;background:var(--pv-dim)"></i></div>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                    <div class="auto-layer r">
+                      <div class="tprev light" style="border:0;border-radius:0;height:100%">
+                        <div class="mpv">
+                          <div class="mpv-top"><i class="mpv-dot" style="background:var(--pv-a)"></i><i class="mpv-ln" style="width:26px;background:var(--pv-dim)"></i><i class="mpv-ln sp" style="width:44%;background:var(--pv-panel)"></i></div>
+                          <div class="mpv-body">
+                            <div class="mpv-side">
+                              <i class="mpv-ln" style="width:82%;background:var(--pv-a);opacity:.75"></i>
+                              <i class="mpv-ln" style="width:66%;background:var(--pv-dim)"></i>
+                              <i class="mpv-ln" style="width:76%;background:var(--pv-dim)"></i>
+                              <i class="mpv-ln" style="width:52%;background:var(--pv-dim)"></i>
+                              <i class="mpv-ln" style="width:70%;background:var(--pv-dim)"></i>
+                            </div>
+                            <div class="mpv-main">
+                              <div class="mpv-url" style="background:var(--pv-panel);border:1px solid var(--pv-line)"><i class="mpv-chip" style="background:var(--pv-b)"></i><i class="mpv-ln" style="width:38%;background:var(--pv-dim)"></i><i class="mpv-send" style="background:var(--pv-a)"></i></div>
+                              <div class="mpv-code" style="background:var(--pv-panel);border:1px solid var(--pv-line)">
+                                <div class="mpv-cr"><i class="mpv-ln" style="width:24%;background:var(--pv-k)"></i><i class="mpv-ln" style="width:40%;background:var(--pv-s)"></i></div>
+                                <div class="mpv-cr"><i class="mpv-ln" style="width:30%;background:var(--pv-k)"></i><i class="mpv-ln" style="width:26%;background:var(--pv-s)"></i></div>
+                                <div class="mpv-cr"><i class="mpv-ln" style="width:18%;background:var(--pv-k)"></i><i class="mpv-ln" style="width:30%;background:var(--pv-b)"></i></div>
+                                <div class="mpv-cr"><i class="mpv-ln" style="width:14%;background:var(--pv-dim)"></i><i class="mpv-ln" style="width:42%;background:var(--pv-s)"></i></div>
+                                <div class="mpv-cr"><i class="mpv-ln" style="width:22%;background:var(--pv-dim)"></i><i class="mpv-ln" style="width:34%;background:var(--pv-dim)"></i></div>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="tmeta">
+                    <div><div class="tn">跟随系统</div><div class="ts">随系统深浅色切换 · P1</div></div>
+                    <span class="tcheck"><svg class="ic"><use href="#i-check"/></svg></span>
+                  </div>
+                </div>
+
+                <!-- more -->
+                <div class="tcard more">
+                  <span class="plus"><svg class="ic"><use href="#i-plus"/></svg></span>
+                  <div class="tn">更多主题</div>
+                  <div class="ts">高对比度 · 暖色护眼<br>OLED 纯黑 · 自定义主题包</div>
+                </div>
+              </div>
+              <div class="theme-note">
+                <svg class="ic"><use href="#i-info"/></svg>
+                <span>主题由语义 Token 驱动：新增主题只需添加 <code>themes/&lt;id&gt;.json</code> 资源文件，无需修改业务代码，切换后全局即时生效。</span>
+              </div>
+            </section>
+
+            <section class="card appear-card">
+              <div class="card-head">
+                <span class="ct"><svg class="ic"><use href="#i-settings"/></svg>显示与语言</span>
+                <span class="cd">修改后立即生效</span>
+              </div>
+              <div class="tile-grid">
+                <div class="tile">
+                  <label><svg class="ic"><use href="#i-max"/></svg>界面缩放</label>
+                  <div class="segmented" style="width:100%;max-width:300px">
+                    <span>90%</span><span class="on">100%</span><span>110%</span><span>125%</span>
+                  </div>
+                </div>
+                <div class="tile">
+                  <label><svg class="ic"><use href="#i-terminal"/></svg>代码字号</label>
+                  <div class="stepper"><span><svg class="ic sm"><use href="#i-min"/></svg></span><b>13 px</b><span><svg class="ic sm"><use href="#i-plus"/></svg></span></div>
+                  <div class="desc">作用于请求 / 响应编辑器与 Console</div>
+                </div>
+                <div class="tile">
+                  <label><svg class="ic"><use href="#i-braces"/></svg>等宽字体</label>
+                  <div class="select"><span class="mono" style="font-size:11.5px">Cascadia Code</span><svg class="ic sm trail"><use href="#i-chev-down"/></svg></div>
+                </div>
+                <div class="tile">
+                  <label><svg class="ic"><use href="#i-globe"/></svg>界面语言</label>
+                  <div class="select">简体中文（默认）<svg class="ic sm trail"><use href="#i-chev-down"/></svg></div>
+                  <div class="desc">English 随安装包内置 · 详细设置见多语言</div>
+                </div>
+              </div>
+            </section>
+
+            <section class="card appear-card">
+              <div class="card-head">
+                <span class="ct"><svg class="ic"><use href="#i-eye"/></svg>实时预览</span>
+                <span class="cd">当前主题 · 深邃午夜（深色）</span>
+              </div>
+              <div class="live-grid">
+                <div class="live-controls">
+                  <div class="live-row">
+                    <button class="btn sm primary"><svg class="ic sm"><use href="#i-send"/></svg>发送</button>
+                    <button class="btn sm">保存</button>
+                    <span class="pill ok"><svg class="ic"><use href="#i-check"/></svg>201 Created</span>
+                    <span class="pill warn">409 冲突</span>
+                  </div>
+                  <div class="live-row">
+                    <span class="m m-get">GET</span><span class="m m-post">POST</span><span class="m m-put">PUT</span><span class="m m-patch">PATCH</span><span class="m m-del">DEL</span>
+                  </div>
+                  <div class="live-input"><span class="var">{{base_url}}</span><span class="slash">/</span><span>v1/users</span></div>
+                </div>
+                <div class="live-code"><span class="u">{</span>
+  <span class="k">"status"</span><span class="u">:</span> <span class="s">"active"</span><span class="u">,</span>
+  <span class="k">"count"</span><span class="u">:</span> <span class="n">42</span><span class="u">,</span>
+  <span class="k">"verified"</span><span class="u">:</span> <span class="b">true</span>
+<span class="u">}</span></div>
+              </div>
+            </section>
+          </div>
+
+          <!-- right column -->
+          <div class="appear-col">
+            <section class="card appear-card">
+              <div class="card-head">
+                <span class="ct"><svg class="ic"><use href="#i-layers"/></svg>当前主题 Token</span>
+                <span class="cd">深邃午夜 · 只读</span>
+              </div>
+              <div class="sw-grid">
+                <div class="sw"><i style="background:#0B1322"></i>背景<code>#0B1322</code></div>
+                <div class="sw"><i style="background:#111C30"></i>面板<code>#111C30</code></div>
+                <div class="sw"><i style="background:#E8EFF9"></i>文本<code>#E8EFF9</code></div>
+                <div class="sw"><i style="background:#8BA0BC"></i>次文本<code>#8BA0BC</code></div>
+                <div class="sw"><i style="background:#34D399"></i>主色<code>#34D399</code></div>
+                <div class="sw"><i style="background:#FBBF24"></i>POST<code>#FBBF24</code></div>
+                <div class="sw"><i style="background:#F87171"></i>危险<code>#F87171</code></div>
+                <div class="sw"><i style="background:#93C5FD"></i>语法 Key<code>#93C5FD</code></div>
+              </div>
+              <div class="syn-row">
+                <span>语法高亮</span>
+                <span class="syn-tok" style="color:var(--syn-key)">key</span>
+                <span class="syn-tok" style="color:var(--syn-str)">"string"</span>
+                <span class="syn-tok" style="color:var(--syn-num)">42</span>
+                <span class="syn-tok" style="color:var(--syn-bool)">true</span>
+              </div>
+            </section>
+
+            <section class="card appear-card">
+              <div class="card-head">
+                <span class="ct"><svg class="ic"><use href="#i-package"/></svg>主题架构</span>
+                <span class="cd">可扩展 · THM-03</span>
+              </div>
+              <div class="arch-row"><span class="arch-n">1</span><span><b>主题资源</b> <code>themes/&lt;id&gt;.json</code>：声明 id、名称、明暗属性、颜色 Token 与语法配色。</span></div>
+              <div class="arch-row"><span class="arch-n">2</span><span><b>注册表加载</b>：内置主题与外部主题使用同一结构，启动时注册并校验。</span></div>
+              <div class="arch-row"><span class="arch-n">3</span><span><b>组件只读 Token</b>：切换主题更新全局主题状态并重绘全部窗口，无需重启。</span></div>
+            </section>
+
+            <section class="card appear-card">
+              <div class="card-head">
+                <span class="ct"><svg class="ic"><use href="#i-sun"/></svg>后续主题计划</span>
+                <span class="cd">按需扩展</span>
+              </div>
+              <div style="padding-bottom:10px">
+                <div class="plan-row"><span class="plan-dots"><i style="background:#0a0a0a"></i><i style="background:#ffffff"></i><i style="background:#ffd400"></i></span>高对比度<span class="ptag next">P2</span></div>
+                <div class="plan-row"><span class="plan-dots"><i style="background:#f5ecd9"></i><i style="background:#3b2f26"></i><i style="background:#c2703d"></i></span>暖色护眼<span class="ptag">P2</span></div>
+                <div class="plan-row"><span class="plan-dots"><i style="background:#000000"></i><i style="background:#34d399"></i><i style="background:#e5e7eb"></i></span>OLED 纯黑<span class="ptag">P2</span></div>
+                <div class="plan-row"><span class="plan-dots"><i style="background:var(--panel)"></i><i style="background:var(--panel-2)"></i><i style="background:var(--panel-3)"></i></span>自定义主题导入<span class="ptag">P3</span></div>
+              </div>
+            </section>
+
+            <section class="card tip-card">
+              <svg class="ic"><use href="#i-shield"/></svg>
+              <div>
+                <div class="tt">对比度与可访问性基线</div>
+                <div class="ts">两套内置主题正文对比度 ≥ 4.5:1；状态同时用图标与文字表达，不单靠颜色区分。</div>
+              </div>
+            </section>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <footer class="statusbar">
+      <span class="item"><svg class="ic xs"><use href="#i-shield"/></svg>离线优先 · 数据仅存本地</span>
+      <div class="right-group">
+        <span class="item"><svg class="ic xs"><use href="#i-sun"/></svg>主题：深邃午夜</span>
+        <span class="item"><span class="dot ok"></span>WebDAV 已同步</span>
+        <span class="item">v0.6.2</span>
+      </div>
+    </footer>
+  </div>
+</div>
+</body>
+</html>

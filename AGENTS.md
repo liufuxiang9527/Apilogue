@@ -21,6 +21,7 @@
 - **无云端账号**：不做注册/登录、自有云同步、团队协作（M12 明确不做）。跨设备只靠「配置数据导出/导入」或「WebDAV 同步」。
 - **WebDAV 核心进 MVP**：`DAV-01~09`、`DAV-16`、`DAV-19`、`DAV-21`、`DAV-22` 为 P0；自动同步、增量、多设备、锁等留 P2；端到端加密、远端快照回滚 P3。
 - **多语言默认简体中文**：内置 zh-CN（默认）+ en-US，设置内即时切换；「跟随系统语言」是 P2 可选项且默认关闭。
+- **主题可扩展**：内置深色（默认）/ 亮色可切换；主题以 `themes/<id>.json` 资源定义、注册表驱动，后续新增更多主题不改业务代码（M18；设计稿见 `DESIGN.md` §3.5 与 07 界面）。
 - **Postman 脚本导入后必须不改即可运行**：`SCR-13`、`SCR-18`、`SCR-21`、`IO-14` 均为 P1，沙箱兼容范围不能随意缩水。
 - **在线更新**：更新检查默认开启（可关闭）；遥测与崩溃上报默认完全关闭。**无 Apple Developer 账号**，macOS 只发未签名 ZIP 并说明 Gatekeeper 风险。
 - **性能/系统下限已确认**（§8）：启动 ≤ 2s、空闲内存 ≤ 250MB、Win10 1903+、macOS 12+ 等，改目标需先确认。
@@ -37,7 +38,7 @@
 
 ## UI 设计稿
 
-- 实现任何界面之前先读 `docs/design/DESIGN.md`：设计 token（深色默认 + 亮色）、组件约定、6 个界面的索引及对应需求 ID。
+- 实现任何界面之前先读 `docs/design/DESIGN.md`：设计 token / 主题系统（M18，深色默认 + 亮色，资源驱动可扩展）、组件约定、7 个界面的索引及对应需求 ID。
 - `docs/design/mockups/*.html` + `styles.css` + `icons.js` 是设计稿源文件，`docs/design/screens/*.png` 是 2x 导出图。
 - 改设计后运行 `powershell -ExecutionPolicy Bypass -File docs/design/render.ps1` 重新导出（依赖本机 Chrome/Edge），并同步更新 `DESIGN.md`。
 - 视觉基线：深色为主、亮色共用 token；主色为薄荷绿 `#34D399`；界面文案默认简体中文；图标只用线性 SVG（`icons.js`），不用 emoji；不要改回 Postman 橙色风格。

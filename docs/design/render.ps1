@@ -19,7 +19,8 @@ $pages = @(
   '03-webdav-sync',
   '04-runner-tests',
   '05-import-light',
-  '06-update-dialog'
+  '06-update-dialog',
+  '07-appearance-theme'
 )
 
 foreach ($name in $pages) {
