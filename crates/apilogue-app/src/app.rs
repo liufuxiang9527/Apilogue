@@ -148,6 +148,7 @@ pub struct SyncLogEntry {
 pub enum RenameTarget {
     Collection(String),
     Request(String),
+    Environment(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -503,9 +504,15 @@ pub struct ApilogueApp {
     pub collapsed_collections: Vec<String>,
     /// Whether the editor has edits not yet written to the active request / disk.
     pub dirty: bool,
-    /// Inline rename state for the collection tree.
+    /// Inline rename state for the collection tree / environments.
     pub rename_target: Option<RenameTarget>,
     pub rename_input: Entity<InputState>,
+    /// cURL import modal state.
+    pub show_curl_import: bool,
+    pub curl_input: Entity<TextareaState>,
+    pub curl_error: Option<String>,
+    /// Whether "复制为 cURL" was just used (toolbar hint).
+    pub curl_copied: bool,
     _subscriptions: Vec<Subscription>,
     _env_subscriptions: Vec<Subscription>,
     _param_subscriptions: Vec<Subscription>,
@@ -815,6 +822,23 @@ impl ApilogueApp {
             },
         );
         form_subs.push(rename_sub);
+        let curl_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(10)
+                .placeholder("粘贴 cURL 命令，例如：\ncurl -X POST 'https://api.example.com/v1/users' \\\n  -H 'Content-Type: application/json' \\\n  --data-raw '{\"name\":\"林知夏\"}'")
+        });
+        let curl_sub = cx.subscribe_in(
+            &curl_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    this.curl_error = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+        form_subs.push(curl_sub);
         let mut subscriptions = vec![url_sub, headers_sub, body_sub];
         subscriptions.extend(form_subs);
 
@@ -880,6 +904,10 @@ impl ApilogueApp {
             dirty: false,
             rename_target: None,
             rename_input,
+            show_curl_import: false,
+            curl_input,
+            curl_error: None,
+            curl_copied: false,
             _subscriptions: subscriptions,
             _env_subscriptions: Vec::new(),
             _param_subscriptions: Vec::new(),
@@ -942,6 +970,7 @@ impl ApilogueApp {
     /// Mark the editor dirty and mirror its fields into the active saved request.
     pub fn mark_dirty(&mut self, cx: &App) {
         self.dirty = true;
+        self.curl_copied = false;
         self.sync_active_request_from_editor(cx);
     }
 
@@ -1011,6 +1040,7 @@ impl ApilogueApp {
         self.rebuild_param_rows_from_url(window, cx);
         self.warnings.clear();
         self.dirty = false;
+        self.curl_copied = false;
     }
 
     /// Open a saved request in a tab (adding the tab when needed) and load it.
@@ -1243,6 +1273,11 @@ impl ApilogueApp {
                 .find(|c| &c.id == id)
                 .map(|c| c.name.clone()),
             RenameTarget::Request(id) => request_in(&self.collections, id).map(|r| r.name.clone()),
+            RenameTarget::Environment(id) => self
+                .environments
+                .iter()
+                .find(|e| &e.id == id)
+                .map(|e| e.name.clone()),
         };
         let Some(name) = current else {
             return;
@@ -1272,10 +1307,198 @@ impl ApilogueApp {
                         req.name = name;
                     }
                 }
+                RenameTarget::Environment(id) => {
+                    if let Some(env) = self.environments.iter_mut().find(|e| &e.id == id) {
+                        env.name = name;
+                    }
+                }
             }
             self.persist(cx);
         }
         cx.notify();
+    }
+
+    /// Duplicate a saved request right after the original and open the copy.
+    pub fn duplicate_request(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ci) = self
+            .collections
+            .iter()
+            .position(|c| c.requests.iter().any(|r| r.id == id))
+        else {
+            return;
+        };
+        let Some(ri) = self.collections[ci]
+            .requests
+            .iter()
+            .position(|r| r.id == id)
+        else {
+            return;
+        };
+        let mut copy = self.collections[ci].requests[ri].clone();
+        let new_id = new_id("req");
+        copy.id = new_id.clone();
+        copy.name = format!("{} 副本", copy.name);
+        self.collections[ci].requests.insert(ri + 1, copy);
+        self.open_request(new_id, window, cx);
+    }
+
+    /* ----------------------------- curl import / export ----------------------------- */
+
+    fn curl_request_from_editor(&self, cx: &App) -> apilogue_core::CurlRequest {
+        let url_text = self.url_input.read(cx).value().to_string();
+        let headers_text = self.headers_input.read(cx).value().to_string();
+        let (mut headers, _) = parse_headers_text(&headers_text);
+        let body_text = self.body_input.read(cx).value().to_string();
+        let body = if body_text.is_empty() {
+            None
+        } else {
+            Some(body_text)
+        };
+        let mut url = url_text;
+        let mut basic_auth = None;
+        match self.auth_kind {
+            AuthKind::None => {}
+            AuthKind::Bearer => {
+                let token = self.auth_token_input.read(cx).value().trim().to_string();
+                if !token.is_empty() && !header_exists(&headers, "authorization") {
+                    headers.push(KeyValue::new("Authorization", format!("Bearer {token}")));
+                }
+            }
+            AuthKind::Basic => {
+                let user = self.auth_user_input.read(cx).value().to_string();
+                let pass = self.auth_pass_input.read(cx).value().to_string();
+                if !user.is_empty() || !pass.is_empty() {
+                    basic_auth = Some((user, pass));
+                }
+            }
+            AuthKind::ApiKey => {
+                let name = self
+                    .auth_key_name_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string();
+                let value = self.auth_key_value_input.read(cx).value().to_string();
+                if !name.is_empty() && !value.is_empty() {
+                    match self.auth_location {
+                        AuthLocation::Header => {
+                            if !header_exists(&headers, &name) {
+                                headers.push(KeyValue::new(name, value));
+                            }
+                        }
+                        AuthLocation::Query => {
+                            let mut params = parse_query(&url);
+                            params.push(KeyValue::new(name, value));
+                            url = build_url_with_query(&url, &params);
+                        }
+                    }
+                }
+            }
+        }
+        let timeout_ms = self.timeout_setting(cx).0;
+        apilogue_core::CurlRequest {
+            method: self.method.as_str().to_string(),
+            url,
+            headers,
+            body,
+            basic_auth,
+            follow_redirects: self.follow_redirects,
+            timeout_ms: if timeout_ms == 30_000 {
+                None
+            } else {
+                Some(timeout_ms)
+            },
+        }
+    }
+
+    /// Build a cURL command for the current editor request and copy it.
+    pub fn copy_curl(&mut self, cx: &mut Context<Self>) {
+        let request = self.curl_request_from_editor(cx);
+        let command = apilogue_core::export_curl(&request);
+        cx.write_to_clipboard(ClipboardItem::new_string(command));
+        self.curl_copied = true;
+        cx.notify();
+    }
+
+    pub fn open_curl_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_curl_import = true;
+        self.curl_error = None;
+        self.curl_input.update(cx, |state, cx| {
+            state.set_value(String::new(), window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn close_curl_import(&mut self, cx: &mut Context<Self>) {
+        self.show_curl_import = false;
+        self.curl_error = None;
+        cx.notify();
+    }
+
+    /// Parse the pasted cURL command and add it as a new saved request.
+    pub fn submit_curl_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.curl_input.read(cx).value().to_string();
+        let parsed = match apilogue_core::parse_curl(&text) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                self.curl_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let id = new_id("req");
+        let name = curl_name_from_url(&parsed.url);
+        let headers_text = parsed
+            .headers
+            .iter()
+            .filter(|h| h.enabled)
+            .map(|h| format!("{}: {}", h.name, h.value))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let auth = match &parsed.basic_auth {
+            Some((user, pass)) => AuthData {
+                kind: "basic".into(),
+                username: user.clone(),
+                password: pass.clone(),
+                ..AuthData::default()
+            },
+            None => AuthData::default(),
+        };
+        let request = RequestData {
+            id: id.clone(),
+            name,
+            method: parsed.method.clone(),
+            url: parsed.url.clone(),
+            headers_text,
+            body_text: parsed.body.unwrap_or_default(),
+            auth,
+            timeout_ms: parsed.timeout_ms.unwrap_or(30_000).max(1),
+            follow_redirects: parsed.follow_redirects,
+        };
+
+        let mut target = self
+            .active_request
+            .as_deref()
+            .and_then(|rid| self.collection_id_of_request(rid))
+            .or_else(|| self.collections.first().map(|c| c.id.clone()));
+        if target.is_none() {
+            self.collections.push(CollectionData {
+                id: new_id("col"),
+                name: "导入的请求".into(),
+                requests: Vec::new(),
+            });
+            target = self.collections.last().map(|c| c.id.clone());
+        }
+        if let Some(cid) = target {
+            if let Some(col) = self.collections.iter_mut().find(|c| c.id == cid) {
+                col.requests.push(request);
+            }
+            self.collapsed_collections.retain(|c| c != &cid);
+        }
+        self.show_curl_import = false;
+        self.curl_error = None;
+        self.open_request(id, window, cx);
     }
 
     /* ----------------------------- webdav sync ----------------------------- */
@@ -1926,6 +2149,73 @@ impl ApilogueApp {
         self.persist(cx);
     }
 
+    /// Create a new empty environment and switch to it.
+    pub fn add_environment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_viewed_scope(cx);
+        let id = new_id("env");
+        self.environments.push(EnvironmentData {
+            id: id.clone(),
+            name: "新建环境".into(),
+            variables: Vec::new(),
+        });
+        self.viewing_global = false;
+        self.active_environment = id;
+        self.rebuild_env_rows(window, cx);
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Duplicate an environment (with all its variables) and switch to the copy.
+    pub fn duplicate_environment(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_viewed_scope(cx);
+        let Some(idx) = self.environments.iter().position(|e| e.id == id) else {
+            return;
+        };
+        let mut copy = self.environments[idx].clone();
+        let new_id = new_id("env");
+        copy.id = new_id.clone();
+        copy.name = format!("{} 副本", copy.name);
+        self.environments.insert(idx + 1, copy);
+        self.viewing_global = false;
+        self.active_environment = new_id;
+        self.rebuild_env_rows(window, cx);
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Delete an environment (the last remaining one cannot be deleted).
+    pub fn delete_environment(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.environments.len() <= 1 {
+            return;
+        }
+        let Some(pos) = self.environments.iter().position(|e| e.id == id) else {
+            return;
+        };
+        self.sync_viewed_scope(cx);
+        let was_active = self.active_environment == id;
+        self.environments.remove(pos);
+        if self.rename_target == Some(RenameTarget::Environment(id.to_string())) {
+            self.rename_target = None;
+        }
+        let active_missing = !self
+            .environments
+            .iter()
+            .any(|e| e.id == self.active_environment);
+        if was_active || active_missing {
+            let idx = next_tab_index(self.environments.len(), pos).unwrap_or(0);
+            self.active_environment = self.environments[idx].id.clone();
+            self.viewing_global = false;
+            self.rebuild_env_rows(window, cx);
+        }
+        self.persist(cx);
+        cx.notify();
+    }
+
     pub fn toggle_env_variable_enabled(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(row) = self.env_rows.get_mut(index) {
             row.enabled = !row.enabled;
@@ -2426,6 +2716,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let curl_import = if self.show_curl_import {
+            Some(screens::workspace::curl_import_modal(self, &t, cx))
+        } else {
+            None
+        };
 
         let mut root = div()
             .relative()
@@ -2443,12 +2738,48 @@ impl Render for ApilogueApp {
         if let Some(update) = update {
             root = root.child(update);
         }
+        if let Some(modal) = curl_import {
+            root = root.child(modal);
+        }
         root
     }
 }
 
 /// Parse the raw headers editor text: one `Name: value` per line; blank lines
 /// and `#` comments are ignored; malformed lines are skipped with a warning.
+fn header_exists(headers: &[KeyValue], name: &str) -> bool {
+    headers
+        .iter()
+        .any(|h| h.enabled && h.name.eq_ignore_ascii_case(name))
+}
+
+/// Suggest a request name for an imported cURL command from its URL path / host.
+fn curl_name_from_url(url: &str) -> String {
+    let trimmed = url.trim();
+    let no_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let (host, path) = match no_query.split_once("://") {
+        Some((_, rest)) => match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        },
+        None => ("", no_query),
+    };
+    let last = path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if !last.is_empty() {
+        return last.to_string();
+    }
+    let host = host.split(':').next().unwrap_or("").trim();
+    if !host.is_empty() {
+        return host.to_string();
+    }
+    "cURL 导入".to_string()
+}
+
 fn parse_headers_text(text: &str) -> (Vec<KeyValue>, Vec<String>) {
     let mut headers = Vec::new();
     let mut notes = Vec::new();
@@ -2483,8 +2814,8 @@ mod tests {
     // Import explicitly: `use super::*` would pull gpui's `test` macro into scope
     // and shadow the built-in `#[test]` attribute.
     use super::{
-        apply_auth, default_collections, default_open_tabs, next_tab_index, parse_headers_text,
-        request_in, AuthKind, AuthLocation,
+        apply_auth, curl_name_from_url, default_collections, default_open_tabs, header_exists,
+        next_tab_index, parse_headers_text, request_in, AuthKind, AuthLocation,
     };
     use apilogue_core::{parse_query, KeyValue, Method, RequestSpec};
     use std::collections::{BTreeMap, HashSet};
@@ -2656,6 +2987,39 @@ mod tests {
         assert_eq!(tabs.first().map(String::as_str), Some("req-users-create"));
         assert_eq!(tabs.len(), 3);
         assert!(tabs.iter().all(|id| request_in(&collections, id).is_some()));
+    }
+
+    #[test]
+    fn curl_name_suggestion_uses_last_path_segment_or_host() {
+        assert_eq!(
+            curl_name_from_url("https://api.example.com/v1/users?page=2"),
+            "users"
+        );
+        assert_eq!(
+            curl_name_from_url("https://api.example.com/v1/orders/"),
+            "orders"
+        );
+        assert_eq!(
+            curl_name_from_url("https://api.example.com?x=1"),
+            "api.example.com"
+        );
+        assert_eq!(curl_name_from_url("{{base_url}}/v1/users"), "users");
+        assert_eq!(curl_name_from_url(""), "cURL 导入");
+    }
+
+    #[test]
+    fn header_lookup_is_case_insensitive_and_skips_disabled() {
+        let headers = vec![
+            KeyValue {
+                name: "Authorization".into(),
+                value: "Bearer a".into(),
+                enabled: false,
+            },
+            KeyValue::new("X-Tenant-Id", "acme"),
+        ];
+        assert!(!header_exists(&headers, "authorization"));
+        assert!(header_exists(&headers, "x-tenant-id"));
+        assert!(!header_exists(&headers, "missing"));
     }
 
     #[test]

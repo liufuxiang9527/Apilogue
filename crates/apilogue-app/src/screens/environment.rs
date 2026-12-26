@@ -1,6 +1,6 @@
 //! 02 · 环境与变量（可切换环境、编辑变量并驱动 {{变量}} 替换）
 
-use crate::app::{ApilogueApp, MainScreen, SidebarTab, View};
+use crate::app::{ApilogueApp, MainScreen, RenameTarget, SidebarTab, SyncStatus, View};
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
 use crate::ui::*;
@@ -92,7 +92,13 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
                     FontWeight::SEMIBOLD,
                 )),
         )
-        .child(icon_btn(Ic::Plus, t.text_muted, 13., 24., t.panel_2));
+        .child(
+            div()
+                .id("env-new")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| this.add_environment(window, cx)))
+                .child(icon_btn(Ic::Plus, t.text_muted, 13., 24., t.panel_2)),
+        );
 
     let mut tree = col().flex_1().min_h(px(0.)).px(px(8.)).overflow_hidden();
     for (idx, env) in app.environments.iter().enumerate() {
@@ -104,12 +110,99 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
             _ => t.warn,
         };
         let env_id = env.id.clone();
-        let row_el = env_row(&t, dot_color, env.name.clone(), &count, active)
-            .id(("env-row", idx))
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.switch_environment(env_id.clone(), window, cx);
-            }));
+        let renaming = app.rename_target == Some(RenameTarget::Environment(env_id.clone()));
+
+        let base = row()
+            .relative()
+            .h(px(30.))
+            .px(px(4.))
+            .gap(px(2.))
+            .rounded(px(7.));
+        let base = if active {
+            base.bg(t.sel).child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(7.))
+                    .w(px(2.))
+                    .h(px(16.))
+                    .rounded(px(1.))
+                    .bg(t.accent),
+            )
+        } else {
+            base
+        };
+
+        let base_main = row()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .gap(px(7.))
+            .items_center();
+        let main: AnyElement = if renaming {
+            base_main
+                .child(dot(7., dot_color))
+                .child(rename_inline_env(app, &t))
+                .into_any_element()
+        } else {
+            let id_click = env_id.clone();
+            base_main
+                .id(("env-row", idx))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.switch_environment(id_click.clone(), window, cx);
+                }))
+                .child(dot(7., dot_color))
+                .child(
+                    div().flex_1().min_w(px(0.)).overflow_hidden().child(
+                        if active {
+                            semibold(env.name.clone(), 12.5, t.text)
+                        } else {
+                            normal(env.name.clone(), 12.5, t.text_2)
+                        }
+                        .truncate(),
+                    ),
+                )
+                .into_any_element()
+        };
+
+        let mut row_el = base.child(main);
+        if !renaming {
+            row_el = row_el
+                .child(count_badge(&t, &count))
+                .child(env_btn(
+                    &t,
+                    cx,
+                    SharedString::from(format!("env-rename-{idx}")),
+                    Ic::Pencil,
+                    {
+                        let target = RenameTarget::Environment(env_id.clone());
+                        move |this, window, cx| this.begin_rename(target.clone(), window, cx)
+                    },
+                ))
+                .child(env_btn(
+                    &t,
+                    cx,
+                    SharedString::from(format!("env-dup-{idx}")),
+                    Ic::Copy,
+                    {
+                        let eid = env_id.clone();
+                        move |this, window, cx| this.duplicate_environment(&eid, window, cx)
+                    },
+                ));
+            if app.environments.len() > 1 {
+                row_el = row_el.child(env_btn(
+                    &t,
+                    cx,
+                    SharedString::from(format!("env-del-{idx}")),
+                    Ic::Trash,
+                    {
+                        let eid = env_id.clone();
+                        move |this, window, cx| this.delete_environment(&eid, window, cx)
+                    },
+                ));
+            }
+        }
         tree = tree.child(row_el);
     }
 
@@ -217,11 +310,32 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
         .child(icon_box(Ic::Cloud, t.accent_text, 16., 32., 9., t.accent_soft))
         .child(
             col()
+                .flex_1()
+                .min_w(px(0.))
                 .gap(px(2.))
-                .child(semibold("WebDAV 已同步", 12., t.text))
-                .child(normal("坚果云 · 2 分钟前", 11., t.text_faint)),
+                .child(semibold(
+                    match &app.sync_status {
+                        SyncStatus::Idle => "WebDAV 未同步",
+                        SyncStatus::Busy(_) => "WebDAV 同步中",
+                        SyncStatus::Ok(_) => "WebDAV 已同步",
+                        SyncStatus::Error(_) => "WebDAV 同步失败",
+                    },
+                    12.,
+                    t.text,
+                ))
+                .child(
+                    normal(
+                        match &app.sync_status {
+                            SyncStatus::Idle => "点击配置服务器".to_string(),
+                            SyncStatus::Busy(m) | SyncStatus::Ok(m) => m.clone(),
+                            SyncStatus::Error(_) => "点击查看详情".to_string(),
+                        },
+                        11.,
+                        t.text_faint,
+                    )
+                    .truncate(),
+                ),
         )
-        .child(div().flex_1())
         .child(icon_btn(Ic::Refresh, t.text_muted, 13., 24., t.panel_2));
 
     col()
@@ -250,41 +364,50 @@ fn count_badge(t: &Tokens, label: &str) -> Div {
         .child(mono(label, 10., t.text_faint, FontWeight::SEMIBOLD))
 }
 
-fn env_row(
+fn env_btn(
     t: &Tokens,
-    dot_color: Rgba,
-    name: String,
-    count: &str,
-    active: bool,
-) -> Div {
-    let r = row()
-        .relative()
-        .h(px(30.))
-        .px(px(7.))
-        .gap(px(7.))
-        .rounded(px(7.));
-    if active {
-        r.bg(t.sel)
-            .child(
-                div()
-                    .absolute()
-                    .left(px(0.))
-                    .top(px(7.))
-                    .w(px(2.))
-                    .h(px(16.))
-                    .rounded(px(1.))
-                    .bg(t.accent),
-            )
-            .child(dot(7., dot_color))
-            .child(semibold(name, 12.5, t.text))
-            .child(div().flex_1())
-            .child(count_badge(t, count))
-    } else {
-        r.child(dot(7., dot_color))
-            .child(normal(name, 12.5, t.text_2))
-            .child(div().flex_1())
-            .child(count_badge(t, count))
-    }
+    cx: &mut Context<ApilogueApp>,
+    id: SharedString,
+    ic: Ic,
+    handler: impl Fn(&mut ApilogueApp, &mut Window, &mut Context<ApilogueApp>) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex_none()
+        .size(px(20.))
+        .rounded(px(5.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(t.panel_3))
+        .on_click(cx.listener(move |this, _, window, cx| handler(this, window, cx)))
+        .child(icon(ic, t.text_faint, 11.))
+        .into_any_element()
+}
+
+fn rename_inline_env(app: &ApilogueApp, t: &Tokens) -> Div {
+    row()
+        .flex_1()
+        .min_w(px(0.))
+        .h(px(24.))
+        .px(px(6.))
+        .rounded(px(5.))
+        .bg(t.input)
+        .border_1()
+        .border_color(t.accent_line)
+        .child(
+            div().flex_1().min_w(px(0.)).child(
+                Input::new(&app.rename_input)
+                    .appearance(false)
+                    .bordered(false)
+                    .focus_bordered(false)
+                    .h(px(22.))
+                    .w_full()
+                    .text_size(px(11.5))
+                    .text_color(t.text),
+            ),
+        )
 }
 
 /* ----------------------------- main ----------------------------- */
@@ -370,7 +493,17 @@ fn main_area(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> An
                 .pt(px(2.))
                 .child(button(&t, BtnKind::Ghost, Some(Ic::Upload), "从 .env 导入", 28., true))
                 .child(button(&t, BtnKind::Ghost, Some(Ic::Download), "导出", 28., true))
-                .child(button(&t, BtnKind::Secondary, Some(Ic::Copy), "复制环境", 28., true))
+                .child(if viewing_global {
+                    div().into_any_element()
+                } else {
+                    let dup_id = app.active_environment.clone();
+                    button(&t, BtnKind::Secondary, Some(Ic::Copy), "复制环境", 28., true)
+                        .id("env-duplicate")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.duplicate_environment(&dup_id, window, cx)
+                        }))
+                        .into_any_element()
+                })
                 .child(
                     button(&t, BtnKind::Primary, Some(Ic::Plus), "新增变量", 28., true)
                         .id("env-add-var")

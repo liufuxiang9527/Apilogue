@@ -362,11 +362,23 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
                     )),
             )
             .child(
-                div()
-                    .id("col-new")
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| this.add_collection(cx)))
-                    .child(icon_btn(Ic::Plus, t.text_muted, 13., 24., t.panel_2)),
+                row()
+                    .child(
+                        div()
+                            .id("curl-import-open")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_curl_import(window, cx)
+                            }))
+                            .child(icon_btn(Ic::Terminal, t.text_muted, 13., 24., t.panel_2)),
+                    )
+                    .child(
+                        div()
+                            .id("col-new")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.add_collection(cx)))
+                            .child(icon_btn(Ic::Plus, t.text_muted, 13., 24., t.panel_2)),
+                    ),
             );
 
         let mut list = col().px(px(8.)).pb(px(8.)).gap(px(1.));
@@ -670,6 +682,17 @@ fn request_leaf(
             .child(tree_btn(
                 t,
                 cx,
+                SharedString::from(format!("req-copy-{}", req.id)),
+                Ic::Copy,
+                t.text_faint,
+                {
+                    let id = req.id.clone();
+                    move |this, window, cx| this.duplicate_request(&id, window, cx)
+                },
+            ))
+            .child(tree_btn(
+                t,
+                cx,
                 SharedString::from(format!("req-rename-{}", req.id)),
                 Ic::Pencil,
                 t.text_faint,
@@ -899,6 +922,30 @@ fn request_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
                         .border_color(t.line)
                         .child(icon(Ic::Braces, t.text_muted, 12.))
                         .child(normal("格式化", 11., t.text_muted)),
+                )
+                .child(
+                    row()
+                        .id("req-copy-curl")
+                        .h(px(24.))
+                        .px(px(8.))
+                        .gap(px(5.))
+                        .rounded(px(6.))
+                        .bg(if app.curl_copied { t.accent_soft } else { t.panel })
+                        .border_1()
+                        .border_color(if app.curl_copied { t.accent_line } else { t.line })
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.panel_2))
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_curl(cx)))
+                        .child(icon(
+                            if app.curl_copied { Ic::Check } else { Ic::Copy },
+                            if app.curl_copied { t.accent_text } else { t.text_muted },
+                            12.,
+                        ))
+                        .child(normal(
+                            if app.curl_copied { "已复制 cURL" } else { "复制为 cURL" },
+                            11.,
+                            if app.curl_copied { t.accent_text } else { t.text_muted },
+                        )),
                 )
                 .child(
                     div()
@@ -2608,4 +2655,136 @@ fn kv_line(
         r = r.child(mono(",", 12.5, t.syn_punc, FontWeight::NORMAL));
     }
     r
+}
+
+/// Modal overlay for pasting a cURL command (REQ-18).
+pub fn curl_import_modal(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+
+    let header = row()
+        .justify_between()
+        .px(px(16.))
+        .pt(px(14.))
+        .pb(px(10.))
+        .child(
+            row()
+                .gap(px(10.))
+                .child(icon_box(Ic::Terminal, t.accent_text, 16., 32., 9., t.accent_soft))
+                .child(
+                    col()
+                        .gap(px(2.))
+                        .child(bold("导入 cURL", 14., t.text))
+                        .child(normal(
+                            "粘贴 curl 命令，自动解析方法 / URL / Headers / Body / 认证",
+                            11.,
+                            t.text_muted,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .id("curl-close-x")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.close_curl_import(cx)))
+                .child(icon_btn(Ic::Close, t.text_muted, 12., 24., t.panel_2)),
+        );
+
+    let editor = div()
+        .mx(px(16.))
+        .h(px(220.))
+        .rounded(px(9.))
+        .bg(t.code_bg)
+        .border_1()
+        .border_color(t.line)
+        .overflow_hidden()
+        .child(
+            div().size_full().px(px(12.)).py(px(10.)).child(
+                Textarea::new(&app.curl_input)
+                    .appearance(false)
+                    .bordered(false)
+                    .h(px(198.))
+                    .w_full()
+                    .text_size(px(12.))
+                    .font_family(MONO_FONT)
+                    .text_color(t.text),
+            ),
+        );
+
+    let feedback: AnyElement = match &app.curl_error {
+        Some(err) => row()
+            .mx(px(16.))
+            .mt(px(10.))
+            .px(px(10.))
+            .py(px(8.))
+            .gap(px(7.))
+            .rounded(px(8.))
+            .bg(t.danger_soft)
+            .border_1()
+            .border_color(alpha_hex(0xf87171, 0.28))
+            .child(icon(Ic::Alert, t.danger_text, 13.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(paragraph(err.clone(), 11., t.danger_text)),
+            )
+            .into_any_element(),
+        None => row()
+            .items_start()
+            .mx(px(16.))
+            .mt(px(10.))
+            .gap(px(6.))
+            .child(icon(Ic::Info, t.text_faint, 12.))
+            .child(
+                div().flex_1().min_w(px(0.)).child(paragraph(
+                    "支持 -X / -H / --data-raw / --data / --url / -u / -L / --max-time / -G / --json；续行符 \\、`、^ 均可识别；导入后会作为新请求保存到当前集合。",
+                    10.5,
+                    t.text_faint,
+                )),
+            )
+            .into_any_element(),
+    };
+
+    let footer = row()
+        .justify_end()
+        .gap(px(8.))
+        .px(px(16.))
+        .pt(px(14.))
+        .pb(px(14.))
+        .child(
+            button(&t, BtnKind::Secondary, None, "取消", 32., false)
+                .id("curl-cancel")
+                .on_click(cx.listener(|this, _, _, cx| this.close_curl_import(cx))),
+        )
+        .child(
+            button(&t, BtnKind::Primary, Some(Ic::Check), "导入为请求", 32., false)
+                .id("curl-submit")
+                .on_click(cx.listener(|this, _, window, cx| this.submit_curl_import(window, cx))),
+        );
+
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x040912a6))
+        .child(
+            col()
+                .w(px(640.))
+                .rounded(px(14.))
+                .bg(t.panel)
+                .border_1()
+                .border_color(t.line)
+                .overflow_hidden()
+                .child(header)
+                .child(editor)
+                .child(feedback)
+                .child(footer),
+        )
+        .into_any_element()
 }

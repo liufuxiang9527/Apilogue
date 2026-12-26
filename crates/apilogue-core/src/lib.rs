@@ -7,10 +7,12 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
+mod curl;
 mod model;
 mod query;
 mod template;
 
+pub use curl::{export_curl, parse_curl, CurlRequest};
 pub use model::{human_size, Body, KeyValue, Method, RequestSpec};
 pub use query::{build_url_with_query, parse_query, split_url};
 pub use template::{resolve_template, TemplateResult};
