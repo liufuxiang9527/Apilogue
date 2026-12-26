@@ -12,8 +12,8 @@ mod model;
 mod query;
 mod template;
 
-pub use curl::{export_curl, parse_curl, CurlRequest};
-pub use model::{human_size, Body, KeyValue, Method, RequestSpec};
+pub use curl::{export_curl, parse_curl, CurlFormField, CurlRequest};
+pub use model::{guess_content_type, human_size, Body, FormField, KeyValue, Method, RequestSpec};
 pub use query::{build_url_with_query, parse_query, split_url};
 pub use template::{resolve_template, TemplateResult};
 
@@ -36,6 +36,10 @@ pub enum PrepareError {
     UnsupportedScheme { scheme: String },
     InvalidHeader { name: String },
     InvalidTimeout,
+    /// A file field / binary body has no path selected.
+    EmptyFile { field: String },
+    /// A file field / binary body path could not be read.
+    FileRead { path: String, reason: String },
 }
 
 impl fmt::Display for PrepareError {
@@ -53,6 +57,12 @@ impl fmt::Display for PrepareError {
                 write!(f, "Header 名称非法：`{name}`")
             }
             PrepareError::InvalidTimeout => write!(f, "超时时间必须大于 0"),
+            PrepareError::EmptyFile { field } => {
+                write!(f, "文件字段 `{field}` 未选择文件，请填写或选择文件路径")
+            }
+            PrepareError::FileRead { path, reason } => {
+                write!(f, "无法读取文件 `{path}`：{reason}")
+            }
         }
     }
 }
@@ -118,9 +128,18 @@ pub fn prepare(
         headers.push((name, value_res.text));
     }
 
+    let has_content_type = |headers: &[(String, String)]| {
+        headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+    };
+
     let body = match &request.body {
         None => None,
-        Some(Body::Raw { content_type, content }) => {
+        Some(Body::Raw {
+            content_type,
+            content,
+        }) => {
             let resolved_body = resolve_template(content, vars);
             warnings.extend(
                 resolved_body
@@ -128,10 +147,82 @@ pub fn prepare(
                     .iter()
                     .map(|v| format!("请求体中的变量 `{v}` 未定义")),
             );
-            if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+            if !has_content_type(&headers) {
                 headers.push(("Content-Type".to_string(), content_type.clone()));
             }
             Some(resolved_body.text.into_bytes())
+        }
+        Some(Body::FormData { fields }) => {
+            let (bytes, boundary) = build_multipart(fields, vars, &mut warnings)?;
+            if !has_content_type(&headers) {
+                headers.push((
+                    "Content-Type".to_string(),
+                    format!("multipart/form-data; boundary={boundary}"),
+                ));
+            }
+            Some(bytes)
+        }
+        Some(Body::UrlEncoded { fields }) => {
+            let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+            for field in fields {
+                if !field.enabled {
+                    continue;
+                }
+                let name_res = resolve_template(field.name.trim(), vars);
+                warnings.extend(
+                    name_res
+                        .missing
+                        .iter()
+                        .map(|v| format!("表单字段名中的变量 `{v}` 未定义")),
+                );
+                let name = name_res.text.trim().to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                let value_res = resolve_template(&field.value, vars);
+                warnings.extend(
+                    value_res
+                        .missing
+                        .iter()
+                        .map(|v| format!("表单字段 `{name}` 中的变量 `{v}` 未定义")),
+                );
+                serializer.append_pair(&name, &value_res.text);
+            }
+            if !has_content_type(&headers) {
+                headers.push((
+                    "Content-Type".to_string(),
+                    "application/x-www-form-urlencoded".to_string(),
+                ));
+            }
+            Some(serializer.finish().into_bytes())
+        }
+        Some(Body::Binary { path, content_type }) => {
+            let resolved_path = resolve_template(path.trim(), vars);
+            warnings.extend(
+                resolved_path
+                    .missing
+                    .iter()
+                    .map(|v| format!("文件路径中的变量 `{v}` 未定义")),
+            );
+            let path_text = resolved_path.text.trim().to_string();
+            if path_text.is_empty() {
+                return Err(PrepareError::EmptyFile {
+                    field: "binary".to_string(),
+                });
+            }
+            let bytes = std::fs::read(&path_text).map_err(|e| PrepareError::FileRead {
+                path: path_text.clone(),
+                reason: e.to_string(),
+            })?;
+            if !has_content_type(&headers) {
+                let ctype = if content_type.trim().is_empty() {
+                    guess_content_type(&path_text).to_string()
+                } else {
+                    content_type.clone()
+                };
+                headers.push(("Content-Type".to_string(), ctype));
+            }
+            Some(bytes)
         }
     };
 
@@ -151,6 +242,125 @@ pub fn prepare(
         },
         warnings,
     ))
+}
+
+struct MultipartPart {
+    name: String,
+    filename: Option<String>,
+    content_type: Option<String>,
+    bytes: Vec<u8>,
+}
+
+/// Build a deterministic `multipart/form-data` payload. The boundary is derived
+/// from the part contents so identical inputs always produce identical bytes.
+fn build_multipart(
+    fields: &[FormField],
+    vars: &BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
+) -> Result<(Vec<u8>, String), PrepareError> {
+    let mut parts: Vec<MultipartPart> = Vec::new();
+    for field in fields {
+        if !field.enabled {
+            continue;
+        }
+        let name_res = resolve_template(field.name.trim(), vars);
+        warnings.extend(
+            name_res
+                .missing
+                .iter()
+                .map(|v| format!("表单字段名中的变量 `{v}` 未定义")),
+        );
+        let name = name_res.text.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let value_res = resolve_template(&field.value, vars);
+        let label = if field.is_file {
+            "文件字段"
+        } else {
+            "表单字段"
+        };
+        warnings.extend(
+            value_res
+                .missing
+                .iter()
+                .map(|v| format!("{label} `{name}` 中的变量 `{v}` 未定义")),
+        );
+        if field.is_file {
+            let path = value_res.text.trim();
+            if path.is_empty() {
+                warnings.push(format!("文件字段 `{name}` 未选择文件，已忽略"));
+                continue;
+            }
+            let bytes = std::fs::read(path).map_err(|e| PrepareError::FileRead {
+                path: path.to_string(),
+                reason: e.to_string(),
+            })?;
+            let filename = std::path::Path::new(path)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "file".to_string());
+            parts.push(MultipartPart {
+                name,
+                filename: Some(filename),
+                content_type: Some(guess_content_type(path).to_string()),
+                bytes,
+            });
+        } else {
+            parts.push(MultipartPart {
+                name,
+                filename: None,
+                content_type: None,
+                bytes: value_res.text.into_bytes(),
+            });
+        }
+    }
+
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in &parts {
+        for b in part
+            .name
+            .bytes()
+            .chain(part.filename.iter().flat_map(|f| f.bytes()))
+            .chain(part.bytes.iter().copied())
+        {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    let boundary = format!("----ApilogueFormBoundary{hash:016x}");
+    let mut out: Vec<u8> = Vec::new();
+    let safe = |s: &str| s.replace('"', "\\\"").replace(['\r', '\n'], " ");
+    for part in &parts {
+        out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        let name = safe(&part.name);
+        match &part.filename {
+            Some(filename) => {
+                out.extend_from_slice(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{name}\"; filename=\"{}\"\r\n",
+                        safe(filename)
+                    )
+                    .as_bytes(),
+                );
+                let ctype = part
+                    .content_type
+                    .as_deref()
+                    .unwrap_or("application/octet-stream");
+                out.extend_from_slice(format!("Content-Type: {ctype}\r\n\r\n").as_bytes());
+            }
+            None => {
+                out.extend_from_slice(
+                    format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+                );
+            }
+        }
+        out.extend_from_slice(&part.bytes);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    Ok((out, boundary))
 }
 
 fn is_valid_header_name(name: &str) -> bool {
@@ -378,5 +588,123 @@ mod tests {
         assert_eq!(Method::from_name("TRACE"), None);
         assert_eq!(Method::Post.next(), Method::Put);
         assert_eq!(Method::Options.next(), Method::Get);
+    }
+
+    #[test]
+    fn urlencoded_body_encodes_and_resolves_variables() {
+        let mut spec = RequestSpec::new(Method::Post, "https://api.example.com/login");
+        spec.body = Some(Body::UrlEncoded {
+            fields: vec![
+                FormField::text("name", "林 知夏"),
+                FormField::text("token", "{{token}}"),
+                FormField {
+                    name: "missing".into(),
+                    value: "{{nope}}".into(),
+                    is_file: false,
+                    enabled: true,
+                },
+                FormField {
+                    name: "off".into(),
+                    value: "x".into(),
+                    is_file: false,
+                    enabled: false,
+                },
+            ],
+        });
+        let vars = BTreeMap::from([("token".to_string(), "a&b".to_string())]);
+        let (prepared, warnings) = prepare(&spec, &vars).unwrap();
+        assert_eq!(
+            String::from_utf8(prepared.body.unwrap()).unwrap(),
+            "name=%E6%9E%97+%E7%9F%A5%E5%A4%8F&token=a%26b&missing=%7B%7Bnope%7D%7D"
+        );
+        assert!(prepared.headers.iter().any(|(k, v)| {
+            k == "Content-Type" && v == "application/x-www-form-urlencoded"
+        }));
+        assert!(warnings.iter().any(|w| w.contains("nope")));
+    }
+
+    #[test]
+    fn multipart_contains_text_and_file_parts_with_boundary() {
+        let path = std::env::temp_dir().join(format!(
+            "apilogue-multipart-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"hello file").unwrap();
+        let mut spec = RequestSpec::new(Method::Post, "https://api.example.com/upload");
+        spec.body = Some(Body::FormData {
+            fields: vec![
+                FormField::text("title", "Hello {{name}}"),
+                FormField::file("avatar", path.to_string_lossy().to_string()),
+                FormField::file("skipped", ""),
+            ],
+        });
+        let vars = BTreeMap::from([("name".to_string(), "世界".to_string())]);
+        let (prepared, warnings) = prepare(&spec, &vars).unwrap();
+        let ctype = prepared
+            .headers
+            .iter()
+            .find(|(k, _)| k == "Content-Type")
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        assert!(ctype.starts_with("multipart/form-data; boundary="));
+        let boundary = ctype.split("boundary=").nth(1).unwrap().to_string();
+        let body = String::from_utf8(prepared.body.unwrap()).unwrap();
+        assert!(body.contains(&format!("--{boundary}\r\n")));
+        assert!(body.contains("Content-Disposition: form-data; name=\"title\""));
+        assert!(body.contains("Hello 世界"));
+        assert!(body.contains("name=\"avatar\"; filename=\"apilogue-multipart-"));
+        assert!(body.contains("Content-Type: text/plain; charset=utf-8"));
+        assert!(body.contains("hello file"));
+        assert!(body.ends_with(&format!("--{boundary}--\r\n")));
+        assert!(warnings.iter().any(|w| w.contains("未选择文件")));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn binary_body_reads_file_and_reports_missing_paths() {
+        let path = std::env::temp_dir().join(format!(
+            "apilogue-binary-{}.png",
+            std::process::id()
+        ));
+        std::fs::write(&path, [0x89, 0x50, 0x4e, 0x47]).unwrap();
+        let mut spec = RequestSpec::new(Method::Put, "https://api.example.com/blob");
+        spec.body = Some(Body::Binary {
+            path: path.to_string_lossy().to_string(),
+            content_type: String::new(),
+        });
+        let (prepared, _) = prepare(&spec, &BTreeMap::new()).unwrap();
+        assert_eq!(prepared.body.unwrap(), vec![0x89, 0x50, 0x4e, 0x47]);
+        assert!(prepared
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Content-Type" && v == "image/png"));
+        let _ = std::fs::remove_file(&path);
+
+        spec.body = Some(Body::Binary {
+            path: "  ".into(),
+            content_type: String::new(),
+        });
+        assert_eq!(
+            prepare(&spec, &BTreeMap::new()).unwrap_err(),
+            PrepareError::EmptyFile {
+                field: "binary".into()
+            }
+        );
+        spec.body = Some(Body::Binary {
+            path: "definitely-missing-apilogue-file.bin".into(),
+            content_type: String::new(),
+        });
+        assert!(matches!(
+            prepare(&spec, &BTreeMap::new()).unwrap_err(),
+            PrepareError::FileRead { .. }
+        ));
+    }
+
+    #[test]
+    fn content_type_guess_covers_common_extensions() {
+        assert_eq!(guess_content_type("a/b/data.json"), "application/json");
+        assert_eq!(guess_content_type("C:\\tmp\\photo.JPG"), "image/jpeg");
+        assert_eq!(guess_content_type("notes.txt"), "text/plain; charset=utf-8");
+        assert_eq!(guess_content_type("noext"), "application/octet-stream");
     }
 }

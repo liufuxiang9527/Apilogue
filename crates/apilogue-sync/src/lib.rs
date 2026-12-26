@@ -9,7 +9,7 @@
 //! History, theme and the WebDAV connection settings are intentionally not synced.
 
 use apilogue_storage::{
-    AuthData, CollectionData, EnvironmentData, VariableData, WebDavData,
+    AuthData, CollectionData, EnvironmentData, FormFieldData, VariableData, WebDavData,
 };
 use reqwest::blocking::Client;
 use reqwest::header::CONTENT_TYPE;
@@ -23,7 +23,7 @@ use url::Url;
 
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const DATA_FILE: &str = "workspace.json";
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 3;
 
 /* ----------------------------- data ----------------------------- */
 
@@ -35,6 +35,10 @@ pub struct SyncSnapshot {
     pub method: String,
     pub headers_text: String,
     pub body_text: String,
+    /// Body kind (`none` / `raw` / `form_data` / `urlencoded` / `binary`; empty = legacy auto).
+    pub body_mode: String,
+    pub form_fields: Vec<FormFieldData>,
+    pub binary_path: String,
     pub auth: AuthData,
     pub timeout_ms: u64,
     pub follow_redirects: bool,
@@ -52,6 +56,9 @@ impl Default for SyncSnapshot {
             method: "GET".into(),
             headers_text: String::new(),
             body_text: String::new(),
+            body_mode: String::new(),
+            form_fields: Vec::new(),
+            binary_path: String::new(),
             auth: AuthData::default(),
             timeout_ms: 30_000,
             follow_redirects: true,
@@ -662,6 +669,9 @@ mod tests {
             method: "POST".into(),
             headers_text: "Accept: application/json".into(),
             body_text: "{\"name\":\"林知夏\"}".into(),
+            body_mode: "form_data".into(),
+            form_fields: vec![FormFieldData::new("name", "林知夏", false, true)],
+            binary_path: String::new(),
             timeout_ms: 30_000,
             follow_redirects: true,
             active_environment: "dev".into(),
@@ -693,6 +703,9 @@ mod tests {
                     url: format!("{{{{base_url}}}}/v1/users?tag={tag}"),
                     headers_text: "Accept: application/json".into(),
                     body_text: "{\"name\":\"林知夏\"}".into(),
+                    body_mode: "raw".into(),
+                    form_fields: Vec::new(),
+                    binary_path: String::new(),
                     auth: AuthData::default(),
                     timeout_ms: 30_000,
                     follow_redirects: true,
@@ -856,6 +869,9 @@ mod tests {
         let snapshot: SyncSnapshot = serde_json::from_str(legacy).unwrap();
         assert_eq!(snapshot.url, "https://api.example.com");
         assert!(snapshot.collections.is_empty());
+        assert!(snapshot.body_mode.is_empty());
+        assert!(snapshot.form_fields.is_empty());
+        assert!(snapshot.binary_path.is_empty());
         assert_eq!(snapshot.timeout_ms, 30_000);
     }
 

@@ -1,8 +1,8 @@
 ﻿//! 01 · 请求工作区（深色主界面）
 
 use crate::app::{
-    ApilogueApp, AuthKind, AuthLocation, BodyMode, MainScreen, RenameTarget, RequestTab,
-    ResponseState, ResponseTab, SettingsTab, SidebarTab, SyncStatus, View,
+    ApilogueApp, AuthKind, AuthLocation, BodyMode, MainScreen, RenameTarget, RequestBodyKind,
+    RequestTab, ResponseState, ResponseTab, SettingsTab, SidebarTab, SyncStatus, View,
 };
 use apilogue_storage::{CollectionData, RequestData};
 use crate::icons::{icon, Ic};
@@ -886,12 +886,32 @@ fn request_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
             !line.is_empty() && !line.starts_with('#') && line.contains(':')
         })
         .count();
-    let body_badge = if body_text.trim().is_empty() {
-        Some("none".to_string())
-    } else if serde_json::from_str::<serde_json::Value>(&body_text).is_ok() {
-        Some("raw · JSON".to_string())
-    } else {
-        Some("raw · Text".to_string())
+    let body_badge = match app.request_body_kind {
+        RequestBodyKind::None => Some("none".to_string()),
+        RequestBodyKind::Raw => {
+            if body_text.trim().is_empty() {
+                Some("raw".to_string())
+            } else if serde_json::from_str::<serde_json::Value>(&body_text).is_ok() {
+                Some("raw · JSON".to_string())
+            } else {
+                Some("raw · Text".to_string())
+            }
+        }
+        RequestBodyKind::FormData => Some(format!(
+            "form-data {}",
+            app.form_rows
+                .iter()
+                .filter(|r| r.enabled && !r.key.read(cx).value().trim().is_empty())
+                .count()
+        )),
+        RequestBodyKind::UrlEncoded => Some(format!(
+            "urlencoded {}",
+            app.form_rows
+                .iter()
+                .filter(|r| r.enabled && !r.key.read(cx).value().trim().is_empty())
+                .count()
+        )),
+        RequestBodyKind::Binary => Some("binary".to_string()),
     };
 
     let current_tab = app.request_tab;
@@ -1082,9 +1102,79 @@ fn editor_shell(t: &Tokens) -> Div {
 
 fn body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
+    let current = app.request_body_kind;
+    let kind_btn = |kind: RequestBodyKind, label: &'static str, id: &'static str| -> AnyElement {
+        let active = current == kind;
+        let base = row()
+            .h(px(24.))
+            .px(px(9.))
+            .rounded(px(6.))
+            .border_1()
+            .cursor_pointer();
+        let el = if active {
+            base.bg(t.accent_soft)
+                .border_color(t.accent_line)
+                .child(semibold(label, 11., t.accent_text))
+        } else {
+            base.bg(t.panel)
+                .border_color(t.line)
+                .hover(move |s| s.bg(t.panel_2))
+                .child(normal(label, 11., t.text_muted))
+        };
+        el.id(id)
+            .on_click(cx.listener(move |this, _, _, cx| this.set_request_body_kind(kind, cx)))
+            .into_any_element()
+    };
+    let switcher = row()
+        .flex_none()
+        .gap(px(4.))
+        .mb(px(6.))
+        .child(kind_btn(RequestBodyKind::None, "无", "body-kind-none"))
+        .child(kind_btn(RequestBodyKind::Raw, "raw", "body-kind-raw"))
+        .child(kind_btn(RequestBodyKind::FormData, "form-data", "body-kind-form"))
+        .child(kind_btn(
+            RequestBodyKind::UrlEncoded,
+            "x-www-form-urlencoded",
+            "body-kind-urlencoded",
+        ))
+        .child(kind_btn(RequestBodyKind::Binary, "binary", "body-kind-binary"));
+
+    let content: AnyElement = match current {
+        RequestBodyKind::None => editor_shell(&t)
+            .items_center()
+            .justify_center()
+            .child(
+                col()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(icon(Ic::Braces, t.text_faint, 18.))
+                    .child(normal("无请求体", 11.5, t.text_muted))
+                    .child(normal(
+                        "选择 raw / form-data / x-www-form-urlencoded / binary 编辑请求体",
+                        10.5,
+                        t.text_faint,
+                    )),
+            )
+            .into_any_element(),
+        RequestBodyKind::Raw => raw_body_editor(app, &t, cx),
+        RequestBodyKind::FormData => form_body_editor(app, &t, cx, true),
+        RequestBodyKind::UrlEncoded => form_body_editor(app, &t, cx, false),
+        RequestBodyKind::Binary => binary_body_editor(app, &t, cx),
+    };
+
+    col()
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .child(switcher)
+        .child(content)
+        .into_any_element()
+}
+
+fn raw_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let line_count = app.body_input.read(cx).value().lines().count().max(1);
-    editor_shell(&t)
-        .child(gutter(&t, line_count.min(20)))
+    editor_shell(t)
+        .child(gutter(t, line_count.min(20)))
         .child(
             div()
                 .flex_1()
@@ -1103,6 +1193,307 @@ fn body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                         .text_color(t.code_fg),
                 ),
         )
+        .into_any_element()
+}
+
+fn mini_box(t: &Tokens, enabled: bool) -> Div {
+    if enabled {
+        div()
+            .flex_none()
+            .size(px(15.))
+            .rounded(px(4.))
+            .bg(t.accent)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon(Ic::Check, t.on_accent, 10.))
+    } else {
+        div()
+            .flex_none()
+            .size(px(15.))
+            .rounded(px(4.))
+            .bg(t.input)
+            .border_1()
+            .border_color(t.line_3)
+    }
+}
+
+fn body_input_widget(entity: &Entity<gpui_kit::component::input::InputState>, color: Rgba) -> Input {
+    Input::new(entity)
+        .appearance(false)
+        .bordered(false)
+        .focus_bordered(false)
+        .h(px(28.))
+        .w_full()
+        .text_size(px(12.))
+        .font_family(MONO_FONT)
+        .text_color(color)
+}
+
+fn form_row(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    idx: usize,
+    allow_files: bool,
+) -> AnyElement {
+    let Some(row_data) = app.form_rows.get(idx) else {
+        return div().into_any_element();
+    };
+    let mut row_el = row()
+        .h(px(38.))
+        .px(px(10.))
+        .gap(px(8.))
+        .border_b_1()
+        .border_color(t.line)
+        .child(
+            div()
+                .id(("form-check", idx))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.toggle_form_row_enabled(idx, window, cx);
+                }))
+                .child(mini_box(t, row_data.enabled)),
+        );
+    if allow_files {
+        row_el = row_el.child(
+            row()
+                .id(("form-type", idx))
+                .h(px(22.))
+                .px(px(7.))
+                .rounded(px(5.))
+                .bg(if row_data.is_file { t.m_put_bg } else { t.panel_2 })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.toggle_form_row_file(idx, window, cx);
+                }))
+                .child(normal(
+                    if row_data.is_file { "文件" } else { "文本" },
+                    10.5,
+                    if row_data.is_file { t.m_put } else { t.text_muted },
+                )),
+        );
+    } else {
+        row_el = row_el.child(
+            div()
+                .w(px(30.))
+                .child(normal("字段", 10.5, t.text_faint)),
+        );
+    }
+    row_el = row_el
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .child(body_input_widget(&row_data.key, t.text)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .child(body_input_widget(&row_data.value, t.text_2)),
+        );
+    if allow_files && row_data.is_file {
+        row_el = row_el.child(
+            row()
+                .id(("form-pick", idx))
+                .h(px(24.))
+                .px(px(8.))
+                .gap(px(4.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(t.line)
+                .bg(t.panel)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.pick_form_file(idx, window, cx);
+                }))
+                .child(icon(Ic::Folder, t.text_muted, 11.))
+                .child(normal("选择", 10.5, t.text_muted)),
+        );
+    }
+    row_el = row_el.child(
+        div()
+            .id(("form-del", idx))
+            .rounded(px(7.))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.delete_form_row(idx, window, cx);
+            }))
+            .child(icon_btn(Ic::Trash, t.text_faint, 12., 24., t.danger_soft)),
+    );
+    row_el.into_any_element()
+}
+
+fn form_body_editor(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    allow_files: bool,
+) -> AnyElement {
+    let t = *t;
+    let mut rows = col().w_full();
+    if app.form_rows.is_empty() {
+        rows = rows.child(
+            row()
+                .h(px(58.))
+                .px(px(12.))
+                .justify_center()
+                .child(normal(
+                    if allow_files {
+                        "暂无表单字段，点击下方「添加文本字段」或「添加文件字段」"
+                    } else {
+                        "暂无字段，点击下方「添加字段」"
+                    },
+                    11.5,
+                    t.text_faint,
+                )),
+        );
+    }
+    for idx in 0..app.form_rows.len() {
+        rows = rows.child(form_row(app, &t, cx, idx, allow_files));
+    }
+
+    let mut footer = row()
+        .gap(px(8.))
+        .px(px(12.))
+        .py(px(8.))
+        .border_t_1()
+        .border_color(t.line)
+        .child(
+            row()
+                .id("form-add-text")
+                .h(px(24.))
+                .px(px(8.))
+                .gap(px(4.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(t.line)
+                .bg(t.panel)
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| this.add_form_row(false, window, cx)))
+                .child(icon(Ic::Plus, t.text_muted, 11.))
+                .child(normal(
+                    if allow_files { "添加文本字段" } else { "添加字段" },
+                    11.,
+                    t.text_muted,
+                )),
+        );
+    if allow_files {
+        footer = footer.child(
+            row()
+                .id("form-add-file")
+                .h(px(24.))
+                .px(px(8.))
+                .gap(px(4.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(t.line)
+                .bg(t.panel)
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| this.add_form_row(true, window, cx)))
+                .child(icon(Ic::Plus, t.text_muted, 11.))
+                .child(normal("添加文件字段", 11., t.text_muted)),
+        );
+    }
+    footer = footer.child(div().flex_1()).child(normal(
+        if allow_files {
+            "multipart/form-data；Content-Type 与 boundary 发送时自动生成"
+        } else {
+            "application/x-www-form-urlencoded；发送时按键值对编码"
+        },
+        10.,
+        t.text_faint,
+    ));
+
+    div()
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .flex()
+        .flex_col()
+        .bg(t.code_bg)
+        .border_1()
+        .border_color(t.line)
+        .rounded(px(10.))
+        .overflow_hidden()
+        .child(
+            div()
+                .id("form-table-scroll")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .child(rows),
+        )
+        .child(footer)
+        .into_any_element()
+}
+
+fn binary_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let t = *t;
+    let path = app.binary_path_input.read(cx).value().trim().to_string();
+    let hint = if path.is_empty() {
+        "尚未选择文件；发送前请填写或选择文件路径".to_string()
+    } else {
+        format!(
+            "将以文件原始字节发送；Content-Type 自动推断为 {}",
+            apilogue_core::guess_content_type(&path)
+        )
+    };
+    editor_shell(&t)
+        .flex_col()
+        .p(px(14.))
+        .gap(px(10.))
+        .child(
+            row()
+                .gap(px(8.))
+                .child(
+                    row()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h(px(34.))
+                        .px(px(10.))
+                        .gap(px(8.))
+                        .rounded(px(8.))
+                        .bg(t.input)
+                        .border_1()
+                        .border_color(t.line)
+                        .child(icon(Ic::File, t.text_muted, 13.))
+                        .child(
+                            div().flex_1().min_w(px(0.)).child(
+                                Input::new(&app.binary_path_input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .focus_bordered(false)
+                                    .h(px(32.))
+                                    .w_full()
+                                    .text_size(px(12.))
+                                    .font_family(MONO_FONT)
+                                    .text_color(t.text),
+                            ),
+                        ),
+                )
+                .child(
+                    row()
+                        .id("binary-pick")
+                        .h(px(34.))
+                        .px(px(10.))
+                        .gap(px(5.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(t.line)
+                        .bg(t.panel_2)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| this.pick_binary_file(window, cx)))
+                        .child(icon(Ic::Folder, t.text_muted, 12.))
+                        .child(normal("选择文件…", 11.5, t.text_2)),
+                ),
+        )
+        .child(paragraph(hint, 11., t.text_muted))
+        .child(paragraph(
+            "文件在发送时按绝对路径或相对路径读取；路径不存在会在发送前给出可读错误。",
+            10.5,
+            t.text_faint,
+        ))
         .into_any_element()
 }
 

@@ -71,9 +71,55 @@ impl KeyValue {
     }
 }
 
+/// One form field for `multipart/form-data` or `x-www-form-urlencoded` bodies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormField {
+    pub name: String,
+    /// Text value, or a file path when `is_file` is true.
+    pub value: String,
+    pub is_file: bool,
+    pub enabled: bool,
+}
+
+impl FormField {
+    pub fn text(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            value: value.into(),
+            is_file: false,
+            enabled: true,
+        }
+    }
+
+    pub fn file(name: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            value: path.into(),
+            is_file: true,
+            enabled: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Body {
-    Raw { content_type: String, content: String },
+    Raw {
+        content_type: String,
+        content: String,
+    },
+    /// `multipart/form-data` with text and file parts (REQ-08).
+    FormData {
+        fields: Vec<FormField>,
+    },
+    /// `application/x-www-form-urlencoded` key/value fields (REQ-09).
+    UrlEncoded {
+        fields: Vec<FormField>,
+    },
+    /// Raw bytes of a single file (REQ-10).
+    Binary {
+        path: String,
+        content_type: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,6 +178,39 @@ impl RequestSpec {
     pub fn with_timeout_ms(mut self, ms: u64) -> Self {
         self.timeout_ms = Some(ms);
         self
+    }
+}
+
+/// MIME type guessed from a file extension (used for form-data file parts and
+/// binary bodies). Falls back to `application/octet-stream`.
+pub fn guess_content_type(path: &str) -> &'static str {
+    let ext = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "txt" | "log" => "text/plain; charset=utf-8",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "application/javascript",
+        "csv" => "text/csv; charset=utf-8",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "gz" => "application/gzip",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
     }
 }
 

@@ -7,13 +7,29 @@
 
 use crate::model::KeyValue;
 
+/// A `-F name=value` / `-F name=@path` multipart field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CurlFormField {
+    pub name: String,
+    /// Text value, or a file path when `is_file` is true.
+    pub value: String,
+    pub is_file: bool,
+}
+
 /// Normalized request extracted from / rendered into a cURL command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CurlRequest {
     pub method: String,
     pub url: String,
     pub headers: Vec<KeyValue>,
+    /// Raw `--data-raw` / `-d` body.
     pub body: Option<String>,
+    /// `-F name=value` / `-F name=@path` multipart fields (form-data).
+    pub form_fields: Vec<CurlFormField>,
+    /// `--data-urlencode name=value` fields (x-www-form-urlencoded).
+    pub urlencoded_fields: Vec<KeyValue>,
+    /// `--data-binary @path` file upload path.
+    pub binary_path: Option<String>,
     /// `-u user:pass` → Basic auth.
     pub basic_auth: Option<(String, String)>,
     /// curl only follows redirects when `-L` is present.
@@ -28,6 +44,9 @@ impl Default for CurlRequest {
             url: String::new(),
             headers: Vec::new(),
             body: None,
+            form_fields: Vec::new(),
+            urlencoded_fields: Vec::new(),
+            binary_path: None,
             basic_auth: None,
             follow_redirects: false,
             timeout_ms: None,
@@ -101,6 +120,9 @@ pub fn parse_curl(input: &str) -> Result<CurlRequest, String> {
     let mut url: Option<String> = None;
     let mut headers: Vec<KeyValue> = Vec::new();
     let mut data_parts: Vec<String> = Vec::new();
+    let mut form_fields: Vec<CurlFormField> = Vec::new();
+    let mut urlencoded_fields: Vec<KeyValue> = Vec::new();
+    let mut binary_path: Option<String> = None;
     let mut get_flag = false;
     let mut head_flag = false;
     let mut follow = false;
@@ -136,9 +158,32 @@ pub fn parse_curl(input: &str) -> Result<CurlRequest, String> {
                 "url" => {
                     url = Some(next_val(&tokens, &mut i, inline, "--url")?);
                 }
-                "data" | "data-raw" | "data-ascii" | "data-binary" | "data-urlencode" => {
+                "data" | "data-raw" | "data-ascii" => {
                     let v = next_val(&tokens, &mut i, inline, name)?;
                     data_parts.push(v);
+                }
+                "data-binary" => {
+                    let v = next_val(&tokens, &mut i, inline, name)?;
+                    if let Some(path) = v.strip_prefix('@') {
+                        binary_path = Some(path.to_string());
+                    } else {
+                        data_parts.push(v);
+                    }
+                }
+                "data-urlencode" => {
+                    let v = next_val(&tokens, &mut i, inline, name)?;
+                    match v.split_once('=') {
+                        Some((k, val)) if !k.is_empty() && !val.starts_with('@') => {
+                            urlencoded_fields.push(KeyValue::new(k, val));
+                        }
+                        _ => data_parts.push(v),
+                    }
+                }
+                "form" | "form-string" => {
+                    let v = next_val(&tokens, &mut i, inline, name)?;
+                    if let Some(field) = parse_form_field(&v) {
+                        form_fields.push(field);
+                    }
                 }
                 "json" => {
                     let v = next_val(&tokens, &mut i, inline, "--json")?;
@@ -197,6 +242,12 @@ pub fn parse_curl(input: &str) -> Result<CurlRequest, String> {
                 'd' => {
                     let v = next_val(&tokens, &mut i, inline, "-d")?;
                     data_parts.push(v);
+                }
+                'F' => {
+                    let v = next_val(&tokens, &mut i, inline, "-F")?;
+                    if let Some(field) = parse_form_field(&v) {
+                        form_fields.push(field);
+                    }
                 }
                 'u' => {
                     let v = next_val(&tokens, &mut i, inline, "-u")?;
@@ -262,6 +313,9 @@ pub fn parse_curl(input: &str) -> Result<CurlRequest, String> {
         }
     }
 
+    let structured_body = !form_fields.is_empty()
+        || !urlencoded_fields.is_empty()
+        || binary_path.is_some();
     let method = match method {
         Some(m) if !m.is_empty() => m,
         _ => {
@@ -269,7 +323,7 @@ pub fn parse_curl(input: &str) -> Result<CurlRequest, String> {
                 "HEAD".into()
             } else if get_flag {
                 "GET".into()
-            } else if body.is_some() {
+            } else if body.is_some() || structured_body {
                 "POST".into()
             } else {
                 "GET".into()
@@ -282,6 +336,9 @@ pub fn parse_curl(input: &str) -> Result<CurlRequest, String> {
         url,
         headers,
         body,
+        form_fields,
+        urlencoded_fields,
+        binary_path,
         basic_auth,
         follow_redirects: follow,
         timeout_ms,
@@ -296,8 +353,11 @@ pub fn export_curl(req: &CurlRequest) -> String {
     } else {
         method
     };
+    let has_structured = !req.form_fields.is_empty()
+        || !req.urlencoded_fields.is_empty()
+        || req.binary_path.is_some();
     let mut parts: Vec<String> = vec!["curl".into()];
-    if method != "GET" || req.body.is_some() {
+    if method != "GET" || req.body.is_some() || has_structured {
         parts.push(format!("-X {}", shell_quote(&method)));
     }
     parts.push(shell_quote(req.url.trim()));
@@ -320,6 +380,23 @@ pub fn export_curl(req: &CurlRequest) -> String {
             "-H {}",
             shell_quote(&format!("{}: {}", header.name.trim(), header.value))
         ));
+    }
+    for field in &req.form_fields {
+        let value = if field.is_file {
+            format!("{}=@{}", field.name, field.value)
+        } else {
+            format!("{}={}", field.name, field.value)
+        };
+        parts.push(format!("-F {}", shell_quote(&value)));
+    }
+    for field in &req.urlencoded_fields {
+        parts.push(format!(
+            "--data-urlencode {}",
+            shell_quote(&format!("{}={}", field.name, field.value))
+        ));
+    }
+    if let Some(path) = &req.binary_path {
+        parts.push(format!("--data-binary {}", shell_quote(&format!("@{path}"))));
     }
     if let Some(body) = &req.body {
         parts.push(format!("--data-raw {}", shell_quote(body)));
@@ -489,6 +566,31 @@ fn split_basic(raw: &str) -> (String, String) {
     }
 }
 
+fn parse_form_field(raw: &str) -> Option<CurlFormField> {
+    let (name, value) = raw.split_once('=')?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    if let Some(path) = value
+        .strip_prefix('@')
+        .or_else(|| value.strip_prefix('<'))
+    {
+        let path = path.split_once(";type=").map(|(p, _)| p).unwrap_or(path);
+        Some(CurlFormField {
+            name: name.to_string(),
+            value: path.to_string(),
+            is_file: true,
+        })
+    } else {
+        Some(CurlFormField {
+            name: name.to_string(),
+            value: value.to_string(),
+            is_file: false,
+        })
+    }
+}
+
 fn parse_timeout(raw: &str, flag: &str) -> Result<u64, String> {
     let secs: f64 = raw
         .trim()
@@ -643,6 +745,9 @@ mod tests {
                 KeyValue::new("X-Note", "it's fine"),
             ],
             body: Some("{\n  \"name\": \"O'Brien\",\n  \"tags\": [\"a\", \"b\"]\n}".into()),
+            form_fields: Vec::new(),
+            urlencoded_fields: Vec::new(),
+            binary_path: None,
             basic_auth: Some(("alice".into(), "p@ss:word".into())),
             follow_redirects: true,
             timeout_ms: Some(1500),
@@ -672,6 +777,100 @@ mod tests {
         let parsed = parse_curl(&cmd).unwrap();
         assert_eq!(parsed.method, "GET");
         assert_eq!(parsed.body.as_deref(), Some("raw"));
+    }
+
+    #[test]
+    fn parses_form_urlencoded_and_binary_body_options() {
+        let form = parse_curl(
+            "curl -F 'title=hello' -F 'avatar=@C:\\tmp\\a.png;type=image/png' https://example.com/upload",
+        )
+        .unwrap();
+        assert_eq!(form.method, "POST");
+        assert_eq!(form.form_fields.len(), 2);
+        assert_eq!(
+            form.form_fields[0],
+            CurlFormField {
+                name: "title".into(),
+                value: "hello".into(),
+                is_file: false
+            }
+        );
+        assert_eq!(
+            form.form_fields[1],
+            CurlFormField {
+                name: "avatar".into(),
+                value: "C:\\tmp\\a.png".into(),
+                is_file: true
+            }
+        );
+
+        let encoded = parse_curl(
+            "curl --data-urlencode 'name=林 知夏' --data-urlencode 'filter=a=b&c' https://example.com/search",
+        )
+        .unwrap();
+        assert_eq!(encoded.method, "POST");
+        assert!(encoded.body.is_none());
+        assert_eq!(
+            encoded.urlencoded_fields,
+            vec![
+                KeyValue::new("name", "林 知夏"),
+                KeyValue::new("filter", "a=b&c"),
+            ]
+        );
+
+        let binary = parse_curl(
+            "curl -X PUT --data-binary '@/data/file.bin' https://example.com/blob",
+        )
+        .unwrap();
+        assert_eq!(binary.method, "PUT");
+        assert_eq!(binary.binary_path.as_deref(), Some("/data/file.bin"));
+        assert!(binary.body.is_none());
+    }
+
+    #[test]
+    fn export_roundtrips_structured_body_kinds() {
+        let form = CurlRequest {
+            method: "POST".into(),
+            url: "https://example.com/upload".into(),
+            form_fields: vec![
+                CurlFormField {
+                    name: "title".into(),
+                    value: "hello 'world'".into(),
+                    is_file: false,
+                },
+                CurlFormField {
+                    name: "avatar".into(),
+                    value: "C:\\tmp\\a.png".into(),
+                    is_file: true,
+                },
+            ],
+            ..Default::default()
+        };
+        let cmd = export_curl(&form);
+        assert!(cmd.contains("-F 'title=hello '\\''world'\\'''"));
+        assert!(cmd.contains("-F 'avatar=@C:\\tmp\\a.png'"));
+        assert_eq!(parse_curl(&cmd).unwrap(), form);
+
+        let encoded = CurlRequest {
+            method: "POST".into(),
+            url: "https://example.com/search".into(),
+            urlencoded_fields: vec![
+                KeyValue::new("name", "林 知夏"),
+                KeyValue::new("token", "a&b"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(parse_curl(&export_curl(&encoded)).unwrap(), encoded);
+
+        let binary = CurlRequest {
+            method: "PUT".into(),
+            url: "https://example.com/blob".into(),
+            binary_path: Some("/data/file.bin".into()),
+            ..Default::default()
+        };
+        let cmd = export_curl(&binary);
+        assert!(cmd.contains("--data-binary '@/data/file.bin'"));
+        assert_eq!(parse_curl(&cmd).unwrap(), binary);
     }
 
     #[test]

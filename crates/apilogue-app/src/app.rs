@@ -4,10 +4,12 @@ use crate::icons::{icon, Ic};
 use crate::screens;
 use crate::theme::{tokens, ThemeMode, Tokens};
 use crate::ui::*;
-use apilogue_core::{Body, KeyValue, Method, RequestSpec, parse_query, build_url_with_query};
+use apilogue_core::{
+    build_url_with_query, parse_query, Body, FormField, KeyValue, Method, RequestSpec,
+};
 use apilogue_storage::{
-    AppStateData, AuthData, CollectionData, EnvironmentData, HistoryEntry, RequestData,
-    VariableData, WebDavData, MAX_HISTORY,
+    AppStateData, AuthData, CollectionData, EnvironmentData, FormFieldData, HistoryEntry,
+    RequestData, VariableData, WebDavData, MAX_HISTORY,
 };
 use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -190,6 +192,59 @@ pub struct ParamRow {
     pub value: Entity<InputState>,
 }
 
+/// Kind of request body currently being edited (REQ-06..REQ-10).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RequestBodyKind {
+    None,
+    Raw,
+    FormData,
+    UrlEncoded,
+    Binary,
+}
+
+impl RequestBodyKind {
+    pub fn id(self) -> &'static str {
+        match self {
+            RequestBodyKind::None => "none",
+            RequestBodyKind::Raw => "raw",
+            RequestBodyKind::FormData => "form_data",
+            RequestBodyKind::UrlEncoded => "urlencoded",
+            RequestBodyKind::Binary => "binary",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "none" => Some(RequestBodyKind::None),
+            "raw" => Some(RequestBodyKind::Raw),
+            "form_data" => Some(RequestBodyKind::FormData),
+            "urlencoded" => Some(RequestBodyKind::UrlEncoded),
+            "binary" => Some(RequestBodyKind::Binary),
+            _ => None,
+        }
+    }
+}
+
+/// Interpret a stored body mode; an empty mode (legacy state) falls back to
+/// `raw` when there is body text and `none` otherwise.
+fn resolve_body_kind(mode: &str, body_text: &str) -> RequestBodyKind {
+    RequestBodyKind::from_id(mode).unwrap_or_else(|| {
+        if body_text.is_empty() {
+            RequestBodyKind::None
+        } else {
+            RequestBodyKind::Raw
+        }
+    })
+}
+
+/// Editable row of the form-data / x-www-form-urlencoded table.
+pub struct FormRow {
+    pub enabled: bool,
+    pub is_file: bool,
+    pub key: Entity<InputState>,
+    pub value: Entity<InputState>,
+}
+
 fn var(
     key: &str,
     value: &str,
@@ -266,6 +321,13 @@ fn seed_request(
         url: url.into(),
         headers_text: headers_text.into(),
         body_text: body_text.into(),
+        body_mode: if body_text.is_empty() {
+            "none".into()
+        } else {
+            "raw".into()
+        },
+        form_fields: Vec::new(),
+        binary_path: String::new(),
         auth: AuthData::default(),
         timeout_ms: 30_000,
         follow_redirects: true,
@@ -448,6 +510,12 @@ pub struct ApilogueApp {
     pub headers_input: Entity<TextareaState>,
     /// Editable raw request body (JSON / text).
     pub body_input: Entity<TextareaState>,
+    /// Request body kind (none / raw / form-data / urlencoded / binary).
+    pub request_body_kind: RequestBodyKind,
+    /// Editable form rows for form-data / urlencoded bodies.
+    pub form_rows: Vec<FormRow>,
+    /// File path for the binary body kind.
+    pub binary_path_input: Entity<InputState>,
     /// Request method, cycled by clicking the method selector.
     pub method: Method,
     pub request_tab: RequestTab,
@@ -516,6 +584,7 @@ pub struct ApilogueApp {
     _subscriptions: Vec<Subscription>,
     _env_subscriptions: Vec<Subscription>,
     _param_subscriptions: Vec<Subscription>,
+    _form_subscriptions: Vec<Subscription>,
 }
 
 impl ApilogueApp {
@@ -640,6 +709,18 @@ impl ApilogueApp {
                 }
             }
         };
+        let saved_body_kind = match &initial_request {
+            Some(req) => resolve_body_kind(&req.body_mode, &req.body_text),
+            None => resolve_body_kind(&saved.body_mode, &saved.body_text),
+        };
+        let saved_form_fields: Vec<FormFieldData> = match &initial_request {
+            Some(req) => req.form_fields.clone(),
+            None => saved.form_fields.clone(),
+        };
+        let saved_binary_path = match &initial_request {
+            Some(req) => req.binary_path.clone(),
+            None => saved.binary_path.clone(),
+        };
 
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -658,6 +739,23 @@ impl ApilogueApp {
                 .default_value(saved_body)
                 .placeholder("请求体，例如 JSON")
         });
+        let binary_path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_binary_path)
+                .placeholder("文件路径，例如 C:\\data\\upload.bin")
+        });
+        let binary_sub = cx.subscribe_in(
+            &binary_path_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    this.mark_dirty(cx);
+                    cx.notify();
+                }
+                InputEvent::Blur => this.persist(cx),
+                _ => {}
+            },
+        );
 
         let url_sub = cx.subscribe_in(
             &url_input,
@@ -839,7 +937,7 @@ impl ApilogueApp {
             },
         );
         form_subs.push(curl_sub);
-        let mut subscriptions = vec![url_sub, headers_sub, body_sub];
+        let mut subscriptions = vec![url_sub, headers_sub, body_sub, binary_sub];
         subscriptions.extend(form_subs);
 
         let mut environments = saved.environments;
@@ -863,6 +961,9 @@ impl ApilogueApp {
             url_input,
             headers_input,
             body_input,
+            request_body_kind: saved_body_kind,
+            form_rows: Vec::new(),
+            binary_path_input,
             method,
             request_tab: RequestTab::Body,
             response_tab: ResponseTab::Body,
@@ -911,7 +1012,9 @@ impl ApilogueApp {
             _subscriptions: subscriptions,
             _env_subscriptions: Vec::new(),
             _param_subscriptions: Vec::new(),
+            _form_subscriptions: Vec::new(),
         };
+        app.rebuild_form_rows(&saved_form_fields, window, cx);
         app.rebuild_env_rows(window, cx);
         app.rebuild_param_rows_from_url(window, cx);
         app
@@ -992,6 +1095,9 @@ impl ApilogueApp {
             api_key_value: self.auth_key_value_input.read(cx).value().to_string(),
             api_key_in: self.auth_location.id().to_string(),
         };
+        let body_mode = self.request_body_kind.id().to_string();
+        let form_fields = self.current_form_fields(cx);
+        let binary_path = self.binary_path_input.read(cx).value().to_string();
         let timeout_ms = self.timeout_setting(cx).0;
         let follow_redirects = self.follow_redirects;
         let Some(req) = request_in_mut(&mut self.collections, &id) else {
@@ -1001,6 +1107,9 @@ impl ApilogueApp {
         req.url = url;
         req.headers_text = headers_text;
         req.body_text = body_text;
+        req.body_mode = body_mode;
+        req.form_fields = form_fields;
+        req.binary_path = binary_path;
         req.auth = auth;
         req.timeout_ms = timeout_ms;
         req.follow_redirects = follow_redirects;
@@ -1020,6 +1129,11 @@ impl ApilogueApp {
             .update(cx, |s, cx| s.set_value(req.headers_text.clone(), window, cx));
         self.body_input
             .update(cx, |s, cx| s.set_value(req.body_text.clone(), window, cx));
+        self.request_body_kind = resolve_body_kind(&req.body_mode, &req.body_text);
+        self.binary_path_input
+            .update(cx, |s, cx| s.set_value(req.binary_path.clone(), window, cx));
+        let fields = req.form_fields.clone();
+        self.rebuild_form_rows(&fields, window, cx);
         self.auth_kind = AuthKind::from_id(&req.auth.kind);
         self.auth_location = AuthLocation::from_id(&req.auth.api_key_in);
         self.auth_token_input
@@ -1181,6 +1295,9 @@ impl ApilogueApp {
             url: "{{base_url}}".into(),
             headers_text: "Accept: application/json".into(),
             body_text: String::new(),
+            body_mode: "none".into(),
+            form_fields: Vec::new(),
+            binary_path: String::new(),
             auth: AuthData::default(),
             timeout_ms: 30_000,
             follow_redirects: true,
@@ -1348,12 +1465,51 @@ impl ApilogueApp {
         let url_text = self.url_input.read(cx).value().to_string();
         let headers_text = self.headers_input.read(cx).value().to_string();
         let (mut headers, _) = parse_headers_text(&headers_text);
-        let body_text = self.body_input.read(cx).value().to_string();
-        let body = if body_text.is_empty() {
-            None
-        } else {
-            Some(body_text)
-        };
+        let mut body = None;
+        let mut form_fields: Vec<apilogue_core::CurlFormField> = Vec::new();
+        let mut urlencoded_fields: Vec<KeyValue> = Vec::new();
+        let mut binary_path: Option<String> = None;
+        match self.request_body_kind {
+            RequestBodyKind::None => {}
+            RequestBodyKind::Raw => {
+                let text = self.body_input.read(cx).value().to_string();
+                if !text.is_empty() {
+                    body = Some(text);
+                }
+            }
+            RequestBodyKind::FormData => {
+                for field in self.current_form_fields(cx) {
+                    if !field.enabled || field.key.trim().is_empty() {
+                        continue;
+                    }
+                    form_fields.push(apilogue_core::CurlFormField {
+                        name: field.key.trim().to_string(),
+                        value: field.value,
+                        is_file: field.is_file,
+                    });
+                }
+            }
+            RequestBodyKind::UrlEncoded => {
+                for field in self.current_form_fields(cx) {
+                    if !field.enabled || field.key.trim().is_empty() {
+                        continue;
+                    }
+                    urlencoded_fields.push(KeyValue::new(field.key.trim().to_string(), field.value));
+                }
+            }
+            RequestBodyKind::Binary => {
+                let path = self.binary_path_input.read(cx).value().trim().to_string();
+                if !path.is_empty() {
+                    if !header_exists(&headers, "content-type") {
+                        headers.push(KeyValue::new(
+                            "Content-Type",
+                            apilogue_core::guess_content_type(&path).to_string(),
+                        ));
+                    }
+                    binary_path = Some(path);
+                }
+            }
+        }
         let mut url = url_text;
         let mut basic_auth = None;
         match self.auth_kind {
@@ -1401,6 +1557,9 @@ impl ApilogueApp {
             url,
             headers,
             body,
+            form_fields,
+            urlencoded_fields,
+            binary_path,
             basic_auth,
             follow_redirects: self.follow_redirects,
             timeout_ms: if timeout_ms == 30_000 {
@@ -1465,13 +1624,50 @@ impl ApilogueApp {
             },
             None => AuthData::default(),
         };
+        let (body_mode, form_fields, binary_path, body_text) = if !parsed.form_fields.is_empty() {
+            (
+                "form_data".to_string(),
+                parsed
+                    .form_fields
+                    .iter()
+                    .map(|f| FormFieldData::new(f.name.clone(), f.value.clone(), f.is_file, true))
+                    .collect(),
+                String::new(),
+                String::new(),
+            )
+        } else if !parsed.urlencoded_fields.is_empty() {
+            (
+                "urlencoded".to_string(),
+                parsed
+                    .urlencoded_fields
+                    .iter()
+                    .map(|f| FormFieldData::new(f.name.clone(), f.value.clone(), false, true))
+                    .collect(),
+                String::new(),
+                String::new(),
+            )
+        } else if let Some(path) = parsed.binary_path.clone() {
+            ("binary".to_string(), Vec::new(), path, String::new())
+        } else {
+            let text = parsed.body.clone().unwrap_or_default();
+            let mode = if text.is_empty() { "none" } else { "raw" };
+            (
+                mode.to_string(),
+                Vec::new(),
+                String::new(),
+                text,
+            )
+        };
         let request = RequestData {
             id: id.clone(),
             name,
             method: parsed.method.clone(),
             url: parsed.url.clone(),
             headers_text,
-            body_text: parsed.body.unwrap_or_default(),
+            body_text,
+            body_mode,
+            form_fields,
+            binary_path,
             auth,
             timeout_ms: parsed.timeout_ms.unwrap_or(30_000).max(1),
             follow_redirects: parsed.follow_redirects,
@@ -1552,6 +1748,9 @@ impl ApilogueApp {
             method: self.method.as_str().to_string(),
             headers_text: self.headers_input.read(cx).value().to_string(),
             body_text: self.body_input.read(cx).value().to_string(),
+            body_mode: self.request_body_kind.id().to_string(),
+            form_fields: self.current_form_fields(cx),
+            binary_path: self.binary_path_input.read(cx).value().to_string(),
             auth: AuthData {
                 kind: self.auth_kind.id().to_string(),
                 token: self.auth_token_input.read(cx).value().to_string(),
@@ -1583,8 +1782,13 @@ impl ApilogueApp {
             .update(cx, |s, cx| s.set_value(snapshot.url, window, cx));
         self.headers_input
             .update(cx, |s, cx| s.set_value(snapshot.headers_text, window, cx));
+        self.request_body_kind = resolve_body_kind(&snapshot.body_mode, &snapshot.body_text);
         self.body_input
             .update(cx, |s, cx| s.set_value(snapshot.body_text, window, cx));
+        self.binary_path_input
+            .update(cx, |s, cx| s.set_value(snapshot.binary_path.clone(), window, cx));
+        let snapshot_fields = snapshot.form_fields.clone();
+        self.rebuild_form_rows(&snapshot_fields, window, cx);
         self.auth_kind = AuthKind::from_id(&snapshot.auth.kind);
         self.auth_location = AuthLocation::from_id(&snapshot.auth.api_key_in);
         let auth = snapshot.auth;
@@ -1960,6 +2164,199 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    /* ----------------------------- request body kinds ----------------------------- */
+
+    pub fn current_form_fields(&self, cx: &App) -> Vec<FormFieldData> {
+        self.form_rows
+            .iter()
+            .map(|row| FormFieldData {
+                key: row.key.read(cx).value().to_string(),
+                value: row.value.read(cx).value().to_string(),
+                is_file: row.is_file,
+                enabled: row.enabled,
+            })
+            .collect()
+    }
+
+    fn form_spec_fields(&self, cx: &App) -> Vec<FormField> {
+        self.form_rows
+            .iter()
+            .map(|row| FormField {
+                name: row.key.read(cx).value().to_string(),
+                value: row.value.read(cx).value().to_string(),
+                is_file: row.is_file,
+                enabled: row.enabled,
+            })
+            .collect()
+    }
+
+    fn subscribe_form_input(
+        &mut self,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sub = cx.subscribe_in(
+            input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    this.mark_dirty(cx);
+                    cx.notify();
+                }
+                InputEvent::Blur => this.persist(cx),
+                _ => {}
+            },
+        );
+        self._form_subscriptions.push(sub);
+    }
+
+    pub fn rebuild_form_rows(
+        &mut self,
+        fields: &[FormFieldData],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.form_rows.clear();
+        self._form_subscriptions.clear();
+        for field in fields {
+            let key = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(field.key.clone())
+                    .placeholder("字段名")
+            });
+            let value_placeholder = if field.is_file {
+                "文件路径，例如 C:\\data\\a.png"
+            } else {
+                "值，支持 {{变量}}"
+            };
+            let value = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(field.value.clone())
+                    .placeholder(value_placeholder)
+            });
+            self.subscribe_form_input(&key, window, cx);
+            self.subscribe_form_input(&value, window, cx);
+            self.form_rows.push(FormRow {
+                enabled: field.enabled,
+                is_file: field.is_file,
+                key,
+                value,
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn set_request_body_kind(&mut self, kind: RequestBodyKind, cx: &mut Context<Self>) {
+        if self.request_body_kind == kind {
+            return;
+        }
+        self.request_body_kind = kind;
+        self.mark_dirty(cx);
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn add_form_row(&mut self, is_file: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let mut fields = self.current_form_fields(cx);
+        fields.push(FormFieldData::new("", "", is_file, true));
+        self.rebuild_form_rows(&fields, window, cx);
+        self.mark_dirty(cx);
+        self.persist(cx);
+    }
+
+    pub fn delete_form_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let mut fields = self.current_form_fields(cx);
+        if index < fields.len() {
+            fields.remove(index);
+        }
+        self.rebuild_form_rows(&fields, window, cx);
+        self.mark_dirty(cx);
+        self.persist(cx);
+    }
+
+    pub fn toggle_form_row_enabled(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut fields = self.current_form_fields(cx);
+        if let Some(field) = fields.get_mut(index) {
+            field.enabled = !field.enabled;
+        }
+        self.rebuild_form_rows(&fields, window, cx);
+        self.mark_dirty(cx);
+        self.persist(cx);
+    }
+
+    pub fn toggle_form_row_file(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut fields = self.current_form_fields(cx);
+        if let Some(field) = fields.get_mut(index) {
+            field.is_file = !field.is_file;
+        }
+        self.rebuild_form_rows(&fields, window, cx);
+        self.mark_dirty(cx);
+        self.persist(cx);
+    }
+
+    pub fn pick_binary_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择请求体文件".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let text = path.to_string_lossy().to_string();
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.binary_path_input
+                        .update(cx, |state, cx| state.set_value(text, window, cx));
+                    this.mark_dirty(cx);
+                    this.persist(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn pick_form_file(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择文件字段的文件".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let text = path.to_string_lossy().to_string();
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if let Some(row) = this.form_rows.get(index) {
+                        let value = row.value.clone();
+                        value.update(cx, |state, cx| state.set_value(text, window, cx));
+                    }
+                    this.mark_dirty(cx);
+                    this.persist(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     /* ----------------------------- environments ----------------------------- */
 
     pub fn active_env_name(&self) -> String {
@@ -2261,6 +2658,9 @@ impl ApilogueApp {
             url: self.url_input.read(cx).value().to_string(),
             headers_text: self.headers_input.read(cx).value().to_string(),
             body_text: self.body_input.read(cx).value().to_string(),
+            body_mode: self.request_body_kind.id().to_string(),
+            form_fields: self.current_form_fields(cx),
+            binary_path: self.binary_path_input.read(cx).value().to_string(),
             history: self.history.clone(),
             active_environment: self.active_environment.clone(),
             environments,
@@ -2351,17 +2751,51 @@ impl ApilogueApp {
 
         let mut spec = RequestSpec::new(self.method, raw_url.clone());
         spec.headers = headers;
-        if !body_text.trim().is_empty() {
-            let content_type = if serde_json::from_str::<serde_json::Value>(&body_text).is_ok() {
-                "application/json".to_string()
-            } else {
-                "text/plain; charset=utf-8".to_string()
-            };
-            spec.body = Some(Body::Raw {
-                content_type,
-                content: body_text,
-            });
-        }
+        let form_fields = self.form_spec_fields(cx);
+        let binary_path = self.binary_path_input.read(cx).value().trim().to_string();
+        spec.body = match self.request_body_kind {
+            RequestBodyKind::None => None,
+            RequestBodyKind::Raw => {
+                if body_text.trim().is_empty() {
+                    None
+                } else {
+                    let content_type =
+                        if serde_json::from_str::<serde_json::Value>(&body_text).is_ok() {
+                            "application/json".to_string()
+                        } else {
+                            "text/plain; charset=utf-8".to_string()
+                        };
+                    Some(Body::Raw {
+                        content_type,
+                        content: body_text,
+                    })
+                }
+            }
+            RequestBodyKind::FormData => {
+                if form_fields
+                    .iter()
+                    .any(|f| f.enabled && !f.name.trim().is_empty())
+                {
+                    Some(Body::FormData { fields: form_fields })
+                } else {
+                    None
+                }
+            }
+            RequestBodyKind::UrlEncoded => {
+                if form_fields
+                    .iter()
+                    .any(|f| f.enabled && !f.name.trim().is_empty())
+                {
+                    Some(Body::UrlEncoded { fields: form_fields })
+                } else {
+                    None
+                }
+            }
+            RequestBodyKind::Binary => Some(Body::Binary {
+                content_type: apilogue_core::guess_content_type(&binary_path).to_string(),
+                path: binary_path,
+            }),
+        };
         let (timeout_ms, timeout_warning) = self.timeout_setting(cx);
         spec.timeout_ms = Some(timeout_ms);
         spec.follow_redirects = self.follow_redirects;

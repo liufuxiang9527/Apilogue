@@ -46,6 +46,28 @@ pub struct EnvironmentData {
     pub variables: Vec<VariableData>,
 }
 
+/// One row of a form-data / x-www-form-urlencoded request body.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct FormFieldData {
+    pub key: String,
+    /// Text value, or a file path when `is_file` is true.
+    pub value: String,
+    pub is_file: bool,
+    pub enabled: bool,
+}
+
+impl FormFieldData {
+    pub fn new(key: impl Into<String>, value: impl Into<String>, is_file: bool, enabled: bool) -> Self {
+        Self {
+            key: key.into(),
+            value: value.into(),
+            is_file,
+            enabled,
+        }
+    }
+}
+
 /// A saved request inside a collection (id + name + editable request config).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -56,6 +78,11 @@ pub struct RequestData {
     pub url: String,
     pub headers_text: String,
     pub body_text: String,
+    /// `""` (auto: raw when body_text non-empty) | `none` | `raw` | `form_data` |
+    /// `urlencoded` | `binary`.
+    pub body_mode: String,
+    pub form_fields: Vec<FormFieldData>,
+    pub binary_path: String,
     pub auth: AuthData,
     pub timeout_ms: u64,
     pub follow_redirects: bool,
@@ -70,6 +97,9 @@ impl Default for RequestData {
             url: String::new(),
             headers_text: String::new(),
             body_text: String::new(),
+            body_mode: String::new(),
+            form_fields: Vec::new(),
+            binary_path: String::new(),
             auth: AuthData::default(),
             timeout_ms: 30_000,
             follow_redirects: true,
@@ -148,6 +178,11 @@ pub struct AppStateData {
     pub url: String,
     pub headers_text: String,
     pub body_text: String,
+    /// Request body kind (`none` / `raw` / `form_data` / `urlencoded` / `binary`);
+    /// empty means legacy auto-detection from `body_text`.
+    pub body_mode: String,
+    pub form_fields: Vec<FormFieldData>,
+    pub binary_path: String,
     pub history: Vec<HistoryEntry>,
     /// Id of the currently active environment (used for `{{variable}}` resolution).
     pub active_environment: String,
@@ -179,6 +214,9 @@ impl Default for AppStateData {
             url: String::new(),
             headers_text: String::new(),
             body_text: String::new(),
+            body_mode: String::new(),
+            form_fields: Vec::new(),
+            binary_path: String::new(),
             history: Vec::new(),
             active_environment: String::new(),
             environments: Vec::new(),
@@ -302,6 +340,9 @@ mod tests {
             url: "{{base_url}}/v1/users".into(),
             headers_text: "Accept: application/json".into(),
             body_text: "{\"name\":\"林知夏\"}".into(),
+            body_mode: "raw".into(),
+            form_fields: vec![FormFieldData::new("file", "C:\\tmp\\a.png", true, true)],
+            binary_path: "C:\\tmp\\blob.bin".into(),
             history: vec![HistoryEntry {
                 method: "POST".into(),
                 url: "{{base_url}}/v1/users".into(),
@@ -361,6 +402,9 @@ mod tests {
                     url: "{{base_url}}/{{api_version}}/users".into(),
                     headers_text: "Accept: application/json".into(),
                     body_text: "{\"name\":\"林知夏\"}".into(),
+                    body_mode: "form_data".into(),
+                    form_fields: vec![FormFieldData::new("name", "林知夏", false, true)],
+                    binary_path: "C:\\tmp\\blob.bin".into(),
                     auth: AuthData::default(),
                     timeout_ms: 15_000,
                     follow_redirects: false,
@@ -392,6 +436,10 @@ mod tests {
         assert_eq!(loaded.globals[0].value, "Apilogue/0.6");
         assert_eq!(loaded.auth.kind, "bearer");
         assert_eq!(loaded.auth.token, "{{token}}");
+        assert_eq!(loaded.body_mode, "raw");
+        assert_eq!(loaded.form_fields.len(), 1);
+        assert!(loaded.form_fields[0].is_file);
+        assert_eq!(loaded.binary_path, "C:\\tmp\\blob.bin");
         assert_eq!(loaded.timeout_ms, 12_345);
         assert!(!loaded.follow_redirects);
         assert_eq!(loaded.webdav.base_url, "https://dav.example.com/dav/");
@@ -403,6 +451,9 @@ mod tests {
         assert_eq!(loaded.collections[0].requests[0].method, "POST");
         assert_eq!(loaded.collections[0].requests[0].timeout_ms, 15_000);
         assert!(!loaded.collections[0].requests[0].follow_redirects);
+        assert_eq!(loaded.collections[0].requests[0].body_mode, "form_data");
+        assert_eq!(loaded.collections[0].requests[0].form_fields[0].key, "name");
+        assert_eq!(loaded.collections[0].requests[0].binary_path, "C:\\tmp\\blob.bin");
         assert_eq!(loaded.open_tabs, vec!["req-create-user".to_string()]);
         assert_eq!(loaded.active_request.as_deref(), Some("req-create-user"));
         let _ = fs::remove_dir_all(&dir);
@@ -422,6 +473,9 @@ mod tests {
         assert_eq!(loaded.auth.token, "{{token}}");
         assert_eq!(loaded.auth.api_key_name, "X-API-Key");
         assert_eq!(loaded.auth.api_key_in, "header");
+        assert!(loaded.body_mode.is_empty());
+        assert!(loaded.form_fields.is_empty());
+        assert!(loaded.binary_path.is_empty());
         assert_eq!(loaded.timeout_ms, 30_000);
         assert!(loaded.follow_redirects);
         assert!(loaded.webdav.base_url.is_empty());
