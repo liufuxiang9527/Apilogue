@@ -876,8 +876,8 @@ fn results_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
     let total = app.runner_results.len();
     let passed = app.runner_results.iter().filter(|r| r.passed()).count();
     let failed = total.saturating_sub(passed);
-    let export_btn: AnyElement = if total == 0 {
-        div()
+    let export_actions: AnyElement = if total == 0 {
+        row()
             .h(px(24.))
             .px(px(8.))
             .flex()
@@ -888,23 +888,65 @@ fn results_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
             .border_1()
             .border_color(t.line)
             .child(icon(Ic::Download, t.text_faint, 11.))
-            .child(normal("导出 JSON", 11., t.text_faint))
+            .child(normal("导出报告", 11., t.text_faint))
             .into_any_element()
     } else {
         row()
-            .id("runner-export-report")
-            .h(px(24.))
-            .px(px(8.))
             .gap(px(4.))
-            .rounded(px(6.))
-            .bg(t.panel)
-            .border_1()
-            .border_color(t.line)
-            .cursor_pointer()
-            .hover(move |s| s.bg(t.panel_2))
-            .on_click(cx.listener(|this, _, window, cx| this.export_runner_report(window, cx)))
-            .child(icon(Ic::Download, t.text_muted, 11.))
-            .child(normal("导出 JSON", 11., t.text_2))
+            .child(
+                row()
+                    .id("runner-export-report")
+                    .h(px(24.))
+                    .px(px(8.))
+                    .gap(px(4.))
+                    .rounded(px(6.))
+                    .bg(t.panel)
+                    .border_1()
+                    .border_color(t.line)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.panel_2))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.export_runner_report(window, cx)),
+                    )
+                    .child(icon(Ic::Download, t.text_muted, 11.))
+                    .child(normal("JSON", 11., t.text_2)),
+            )
+            .child(
+                row()
+                    .id("runner-export-html")
+                    .h(px(24.))
+                    .px(px(8.))
+                    .gap(px(4.))
+                    .rounded(px(6.))
+                    .bg(t.panel)
+                    .border_1()
+                    .border_color(t.line)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.panel_2))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.export_runner_html_report(window, cx)
+                    }))
+                    .child(icon(Ic::File, t.text_muted, 11.))
+                    .child(normal("HTML", 11., t.text_2)),
+            )
+            .child(
+                row()
+                    .id("runner-export-junit")
+                    .h(px(24.))
+                    .px(px(8.))
+                    .gap(px(4.))
+                    .rounded(px(6.))
+                    .bg(t.panel)
+                    .border_1()
+                    .border_color(t.line)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.panel_2))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.export_runner_junit_report(window, cx)
+                    }))
+                    .child(icon(Ic::Braces, t.text_muted, 11.))
+                    .child(normal("JUnit", 11., t.text_2)),
+            )
             .into_any_element()
     };
     let body: AnyElement = if total == 0 {
@@ -953,7 +995,7 @@ fn results_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
                 .child(
                     row()
                         .gap(px(4.))
-                        .child(export_btn)
+                        .child(export_actions)
                         .child(fchip(&t, "全部", total.to_string(), Some(t.text_faint), true))
                         .child(fchip(&t, "通过", passed.to_string(), Some(t.ok), false))
                         .child(fchip(&t, "失败", failed.to_string(), Some(t.danger), false)),

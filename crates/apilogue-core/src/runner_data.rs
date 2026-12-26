@@ -1,9 +1,10 @@
 //! Runner data files (RUN-03 / RUN-13): CSV and JSON row sets used for
 //! collection runner iterations and exposed to scripts as `pm.iterationData`.
 //!
-//! Only UTF-8 (with or without BOM) is accepted for now; CSV follows RFC 4180
-//! quoting rules (quoted commas, escaped quotes, embedded newlines) and uses
-//! the first record as column headers.
+//! UTF-8 (with or without BOM) and GBK / GB18030 are supported (non-UTF-8
+//! bytes are decoded as GB18030); CSV follows RFC 4180 quoting rules (quoted
+//! commas, escaped quotes, embedded newlines) and uses the first record as
+//! column headers.
 
 use std::collections::BTreeMap;
 
@@ -16,9 +17,7 @@ pub struct RunnerData {
 /// Parse a CSV / JSON data file. `file_name` decides JSON vs CSV primarily by
 /// extension, falling back to content sniffing.
 pub fn parse_runner_data(file_name: &str, bytes: &[u8]) -> Result<RunnerData, String> {
-    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| "数据文件不是有效的 UTF-8 编码（暂不支持 GBK 等编码）".to_string())?;
+    let text = decode_runner_bytes(bytes)?;
     let lower = file_name.to_ascii_lowercase();
     let trimmed = text.trim_start();
     let is_json = if lower.ends_with(".json") {
@@ -29,10 +28,26 @@ pub fn parse_runner_data(file_name: &str, bytes: &[u8]) -> Result<RunnerData, St
         trimmed.starts_with('[') || trimmed.starts_with('{')
     };
     if is_json {
-        parse_json_data(text)
+        parse_json_data(&text)
     } else {
-        parse_csv_data(text)
+        parse_csv_data(&text)
     }
+}
+
+/// Decode UTF-8 (with optional BOM); fall back to GBK / GB18030 for legacy
+/// Chinese CSV / JSON files.
+fn decode_runner_bytes(bytes: &[u8]) -> Result<String, String> {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Ok(text.to_string());
+    }
+    let (decoded, _, had_errors) = encoding_rs::GB18030.decode(bytes);
+    if had_errors || decoded.contains('\u{FFFD}') {
+        return Err(
+            "数据文件编码无法识别：仅支持 UTF-8（含 BOM）与 GBK / GB18030".to_string(),
+        );
+    }
+    Ok(decoded.into_owned())
 }
 
 fn parse_json_data(text: &str) -> Result<RunnerData, String> {
@@ -284,8 +299,23 @@ mod tests {
         assert!(parse_runner_data("a.json", b"[]").unwrap_err().contains("没有数据行"));
         assert!(parse_runner_data("a.json", b"[1,2]").unwrap_err().contains("不是对象"));
         assert!(parse_runner_data("a.json", b"{bad").unwrap_err().contains("解析失败"));
-        let gbk = [0xC4, 0xE3, 0xBA, 0xC3];
-        assert!(parse_runner_data("a.csv", &gbk).unwrap_err().contains("UTF-8"));
+    }
+
+    #[test]
+    fn decodes_gbk_csv_and_json_data_files() {
+        let (csv_bytes, _, _) = encoding_rs::GBK.encode("姓名,年龄\n张三,30\n李四,25\n");
+        let data = parse_runner_data("users.csv", csv_bytes.as_ref()).unwrap();
+        assert_eq!(data.columns, vec!["姓名".to_string(), "年龄".to_string()]);
+        assert_eq!(data.rows.len(), 2);
+        assert_eq!(data.rows[0].get("姓名").unwrap(), "张三");
+        assert_eq!(data.rows[0].get("年龄").unwrap(), "30");
+        assert_eq!(data.rows[1].get("姓名").unwrap(), "李四");
+
+        let (json_bytes, _, _) =
+            encoding_rs::GBK.encode(r#"[{"name":"王五","city":"北京"}]"#);
+        let data = parse_runner_data("rows.json", json_bytes.as_ref()).unwrap();
+        assert_eq!(data.rows[0].get("name").unwrap(), "王五");
+        assert_eq!(data.rows[0].get("city").unwrap(), "北京");
     }
 
     #[test]

@@ -19,7 +19,7 @@
 # $env:CARGO_HTTP_PROXY = "http://127.0.0.1:7890"
 cargo run -p apilogue-app
 
-# 单元测试（核心模型 / 请求体构建 / cURL 解析导出 / Postman v2.1 解析与导出 / Postman Environment 导入导出 / 运行器数据文件 / 动态变量 / .env 解析导出 / JS 脚本沙箱（含异步、require 内置模块与旧语法）/ OpenAPI 与 Swagger 解析 / HTTP 传输 / 本地存储与 .apilogue 数据包 / WebDAV 同步 / 授权与设置辅助 / 集合与文件夹辅助 / 全局搜索 / 报告与历史辅助，共 148 个）
+# 单元测试（核心模型 / 请求体构建 / cURL 解析导出 / Postman v2.1 解析与导出 / Postman Environment 导入导出 / 运行器数据文件 / 动态变量 / .env 解析导出 / JS 脚本沙箱（含异步、require 内置模块与旧语法）/ OpenAPI 与 Swagger 解析 / HTTP 传输 / 本地存储与 .apilogue 数据包 / WebDAV 同步 / 授权与设置辅助 / 集合与文件夹辅助 / 全局搜索 / 运行器数据文件与报告 / 历史辅助，共 150 个）
 cargo test --workspace
 ```
 
@@ -83,17 +83,22 @@ cargo test --workspace
 - **数据文件（CSV / JSON，RUN-03 / RUN-13）**：
   - 运行器页「数据文件」行可输入路径、点击「选择数据文件…」（系统文件选择框）或「加载」预览；解析成功显示 `文件名 · N 行 · 列：a, b`，失败在行内显示红色错误。
   - CSV 支持 RFC 4180 引号字段（逗号、`""` 转义、字段内换行）、CRLF/LF、UTF-8 BOM；首行为表头（去空白、空表头补 `column_N`、重复表头自动加 `_2`）；缺列补空、多余列截断、全空行跳过。
-  - JSON 支持对象数组（也接受 `{"data": [...]}`）；标量直接字符串化，`null` 为空串，对象/数组存紧凑 JSON；只接受 UTF-8（GBK 等会提示不支持）。
+  - JSON 支持对象数组（也接受 `{"data": [...]}`）；标量直接字符串化，`null` 为空串，对象/数组存紧凑 JSON。
+  - **编码（RUN-13）**：UTF-8（含 BOM）直接读取；不是合法 UTF-8 时按 **GBK / GB18030** 解码（兼容 Windows / Excel 导出的中文 CSV 与 JSON）；文件仍包含无法解码的字节时提示编码无法识别。
   - 提供数据文件时，**迭代次数 = 数据行数**（忽略迭代输入，最多运行前 200 行并提示），每行作为一次迭代；所有请求都能用 `{{列名}}` 直接引用（优先于环境变量），脚本可用 `pm.iterationData.get/has/toObject`（`pm.variables.get` 优先级 local > iterationData > environment > collection > globals）。启动时会重新读取文件，文件缺失/格式错误则中止本次运行并在 Console 报错；队列底部显示「数据文件 … · 当前第 x/N 行」。
-- **开始 / 停止**：点击「开始运行」后按集合内请求顺序逐条执行（迭代次数 × 请求数），每条请求真实执行 `集合 Pre-request → 请求 Pre-request` 脚本 → 准备请求（auth / 模板 / 请求体）→ 发送 HTTP → 执行 `集合 Tests → 请求 Tests` 脚本；脚本对 environment / globals 的修改即时写回并影响后续请求与持久化。运行中点击「停止」会立刻标记停止、忽略正在返回的结果并停止后续请求。
+- **开始 / 停止**：点击「开始运行」后按集合内请求顺序逐条执行（迭代次数 × 请求数），每条请求真实执行 `集合 Pre-request → 文件夹链 Pre-request → 请求 Pre-request` 脚本 → 准备请求（auth / 模板 / 请求体）→ 发送 HTTP → 执行 `集合 Tests → 文件夹链 Tests → 请求 Tests` 脚本；脚本对 environment / globals 的修改即时写回并影响后续请求与持久化。运行中点击「停止」会立刻标记停止、忽略正在返回的结果并停止后续请求。
 - **实时界面**：
   - 顶部状态胶囊（未运行 / 运行中 n/N / 已完成 / 已停止）与底部状态栏同步更新；
   - 统计卡：通过请求、失败请求（含最后失败请求名）、断言通过 / 总数、平均耗时；
   - 左侧执行队列：每个请求的实时状态（等待 / 运行中 / 通过 / 失败）、最近一次迭代的 HTTP 状态、断言计数与耗时，以及迭代进度条；
   - 右侧结果明细：按最新在前列出每次执行，展示迭代号、HTTP 状态、耗时、断言统计、错误原因与失败断言详情；
   - Console：按时间倒序显示运行事件、请求 URL、脚本 `console.*` 输出与断言汇总，可一键清空（最多 200 条）。
-- **导出 JSON 报告（RUN-09）**：结果明细标题栏「导出 JSON」弹出保存文件对话框，写入结构化报告：`app / version / exported_at / collection / environment / iterations / summary { total, passed, failed, assertions_total, assertions_passed, avg_elapsed_ms } / results[]`（按执行顺序，含每次迭代的请求、方法、URL、状态码、耗时、是否通过、错误、断言明细与 Console 日志）；结果写入后 Console 记录导出路径。
-- 当前限制：不支持 HTML / JUnit 报告、GBK 等非 UTF-8 数据文件、请求间隔 / 暂停与运行配置持久化；运行结果不写入工作区历史。
+- **导出报告（RUN-09，JSON / HTML / JUnit XML）**：存在运行结果时，结果明细标题栏提供「JSON」「HTML」「JUnit」三个导出按钮（无结果时显示禁用态「导出报告」），分别弹出保存对话框：
+  - **JSON**（默认 `apilogue-runner-report.json`）：结构化报告 `app / version / exported_at / collection / environment / iterations / summary { total, passed, failed, assertions_total, assertions_passed, avg_elapsed_ms } / results[]`（按执行顺序，含每次迭代的请求、方法、URL、状态码、耗时、是否通过、错误、断言明细与 Console 日志）；
+  - **HTML**（默认 `apilogue-runner-report.html`）：自包含离线报告（内联样式、无外部资源），含集合 / 环境 / 迭代 / 时间、请求总数 / 通过 / 失败 / 断言通过数 / 平均耗时统计卡，以及按执行顺序的结果表（迭代、请求、方法、URL、状态、耗时、断言、结果），失败请求下方展开错误与失败断言详情；所有动态文本做 HTML 转义；
+  - **JUnit XML**（默认 `apilogue-runner-report.junit.xml`）：`<testsuites>` / `<testsuite>` 汇总 tests / failures / errors / time，每次迭代请求为 `<testcase classname="集合.请求" name="请求 [迭代 N]" time="秒">`，失败请求写入 `<failure message type="AssertionError">` 详情；属性与文本做 XML 转义；
+  - 导出成功/失败在 Console 记录格式与路径；三种报告均按执行时间正序输出（界面结果列表为最新在前）。
+- 当前限制：暂不支持请求间隔 / 暂停、运行配置持久化与暂停/继续；运行结果不写入工作区历史。
 
 ### 脚本执行与测试结果（SCR-03 / 04 / 06 / 07 / 10 / 12 / 14）
 
@@ -264,7 +269,7 @@ powershell -ExecutionPolicy Bypass -File scripts/shot.ps1 -Start workspace -Them
 ```
 apilogue/
 ├─ crates/apilogue-core/        # 无 UI / 无网络的核心层
-│  └─ src/{lib,model,template,query,curl,postman,postman_env,openapi,runner_data,dotenv}.rs # 请求模型、{{变量}}/动态变量替换、Query 解析/构造、cURL 解析/导出、Postman v2.1 解析与导出（含集合级脚本）、Postman Environment 导入导出、OpenAPI 3.x / Swagger 2.0（YAML/JSON）解析（openapi.rs，serde_yaml）、CSV/JSON 运行数据文件解析、.env 解析导出、multipart/urlencoded/binary 请求体构建、请求准备与校验、演示数据（74 个单测）
+│  └─ src/{lib,model,template,query,curl,postman,postman_env,openapi,runner_data,dotenv}.rs # 请求模型、{{变量}}/动态变量替换、Query 解析/构造、cURL 解析/导出、Postman v2.1 解析与导出（含集合级脚本）、Postman Environment 导入导出、OpenAPI 3.x / Swagger 2.0（YAML/JSON）解析（openapi.rs，serde_yaml）、CSV/JSON 运行数据文件解析、.env 解析导出、multipart/urlencoded/binary 请求体构建、请求准备与校验、演示数据（75 个单测；CSV/JSON 运行数据文件支持 UTF-8 / GBK）
 ├─ crates/apilogue-http/        # HTTP 传输层（reqwest blocking）
 │  └─ src/lib.rs                # 发送、超时、重定向开关、错误分类、charset 解码、响应解析（9 个单测）
 ├─ crates/apilogue-storage/     # 本地持久化（状态文件、原子写入、历史、环境、集合/请求、WebDAV 配置、.apilogue 数据包）
@@ -286,13 +291,13 @@ apilogue/
 │     ├─ ui.rs                  # 共享 UI 原语（按钮、标签、方法徽章、卡片…）
 │     ├─ icons.rs               # 内联 SVG 图标（与设计稿一致）
 │     ├─ screens/               # 7 个页面 + 共用设置侧栏
-│     └─ (app.rs 内含授权注入 / Headers 解析 / 集合种子数据 / cURL 辅助 / 运行报告 / 历史辅助 / .env 合并 / 脚本层级拼接 / 文件夹链与导入路径 / 集合导出映射 / 文件名清洗 / 数据包摘要 / 全局搜索排序与脱敏等 21 个单元测试)
+│     └─ (app.rs 内含授权注入 / Headers 解析 / 集合种子数据 / cURL 辅助 / 运行报告 / 历史辅助 / .env 合并 / 脚本层级拼接 / 文件夹链与导入路径 / 集合导出映射 / 文件名清洗 / 数据包摘要 / 全局搜索排序与脱敏 / 运行器 HTML 与 JUnit 报告等 22 个单元测试)
 ├─ scripts/shot.ps1             # 启动指定界面并抓图（Windows）
 └─ docs/                        # 需求、设计规范、设计稿源文件与导出图
 ```
 
 ## 当前范围说明
 
-- 已实现：7 个页面的静态布局与视觉、页面导航、深/亮主题实时切换（含持久化）、更新弹窗开关；**集合树与多标签页**（示例集合、集合/请求/嵌套文件夹增删改、展开折叠、标签打开/切换/关闭、每个请求独立配置与自动保存、集合/文件夹/标签持久化）；**主工作区真实请求链路**（URL / Query Params 表格 / Headers / 请求体类型（无 / raw / form-data 文本与文件 / x-www-form-urlencoded / binary 文件）/ 授权 / 请求设置编辑、方法切换、变量替换与未定义变量警告、发送/加载/成功/错误状态、真实响应头/耗时/大小/版本、charset 解码、响应 Body/Headers/Cookies 与 Pretty/Raw 切换、复制响应体、JSON 高亮与滚动）；**环境与变量管理**（多环境新建 / 复制 / 重命名 / 删除 / 切换、全局变量编辑、变量增删改、启用/Secret、掩码切换、实时预览与引用统计、`.env` 与 Postman Environment 导入导出、`{{$guid}}` 等动态变量，驱动请求变量解析）；**cURL 导入 / 导出与请求复制**（弹窗粘贴解析、复制为 cURL、复制请求副本）；**Postman Collection v2.0 / v2.1 与 OpenAPI 3.x / Swagger 2.0 导入**（来源标签切换、文件读取与预览、兼容性报告、请求体/认证/参数变量/集合变量/脚本映射、新集合与变量环境写入；OpenAPI 支持 YAML/JSON、servers→`base_url`、tags→文件夹、`$ref`/allOf/oneOf、JSON/form-data/urlencoded 请求体与状态码测试生成）；**Postman Collection 导出**（本地集合导出为标准 v2.1 JSON，导入迁移页点击下载）；**配置数据包 `.apilogue`**（全量备份导出：默认剔除凭据与 Secret、可选历史与明文凭据；导入前校验与预览，支持合并 / 覆盖 / 另存为副本，覆盖含主题与 WebDAV 配置）；**脚本执行与断言**（`apilogue-script` QuickJS 沙箱：Pre-request 变量改写与中止、Tests 断言、Console、`pm.sendRequest` 回调/Promise、异步 await/定时器、`require()` 内置 crypto-js/lodash/moment/uuid 与 `btoa/atob`、Postman 旧语法 `postman.*`/`tests[]`/`responseBody`、集合 → 文件夹链 → 请求脚本继承与集合/文件夹脚本弹窗、5s 超时、响应「测试」标签与底部测试条）；**集合运行器**（集合选择、1–50 次迭代或 CSV/JSON 数据文件每行一次迭代、`pm.iterationData` 与 `{{列名}}`、开始 / 停止、实时队列与进度、结果明细、断言统计、Console、脚本变量改写持久化、导出 JSON 报告）；**WebDAV 同步核心**（连接配置、连接测试、上传 / 下载 / 双向同步、manifest + SHA-256 校验、状态与日志、集合同步）；**请求历史**（请求快照记录 / 搜索 / 完整恢复 / 另存为请求 / 单条删除 / 清空）、**全局搜索与命令面板**（标题栏点击 / Ctrl+K，搜索请求 / 文件夹路径 / URL / 方法 / 环境 / 变量名 / 内置命令，Secret 值不参与搜索，点击或 Enter 跳转执行）、**响应增强**（Body 搜索过滤、保存响应体到文件）与**本地持久化**（原子写入、损坏回退）。
-- 尚未实现（后续迭代）：`require()` 兼容模块的剩余部分（cheerio、xml2js、ajv/tv4、CryptoJS.AES 等）、运行器 HTML/JUnit 报告与非 UTF-8 数据文件、响应 Preview（HTML/图片）/原文 Headers 视图、集合/文件夹拖拽排序与右键菜单、当前集合内快速过滤与搜索结果键盘上下选择、删除确认与回收站、数据包加密 / 按项勾选增量导入 / ZIP 格式、OpenAPI 安全方案映射与 GraphQL/外部 `$ref`、在线更新逻辑等。
+- 已实现：7 个页面的静态布局与视觉、页面导航、深/亮主题实时切换（含持久化）、更新弹窗开关；**集合树与多标签页**（示例集合、集合/请求/嵌套文件夹增删改、展开折叠、标签打开/切换/关闭、每个请求独立配置与自动保存、集合/文件夹/标签持久化）；**主工作区真实请求链路**（URL / Query Params 表格 / Headers / 请求体类型（无 / raw / form-data 文本与文件 / x-www-form-urlencoded / binary 文件）/ 授权 / 请求设置编辑、方法切换、变量替换与未定义变量警告、发送/加载/成功/错误状态、真实响应头/耗时/大小/版本、charset 解码、响应 Body/Headers/Cookies 与 Pretty/Raw 切换、复制响应体、JSON 高亮与滚动）；**环境与变量管理**（多环境新建 / 复制 / 重命名 / 删除 / 切换、全局变量编辑、变量增删改、启用/Secret、掩码切换、实时预览与引用统计、`.env` 与 Postman Environment 导入导出、`{{$guid}}` 等动态变量，驱动请求变量解析）；**cURL 导入 / 导出与请求复制**（弹窗粘贴解析、复制为 cURL、复制请求副本）；**Postman Collection v2.0 / v2.1 与 OpenAPI 3.x / Swagger 2.0 导入**（来源标签切换、文件读取与预览、兼容性报告、请求体/认证/参数变量/集合变量/脚本映射、新集合与变量环境写入；OpenAPI 支持 YAML/JSON、servers→`base_url`、tags→文件夹、`$ref`/allOf/oneOf、JSON/form-data/urlencoded 请求体与状态码测试生成）；**Postman Collection 导出**（本地集合导出为标准 v2.1 JSON，导入迁移页点击下载）；**配置数据包 `.apilogue`**（全量备份导出：默认剔除凭据与 Secret、可选历史与明文凭据；导入前校验与预览，支持合并 / 覆盖 / 另存为副本，覆盖含主题与 WebDAV 配置）；**脚本执行与断言**（`apilogue-script` QuickJS 沙箱：Pre-request 变量改写与中止、Tests 断言、Console、`pm.sendRequest` 回调/Promise、异步 await/定时器、`require()` 内置 crypto-js/lodash/moment/uuid 与 `btoa/atob`、Postman 旧语法 `postman.*`/`tests[]`/`responseBody`、集合 → 文件夹链 → 请求脚本继承与集合/文件夹脚本弹窗、5s 超时、响应「测试」标签与底部测试条）；**集合运行器**（集合选择、1–50 次迭代或 CSV/JSON 数据文件每行一次迭代（UTF-8 / GBK / GB18030）、`pm.iterationData` 与 `{{列名}}`、开始 / 停止、实时队列与进度、结果明细、断言统计、Console、脚本变量改写持久化、导出 JSON / HTML / JUnit XML 报告）；**WebDAV 同步核心**（连接配置、连接测试、上传 / 下载 / 双向同步、manifest + SHA-256 校验、状态与日志、集合同步）；**请求历史**（请求快照记录 / 搜索 / 完整恢复 / 另存为请求 / 单条删除 / 清空）、**全局搜索与命令面板**（标题栏点击 / Ctrl+K，搜索请求 / 文件夹路径 / URL / 方法 / 环境 / 变量名 / 内置命令，Secret 值不参与搜索，点击或 Enter 跳转执行）、**响应增强**（Body 搜索过滤、保存响应体到文件）与**本地持久化**（原子写入、损坏回退）。
+- 尚未实现（后续迭代）：`require()` 兼容模块的剩余部分（cheerio、xml2js、ajv/tv4、CryptoJS.AES 等）、运行器请求间隔 / 暂停与运行配置持久化、响应 Preview（HTML/图片）/原文 Headers 视图、集合/文件夹拖拽排序与右键菜单、当前集合内快速过滤与搜索结果键盘上下选择、删除确认与回收站、数据包加密 / 按项勾选增量导入 / ZIP 格式、OpenAPI 安全方案映射与 GraphQL/外部 `$ref`、在线更新逻辑等。
 - 主题系统已按 M18 资源化：`crates/apilogue-app/themes/<id>.json` 提供 Token 与语法配色，由 `build.rs` 自动嵌入注册表；新增主题只需添加 JSON 文件（并在设置页加入对应入口/卡片）。

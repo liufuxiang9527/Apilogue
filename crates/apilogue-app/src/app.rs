@@ -189,6 +189,13 @@ pub struct BundlePending {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RunnerReportFormat {
+    Json,
+    Html,
+    Junit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RunnerStatus {
     Idle,
     Running,
@@ -3266,6 +3273,23 @@ impl ApilogueApp {
     }
 
     pub fn export_runner_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.export_runner_report_format(RunnerReportFormat::Json, window, cx);
+    }
+
+    pub fn export_runner_html_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.export_runner_report_format(RunnerReportFormat::Html, window, cx);
+    }
+
+    pub fn export_runner_junit_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.export_runner_report_format(RunnerReportFormat::Junit, window, cx);
+    }
+
+    fn export_runner_report_format(
+        &mut self,
+        format_kind: RunnerReportFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.runner_results.is_empty() {
             self.push_runner_log(RunnerLogKind::Info, "暂无可导出的运行结果");
             cx.notify();
@@ -3276,25 +3300,52 @@ impl ApilogueApp {
             .and_then(|id| self.collections.iter().find(|c| c.id == id))
             .map(|c| c.name.clone())
             .unwrap_or_default();
-        let report = build_runner_report(
-            &collection_name,
-            &self.active_env_name(),
-            self.runner_iterations,
-            &self.runner_results,
-        );
+        let environment = self.active_env_name();
+        let (report, default_name, label) = match format_kind {
+            RunnerReportFormat::Json => (
+                build_runner_report(
+                    &collection_name,
+                    &environment,
+                    self.runner_iterations,
+                    &self.runner_results,
+                ),
+                "apilogue-runner-report.json",
+                "JSON",
+            ),
+            RunnerReportFormat::Html => (
+                build_runner_html_report(
+                    &collection_name,
+                    &environment,
+                    self.runner_iterations,
+                    &self.runner_results,
+                ),
+                "apilogue-runner-report.html",
+                "HTML",
+            ),
+            RunnerReportFormat::Junit => (
+                build_runner_junit_report(
+                    &collection_name,
+                    &environment,
+                    self.runner_iterations,
+                    &self.runner_results,
+                ),
+                "apilogue-runner-report.junit.xml",
+                "JUnit",
+            ),
+        };
         let directory = std::env::current_dir().unwrap_or_else(|_| self.data_dir.clone());
-        let rx = cx.prompt_for_new_path(&directory, Some("apilogue-runner-report.json"));
+        let rx = cx.prompt_for_new_path(&directory, Some(default_name));
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(path))) = rx.await {
                 let _ = this.update_in(cx, |this, _window, cx| {
                     match std::fs::write(&path, report.as_bytes()) {
                         Ok(_) => this.push_runner_log(
                             RunnerLogKind::Ok,
-                            format!("报告已导出：{}", path.display()),
+                            format!("{label} 报告已导出：{}", path.display()),
                         ),
                         Err(err) => this.push_runner_log(
                             RunnerLogKind::Fail,
-                            format!("报告导出失败：{err}"),
+                            format!("{label} 报告导出失败：{err}"),
                         ),
                     }
                     cx.notify();
@@ -6087,6 +6138,249 @@ fn build_runner_report(
     serde_json::to_string_pretty(&report).unwrap_or_default()
 }
 
+fn xml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\n' | '\r' | '\t' => out.push(ch),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn seconds_text(ms: u64) -> String {
+    format!("{:.3}", ms as f64 / 1000.0)
+}
+
+fn runner_failure_lines(result: &RunResult) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(err) = &result.error {
+        lines.push(err.clone());
+    }
+    for test in &result.tests {
+        if !test.passed {
+            lines.push(format!(
+                "断言失败「{}」：{}",
+                test.name,
+                test.error.clone().unwrap_or_else(|| "返回 false".into())
+            ));
+        }
+    }
+    if lines.is_empty() && !result.passed() {
+        lines.push("请求未通过".into());
+    }
+    lines
+}
+
+/// JUnit XML report (RUN-09): one `<testcase>` per iteration request; failed
+/// requests / assertions become `<failure>` elements with readable details.
+fn build_runner_junit_report(
+    collection_name: &str,
+    environment: &str,
+    iterations: usize,
+    results: &[RunResult],
+) -> String {
+    let total = results.len();
+    let failed = results.iter().filter(|r| !r.passed()).count();
+    let total_ms: u64 = results
+        .iter()
+        .filter_map(|r| r.elapsed_ms)
+        .sum();
+    let suite_name = if environment.trim().is_empty() {
+        format!("{collection_name} · {iterations} 次迭代")
+    } else {
+        format!("{collection_name} · {environment} · {iterations} 次迭代")
+    };
+    let mut out = String::new();
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str(&format!(
+        "<testsuites name=\"Apilogue Runner\" tests=\"{total}\" failures=\"{failed}\" errors=\"0\" time=\"{}\">\n",
+        seconds_text(total_ms)
+    ));
+    out.push_str(&format!(
+        "  <testsuite name=\"{}\" tests=\"{total}\" failures=\"{failed}\" skipped=\"0\" errors=\"0\" time=\"{}\" package=\"Apilogue\">\n",
+        xml_escape(&suite_name),
+        seconds_text(total_ms)
+    ));
+    for result in results.iter().rev() {
+        let classname = format!("{collection_name}.{}", result.request_name);
+        let name = format!("{} [迭代 {}]", result.request_name, result.iteration);
+        let time = seconds_text(result.elapsed_ms.unwrap_or(0));
+        if result.passed() {
+            out.push_str(&format!(
+                "    <testcase classname=\"{}\" name=\"{}\" time=\"{time}\"/>\n",
+                xml_escape(&classname),
+                xml_escape(&name)
+            ));
+        } else {
+            let lines = runner_failure_lines(result);
+            let message = lines
+                .first()
+                .map(|s| s.replace(['\n', '\r'], " "))
+                .unwrap_or_default();
+            let body = xml_escape(&lines.join("\n"));
+            out.push_str(&format!(
+                "    <testcase classname=\"{}\" name=\"{}\" time=\"{time}\">\n",
+                xml_escape(&classname),
+                xml_escape(&name)
+            ));
+            out.push_str(&format!(
+                "      <failure message=\"{}\" type=\"AssertionError\">{body}</failure>\n",
+                xml_escape(&message)
+            ));
+            out.push_str("    </testcase>\n");
+        }
+    }
+    out.push_str("  </testsuite>\n</testsuites>\n");
+    out
+}
+
+/// Self-contained HTML report (RUN-09) with summary cards and a chronological
+/// result table; all user/response content is HTML-escaped.
+fn build_runner_html_report(
+    collection_name: &str,
+    environment: &str,
+    iterations: usize,
+    results: &[RunResult],
+) -> String {
+    let total = results.len();
+    let passed = results.iter().filter(|r| r.passed()).count();
+    let failed = total.saturating_sub(passed);
+    let tests_total: usize = results.iter().map(|r| r.tests.len()).sum();
+    let tests_passed: usize = results
+        .iter()
+        .map(|r| r.tests.iter().filter(|t| t.passed).count())
+        .sum();
+    let elapsed_sum: u64 = results.iter().filter_map(|r| r.elapsed_ms).sum();
+    let elapsed_count = results.iter().filter(|r| r.elapsed_ms.is_some()).count();
+    let avg_elapsed = if elapsed_count == 0 {
+        0
+    } else {
+        elapsed_sum / elapsed_count as u64
+    };
+    let exported_at = now_display();
+    let title = format!("集合运行报告 · {collection_name}");
+    let mut html = String::new();
+    html.push_str("<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
+    html.push_str(&format!("<title>{}</title>\n", html_escape(&title)));
+    html.push_str(
+        r#"<style>
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 32px; background: #0b1120; color: #e2e8f0; font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif; line-height: 1.5; }
+main { max-width: 1180px; margin: 0 auto; }
+h1 { margin: 0 0 6px; font-size: 24px; }
+.meta { color: #94a3b8; font-size: 13px; margin-bottom: 22px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 22px; }
+.card { background: #131c2e; border: 1px solid #243147; border-radius: 12px; padding: 14px 16px; }
+.card .label { color: #94a3b8; font-size: 12px; }
+.card .value { font-size: 24px; font-weight: 700; margin-top: 4px; }
+.pass { color: #34d399; } .fail { color: #f87171; } .muted { color: #94a3b8; }
+table { width: 100%; border-collapse: collapse; background: #131c2e; border: 1px solid #243147; border-radius: 12px; overflow: hidden; }
+th, td { padding: 10px 12px; border-bottom: 1px solid #1f2a3d; text-align: left; font-size: 13px; vertical-align: top; }
+th { color: #94a3b8; font-weight: 600; background: #162033; }
+tr:last-child td { border-bottom: none; }
+.method { font-family: Consolas, monospace; font-weight: 700; font-size: 12px; }
+.url { font-family: Consolas, monospace; font-size: 12px; color: #cbd5e1; word-break: break-all; }
+tr.fail-row td { background: rgba(248, 113, 113, 0.06); }
+tr.detail td { background: rgba(248, 113, 113, 0.04); padding-top: 0; }
+pre { margin: 0; white-space: pre-wrap; word-break: break-word; color: #fca5a5; font-family: Consolas, monospace; font-size: 12px; }
+footer { color: #64748b; font-size: 12px; margin-top: 18px; }
+</style>
+</head>
+<body>
+<main>
+"#,
+    );
+    html.push_str(&format!(
+        "<h1>{}</h1>\n<div class=\"meta\">集合：{} · 环境：{} · 迭代：{} · 导出时间：{} UTC</div>\n",
+        html_escape(&title),
+        html_escape(collection_name),
+        html_escape(if environment.trim().is_empty() { "—" } else { environment }),
+        iterations,
+        html_escape(&exported_at)
+    ));
+    html.push_str("<section class=\"cards\">\n");
+    let card = |label: &str, value: String, class_name: &str| -> String {
+        format!(
+            "<div class=\"card\"><div class=\"label\">{}</div><div class=\"value {}\">{}</div></div>\n",
+            html_escape(label),
+            class_name,
+            html_escape(&value)
+        )
+    };
+    html.push_str(&card("请求总数", total.to_string(), ""));
+    html.push_str(&card("通过", passed.to_string(), "pass"));
+    html.push_str(&card("失败", failed.to_string(), "fail"));
+    html.push_str(&card(
+        "断言通过 / 总数",
+        format!("{tests_passed}/{tests_total}"),
+        "",
+    ));
+    html.push_str(&card("平均耗时", format!("{avg_elapsed} ms"), ""));
+    html.push_str("</section>\n");
+    html.push_str("<table>\n<thead><tr><th>#</th><th>迭代</th><th>请求</th><th>方法</th><th>URL</th><th>状态</th><th>耗时</th><th>断言</th><th>结果</th></tr></thead>\n<tbody>\n");
+    for (idx, result) in results.iter().rev().enumerate() {
+        let ok = result.passed();
+        let tests_passed = result.tests.iter().filter(|t| t.passed).count();
+        let status = match (result.status, result.status_text.as_str()) {
+            (Some(code), text) if !text.is_empty() => format!("{code} {text}"),
+            (Some(code), _) => code.to_string(),
+            _ => "—".to_string(),
+        };
+        let elapsed = result
+            .elapsed_ms
+            .map(|ms| format!("{ms} ms"))
+            .unwrap_or_else(|| "—".to_string());
+        html.push_str(&format!(
+            "<tr class=\"{}\"><td>{}</td><td>{}</td><td><strong>{}</strong></td><td><span class=\"method\">{}</span></td><td class=\"url\">{}</td><td>{}</td><td>{}</td><td>{}/{}</td><td class=\"{}\">{}</td></tr>\n",
+            if ok { "pass-row" } else { "fail-row" },
+            idx + 1,
+            result.iteration,
+            html_escape(&result.request_name),
+            html_escape(&result.method),
+            html_escape(&result.url),
+            html_escape(&status),
+            elapsed,
+            tests_passed,
+            result.tests.len(),
+            if ok { "pass" } else { "fail" },
+            if ok { "通过" } else { "失败" }
+        ));
+        if !ok {
+            let lines = runner_failure_lines(result);
+            html.push_str(&format!(
+                "<tr class=\"detail\"><td></td><td colspan=\"8\"><pre>{}</pre></td></tr>\n",
+                html_escape(&lines.join("\n"))
+            ));
+        }
+    }
+    html.push_str("</tbody>\n</table>\n<footer>由 Apilogue 集合运行器生成</footer>\n</main>\n</body>\n</html>\n");
+    html
+}
+
 /// Search requests (name / method / URL / collection / folder path), environments,
 /// environment/global variable names and built-in commands. Matching is
 /// case-insensitive; every whitespace-separated term must appear.
@@ -6664,7 +6958,8 @@ mod tests {
     // Import explicitly: `use super::*` would pull gpui's `test` macro into scope
     // and shadow the built-in `#[test]` attribute.
     use super::{
-        apply_auth, build_runner_report, collection_to_postman, compose_script, curl_name_from_url,
+        apply_auth, build_runner_html_report, build_runner_junit_report, build_runner_report,
+        collection_to_postman, compose_script, curl_name_from_url,
         default_collections, default_open_tabs, describe_bundle_summary, ensure_import_folder,
         folder_path_names, header_exists, history_matches, history_request_name,
         inherited_scripts_for_request, merge_dotenv_vars, next_tab_index, parse_headers_text,
@@ -6991,6 +7286,79 @@ mod tests {
         assert_eq!(value["results"][1]["request"], "创建用户");
         assert_eq!(value["results"][1]["passed"], false);
         assert_eq!(value["results"][1]["assertions"][0]["passed"], false);
+    }
+
+    #[test]
+    fn runner_html_and_junit_reports_escape_content_and_keep_chronological_order() {
+        let ok = RunResult {
+            iteration: 1,
+            request_id: "r1".into(),
+            request_name: "查询 <用户> & \"全部\"".into(),
+            method: "GET".into(),
+            url: "https://api.example.com/users?a=1&b=2".into(),
+            status: Some(200),
+            status_text: "OK".into(),
+            elapsed_ms: Some(40),
+            ok: true,
+            error: None,
+            tests: vec![apilogue_script::TestResult {
+                name: "status".into(),
+                passed: true,
+                error: None,
+            }],
+            logs: Vec::new(),
+        };
+        let bad = RunResult {
+            iteration: 2,
+            request_id: "r2".into(),
+            request_name: "创建 <script>".into(),
+            method: "POST".into(),
+            url: "https://api.example.com/users".into(),
+            status: Some(200),
+            status_text: "OK".into(),
+            elapsed_ms: Some(80),
+            ok: true,
+            error: None,
+            tests: vec![apilogue_script::TestResult {
+                name: "status 201".into(),
+                passed: false,
+                error: Some("期望 200 < 201 & 失败".into()),
+            }],
+            logs: Vec::new(),
+        };
+        let results = vec![bad, ok.clone()];
+
+        let junit = build_runner_junit_report("<集合>", "开发&环境", 2, &results);
+        assert!(junit.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+        assert!(junit.contains(
+            "<testsuites name=\"Apilogue Runner\" tests=\"2\" failures=\"1\" errors=\"0\" time=\"0.120\">"
+        ));
+        assert!(junit.contains("name=\"&lt;集合&gt; · 开发&amp;环境 · 2 次迭代\""));
+        assert!(junit.contains("classname=\"&lt;集合&gt;.查询 &lt;用户&gt; &amp; &quot;全部&quot;\""));
+        assert!(junit.contains("name=\"创建 &lt;script&gt; [迭代 2]\""));
+        assert!(junit.contains("<failure message=\"断言失败「status 201」：期望 200 &lt; 201 &amp; 失败\""));
+        assert!(junit.contains("time=\"0.040\""));
+        assert!(junit.contains("time=\"0.080\""));
+        // Chronological order: iteration 1 before iteration 2 even though stored newest-first.
+        let first = junit.find("查询 &lt;用户&gt;").unwrap();
+        let second = junit.find("创建 &lt;script&gt;").unwrap();
+        assert!(first < second);
+        assert_eq!(junit.matches("<testcase ").count(), 2);
+
+        let html = build_runner_html_report("<集合>", "开发&环境", 2, &results);
+        assert!(html.starts_with("<!doctype html>"));
+        assert!(html.contains("<title>集合运行报告 · &lt;集合&gt;</title>"));
+        assert!(html.contains("集合：&lt;集合&gt; · 环境：开发&amp;环境 · 迭代：2"));
+        assert!(html.contains("查询 &lt;用户&gt; &amp; &quot;全部&quot;"));
+        assert!(html.contains("创建 &lt;script&gt;"));
+        assert!(html.contains("期望 200 &lt; 201 &amp; 失败"));
+        assert!(html.contains("https://api.example.com/users?a=1&amp;b=2"));
+        assert!(html.contains("1/2"));
+        assert!(html.contains("平均耗时"));
+        assert!(html.contains("60 ms"));
+        assert!(!html.contains("<script>"));
+        assert_eq!(html.matches("class=\"pass-row\"").count(), 1);
+        assert_eq!(html.matches("class=\"fail-row\"").count(), 1);
     }
 
     #[test]
