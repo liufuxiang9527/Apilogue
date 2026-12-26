@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>Apilogue · 导入与迁移（亮色）</title>
+<link rel="stylesheet" href="styles.css">
+<script src="icons.js"></script>
+<style>
+  .pv-box { margin: 12px 18px 0; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .pv-head { display: flex; align-items: center; gap: 7px; height: 32px; padding: 0 11px; background: var(--bg-2); border-bottom: 1px solid var(--line); font-size: 11.5px; font-weight: 600; color: var(--text-2); }
+  .pv-head .ic { width: 13px; height: 13px; color: var(--text-muted); }
+  .pv-head .r { margin-left: auto; font-weight: 500; color: var(--text-faint); font-size: 11px; }
+  .pv-grid { display: grid; grid-template-columns: 1fr 1fr; column-gap: 14px; padding: 6px 11px 8px; }
+  .pv-item { display: flex; align-items: center; gap: 7px; height: 27px; font-size: 12px; color: var(--text-2); min-width: 0; }
+  .pv-item .n { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pv-item .st { margin-left: auto; display: inline-flex; flex: none; }
+  .pv-item .st.ok { color: var(--ok); }
+  .pv-item .st.warn { color: var(--warn); }
+  .pv-item .st .ic { width: 12px; height: 12px; }
+  .pv-item.warn { color: var(--warn-text); }
+  .radios { flex-wrap: wrap; }
+  .cred-opt { display: flex; align-items: center; gap: 7px; height: 30px; font-size: 11.5px; color: var(--text-2); }
+  .rule-row { display: flex; gap: 8px; padding: 7px 12px 0; font-size: 11.5px; color: var(--text-muted); line-height: 1.55; }
+  .rule-row .dotb { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); margin-top: 6px; flex: none; }
+  .rule-row b { color: var(--text); font-weight: 600; }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="window">
+    <header class="titlebar">
+      <div class="tb-left">
+        <div class="logo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19.5 12 4.5l7 15M8.1 13.6h7.8"/></svg>
+        </div>
+        <span class="wordmark">Apilogue</span>
+        <span class="tb-divider"></span>
+        <span class="pill-soft">个人工作区 <svg class="ic xs" style="opacity:.6"><use href="#i-chev-down"/></svg></span>
+      </div>
+      <div class="tb-search">
+        <svg class="ic sm"><use href="#i-search"/></svg>
+        <span>搜索集合、请求或命令…</span>
+        <span class="kbd"><kbd>Ctrl</kbd><kbd>K</kbd></span>
+      </div>
+      <div class="tb-right">
+        <span class="tb-status"><span class="dot ok"></span>已同步 · 14:32</span>
+        <span class="tb-lang"><svg class="ic sm"><use href="#i-globe"/></svg>简体中文</span>
+        <button class="icon-btn"><svg class="ic"><use href="#i-settings"/></svg></button>
+        <div class="win-ctrls">
+          <button class="win-btn"><svg class="ic sm"><use href="#i-min"/></svg></button>
+          <button class="win-btn"><svg class="ic sm"><use href="#i-max"/></svg></button>
+          <button class="win-btn close"><svg class="ic sm"><use href="#i-close"/></svg></button>
+        </div>
+      </div>
+    </header>
+
+    <div class="import-wrap">
+      <div class="import-top">
+        <div>
+          <h1>导入与迁移</h1>
+          <div class="sub">从 Postman、配置数据包或 cURL 导入；导入前先查看内容与兼容性，确认后才会写入本地数据</div>
+        </div>
+        <div class="head-actions" style="margin-left:auto">
+          <button class="btn sm ghost"><svg class="ic sm"><use href="#i-history"/></svg>导入历史</button>
+        </div>
+      </div>
+
+      <div class="import-body">
+        <!-- dialog -->
+        <section class="card dialog-card">
+          <div class="stepper">
+            <span class="step done"><span class="n"><svg class="ic xs" style="stroke-width:2.6"><use href="#i-check"/></svg></span>选择来源</span>
+            <span class="step-line"></span>
+            <span class="step on"><span class="n">2</span>预览与兼容性</span>
+            <span class="step-line"></span>
+            <span class="step"><span class="n">3</span>完成</span>
+          </div>
+
+          <div class="import-src">
+            <span class="src-tab on"><svg class="ic"><use href="#i-package"/></svg>Postman Collection</span>
+            <span class="src-tab"><svg class="ic"><use href="#i-database"/></svg>配置数据包 .zip</span>
+            <span class="src-tab"><svg class="ic"><use href="#i-terminal"/></svg>cURL</span>
+            <span class="src-tab"><svg class="ic"><use href="#i-braces"/></svg>OpenAPI</span>
+          </div>
+
+          <div class="dropzone">
+            <div class="dzico"><svg class="ic"><use href="#i-file"/></svg></div>
+            <div>
+              <div class="dz-name">用户服务.postman_collection.json</div>
+              <div class="dz-sub">2.4 MB · 拖拽文件到此处替换 · 已按 Postman Collection v2.1 解析</div>
+            </div>
+            <div class="dz-right">
+              <span class="pill ok"><svg class="ic"><use href="#i-check"/></svg>解析成功</span>
+              <button class="btn sm ghost">重新选择</button>
+            </div>
+          </div>
+
+          <div class="summary-row">
+            <div class="sum-box"><div class="sv">4</div><div class="sl">集合</div></div>
+            <div class="sum-box"><div class="sv">32</div><div class="sl">请求</div></div>
+            <div class="sum-box"><div class="sv">12</div><div class="sl">脚本</div></div>
+            <div class="sum-box"><div class="sv warn">3</div><div class="sl">需要降级处理</div></div>
+          </div>
+
+          <div class="compat">
+            <div class="compat-head">
+              <svg class="ic"><use href="#i-shield"/></svg>兼容性报告
+              <span class="more">导入后可在集合描述中查看</span>
+            </div>
+            <div class="crow ok">
+              <svg class="ic"><use href="#i-check"/></svg>
+              <span>变量、Headers、Body、Auth 与示例 <span class="em">— 完整支持（28 个请求）</span></span>
+            </div>
+            <div class="crow ok">
+              <svg class="ic"><use href="#i-check"/></svg>
+              <span>Postman 脚本 <span class="em">— 11 / 12 可直接运行，已兼容 lodash、CryptoJS、pm.* 等</span></span>
+            </div>
+            <div class="crow warn">
+              <svg class="ic"><use href="#i-alert"/></svg>
+              <span>「生成签名」脚本第 3 行使用了未兼容的模块 <code class="mono" style="color:var(--warn-text)">require('npm:crypto-js')</code> <span class="em">— 导入后保留原文并标记为不执行</span></span>
+              <span class="lnk">查看脚本</span>
+            </div>
+            <div class="crow warn">
+              <svg class="ic"><use href="#i-alert"/></svg>
+              <span>云端 Mock 与 Monitor 配置 2 项不支持 <span class="em">— 已忽略，不影响集合使用</span></span>
+            </div>
+          </div>
+
+          <div class="pv-box">
+            <div class="pv-head"><svg class="ic"><use href="#i-layers"/></svg>导入预览 · 用户服务<span class="r">展示前 8 个请求（共 32 个）</span></div>
+            <div class="pv-grid">
+              <div class="pv-item"><span class="m m-get">GET</span><span class="n">获取用户列表</span><span class="st ok"><svg class="ic"><use href="#i-check"/></svg></span></div>
+              <div class="pv-item"><span class="m m-post">POST</span><span class="n">创建用户</span><span class="st ok"><svg class="ic"><use href="#i-check"/></svg></span></div>
+              <div class="pv-item"><span class="m m-get">GET</span><span class="n">获取用户详情</span><span class="st ok"><svg class="ic"><use href="#i-check"/></svg></span></div>
+              <div class="pv-item"><span class="m m-post">POST</span><span class="n">生成签名</span><span class="st warn"><svg class="ic"><use href="#i-alert"/></svg></span></div>
+              <div class="pv-item"><span class="m m-del">DEL</span><span class="n">删除用户</span><span class="st ok"><svg class="ic"><use href="#i-check"/></svg></span></div>
+              <div class="pv-item"><span class="m m-post">POST</span><span class="n">登录</span><span class="st ok"><svg class="ic"><use href="#i-check"/></svg></span></div>
+              <div class="pv-item"><span class="m m-post">POST</span><span class="n">刷新 Token</span><span class="st ok"><svg class="ic"><use href="#i-check"/></svg></span></div>
+              <div class="pv-item"><span class="m m-get">GET</span><span class="n">订单详情</span><span class="st ok"><svg class="ic"><use href="#i-check"/></svg></span></div>
+            </div>
+          </div>
+
+          <div class="import-opts">
+            <div class="optset">
+              <label>导入模式</label>
+              <div class="radios">
+                <span class="radio on"><span class="rd"></span>合并（跳过重复）</span>
+                <span class="radio"><span class="rd"></span>覆盖</span>
+                <span class="radio"><span class="rd"></span>另存为副本</span>
+              </div>
+            </div>
+            <div class="optset">
+              <label>凭据处理</label>
+              <div class="cred-opt"><span class="opt on" style="height:28px;padding:0 9px"><span class="check on"><svg class="ic"><use href="#i-check"/></svg></span>不导入凭据</span><span class="faint" style="font-size:11px">密码 / Token 需在新环境重新填写</span></div>
+            </div>
+          </div>
+
+          <div class="dialog-foot">
+            <span class="note"><svg class="ic"><use href="#i-shield"/></svg>导入失败会自动回滚，不会破坏现有数据</span>
+            <div class="fbtns">
+              <button class="btn ghost">取消</button>
+              <button class="btn">上一步</button>
+              <button class="btn primary"><svg class="ic sm"><use href="#i-upload"/></svg>导入 32 个请求</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- side -->
+        <aside class="import-side">
+          <section class="card side-card">
+            <div class="card-head">
+              <span class="ct"><svg class="ic"><use href="#i-package"/></svg>将导入的内容</span>
+              <span class="cd">可取消勾选</span>
+            </div>
+            <div class="pkg-list">
+              <div class="pkg-row"><svg class="ic"><use href="#i-layers"/></svg>集合<span class="r">4</span></div>
+              <div class="pkg-row"><svg class="ic"><use href="#i-globe"/></svg>环境<span class="r">3</span></div>
+              <div class="pkg-row"><svg class="ic"><use href="#i-file"/></svg>请求<span class="r">32</span></div>
+              <div class="pkg-row"><svg class="ic"><use href="#i-braces"/></svg>脚本<span class="r">12</span></div>
+              <div class="pkg-row"><svg class="ic"><use href="#i-eye"/></svg>响应示例<span class="r">8</span></div>
+              <div class="pkg-row"><svg class="ic"><use href="#i-lock"/></svg>证书与代理设置<span class="r" style="color:var(--warn-text)">2 项忽略</span></div>
+            </div>
+          </section>
+
+          <section class="card side-card">
+            <div class="card-head">
+              <span class="ct"><svg class="ic"><use href="#i-info"/></svg>导入模式说明</span>
+            </div>
+            <div class="rule-row"><span class="dotb"></span><span><b>合并</b>：跳过 ID 相同的已有请求，其余内容新增到目标集合。</span></div>
+            <div class="rule-row"><span class="dotb"></span><span><b>覆盖</b>：以导入内容替换同名集合，原集合先进入回收站。</span></div>
+            <div class="rule-row"><span class="dotb"></span><span><b>另存为副本</b>：保留原集合，生成带「副本」后缀的新集合。</span></div>
+          </section>
+
+          <section class="card side-card">
+            <div class="card-head">
+              <span class="ct"><svg class="ic"><use href="#i-history"/></svg>最近导入</span>
+            </div>
+            <div class="past-imports">
+              <div class="past-row"><svg class="ic"><use href="#i-file"/></svg><span>订单服务.postman_collection.json</span><span class="tm">12-24 14:02</span></div>
+              <div class="past-row"><svg class="ic"><use href="#i-database"/></svg><span>Apilogue-配置数据包.zip</span><span class="tm">12-20 09:11</span></div>
+              <div class="past-row"><svg class="ic"><use href="#i-terminal"/></svg><span>从 cURL 创建「创建订单」</span><span class="tm">12-18 17:45</span></div>
+            </div>
+          </section>
+
+          <section class="card side-tip">
+            <svg class="ic"><use href="#i-shield"/></svg>
+            <div>
+              <div class="tt">敏感值默认剔除</div>
+              <div class="ts">导入数据包或 Postman 环境时，Secret 变量、密码与 Token 不会被写入；导出时同样默认脱敏。</div>
+            </div>
+          </section>
+        </aside>
+      </div>
+    </div>
+
+    <footer class="statusbar">
+      <span class="item"><svg class="ic xs"><use href="#i-shield"/></svg>离线优先 · 数据仅存本地</span>
+      <div class="right-group">
+        <span class="item"><svg class="ic xs"><use href="#i-globe"/></svg>简体中文</span>
+        <span class="item"><span class="dot ok"></span>WebDAV 已同步</span>
+        <span class="item">v0.6.2</span>
+      </div>
+    </footer>
+  </div>
+</div>
+</body>
+</html>

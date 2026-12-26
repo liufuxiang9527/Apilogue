@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Apilogue · WebDAV 同步设置</title>
+<link rel="stylesheet" href="styles.css">
+<script src="icons.js"></script>
+<style>
+  .tree-box { margin: 10px 16px 0; background: var(--code-bg); border: 1px solid var(--line); border-radius: 9px; padding: 10px 12px; font: 11.5px/1.8 var(--font-mono); color: var(--text-2); white-space: pre; overflow: hidden; }
+  .tree-box .d { color: var(--text-faint); }
+  .tree-box .f { color: var(--text); }
+  .tree-box .h { color: var(--accent-text); }
+  .tree-box .cm { color: var(--text-faint); }
+  .opt .cnt { white-space: nowrap; }
+  .dav-grid { grid-template-columns: minmax(0, 1fr) 382px; }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="window">
+    <header class="titlebar">
+      <div class="tb-left">
+        <div class="logo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19.5 12 4.5l7 15M8.1 13.6h7.8"/></svg>
+        </div>
+        <span class="wordmark">Apilogue</span>
+        <span class="tb-divider"></span>
+        <span class="pill-soft">个人工作区 <svg class="ic xs" style="opacity:.6"><use href="#i-chev-down"/></svg></span>
+      </div>
+      <div class="tb-search">
+        <svg class="ic sm"><use href="#i-search"/></svg>
+        <span>搜索设置项或命令…</span>
+        <span class="kbd"><kbd>Ctrl</kbd><kbd>K</kbd></span>
+      </div>
+      <div class="tb-right">
+        <span class="tb-status"><span class="dot ok"></span>已同步 · 14:32</span>
+        <span class="tb-lang"><svg class="ic sm"><use href="#i-globe"/></svg>简体中文</span>
+        <button class="icon-btn" style="color:var(--accent-text)"><svg class="ic"><use href="#i-settings"/></svg></button>
+        <div class="win-ctrls">
+          <button class="win-btn"><svg class="ic sm"><use href="#i-min"/></svg></button>
+          <button class="win-btn"><svg class="ic sm"><use href="#i-max"/></svg></button>
+          <button class="win-btn close"><svg class="ic sm"><use href="#i-close"/></svg></button>
+        </div>
+      </div>
+    </header>
+
+    <div class="settings">
+      <nav class="settings-nav">
+        <div class="nav-label">应用</div>
+        <div class="nav-item"><svg class="ic"><use href="#i-settings"/></svg>通用</div>
+        <div class="nav-item"><svg class="ic"><use href="#i-globe"/></svg>外观与语言</div>
+        <div class="nav-item"><svg class="ic"><use href="#i-wifi"/></svg>代理与网络</div>
+        <div class="nav-gap"></div>
+        <div class="nav-label">数据</div>
+        <div class="nav-item on"><svg class="ic"><use href="#i-cloud"/></svg>WebDAV 同步<span class="nav-badge"></span></div>
+        <div class="nav-item"><svg class="ic"><use href="#i-download"/></svg>在线更新</div>
+        <div class="nav-item"><svg class="ic"><use href="#i-database"/></svg>数据与备份</div>
+        <div class="nav-gap"></div>
+        <div class="nav-label">其他</div>
+        <div class="nav-item"><svg class="ic"><use href="#i-info"/></svg>关于 Apilogue</div>
+        <div class="nav-foot"><span class="dot ok"></span>本地模式 · 无云端账号</div>
+      </nav>
+
+      <main class="settings-main">
+        <div class="page-head">
+          <div>
+            <h1>WebDAV 同步</h1>
+            <div class="sub">将集合、环境与全局变量同步到自托管的 WebDAV 服务器，不依赖任何云端账号</div>
+          </div>
+          <div class="head-actions">
+            <span class="pill ok"><span class="dot ok" style="box-shadow:none;width:6px;height:6px"></span>已同步 · 2 分钟前</span>
+          </div>
+        </div>
+
+        <div class="dav-grid">
+          <!-- left -->
+          <div class="dav-col">
+            <section class="card dav-card">
+              <div class="card-head">
+                <span class="ct"><svg class="ic"><use href="#i-cloud"/></svg>连接配置</span>
+                <span class="cd">凭据加密存储于系统 keyring</span>
+              </div>
+              <div class="field-grid">
+                <div class="field">
+                  <label>服务器地址</label>
+                  <div class="input mono"><svg class="ic sm"><use href="#i-globe"/></svg>https://dav.jianguoyun.com/dav/</div>
+                </div>
+                <div class="field">
+                  <label>远程目录</label>
+                  <div class="input mono"><svg class="ic sm"><use href="#i-folder"/></svg>Apilogue/</div>
+                </div>
+                <div class="field">
+                  <label>用户名</label>
+                  <div class="input">await_liu@example.com</div>
+                </div>
+                <div class="field">
+                  <label>密码 / 应用专用密码</label>
+                  <div class="input"><span style="letter-spacing:2px">••••••••••••••</span><span class="trail"><svg class="ic sm"><use href="#i-lock"/></svg><svg class="ic sm"><use href="#i-eye-off"/></svg></span></div>
+                </div>
+              </div>
+              <div class="conn-row">
+                <svg class="ic"><use href="#i-check"/></svg>
+                <span class="t">连接成功</span>
+                <span class="s">坚果云 WebDAV · 86 ms · 支持 ETag / If-Match</span>
+                <button class="btn sm"><svg class="ic sm"><use href="#i-refresh"/></svg>测试连接</button>
+              </div>
+            </section>
+
+            <section class="card dav-card">
+              <div class="card-head">
+                <span class="ct"><svg class="ic"><use href="#i-layers"/></svg>同步范围与策略</span>
+                <span class="cd">保存后下次同步生效</span>
+              </div>
+              <div class="check-row">
+                <span class="opt on"><span class="check on"><svg class="ic"><use href="#i-check"/></svg></span>集合<span class="cnt">5</span></span>
+                <span class="opt on"><span class="check on"><svg class="ic"><use href="#i-check"/></svg></span>环境<span class="cnt">3</span></span>
+                <span class="opt on"><span class="check on"><svg class="ic"><use href="#i-check"/></svg></span>全局变量<span class="cnt">6</span></span>
+                <span class="opt off"><span class="check"></span>历史记录<span class="cnt">默认不同步</span></span>
+                <span class="opt off"><span class="check"></span>应用设置</span>
+              </div>
+              <div class="two-col">
+                <div>
+                  <span class="mini-label">同步方向</span>
+                  <div class="segmented">
+                    <span class="on"><svg class="ic xs"><use href="#i-refresh"/></svg>双向同步</span>
+                    <span>仅上传</span>
+                    <span>仅下载</span>
+                  </div>
+                </div>
+                <div>
+                  <span class="mini-label">冲突时</span>
+                  <div class="input" style="justify-content:space-between">保留较新版本<svg class="ic sm" style="color:var(--text-faint)"><use href="#i-chev-down"/></svg></div>
+                </div>
+              </div>
+              <div class="dav-note">
+                <svg class="ic"><use href="#i-shield"/></svg>
+                <span>覆盖前会校验 ETag 与内容哈希，冲突不会静默覆盖；正在编辑的未保存草稿受保护，同步后已打开的标签页会提示刷新。</span>
+              </div>
+            </section>
+
+            <section class="card dav-card">
+              <div class="card-head">
+                <span class="ct"><svg class="ic"><use href="#i-folder"/></svg>远端目录布局</span>
+                <span class="cd">与配置数据包同构</span>
+              </div>
+              <div class="tree-box"><span class="d">Apilogue/</span>
+├─ <span class="h">manifest.json</span>      <span class="cm"># 版本号 · 校验和 · 设备标识</span>
+├─ <span class="d">collections/</span>       <span class="cm"># 用户服务.json · 订单服务.json · …</span>
+├─ <span class="d">environments/</span>      <span class="cm"># 开发环境.json · 预发布环境.json · …</span>
+└─ <span class="h">globals.json</span>       <span class="cm"># 全局变量（凭据默认剔除）</span></div>
+            </section>
+
+            <section class="card tip-card">
+              <svg class="ic"><use href="#i-info"/></svg>
+              <div>
+                <div class="tt">与配置数据包同构</div>
+                <div class="ts">导出配置数据包等同于下载一份相同的目录快照；每次同步前自动在本地保留备份，可随时回滚到上一次同步状态。</div>
+              </div>
+            </section>
+          </div>
+
+          <!-- right -->
+          <div class="dav-col">
+            <section class="card dav-card" style="padding-bottom:14px">
+              <div class="card-head">
+                <span class="ct"><svg class="ic"><use href="#i-cloud"/></svg>同步状态</span>
+                <span class="cd">坚果云</span>
+              </div>
+              <div style="padding:0 16px">
+                <div class="sync-state">
+                  <div class="sync-ring"><svg class="ic"><use href="#i-check"/></svg></div>
+                  <div>
+                    <div class="big">已同步</div>
+                    <div class="small">上次同步：今天 14:32 · 耗时 1.2 s</div>
+                  </div>
+                </div>
+                <div class="stat-row">
+                  <div class="stat"><div class="num ok">2</div><div class="lab">新增</div></div>
+                  <div class="stat"><div class="num">5</div><div class="lab">更新</div></div>
+                  <div class="stat"><div class="num">0</div><div class="lab">冲突</div></div>
+                </div>
+                <div class="status-actions">
+                  <button class="btn primary"><svg class="ic sm"><use href="#i-refresh"/></svg>立即同步</button>
+                  <button class="btn">保存配置</button>
+                </div>
+              </div>
+            </section>
+
+            <section class="card dav-card">
+              <div class="card-head">
+                <span class="ct"><svg class="ic"><use href="#i-shield"/></svg>服务器能力</span>
+                <span class="cd">自动探测 · 坚果云</span>
+              </div>
+              <div class="cap-row">
+                <span class="cap"><svg class="ic"><use href="#i-check"/></svg>ETag</span>
+                <span class="cap"><svg class="ic"><use href="#i-check"/></svg>If-Match</span>
+                <span class="cap"><svg class="ic"><use href="#i-check"/></svg>MKCOL</span>
+                <span class="cap"><svg class="ic"><use href="#i-check"/></svg>PROPFIND</span>
+                <span class="cap"><svg class="ic"><use href="#i-check"/></svg>Basic Auth</span>
+                <span class="cap"><svg class="ic"><use href="#i-check"/></svg>MOVE</span>
+              </div>
+            </section>
+
+            <section class="card log-card">
+              <div class="card-head">
+                <span class="ct"><svg class="ic"><use href="#i-terminal"/></svg>同步日志</span>
+                <span class="cd" style="display:inline-flex;align-items:center;gap:4px;color:var(--accent-text)"><svg class="ic xs"><use href="#i-download"/></svg>导出诊断</span>
+              </div>
+              <div class="log-lines">
+                <div class="log-line"><span class="tm">14:32:07</span><span class="lv ok">✓</span><span class="msg">同步完成 · 新增 2 · 更新 5 · 冲突 0 · 1.2 s</span></div>
+                <div class="log-line"><span class="tm">14:32:06</span><span class="lv up">↑</span><span class="msg">PUT collections/用户服务.json（If-Match）</span></div>
+                <div class="log-line"><span class="tm">14:32:05</span><span class="lv down">↓</span><span class="msg">GET environments/开发环境.json</span></div>
+                <div class="log-line"><span class="tm">14:32:05</span><span class="lv mut">→</span><span class="msg">PROPFIND Apilogue/ · 24 项</span></div>
+                <div class="log-line dim"><span class="tm">14:20:31</span><span class="lv ok">✓</span><span class="msg">连接测试通过 · 86 ms</span></div>
+                <div class="log-line dim"><span class="tm">14:20:18</span><span class="lv mut">!</span><span class="msg">冲突已按「保留较新版本」处理 1 项</span></div>
+                <div class="log-line dim"><span class="tm">13:58:02</span><span class="lv ok">✓</span><span class="msg">手动同步完成 · 新增 0 · 更新 3 · 冲突 0</span></div>
+                <div class="log-line dim"><span class="tm">13:58:01</span><span class="lv down">↓</span><span class="msg">GET manifest.json</span></div>
+                <div class="log-line dim"><span class="tm">13:58:00</span><span class="lv mut">→</span><span class="msg">PROPFIND Apilogue/ · 21 项</span></div>
+              </div>
+            </section>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <footer class="statusbar">
+      <span class="item"><svg class="ic xs"><use href="#i-shield"/></svg>离线优先 · 数据仅存本地</span>
+      <div class="right-group">
+        <span class="item"><svg class="ic xs"><use href="#i-globe"/></svg>简体中文</span>
+        <span class="item"><span class="dot ok"></span>WebDAV 已同步</span>
+        <span class="item">v0.6.2</span>
+      </div>
+    </footer>
+  </div>
+</div>
+</body>
+</html>

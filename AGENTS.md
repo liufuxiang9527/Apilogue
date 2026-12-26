@@ -2,7 +2,7 @@
 
 ## 仓库现状
 
-- 处于需求梳理阶段：仓库里只有 `README.md`、`AGENTS.md` 和 `docs/FEATURES.md`，**还没有任何源码、Cargo workspace、CI 或测试**。
+- 处于需求梳理与 UI 设计阶段：仓库里只有 `README.md`、`AGENTS.md`、`docs/FEATURES.md` 和 `docs/design/`（UI 设计规范 + HTML/CSS 设计稿 + PNG），**还没有任何源码、Cargo workspace、CI 或测试**。
 - 不要假设构建/测试命令可用；脚手架落地后再把真实命令写进本文件。
 - `docs/FEATURES.md` §5 的工程结构（`crates/apilogue-*`）与技术选型只是**建议方案**，不是已存在的代码。
 
@@ -34,6 +34,13 @@
 - 每次提交后执行：`git push origin main` 和 `git push gitee main`（`main` 的上游跟踪 `origin/main`；Gitee 侧分支名也是 `main`，不要按 Gitee 默认提示改成 `master`）。
 - 只推了一个远程视为未完成。
 - 本机 GitHub 直连会超时，仓库本地配置里已为 `github.com` 单独设置系统代理（`git config --get http.https://github.com/.proxy`，值 `http://127.0.0.1:7890`）；换机器/代理端口变化时需重新配置。Gitee 直连即可。
+
+## UI 设计稿
+
+- 实现任何界面之前先读 `docs/design/DESIGN.md`：设计 token（深色默认 + 亮色）、组件约定、6 个界面的索引及对应需求 ID。
+- `docs/design/mockups/*.html` + `styles.css` + `icons.js` 是设计稿源文件，`docs/design/screens/*.png` 是 2x 导出图。
+- 改设计后运行 `powershell -ExecutionPolicy Bypass -File docs/design/render.ps1` 重新导出（依赖本机 Chrome/Edge），并同步更新 `DESIGN.md`。
+- 视觉基线：深色为主、亮色共用 token；主色为薄荷绿 `#34D399`；界面文案默认简体中文；图标只用线性 SVG（`icons.js`），不用 emoji；不要改回 Postman 橙色风格。
 
 ## 约定
 

@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>Apilogue · 环境与变量（亮色）</title>
+<link rel="stylesheet" href="styles.css">
+<script src="icons.js"></script>
+<style>
+  .env-left .card-head { padding-bottom: 12px; border-bottom: 1px solid var(--line); }
+  .env-left .vrow.row { height: 48px; }
+  .env-left .card-foot { margin-top: auto; }
+  .env-left .add-row { margin-bottom: 12px; }
+  .scope-list .scope-row { height: 33px; }
+  .ref-row { display: flex; align-items: center; gap: 8px; padding: 6px 14px; font-size: 12px; color: var(--text-2); }
+  .ref-row .rk { font-family: var(--font-mono); font-size: 11.5px; color: var(--text); }
+  .ref-row .bar { flex: 1; height: 5px; border-radius: 99px; background: var(--panel-2); overflow: hidden; margin: 0 4px; }
+  .ref-row .bar i { display: block; height: 100%; border-radius: 99px; background: var(--accent); opacity: .75; }
+  .ref-row .rc { font: 500 10.5px var(--font-mono); color: var(--text-faint); width: 46px; text-align: right; }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="window">
+    <header class="titlebar">
+      <div class="tb-left">
+        <div class="logo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19.5 12 4.5l7 15M8.1 13.6h7.8"/></svg>
+        </div>
+        <span class="wordmark">Apilogue</span>
+        <span class="tb-divider"></span>
+        <span class="pill-soft">个人工作区 <svg class="ic xs" style="opacity:.6"><use href="#i-chev-down"/></svg></span>
+      </div>
+      <div class="tb-search">
+        <svg class="ic sm"><use href="#i-search"/></svg>
+        <span>搜索集合、请求或命令…</span>
+        <span class="kbd"><kbd>Ctrl</kbd><kbd>K</kbd></span>
+      </div>
+      <div class="tb-right">
+        <span class="tb-status"><span class="dot ok"></span>已同步 · 14:32</span>
+        <span class="tb-lang"><svg class="ic sm"><use href="#i-globe"/></svg>简体中文</span>
+        <button class="icon-btn"><svg class="ic"><use href="#i-settings"/></svg></button>
+        <div class="win-ctrls">
+          <button class="win-btn"><svg class="ic sm"><use href="#i-min"/></svg></button>
+          <button class="win-btn"><svg class="ic sm"><use href="#i-max"/></svg></button>
+          <button class="win-btn close"><svg class="ic sm"><use href="#i-close"/></svg></button>
+        </div>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="seg">
+          <button><svg class="ic sm"><use href="#i-layers"/></svg>集合</button>
+          <button class="on"><svg class="ic sm"><use href="#i-globe"/></svg>环境</button>
+          <button><svg class="ic sm"><use href="#i-history"/></svg>历史</button>
+        </div>
+        <div class="side-head">
+          <span class="label">环境 <b>3</b></span>
+          <span class="actions">
+            <button class="icon-btn sm"><svg class="ic sm"><use href="#i-plus"/></svg></button>
+          </span>
+        </div>
+        <div class="tree">
+          <div class="trow active"><span class="dot ok"></span><span class="name">开发环境</span><span class="count">4</span></div>
+          <div class="trow"><span class="dot" style="background:var(--m-put)"></span><span class="name">预发布环境</span><span class="count">5</span></div>
+          <div class="trow"><span class="dot" style="background:var(--warn)"></span><span class="name">生产环境</span><span class="count">6</span></div>
+          <div class="tree-gap"></div>
+          <div class="side-head" style="padding:6px 4px 4px 8px">
+            <span class="label">全局变量 <b>6</b></span>
+            <span class="actions"><button class="icon-btn sm"><svg class="ic sm"><use href="#i-plus"/></svg></button></span>
+          </div>
+          <div class="trow"><svg class="ic sm" style="color:var(--text-muted)"><use href="#i-globe"/></svg><span class="name">全局变量</span><span class="count">6</span></div>
+          <div class="trow"><svg class="ic sm" style="color:var(--text-muted)"><use href="#i-history"/></svg><span class="name">环境历史</span></div>
+        </div>
+        <div class="side-foot">
+          <div class="sync-ico"><svg class="ic"><use href="#i-cloud"/></svg></div>
+          <div>
+            <div class="t">WebDAV 已同步</div>
+            <div class="s">坚果云 · 2 分钟前</div>
+          </div>
+          <div class="acts">
+            <button class="icon-btn sm"><svg class="ic sm"><use href="#i-refresh"/></svg></button>
+          </div>
+        </div>
+      </aside>
+
+      <main class="main">
+        <div class="page env-main">
+          <div class="page-head">
+            <div>
+              <h1 style="display:flex;align-items:center;gap:9px">开发环境 <span class="pill ok" style="height:20px;font-size:10.5px"><span class="dot ok" style="box-shadow:none;width:5px;height:5px"></span>当前激活</span></h1>
+              <div class="sub">4 个已启用变量 · 用于本地联调与测试环境</div>
+            </div>
+            <div class="head-actions">
+              <button class="btn sm ghost"><svg class="ic sm"><use href="#i-upload"/></svg>从 .env 导入</button>
+              <button class="btn sm ghost"><svg class="ic sm"><use href="#i-download"/></svg>导出</button>
+              <button class="btn sm"><svg class="ic sm"><use href="#i-copy"/></svg>复制环境</button>
+              <button class="btn sm primary"><svg class="ic sm"><use href="#i-plus"/></svg>新增变量</button>
+            </div>
+          </div>
+
+          <div class="env-grid">
+            <!-- variables table -->
+            <section class="card env-left">
+              <div class="card-head">
+                <span class="ct"><svg class="ic"><use href="#i-braces"/></svg>变量</span>
+                <span class="cd" style="display:flex;align-items:center;gap:8px">
+                  <span>已启用 4 / 10</span>
+                  <span class="res-search" style="width:168px"><svg class="ic xs"><use href="#i-search"/></svg>筛选变量…</span>
+                </span>
+              </div>
+              <div class="env-table-wrap">
+                <div class="vtable">
+                  <div class="vrow head">
+                    <span>启用</span><span>变量名</span><span>值</span><span>类型</span><span>说明</span><span></span>
+                  </div>
+                  <div class="vrow row">
+                    <span class="check on"><svg class="ic"><use href="#i-check"/></svg></span>
+                    <span class="k">base_url</span>
+                    <span class="val">https://api.apilogue.dev</span>
+                    <span><span class="tag neutral">默认</span></span>
+                    <span class="desc">API 基础地址</span>
+                    <button class="icon-btn sm"><svg class="ic sm"><use href="#i-more"/></svg></button>
+                  </div>
+                  <div class="vrow row">
+                    <span class="check on"><svg class="ic"><use href="#i-check"/></svg></span>
+                    <span class="k">api_version</span>
+                    <span class="val">v1</span>
+                    <span><span class="tag neutral">默认</span></span>
+                    <span class="desc">接口版本前缀</span>
+                    <button class="icon-btn sm"><svg class="ic sm"><use href="#i-more"/></svg></button>
+                  </div>
+                  <div class="vrow row">
+                    <span class="check on"><svg class="ic"><use href="#i-check"/></svg></span>
+                    <span class="k">token</span>
+                    <span class="val"><span class="secret-dots">••••••••••••••••</span><span class="eye"><svg class="ic sm"><use href="#i-eye-off"/></svg></span></span>
+                    <span><span class="tag secret"><svg class="ic"><use href="#i-lock"/></svg>Secret</span></span>
+                    <span class="desc">测试环境访问令牌</span>
+                    <button class="icon-btn sm"><svg class="ic sm"><use href="#i-more"/></svg></button>
+                  </div>
+                  <div class="vrow row">
+                    <span class="check on"><svg class="ic"><use href="#i-check"/></svg></span>
+                    <span class="k">tenant_id</span>
+                    <span class="val">acme-labs</span>
+                    <span><span class="tag neutral">默认</span></span>
+                    <span class="desc">租户标识</span>
+                    <button class="icon-btn sm"><svg class="ic sm"><use href="#i-more"/></svg></button>
+                  </div>
+                  <div class="vrow row">
+                    <span class="check"><svg class="ic"><use href="#i-check"/></svg></span>
+                    <span class="k">timeout_ms</span>
+                    <span class="val">30000</span>
+                    <span><span class="tag neutral">默认</span></span>
+                    <span class="desc">请求超时（毫秒）</span>
+                    <button class="icon-btn sm"><svg class="ic sm"><use href="#i-more"/></svg></button>
+                  </div>
+                  <div class="vrow row">
+                    <span class="check"><svg class="ic"><use href="#i-check"/></svg></span>
+                    <span class="k">admin_email</span>
+                    <span class="val">admin@apilogue.dev</span>
+                    <span><span class="tag neutral">默认</span></span>
+                    <span class="desc">测试账号邮箱</span>
+                    <button class="icon-btn sm"><svg class="ic sm"><use href="#i-more"/></svg></button>
+                  </div>
+                  <div class="vrow row">
+                    <span class="check"><svg class="ic"><use href="#i-check"/></svg></span>
+                    <span class="k">webhook_secret</span>
+                    <span class="val"><span class="secret-dots">••••••••••••</span><span class="eye"><svg class="ic sm"><use href="#i-eye-off"/></svg></span></span>
+                    <span><span class="tag secret"><svg class="ic"><use href="#i-lock"/></svg>Secret</span></span>
+                    <span class="desc">Webhook 验签密钥</span>
+                    <button class="icon-btn sm"><svg class="ic sm"><use href="#i-more"/></svg></button>
+                  </div>
+                  <div class="vrow row">
+                    <span class="check"><svg class="ic"><use href="#i-check"/></svg></span>
+                    <span class="k">user_agent</span>
+                    <span class="val">Apilogue/0.6</span>
+                    <span><span class="tag neutral">默认</span></span>
+                    <span class="desc">自定义 User-Agent</span>
+                    <button class="icon-btn sm"><svg class="ic sm"><use href="#i-more"/></svg></button>
+                  </div>
+                  <div class="vrow row">
+                    <span class="check"><svg class="ic"><use href="#i-check"/></svg></span>
+                    <span class="k">api_region</span>
+                    <span class="val">cn-east-1</span>
+                    <span><span class="tag neutral">默认</span></span>
+                    <span class="desc">服务区域</span>
+                    <button class="icon-btn sm"><svg class="ic sm"><use href="#i-more"/></svg></button>
+                  </div>
+                </div>
+                <div class="add-row"><svg class="ic sm"><use href="#i-plus"/></svg>添加变量</div>
+              </div>
+              <div class="card-foot">
+                <svg class="ic sm"><use href="#i-info"/></svg>
+                <span>变量名区分大小写，在 URL、Headers、Body 与脚本中使用 <code class="mono" style="color:var(--text-2)">{{变量名}}</code> 引用</span>
+                <button class="btn sm ghost" style="margin-left:auto"><svg class="ic sm"><use href="#i-pencil"/></svg>批量编辑</button>
+              </div>
+            </section>
+
+            <!-- right column -->
+            <div class="env-right">
+              <section class="card scope-card">
+                <div class="card-head">
+                  <span class="ct"><svg class="ic"><use href="#i-layers"/></svg>作用域解析</span>
+                  <span class="cd">优先级 高 → 低</span>
+                </div>
+                <div class="scope-list">
+                  <div class="scope-row disabled"><span class="rank">1</span><span class="nm">Local</span><span class="src">运行时 / 脚本</span><span class="cnt">0</span></div>
+                  <div class="scope-row disabled"><span class="rank">2</span><span class="nm">Data</span><span class="src">Runner 数据文件</span><span class="cnt">0</span></div>
+                  <div class="scope-row active"><span class="rank">3</span><span class="nm">Environment</span><span class="src">开发环境</span><span class="cnt">4</span></div>
+                  <div class="scope-row"><span class="rank">4</span><span class="nm">Collection</span><span class="src">用户服务</span><span class="cnt">2</span></div>
+                  <div class="scope-row"><span class="rank">5</span><span class="nm">Global</span><span class="src">全局</span><span class="cnt">6</span></div>
+                  <div class="scope-row disabled"><span class="rank">6</span><span class="nm">Dynamic</span><span class="src">内置动态变量</span><span class="cnt">$</span></div>
+                </div>
+                <div class="scope-axis"><span>同名变量按序号靠前者生效</span></div>
+              </section>
+
+              <section class="card preview-card">
+                <div class="card-head">
+                  <span class="ct"><svg class="ic"><use href="#i-eye"/></svg>实时预览</span>
+                  <span class="cd">请求地址</span>
+                </div>
+                <div class="preview-body">
+                  <div class="tpl-box">{{base_url}}/{{api_version}}/users</div>
+                  <div class="resolved"><svg class="ic sm"><use href="#i-arrow-right"/></svg><span>https://api.apilogue.dev/v1/users</span></div>
+                  <div class="preview-note">发送时按当前环境替换 2 个变量</div>
+                </div>
+              </section>
+
+              <section class="card side-card" style="padding-bottom:12px">
+                <div class="card-head">
+                  <span class="ct"><svg class="ic"><use href="#i-link"/></svg>变量引用</span>
+                  <span class="cd">当前集合</span>
+                </div>
+                <div style="padding-top:8px">
+                  <div class="ref-row"><span class="rk">base_url</span><span class="bar"><i style="width:92%"></i></span><span class="rc">12 处</span></div>
+                  <div class="ref-row"><span class="rk">api_version</span><span class="bar"><i style="width:64%"></i></span><span class="rc">8 处</span></div>
+                  <div class="ref-row"><span class="rk">token</span><span class="bar"><i style="width:40%"></i></span><span class="rc">5 处</span></div>
+                  <div class="ref-row"><span class="rk">tenant_id</span><span class="bar"><i style="width:24%"></i></span><span class="rc">3 处</span></div>
+                  <div class="ref-row"><span class="rk">admin_email</span><span class="bar"><i style="width:0%"></i></span><span class="rc">未使用</span></div>
+                </div>
+              </section>
+
+              <section class="card tip-card">
+                <svg class="ic"><use href="#i-shield"/></svg>
+                <div>
+                  <div class="tt">Secret 变量自动保护</div>
+                  <div class="ts">值默认掩码显示；导出配置数据包时自动剔除，日志与历史记录中脱敏。</div>
+                </div>
+              </section>
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <footer class="statusbar">
+      <span class="item"><svg class="ic xs"><use href="#i-shield"/></svg>离线优先 · 数据仅存本地</span>
+      <div class="right-group">
+        <span class="item"><svg class="ic xs"><use href="#i-braces"/></svg>UTF-8 · JSON</span>
+        <span class="item"><span class="dot ok"></span>WebDAV 已同步</span>
+        <span class="item">v0.6.2</span>
+      </div>
+    </footer>
+  </div>
+</div>
+</body>
+</html>

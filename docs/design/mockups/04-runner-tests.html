@@ -1,0 +1,227 @@
+﻿<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Apilogue · 集合运行器与测试</title>
+<link rel="stylesheet" href="styles.css">
+<script src="icons.js"></script>
+<style>
+  .q-row { padding: 9px 8px; }
+  .q-row + .q-row { border-top: 1px solid transparent; }
+  .tres { padding: 8px 8px; }
+  .tres.fail { padding: 7px 8px; }
+  .iter-label { font-size: 11px; color: var(--text-faint); margin-left: 4px; }
+</style>
+</head>
+<body>
+<div class="stage">
+  <div class="window">
+    <header class="titlebar">
+      <div class="tb-left">
+        <div class="logo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19.5 12 4.5l7 15M8.1 13.6h7.8"/></svg>
+        </div>
+        <span class="wordmark">Apilogue</span>
+        <span class="tb-divider"></span>
+        <span class="pill-soft">个人工作区 <svg class="ic xs" style="opacity:.6"><use href="#i-chev-down"/></svg></span>
+      </div>
+      <div class="tb-search">
+        <svg class="ic sm"><use href="#i-search"/></svg>
+        <span>搜索集合、请求或命令…</span>
+        <span class="kbd"><kbd>Ctrl</kbd><kbd>K</kbd></span>
+      </div>
+      <div class="tb-right">
+        <span class="tb-status"><span class="dot ok"></span>已同步 · 14:32</span>
+        <span class="tb-lang"><svg class="ic sm"><use href="#i-globe"/></svg>简体中文</span>
+        <button class="icon-btn"><svg class="ic"><use href="#i-settings"/></svg></button>
+        <div class="win-ctrls">
+          <button class="win-btn"><svg class="ic sm"><use href="#i-min"/></svg></button>
+          <button class="win-btn"><svg class="ic sm"><use href="#i-max"/></svg></button>
+          <button class="win-btn close"><svg class="ic sm"><use href="#i-close"/></svg></button>
+        </div>
+      </div>
+    </header>
+
+    <div class="tabstrip">
+      <div class="tab on">
+        <svg class="ic sm" style="color:var(--accent-text)"><use href="#i-play"/></svg>
+        <span>集合运行器 · 用户服务</span>
+        <span class="close"><svg class="ic xs"><use href="#i-close"/></svg></span>
+      </div>
+      <div class="tab">
+        <span class="m m-post">POST</span>
+        <span>创建用户</span>
+        <span class="close"><svg class="ic xs"><use href="#i-close"/></svg></span>
+      </div>
+      <button class="tab-add"><svg class="ic sm"><use href="#i-plus"/></svg></button>
+      <div class="tabstrip-right">
+        <span class="env-select dev"><span class="env-dot"></span><span>环境</span><b>开发环境</b><svg class="ic xs" style="opacity:.6"><use href="#i-chev-down"/></svg></span>
+      </div>
+    </div>
+
+    <main class="runner">
+      <div class="runner-head">
+        <div class="titles">
+          <h1>集合运行器</h1>
+          <div class="sub">
+            <span>用户服务</span><span>·</span><span>5 个请求</span><span>·</span>
+            <span>数据文件 <b class="mono" style="color:var(--text-2);font-weight:500">users.csv</b>（5 行）</span><span>·</span><span>请求间隔 200 ms</span>
+          </div>
+        </div>
+        <div class="controls">
+          <span class="iter-pill">迭代 <b>3 / 5</b></span>
+          <div class="top-progress"><i></i></div>
+          <button class="btn sm"><svg class="ic sm"><use href="#i-pause"/></svg>暂停</button>
+          <button class="btn sm danger-soft"><svg class="ic sm"><use href="#i-stop"/></svg>停止</button>
+        </div>
+      </div>
+
+      <div class="stat-cards">
+        <div class="card metric">
+          <div class="top"><svg class="ic"><use href="#i-check"/></svg>通过请求</div>
+          <div class="val ok">9<small>已执行 10</small></div>
+        </div>
+        <div class="card metric">
+          <div class="top"><svg class="ic"><use href="#i-alert"/></svg>失败请求</div>
+          <div class="val danger">1<small>删除用户</small></div>
+        </div>
+        <div class="card metric">
+          <div class="top"><svg class="ic"><use href="#i-shield"/></svg>断言通过</div>
+          <div class="val accent">18<small>/ 20</small></div>
+        </div>
+        <div class="card metric">
+          <div class="top"><svg class="ic"><use href="#i-zap"/></svg>平均耗时</div>
+          <div class="val">86<small>ms</small></div>
+        </div>
+      </div>
+
+      <div class="runner-grid">
+        <!-- queue -->
+        <section class="card queue-card">
+          <div class="card-head">
+            <span class="ct"><svg class="ic"><use href="#i-play"/></svg>执行队列</span>
+            <span class="cd" style="display:inline-flex;align-items:center;gap:5px;color:var(--accent-text)"><span class="dot ok" style="box-shadow:none;width:6px;height:6px"></span>实时</span>
+          </div>
+          <div class="iter-chips">
+            <span class="ichip done">1</span>
+            <span class="ichip fail">2</span>
+            <span class="ichip on">3</span>
+            <span class="ichip">4</span>
+            <span class="ichip">5</span>
+            <span class="iter-label">迭代 3 进行中</span>
+          </div>
+          <div class="q-list">
+            <div class="q-row">
+              <span class="m m-get">GET</span>
+              <div class="qi"><div class="qn">获取用户列表</div><div class="qm">迭代 3 · 断言 <b>2/2</b> · 41 ms</div></div>
+              <div class="qright"><span class="st-ico pass"><svg class="ic"><use href="#i-check"/></svg></span></div>
+            </div>
+            <div class="q-row">
+              <span class="m m-post">POST</span>
+              <div class="qi"><div class="qn">创建用户</div><div class="qm">迭代 3 · 断言 <b>3/3</b> · 124 ms</div></div>
+              <div class="qright"><span class="st-ico pass"><svg class="ic"><use href="#i-check"/></svg></span></div>
+            </div>
+            <div class="q-row running">
+              <span class="m m-get">GET</span>
+              <div class="qi"><div class="qn">获取用户详情</div><div class="qm">迭代 3 · 运行中…</div></div>
+              <div class="qright"><span class="st-ico run"><span class="spinner"></span></span></div>
+            </div>
+            <div class="q-row">
+              <span class="m m-del">DEL</span>
+              <div class="qi"><div class="qn">删除用户</div><div class="qm">迭代 3 · 等待执行</div></div>
+              <div class="qright"><span class="st-ico wait"></span></div>
+            </div>
+            <div class="q-row">
+              <span class="m m-post">POST</span>
+              <div class="qi"><div class="qn">刷新 Token</div><div class="qm">迭代 3 · 等待执行</div></div>
+              <div class="qright"><span class="st-ico wait"></span></div>
+            </div>
+          </div>
+          <div class="q-foot">
+            <svg class="ic sm"><use href="#i-file"/></svg>
+            <span>当前数据行 #3 · <span class="mono">tenant = acme-labs</span></span>
+            <button class="btn sm ghost">查看数据文件</button>
+          </div>
+        </section>
+
+        <!-- right -->
+        <div class="right-col">
+          <section class="card results-card">
+            <div class="card-head">
+              <span class="ct"><svg class="ic"><use href="#i-shield"/></svg>测试结果</span>
+              <span class="cd filters">
+                <span class="fchip on"><span class="d"></span>全部 <b>20</b></span>
+                <span class="fchip"><span class="d" style="background:var(--ok)"></span>通过 <b>18</b></span>
+                <span class="fchip"><span class="d" style="background:var(--danger)"></span>失败 <b>2</b></span>
+              </span>
+            </div>
+            <div class="tlist">
+              <div class="tres">
+                <span class="st-ico pass"><svg class="ic"><use href="#i-check"/></svg></span>
+                <div class="ti"><div class="tn">状态码为 201</div><div class="ts">创建用户 · 迭代 3</div></div>
+                <span class="dur">1.2 ms</span>
+              </div>
+              <div class="tres">
+                <span class="st-ico pass"><svg class="ic"><use href="#i-check"/></svg></span>
+                <div class="ti"><div class="tn">响应包含 id</div><div class="ts">创建用户 · 迭代 3</div></div>
+                <span class="dur">0.4 ms</span>
+              </div>
+              <div class="tres">
+                <span class="st-ico pass"><svg class="ic"><use href="#i-check"/></svg></span>
+                <div class="ti"><div class="tn">响应时间 &lt; 500 ms</div><div class="ts">创建用户 · 迭代 3</div></div>
+                <span class="dur">0.1 ms</span>
+              </div>
+              <div class="tres fail">
+                <span class="st-ico fail"><svg class="ic"><use href="#i-close"/></svg></span>
+                <div class="ti"><div class="tn">状态码为 200</div><div class="ts">删除用户 · 迭代 2 · 断言脚本第 4 行</div></div>
+                <div class="err"><span>expected 200 but got 204</span><small>实际状态码 204 No Content</small></div>
+              </div>
+              <div class="tres">
+                <span class="st-ico pass"><svg class="ic"><use href="#i-check"/></svg></span>
+                <div class="ti"><div class="tn">响应体为空</div><div class="ts">删除用户 · 迭代 2</div></div>
+                <span class="dur">0.3 ms</span>
+              </div>
+              <div class="tres">
+                <span class="st-ico pass"><svg class="ic"><use href="#i-check"/></svg></span>
+                <div class="ti"><div class="tn">返回列表长度大于 0</div><div class="ts">获取用户列表 · 迭代 3</div></div>
+                <span class="dur">1.0 ms</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="card console-card">
+            <div class="card-head">
+              <span class="ct"><svg class="ic"><use href="#i-terminal"/></svg>Console</span>
+              <span class="cd" style="display:inline-flex;align-items:center;gap:4px"><svg class="ic xs"><use href="#i-trash"/></svg>清空</span>
+            </div>
+            <div class="console-body">
+              <div class="cline mut"><span class="tm">14:31:58</span><span class="tagc">▶</span><span class="msg">开始运行 用户服务 · 5 次迭代</span></div>
+              <div class="cline mut"><span class="tm">14:31:58</span><span class="tagc">·</span><span class="msg">数据文件 users.csv · 5 行</span></div>
+              <div class="cline http"><span class="tm">14:32:01</span><span class="tagc">→</span><span class="msg">POST https://api.apilogue.dev/v1/users</span></div>
+              <div class="cline mut"><span class="tm">14:32:01</span><span class="tagc"> </span><span class="msg">setVariable("user_id", <span class="arg">"usr_8f3a2c"</span>)</span></div>
+              <div class="cline ok"><span class="tm">14:32:02</span><span class="tagc">✓</span><span class="msg">3 项断言通过 (124 ms)</span></div>
+              <div class="cline http"><span class="tm">14:32:02</span><span class="tagc">→</span><span class="msg">GET https://api.apilogue.dev/v1/users/usr_8f3a2c</span></div>
+              <div class="cline ok"><span class="tm">14:32:03</span><span class="tagc">✓</span><span class="msg">2 项断言通过 (36 ms)</span></div>
+              <div class="cline err"><span class="tm">14:32:04</span><span class="tagc">✗</span><span class="msg">删除用户: expected 200 but got 204</span></div>
+              <div class="cline mut"><span class="tm">14:32:05</span><span class="tagc">⟳</span><span class="msg">开始迭代 3 / 5</span></div>
+              <div class="cline http"><span class="tm">14:32:05</span><span class="tagc">→</span><span class="msg">GET https://api.apilogue.dev/v1/users</span></div>
+              <div class="cline ok"><span class="tm">14:32:06</span><span class="tagc">✓</span><span class="msg">2 项断言通过 (41 ms)</span></div>
+              <div class="cline http"><span class="tm">14:32:07</span><span class="tagc">→</span><span class="msg">POST https://api.apilogue.dev/v1/users</span></div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </main>
+
+    <footer class="statusbar">
+      <span class="item"><svg class="ic xs"><use href="#i-play"/></svg>运行中 · 迭代 3 / 5</span>
+      <div class="right-group">
+        <span class="item"><svg class="ic xs"><use href="#i-globe"/></svg>简体中文</span>
+        <span class="item"><span class="dot ok"></span>WebDAV 已同步</span>
+        <span class="item">v0.6.2</span>
+      </div>
+    </footer>
+  </div>
+</div>
+</body>
+</html>

@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Apilogue · 请求工作区（深色）</title>
+<link rel="stylesheet" href="styles.css">
+<script src="icons.js"></script>
+</head>
+<body>
+<div class="stage">
+  <div class="window">
+    <!-- titlebar -->
+    <header class="titlebar">
+      <div class="tb-left">
+        <div class="logo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19.5 12 4.5l7 15M8.1 13.6h7.8"/></svg>
+        </div>
+        <span class="wordmark">Apilogue</span>
+        <span class="tb-divider"></span>
+        <span class="pill-soft">个人工作区 <svg class="ic xs" style="opacity:.6"><use href="#i-chev-down"/></svg></span>
+      </div>
+      <div class="tb-search">
+        <svg class="ic sm"><use href="#i-search"/></svg>
+        <span>搜索集合、请求或命令…</span>
+        <span class="kbd"><kbd>Ctrl</kbd><kbd>K</kbd></span>
+      </div>
+      <div class="tb-right">
+        <span class="tb-status"><span class="dot ok"></span>已同步 · 14:32</span>
+        <span class="tb-lang"><svg class="ic sm"><use href="#i-globe"/></svg>简体中文</span>
+        <button class="icon-btn"><svg class="ic"><use href="#i-settings"/></svg></button>
+        <div class="win-ctrls">
+          <button class="win-btn"><svg class="ic sm"><use href="#i-min"/></svg></button>
+          <button class="win-btn"><svg class="ic sm"><use href="#i-max"/></svg></button>
+          <button class="win-btn close"><svg class="ic sm"><use href="#i-close"/></svg></button>
+        </div>
+      </div>
+    </header>
+
+    <!-- tabs -->
+    <div class="tabstrip">
+      <div class="tab on">
+        <span class="m m-post">POST</span>
+        <span>创建用户</span>
+        <span class="close"><svg class="ic xs"><use href="#i-close"/></svg></span>
+      </div>
+      <div class="tab">
+        <span class="m m-get">GET</span>
+        <span>获取用户列表</span>
+        <span class="close"><svg class="ic xs"><use href="#i-close"/></svg></span>
+      </div>
+      <div class="tab">
+        <span class="m m-get">GET</span>
+        <span>获取用户详情</span>
+        <span class="close"><svg class="ic xs"><use href="#i-close"/></svg></span>
+      </div>
+      <div class="tab">
+        <span class="m m-ws">WS</span>
+        <span>实时通知</span>
+        <span class="close"><svg class="ic xs"><use href="#i-close"/></svg></span>
+      </div>
+      <button class="tab-add"><svg class="ic sm"><use href="#i-plus"/></svg></button>
+      <div class="tabstrip-right">
+        <span class="env-select dev"><span class="env-dot"></span><span>环境</span><b>开发环境</b><svg class="ic xs" style="opacity:.6"><use href="#i-chev-down"/></svg></span>
+      </div>
+    </div>
+
+    <!-- workspace -->
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="seg">
+          <button class="on"><svg class="ic sm"><use href="#i-layers"/></svg>集合</button>
+          <button><svg class="ic sm"><use href="#i-globe"/></svg>环境</button>
+          <button><svg class="ic sm"><use href="#i-history"/></svg>历史</button>
+        </div>
+        <div class="side-head">
+          <span class="label">集合 <b>5</b></span>
+          <span class="actions">
+            <button class="icon-btn sm"><svg class="ic sm"><use href="#i-folder"/></svg></button>
+            <button class="icon-btn sm"><svg class="ic sm"><use href="#i-plus"/></svg></button>
+          </span>
+        </div>
+        <div class="tree">
+          <div class="trow group"><svg class="ic sm chev"><use href="#i-chev-down"/></svg><svg class="ic sm" style="color:var(--accent-text)"><use href="#i-folder"/></svg><span class="name">用户服务</span><span class="count">4</span></div>
+          <div class="trow sub"><span class="m m-get">GET</span><span class="name">获取用户列表</span></div>
+          <div class="trow sub"><span class="m m-get">GET</span><span class="name">获取用户详情</span></div>
+          <div class="trow sub active"><span class="m m-post">POST</span><span class="name">创建用户</span></div>
+          <div class="trow sub"><span class="m m-del">DEL</span><span class="name">删除用户</span></div>
+          <div class="tree-gap"></div>
+          <div class="trow group"><svg class="ic sm chev"><use href="#i-chev-down"/></svg><svg class="ic sm" style="color:var(--m-put)"><use href="#i-folder"/></svg><span class="name">订单服务</span><span class="count">3</span></div>
+          <div class="trow sub"><span class="m m-post">POST</span><span class="name">创建订单</span></div>
+          <div class="trow sub"><span class="m m-get">GET</span><span class="name">订单详情</span></div>
+          <div class="trow sub"><span class="m m-del">DEL</span><span class="name">取消订单</span></div>
+          <div class="tree-gap"></div>
+          <div class="trow group"><svg class="ic sm chev"><use href="#i-chev-down"/></svg><svg class="ic sm" style="color:var(--m-post)"><use href="#i-folder"/></svg><span class="name">认证接口</span><span class="count">2</span></div>
+          <div class="trow sub"><span class="m m-post">POST</span><span class="name">登录</span></div>
+          <div class="trow sub"><span class="m m-post">POST</span><span class="name">刷新 Token</span></div>
+          <div class="tree-gap"></div>
+          <div class="trow group"><svg class="ic sm chev"><use href="#i-chev-right"/></svg><svg class="ic sm" style="color:var(--m-ws)"><use href="#i-folder"/></svg><span class="name">WebSocket</span><span class="count">2</span></div>
+          <div class="tree-gap"></div>
+          <div class="trow group"><svg class="ic sm chev"><use href="#i-chev-right"/></svg><svg class="ic sm" style="color:var(--m-patch)"><use href="#i-folder"/></svg><span class="name">文件上传</span><span class="count">2</span></div>
+        </div>
+        <div class="side-foot">
+          <div class="sync-ico"><svg class="ic"><use href="#i-cloud"/></svg></div>
+          <div>
+            <div class="t">WebDAV 已同步</div>
+            <div class="s">坚果云 · 2 分钟前</div>
+          </div>
+          <div class="acts">
+            <button class="icon-btn sm"><svg class="ic sm"><use href="#i-refresh"/></svg></button>
+          </div>
+        </div>
+      </aside>
+
+      <main class="main">
+        <!-- request -->
+        <section class="req">
+          <div class="crumbs">
+            <b>用户服务</b><span class="sep">/</span><span>用户</span><span class="sep">/</span><b>创建用户</b>
+            <span class="saved"><svg class="ic xs"><use href="#i-check"/></svg>已保存</span>
+          </div>
+          <div class="url-row">
+            <div class="method-select post">POST<svg class="ic xs"><use href="#i-chev-down"/></svg></div>
+            <div class="url-box"><span class="var">{{base_url}}</span><span class="slash">/</span><span class="path">v1/users</span></div>
+            <button class="btn-send"><svg class="ic"><use href="#i-send"/></svg>发送<span class="split"></span><svg class="ic chev"><use href="#i-chev-down"/></svg></button>
+          </div>
+          <div class="req-tabs">
+            <span class="rtab">参数<span class="badge">2</span></span>
+            <span class="rtab">授权<span class="badge">Bearer</span></span>
+            <span class="rtab">Headers<span class="badge">5</span></span>
+            <span class="rtab on">Body<span class="badge">raw · JSON</span></span>
+            <span class="rtab">脚本</span>
+            <span class="rtab">设置</span>
+            <span class="right">
+              <span class="chip-btn"><svg class="ic"><use href="#i-braces"/></svg>格式化</span>
+              <button class="icon-btn sm"><svg class="ic sm"><use href="#i-save"/></svg></button>
+            </span>
+          </div>
+          <div class="editor">
+            <div class="gutter">1<br>2<br>3<br>4<br>5<br>6<br>7</div>
+            <div class="code"><span class="u">{</span>
+  <span class="k">"name"</span><span class="u">:</span> <span class="s">"林知夏"</span><span class="u">,</span>
+  <span class="k">"email"</span><span class="u">:</span> <span class="s">"zhixia@example.com"</span><span class="u">,</span>
+  <span class="k">"role"</span><span class="u">:</span> <span class="s">"admin"</span><span class="u">,</span>
+  <span class="k">"tags"</span><span class="u">:</span> <span class="u">[</span><span class="s">"internal"</span><span class="u">,</span> <span class="s">"beta"</span><span class="u">],</span>
+  <span class="k">"notify"</span><span class="u">:</span> <span class="b">true</span>
+<span class="u">}</span></div>
+          </div>
+        </section>
+
+        <!-- response -->
+        <section class="res">
+          <div class="res-head">
+            <span class="res-title">响应</span>
+            <span class="pill ok"><svg class="ic"><use href="#i-check"/></svg>201 Created</span>
+            <span class="meta"><svg class="ic xs"><use href="#i-zap"/></svg>128 ms</span>
+            <span class="meta">1.24 KB</span>
+            <span class="meta">HTTP/1.1</span>
+            <span class="actions">
+              <button class="icon-btn sm"><svg class="ic sm"><use href="#i-copy"/></svg></button>
+              <button class="icon-btn sm"><svg class="ic sm"><use href="#i-save"/></svg></button>
+              <button class="icon-btn sm"><svg class="ic sm"><use href="#i-more"/></svg></button>
+            </span>
+          </div>
+          <div class="res-sub">
+            <span class="res-tab on">Body</span>
+            <span class="res-tab">Headers<b>8</b></span>
+            <span class="res-tab">Cookies<b>2</b></span>
+            <span class="res-tab">测试<span class="ok-txt">3/3</span></span>
+            <span class="res-tab">耗时</span>
+            <div class="tools">
+              <div class="seg-mini"><button class="on">Pretty</button><button>Raw</button><button>Preview</button></div>
+              <span class="res-search"><svg class="ic xs"><use href="#i-search"/></svg>搜索响应…</span>
+              <button class="icon-btn sm"><svg class="ic sm"><use href="#i-link"/></svg></button>
+            </div>
+          </div>
+          <div class="editor">
+            <div class="gutter">1<br>2<br>3<br>4<br>5<br>6<br>7<br>8<br>9</div>
+            <div class="code"><span class="u">{</span>
+  <span class="k">"id"</span><span class="u">:</span> <span class="s">"usr_8f3a2c"</span><span class="u">,</span>
+  <span class="k">"name"</span><span class="u">:</span> <span class="s">"林知夏"</span><span class="u">,</span>
+  <span class="k">"email"</span><span class="u">:</span> <span class="s">"zhixia@example.com"</span><span class="u">,</span>
+  <span class="k">"role"</span><span class="u">:</span> <span class="s">"admin"</span><span class="u">,</span>
+  <span class="k">"status"</span><span class="u">:</span> <span class="s">"active"</span><span class="u">,</span>
+  <span class="k">"createdAt"</span><span class="u">:</span> <span class="s">"2026-12-26T08:14:22Z"</span>
+<span class="u">}</span></div>
+          </div>
+          <div class="test-strip">
+            <span class="label"><svg class="ic sm" style="color:var(--ok)"><use href="#i-shield"/></svg>测试</span>
+            <span class="tchip"><span class="ok-ico"><svg class="ic"><use href="#i-check"/></svg></span>状态码为 201</span>
+            <span class="tchip"><span class="ok-ico"><svg class="ic"><use href="#i-check"/></svg></span>响应包含 id</span>
+            <span class="tchip"><span class="ok-ico"><svg class="ic"><use href="#i-check"/></svg></span>响应时间 &lt; 500 ms</span>
+            <span class="summary"><span>3 通过</span><span>0 失败</span><span>14 ms</span></span>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- statusbar -->
+    <footer class="statusbar">
+      <span class="item"><svg class="ic xs"><use href="#i-shield"/></svg>离线优先 · 数据仅存本地</span>
+      <div class="right-group">
+        <span class="item"><svg class="ic xs"><use href="#i-braces"/></svg>UTF-8 · JSON</span>
+        <span class="item"><span class="dot ok"></span>WebDAV 已同步</span>
+        <span class="item">v0.6.2</span>
+      </div>
+    </footer>
+  </div>
+</div>
+</body>
+</html>

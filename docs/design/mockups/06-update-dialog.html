@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>Apilogue · 在线更新弹窗</title>
+<link rel="stylesheet" href="styles.css">
+<script src="icons.js"></script>
+</head>
+<body>
+<div class="stage">
+  <iframe class="bg-frame" src="01-workspace-dark.html" title="workspace"></iframe>
+  <div class="modal-dim"></div>
+  <div class="modal-layer">
+    <div class="modal">
+      <div class="modal-top">
+        <div class="modal-ico"><svg class="ic"><use href="#i-download"/></svg></div>
+        <div>
+          <div class="modal-kicker">在线更新</div>
+          <div class="modal-title">发现新版本 v0.7.0</div>
+          <div class="modal-sub">当前版本 v0.6.2 · 发布于 2026-12-26 · 42.6 MB</div>
+        </div>
+        <button class="icon-btn modal-close"><svg class="ic sm"><use href="#i-close"/></svg></button>
+      </div>
+
+      <div class="modal-body">
+        <div class="changelog">
+          <div class="cl-title">本次更新</div>
+          <div class="cl-item"><span class="bullet"></span><span>新增 WebDAV 自动同步与冲突差异预览<span class="tagnew">新</span></span></div>
+          <div class="cl-item"><span class="bullet"></span><span>集合运行器支持并行迭代与失败重试<span class="tagnew">新</span></span></div>
+          <div class="cl-item"><span class="bullet"></span><span>优化大响应虚拟滚动，100 MB JSON 也能流畅查看</span></div>
+          <div class="cl-item"><span class="bullet"></span><span>修复 GBK 编码响应在 Pretty 视图下显示乱码的问题</span></div>
+        </div>
+
+        <div class="verify-row">
+          <svg class="ic"><use href="#i-shield"/></svg>
+          <span>更新包已通过 Ed25519 签名校验</span>
+          <code>SHA-256 9f3c…a71e</code>
+        </div>
+
+        <div class="dl-block">
+          <div class="dl-line">
+            <span>正在下载更新…</span>
+            <span><span class="pct">68%</span><span class="nums">28.9 / 42.6 MB · 2.1 MB/s</span></span>
+          </div>
+          <div class="dl-bar"><div class="dl-fill"></div></div>
+          <div class="dl-meta">
+            <span class="hintline"><svg class="ic"><use href="#i-info"/></svg>更新检查默认开启，可在 设置 › 在线更新 中关闭</span>
+            <span>预计剩余 7 秒</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-foot">
+        <button class="skip">跳过此版本</button>
+        <div class="btns">
+          <button class="btn ghost">取消下载</button>
+          <button class="btn primary"><svg class="ic sm"><use href="#i-download"/></svg>后台下载</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+</body>
+</html>
