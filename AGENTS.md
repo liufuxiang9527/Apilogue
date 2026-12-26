@@ -2,9 +2,36 @@
 
 ## 仓库现状
 
-- 处于需求梳理与 UI 设计阶段：仓库里只有 `README.md`、`AGENTS.md`、`docs/FEATURES.md` 和 `docs/design/`（UI 设计规范 + HTML/CSS 设计稿 + PNG），**还没有任何源码、Cargo workspace、CI 或测试**。
-- 不要假设构建/测试命令可用；脚手架落地后再把真实命令写进本文件。
-- `docs/FEATURES.md` §5 的工程结构（`crates/apilogue-*`）与技术选型只是**建议方案**，不是已存在的代码。
+- 处于**静态 UI 原型**阶段：`docs/` 是需求与设计稿；`crates/apilogue-app/` 是 Rust + GPUI 实现的 7 个静态页面（mock 数据，无网络/无持久化/无测试/无 CI）。
+- 只有 `crates/apilogue-app` 一个 binary crate；`docs/FEATURES.md` §5 的 `apilogue-core/http/script/...` 分 crate 方案仍只是规划。
+- 当前仅「页面导航、深/浅主题切换、更新弹窗开关」可交互；其余按钮是静态 hover。不要误以为请求、变量替换、WebDAV 等已实现。
+
+## 构建与运行
+
+- 工具链：Rust stable **≥ 1.101**（`gpui-macros 0.3` 需要 `trim_prefix_suffix`，1.96 会 E0658）；Windows 需 MSVC BuildTools。
+- 本机首次 `cargo fetch/build` 若访问 crates.io 超时，先设 `$env:CARGO_HTTP_PROXY='http://127.0.0.1:7890'`（系统代理端口）；依赖现已缓存。
+- 命令：`cargo build -p apilogue-app`、`cargo run -p apilogue-app`（dev profile 为依赖开 `opt-level=3`，见根 `Cargo.toml`）。
+- 视觉回归：`powershell -ExecutionPolicy Bypass -File scripts/shot.ps1 -Start <workspace|env|runner|import|webdav|appearance|update> -Theme <dark|light> -Out <png>`；它启动 exe 并用 `PrintWindow` 截图（必须先 `cargo build`）。
+- 直达调试：`APILOGUE_START`、`APILOGUE_THEME` 环境变量可指定初始界面 / 主题（见 `app.rs::new`）。
+
+## 代码结构与约定（crates/apilogue-app）
+
+- `src/main.rs`：1568×968 无边框窗口（`appears_transparent: true`），初始化 `gpui_kit::init` + `AllAssets`。
+- `src/app.rs`：`ApilogueApp { view, theme, show_update }`；`View::Main(MainScreen::{Workspace,Environment,Runner,Import})` / `View::Settings(SettingsTab::{WebDav,Appearance})`；渲染标题栏、状态栏、弹窗层并分发 `screens::*::render`。
+- `src/theme.rs` + `themes/*.json` + `build.rs`：`build.rs` 自动嵌入 `themes/*.json` 生成注册表；`tokens(ThemeMode)` 解析为 `Tokens`。**新增主题 = 新增 JSON，勿把颜色写回代码**；改 token 后两个主题都要重新截图检查。
+- `src/ui.rs`：共享原语（`txt/mono/paragraph/button/pill/tag/method_tag/icon_btn/card/section_label/...`）。所有组件颜色取 `Tokens` 字段，不要硬编码色值（极少数主题色板/预览缩略图除外）。
+- `src/icons.rs`：自绘内联 SVG（`Ic` 枚举 → `Icon::default().data(svg)`），与 `docs/design/mockups/icons.js` 对应；不要用 emoji 当图标。
+- `src/screens/*.rs`：每个文件对应一张设计稿（`workspace`=01、`environment`=02、`webdav`=03、`runner`=04、`import`=05、`update`=06、`appearance`=07）；`settings_common.rs` 提供设置页侧栏与 `page_head`。
+
+## GPUI 易踩坑
+
+- 可点击元素必须 `.id("唯一id")` 后再 `.cursor_pointer().on_click(cx.listener(|this, _, _, cx| { ...; cx.notify(); }))`；没有 `.id()` 调 `on_click` 编译不过。
+- 布局/样式：`.w/h/size(px(…))`、`.px()/.py()/.p()/.gap()` 接受 `px(…)`；border 有 `.border_1()` + `.border_color()`、`.border_b_1()` 等；下划线/左侧高亮条用 `position: absolute` 子元素，不要依赖不存在的分边颜色。
+- Flex 子项里的 `nowrap` 文本（`txt/normal/semibold`）会把 `min-width: auto` 撑到内容宽度：固定宽度列里的换行/截断容器必须加 `.min_w(px(0.))`（参考 `import.rs` 的 `aside` 与 tip 卡），否则右栏会溢出窗口。
+- 需要换行的中文用 `paragraph()`（不设 nowrap）；单行截断用 `.overflow_hidden() + .text_ellipsis()` 并放在 `.min_w(px(0.))` 的 flex 容器里。
+- 字体：界面 `Microsoft YaHei UI`（根节点 `font_family` 继承），等宽 `Consolas`（`ui.rs::MONO_FONT`）；图标尺寸通过 `Icon::with_size(px(…))`。
+- 多段富文本一行内混排用多个 `row()` 子节点（或 `paragraph(format!(...))` 整段），不要在一个 `txt()` 里拼接多色。
+- 写颜色透明度用 `rgba(0xRRGGBBAA)` / `alpha_hex(0xRRGGBB, a)`，`Tokens` 里已是 `Rgba`（可 `.into()` 为 `Hsla`）。
 
 ## 需求单一来源
 

@@ -1,0 +1,11 @@
+[package]
+name = "apilogue-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+build = "build.rs"
+
+[dependencies]
+gpui-kit = "1.1.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
