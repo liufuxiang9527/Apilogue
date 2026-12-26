@@ -638,12 +638,7 @@ fn request_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
     let editor: AnyElement = match current_tab {
         RequestTab::Body => body_editor(app, &t, cx),
         RequestTab::Headers => headers_editor(app, &t, headers_count),
-        RequestTab::Params => placeholder_editor(
-            &t,
-            Ic::Braces,
-            "参数",
-            "查询参数表格将在后续迭代开放；当前可直接在 URL 中使用 ?a=1&b=2，参数数量会自动统计。",
-        ),
+        RequestTab::Params => params_editor(app, &t, cx),
         RequestTab::Auth => placeholder_editor(
             &t,
             Ic::Lock,
@@ -793,6 +788,154 @@ fn body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                         .font_family(MONO_FONT)
                         .text_color(t.code_fg),
                 ),
+        )
+        .into_any_element()
+}
+
+fn params_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let t = *t;
+    let mut rows = col().w_full();
+    if app.param_rows.is_empty() {
+        rows = rows.child(
+            row()
+                .h(px(64.))
+                .px(px(12.))
+                .justify_center()
+                .child(normal(
+                    "暂无查询参数，点击下方「添加参数」或直接在 URL 中输入 ?a=1&b=2",
+                    11.5,
+                    t.text_faint,
+                )),
+        );
+    }
+    for (idx, row_data) in app.param_rows.iter().enumerate() {
+        let check_box = if row_data.enabled {
+            div()
+                .flex_none()
+                .size(px(15.))
+                .rounded(px(4.))
+                .bg(t.accent)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(Ic::Check, t.on_accent, 10.))
+        } else {
+            div()
+                .flex_none()
+                .size(px(15.))
+                .rounded(px(4.))
+                .bg(t.input)
+                .border_1()
+                .border_color(t.line_3)
+        };
+        let key_input = Input::new(&row_data.key)
+            .appearance(false)
+            .bordered(false)
+            .focus_bordered(false)
+            .h(px(28.))
+            .w_full()
+            .text_size(px(12.))
+            .font_family(MONO_FONT)
+            .text_color(t.text);
+        let value_input = Input::new(&row_data.value)
+            .appearance(false)
+            .bordered(false)
+            .focus_bordered(false)
+            .h(px(28.))
+            .w_full()
+            .text_size(px(12.))
+            .font_family(MONO_FONT)
+            .text_color(t.text_2);
+        rows = rows.child(
+            row()
+                .h(px(42.))
+                .px(px(12.))
+                .gap(px(8.))
+                .border_b_1()
+                .border_color(t.line)
+                .child(
+                    div()
+                        .w(px(30.))
+                        .flex()
+                        .child(
+                            div()
+                                .id(("param-check", idx))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.toggle_param_enabled(idx, window, cx);
+                                }))
+                                .child(check_box),
+                        ),
+                )
+                .child(div().flex_1().min_w(px(0.)).child(key_input))
+                .child(div().flex_1().min_w(px(0.)).child(value_input))
+                .child(
+                    div()
+                        .id(("param-del", idx))
+                        .rounded(px(7.))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.delete_param_row(idx, window, cx);
+                        }))
+                        .child(icon_btn(Ic::Trash, t.text_faint, 12., 24., t.danger_soft)),
+                ),
+        );
+    }
+
+    div()
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .flex()
+        .flex_col()
+        .bg(t.code_bg)
+        .border_1()
+        .border_color(t.line)
+        .rounded(px(10.))
+        .overflow_hidden()
+        .child(
+            row()
+                .flex_none()
+                .h(px(34.))
+                .px(px(12.))
+                .gap(px(8.))
+                .bg(t.bg_2)
+                .border_b_1()
+                .border_color(t.line)
+                .child(div().w(px(30.)).child(normal("启用", 11., t.text_faint)))
+                .child(div().flex_1().child(normal("参数名（Key）", 11., t.text_faint)))
+                .child(div().flex_1().child(normal("参数值（Value）", 11., t.text_faint)))
+                .child(div().w(px(24.))),
+        )
+        .child(
+            div()
+                .id("params-scroll")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .child(rows),
+        )
+        .child(
+            row()
+                .id("param-add")
+                .flex_none()
+                .h(px(38.))
+                .px(px(12.))
+                .gap(px(7.))
+                .border_t_1()
+                .border_color(t.line)
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.panel))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.add_param_row(window, cx);
+                }))
+                .child(icon(Ic::Plus, t.text_muted, 12.))
+                .child(normal("添加参数", 12., t.text_muted))
+                .child(div().flex_1())
+                .child(normal(
+                    "表格与 URL 双向同步 · 支持 {{变量}}",
+                    10.5,
+                    t.text_faint,
+                )),
         )
         .into_any_element()
 }

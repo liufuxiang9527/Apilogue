@@ -8,9 +8,11 @@ use std::fmt;
 use std::time::Duration;
 
 mod model;
+mod query;
 mod template;
 
 pub use model::{human_size, Body, KeyValue, Method, RequestSpec};
+pub use query::{build_url_with_query, parse_query, split_url};
 pub use template::{resolve_template, TemplateResult};
 
 /* ----------------------------- prepared request ----------------------------- */

@@ -82,6 +82,13 @@ pub struct EnvVarRow {
     pub desc: Entity<InputState>,
 }
 
+/// Editable row of the Query Params table (mirrors the URL query string).
+pub struct ParamRow {
+    pub enabled: bool,
+    pub key: Entity<InputState>,
+    pub value: Entity<InputState>,
+}
+
 fn var(
     key: &str,
     value: &str,
@@ -183,8 +190,13 @@ pub struct ApilogueApp {
     pub env_rows: Vec<EnvVarRow>,
     /// Whether secret values are revealed in the variable table.
     pub reveal_secrets: bool,
+    /// Whether the variable table is currently editing global variables.
+    pub viewing_global: bool,
+    /// Editable Query Params rows (two-way synced with `url_input`).
+    pub param_rows: Vec<ParamRow>,
     _subscriptions: Vec<Subscription>,
     _env_subscriptions: Vec<Subscription>,
+    _param_subscriptions: Vec<Subscription>,
 }
 
 impl ApilogueApp {
@@ -253,10 +265,11 @@ impl ApilogueApp {
         let url_sub = cx.subscribe_in(
             &url_input,
             window,
-            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+            |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { secondary, shift } if !*secondary && !*shift => {
                     this.send_request(cx)
                 }
+                InputEvent::Change => this.on_url_changed(window, cx),
                 InputEvent::Blur => this.persist(cx),
                 _ => {}
             },
@@ -316,11 +329,135 @@ impl ApilogueApp {
             active_environment,
             env_rows: Vec::new(),
             reveal_secrets: false,
+            viewing_global: false,
+            param_rows: Vec::new(),
             _subscriptions: vec![url_sub, headers_sub, body_sub],
             _env_subscriptions: Vec::new(),
+            _param_subscriptions: Vec::new(),
         };
         app.rebuild_env_rows(window, cx);
+        app.rebuild_param_rows_from_url(window, cx);
         app
+    }
+
+    /* ----------------------------- query params ----------------------------- */
+
+    fn current_param_values(&self, cx: &App) -> Vec<KeyValue> {
+        self.param_rows
+            .iter()
+            .map(|row| KeyValue {
+                name: row.key.read(cx).value().to_string(),
+                value: row.value.read(cx).value().to_string(),
+                enabled: row.enabled,
+            })
+            .collect()
+    }
+
+    fn params_equivalent(a: &[KeyValue], b: &[KeyValue]) -> bool {
+        let fa: Vec<(&str, &str)> = a
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| (p.name.as_str(), p.value.as_str()))
+            .collect();
+        let fb: Vec<(&str, &str)> = b
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| (p.name.as_str(), p.value.as_str()))
+            .collect();
+        fa == fb
+    }
+
+    fn subscribe_param_input(
+        &mut self,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sub = cx.subscribe_in(
+            input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.sync_url_from_params(window, cx);
+                    cx.notify();
+                }
+                InputEvent::Blur => this.persist(cx),
+                _ => {}
+            },
+        );
+        self._param_subscriptions.push(sub);
+    }
+
+    /// Rebuild the Query Params table from the current URL text.
+    pub fn rebuild_param_rows_from_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.param_rows.clear();
+        self._param_subscriptions.clear();
+        let url = self.url_input.read(cx).value().to_string();
+        let params = apilogue_core::parse_query(&url);
+        for p in params {
+            let key = cx.new(|cx| InputState::new(window, cx).default_value(p.name));
+            let value = cx.new(|cx| InputState::new(window, cx).default_value(p.value));
+            self.subscribe_param_input(&key, window, cx);
+            self.subscribe_param_input(&value, window, cx);
+            self.param_rows.push(ParamRow {
+                enabled: true,
+                key,
+                value,
+            });
+        }
+        cx.notify();
+    }
+
+    /// Called when the URL input text changes: refresh params if the query changed.
+    fn on_url_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self.url_input.read(cx).value().to_string();
+        let parsed = apilogue_core::parse_query(&url);
+        let current = self.current_param_values(cx);
+        if !Self::params_equivalent(&current, &parsed) {
+            self.rebuild_param_rows_from_url(window, cx);
+        }
+    }
+
+    /// Rewrite the URL query string from the current Params rows.
+    pub fn sync_url_from_params(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let url = self.url_input.read(cx).value().to_string();
+        let params = self.current_param_values(cx);
+        let new_url = apilogue_core::build_url_with_query(&url, &params);
+        if new_url != url {
+            self.url_input
+                .update(cx, |state, cx| state.set_value(new_url, window, cx));
+        }
+    }
+
+    pub fn add_param_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = cx.new(|cx| InputState::new(window, cx));
+        let value = cx.new(|cx| InputState::new(window, cx));
+        self.subscribe_param_input(&key, window, cx);
+        self.subscribe_param_input(&value, window, cx);
+        self.param_rows.push(ParamRow {
+            enabled: true,
+            key,
+            value,
+        });
+        cx.notify();
+    }
+
+    pub fn toggle_param_enabled(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(row) = self.param_rows.get_mut(index) {
+            row.enabled = !row.enabled;
+        }
+        self.sync_url_from_params(window, cx);
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn delete_param_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index < self.param_rows.len() {
+            self.param_rows.remove(index);
+        }
+        self.sync_url_from_params(window, cx);
+        self.persist(cx);
+        cx.notify();
     }
 
     /* ----------------------------- environments ----------------------------- */
@@ -347,10 +484,12 @@ impl ApilogueApp {
             .collect()
     }
 
-    /// Write the current row text back into `self.environments`.
-    fn sync_active_env(&mut self, cx: &App) {
+    /// Write the current row text back into the viewed scope (environment or globals).
+    fn sync_viewed_scope(&mut self, cx: &App) {
         let vars = self.current_env_variables(cx);
-        if let Some(env) = self
+        if self.viewing_global {
+            self.globals = vars;
+        } else if let Some(env) = self
             .environments
             .iter_mut()
             .find(|e| e.id == self.active_environment)
@@ -359,16 +498,19 @@ impl ApilogueApp {
         }
     }
 
-    /// (Re)create input entities for the active environment's variables.
+    /// (Re)create input entities for the viewed scope (active env or globals).
     fn rebuild_env_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.env_rows.clear();
         self._env_subscriptions.clear();
-        let vars = self
-            .environments
-            .iter()
-            .find(|e| e.id == self.active_environment)
-            .map(|e| e.variables.clone())
-            .unwrap_or_default();
+        let vars = if self.viewing_global {
+            self.globals.clone()
+        } else {
+            self.environments
+                .iter()
+                .find(|e| e.id == self.active_environment)
+                .map(|e| e.variables.clone())
+                .unwrap_or_default()
+        };
         for v in vars {
             let key = cx.new(|cx| InputState::new(window, cx).default_value(v.key.clone()));
             let value = cx.new(|cx| InputState::new(window, cx).default_value(v.value.clone()));
@@ -400,24 +542,47 @@ impl ApilogueApp {
     /// Resolve variables in scope order: global < active environment (enabled only).
     pub fn active_variable_map(&self, cx: &App) -> BTreeMap<String, String> {
         let mut vars = BTreeMap::new();
-        for g in &self.globals {
-            let key = g.key.trim();
-            if g.enabled && !key.is_empty() {
-                vars.insert(key.to_string(), g.value.clone());
+        if self.viewing_global {
+            // globals currently live in `env_rows`; the active env lives in `environments`.
+            for row in &self.env_rows {
+                let key = row.key.read(cx).value().to_string();
+                let key = key.trim();
+                if row.enabled && !key.is_empty() {
+                    vars.insert(key.to_string(), row.value.read(cx).value().to_string());
+                }
             }
-        }
-        for row in &self.env_rows {
-            let key = row.key.read(cx).value().to_string();
-            let key = key.trim();
-            if row.enabled && !key.is_empty() {
-                vars.insert(key.to_string(), row.value.read(cx).value().to_string());
+            if let Some(env) = self
+                .environments
+                .iter()
+                .find(|e| e.id == self.active_environment)
+            {
+                for v in &env.variables {
+                    let key = v.key.trim();
+                    if v.enabled && !key.is_empty() {
+                        vars.insert(key.to_string(), v.value.clone());
+                    }
+                }
+            }
+        } else {
+            for g in &self.globals {
+                let key = g.key.trim();
+                if g.enabled && !key.is_empty() {
+                    vars.insert(key.to_string(), g.value.clone());
+                }
+            }
+            for row in &self.env_rows {
+                let key = row.key.read(cx).value().to_string();
+                let key = key.trim();
+                if row.enabled && !key.is_empty() {
+                    vars.insert(key.to_string(), row.value.read(cx).value().to_string());
+                }
             }
         }
         vars
     }
 
     pub fn enable_count(&self, env: &EnvironmentData) -> usize {
-        if env.id == self.active_environment {
+        if env.id == self.active_environment && !self.viewing_global {
             self.env_rows.iter().filter(|r| r.enabled).count()
         } else {
             env.variables.iter().filter(|v| v.enabled).count()
@@ -426,20 +591,35 @@ impl ApilogueApp {
 
     /// Switch the active environment (loads its rows and saves the old one).
     pub fn switch_environment(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_environment == id {
+        if self.active_environment == id && !self.viewing_global {
             return;
         }
-        self.sync_active_env(cx);
+        self.sync_viewed_scope(cx);
+        self.viewing_global = false;
         self.active_environment = id;
         self.rebuild_env_rows(window, cx);
         self.persist(cx);
         cx.notify();
     }
 
-    /// Append a new empty variable to the active environment.
+    /// Switch the variable table to edit global variables.
+    pub fn switch_to_globals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.viewing_global {
+            return;
+        }
+        self.sync_viewed_scope(cx);
+        self.viewing_global = true;
+        self.rebuild_env_rows(window, cx);
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Append a new empty variable to the viewed scope.
     pub fn add_env_variable(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_active_env(cx);
-        if let Some(env) = self
+        self.sync_viewed_scope(cx);
+        if self.viewing_global {
+            self.globals.push(var("", "", "", false, true));
+        } else if let Some(env) = self
             .environments
             .iter_mut()
             .find(|e| e.id == self.active_environment)
@@ -451,8 +631,12 @@ impl ApilogueApp {
     }
 
     pub fn delete_env_variable(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_active_env(cx);
-        if let Some(env) = self
+        self.sync_viewed_scope(cx);
+        if self.viewing_global {
+            if index < self.globals.len() {
+                self.globals.remove(index);
+            }
+        } else if let Some(env) = self
             .environments
             .iter_mut()
             .find(|e| e.id == self.active_environment)
@@ -489,7 +673,10 @@ impl ApilogueApp {
     /// Save the editable workspace state to the local data directory.
     pub fn persist(&self, cx: &App) {
         let mut environments = self.environments.clone();
-        if let Some(env) = environments
+        let mut globals = self.globals.clone();
+        if self.viewing_global {
+            globals = self.current_env_variables(cx);
+        } else if let Some(env) = environments
             .iter_mut()
             .find(|e| e.id == self.active_environment)
         {
@@ -508,7 +695,7 @@ impl ApilogueApp {
             history: self.history.clone(),
             active_environment: self.active_environment.clone(),
             environments,
-            globals: self.globals.clone(),
+            globals,
         };
         if let Err(err) = apilogue_storage::save_state(&self.data_dir, &state) {
             eprintln!("apilogue: failed to save local state: {err}");
@@ -548,6 +735,7 @@ impl ApilogueApp {
         let url = entry.url.clone();
         self.url_input
             .update(cx, |state, cx| state.set_value(url, window, cx));
+        self.rebuild_param_rows_from_url(window, cx);
         self.warnings.clear();
         self.persist(cx);
         cx.notify();

@@ -4,24 +4,24 @@
 
 - 处于**静态 UI 原型 + 核心请求链路 + 本地持久化**阶段：`docs/` 是需求与设计稿；代码有 4 个 crate：
   - `crates/apilogue-app`：Rust + GPUI 的 7 个页面（`screens/*.rs` 对应设计稿 01–07）；
-  - `crates/apilogue-core`：无 UI/无网络 —— 请求模型、`{{变量}}` 替换、请求准备/校验、演示数据（11 个单测）；
+  - `crates/apilogue-core`：无 UI/无网络 —— 请求模型、`{{变量}}` 替换、Query 解析/构造、请求准备/校验、演示数据（16 个单测）；
   - `crates/apilogue-http`：reqwest blocking 传输 —— 发送、超时、错误分类、charset 解码（7 个单测）；
   - `crates/apilogue-storage`：本地 `state.json` 持久化 —— 原子写入、损坏回退、历史上限、环境/变量数据结构（7 个单测）。
 - `docs/FEATURES.md` §5 里的 `apilogue-script / sync / updater / cli` 仍未创建。
 - 可交互范围：页面导航、深/浅主题切换（持久化）、更新弹窗开关；**主工作区**（01）：
   - URL 输入（可编辑、`{{变量}}`、未定义变量警告、回车发送）、方法按钮循环切换；
-  - 请求标签页：`Body`（多行 Textarea 编辑，自动识别 JSON/Text 并补 Content-Type）、`Headers`（每行 `Name: Value`，`#` 注释，支持变量）、`参数/授权/脚本/设置`（占位说明，参数徽章统计 URL 查询参数）；
+  - 请求标签页：`参数`（Query Params 表格，启用/参数名/参数值可编辑、增删，与 URL 查询字符串双向实时同步，支持 `{{变量}}` 占位不转义）、`Body`（多行 Textarea 编辑，自动识别 JSON/Text 并补 Content-Type）、`Headers`（每行 `Name: Value`，`#` 注释，支持变量）、`授权/脚本/设置`（占位说明）；
   - 发送请求、Loading/成功/错误响应；响应标签 `Body`（Pretty/Raw 切换、JSON 高亮、滚动、截断提示）/`Headers`（列表）/`Cookies`（解析 Set-Cookie）；复制响应体到剪贴板；
   - 左侧「历史」：记录每次发送（方法/URL/状态/耗时/时间，最多 50 条）、点击恢复 URL+方法、清空；
   - 本地持久化：主题、方法、URL、Headers、Body、历史、环境/变量与当前激活环境写入 `state.json`（`APILOGUE_DATA_DIR` → `%APPDATA%\Apilogue` → `$HOME/.apilogue`）。
-- **环境与变量页（02）**：3 个内置环境（开发/预发布/生产，定义在 `app.rs::default_environments`）+ 全局变量（`default_globals`）；点击侧栏环境切换激活环境；变量表可编辑 key/value/description（每行独立 `InputState` 实体）、勾选启用、点击类型切换 Secret、眼睛切换掩码显示（`reveal_secrets`）、删除、新增；实时预览与变量引用计数为真实计算结果；作用域 Global < Environment（只取启用变量）。工作区右上角环境选择器显示当前环境名并可跳转本页。
+- **环境与变量页（02）**：3 个内置环境（开发/预发布/生产，定义在 `app.rs::default_environments`）+ 全局变量（`default_globals`）；点击侧栏环境切换激活环境；点击「全局变量」进入全局编辑模式（`viewing_global`，标题显示「全局作用域」，作用域卡高亮 Global）；变量表可编辑 key/value/description（每行独立 `InputState` 实体）、勾选启用、点击类型切换 Secret、眼睛切换掩码显示（`reveal_secrets`）、删除、新增；实时预览与变量引用计数为真实计算结果；作用域 Global < Environment（只取启用变量）。工作区右上角环境选择器显示当前环境名并可跳转本页。
 - 其余页面与按钮仍是静态展示（WebDAV、Runner、导入、外观页显示/语言控件等未接真实逻辑）。
 
 ## 构建与运行
 
 - 工具链：Rust stable **≥ 1.101**（`gpui-macros 0.3` 需要 `trim_prefix_suffix`，1.96 会 E0658）；Windows 需 MSVC BuildTools。
 - 本机首次 `cargo fetch/build` 若访问 crates.io 超时，先设 `$env:CARGO_HTTP_PROXY='http://127.0.0.1:7890'`（系统代理端口）；依赖现已缓存。
-- 命令：`cargo build -p apilogue-app`、`cargo run -p apilogue-app`（dev profile 为依赖开 `opt-level=3`，见根 `Cargo.toml`）；测试：`cargo test --workspace`（25 个单测：core 11 + http 7 + storage 7，含本地 TCP mock server 的真实 HTTP 收发/超时/GBK 解码、环境序列化与原子写入）。
+- 命令：`cargo build -p apilogue-app`、`cargo run -p apilogue-app`（dev profile 为依赖开 `opt-level=3`，见根 `Cargo.toml`）；测试：`cargo test --workspace`（30 个单测：core 16 + http 7 + storage 7，含本地 TCP mock server 的真实 HTTP 收发/超时/GBK 解码、Query 解析/构造、环境序列化与原子写入）。
 - 演示真实发送：`APILOGUE_BASE_URL=http://127.0.0.1:<port>` 可覆盖内置环境变量 `{{base_url}}`（默认 `https://api.apilogue.dev` 是示例域名，直接发会连接失败——正常）。
 - 数据目录：`APILOGUE_DATA_DIR` 可覆盖本地持久化目录（`scripts/shot.ps1` 已用独立临时目录保证截图确定）；默认 Windows 为 `%APPDATA%\Apilogue\state.json`。
 - 默认值：URL `{{base_url}}/{{api_version}}/users`、Headers `Accept: application/json` + `X-Tenant-Id: {{tenant_id}}`、Body 为 `apilogue_core::DEFAULT_BODY_JSON`（均定义在 `app.rs` / `core`），发送时 Header 未填 Content-Type 则按 Body 自动补充。
@@ -31,7 +31,7 @@
 ## 代码结构与约定（crates/apilogue-app）
 
 - `src/main.rs`：1568×968 无边框窗口（`appears_transparent: true`），初始化 `gpui_kit::init` + `AllAssets`。
-- `src/app.rs`：`ApilogueApp` 状态（`view`、`theme`、`show_update`、`url_input: Entity<InputState>`、`headers_input/body_input: Entity<TextareaState>`、`method`、`request_tab/sidebar_tab/response_tab/body_mode`、`response: ResponseState::{Sample,Loading,Success,Error}`、`warnings`、`history`、`data_dir`、`copied`、`environments: Vec<EnvironmentData>`、`globals: Vec<VariableData>`、`active_environment`、`env_rows: Vec<EnvVarRow>`、`reveal_secrets`）；`View::Main(MainScreen::{Workspace,Environment,Runner,Import})` / `View::Settings(SettingsTab::{WebDav,Appearance})`；渲染标题栏、状态栏、弹窗层并分发 `screens::*::render`；`persist()` 原子写 `state.json`，`restore_history()`、`copy_response()` 也在此。
+- `src/app.rs`：`ApilogueApp` 状态（`view`、`theme`、`show_update`、`url_input: Entity<InputState>`、`headers_input/body_input: Entity<TextareaState>`、`method`、`request_tab/sidebar_tab/response_tab/body_mode`、`response: ResponseState::{Sample,Loading,Success,Error}`、`warnings`、`history`、`data_dir`、`copied`、`environments: Vec<EnvironmentData>`、`globals: Vec<VariableData>`、`active_environment`、`env_rows: Vec<EnvVarRow>`、`reveal_secrets`、`viewing_global`、`param_rows: Vec<ParamRow>`）；`View::Main(MainScreen::{Workspace,Environment,Runner,Import})` / `View::Settings(SettingsTab::{WebDav,Appearance})`；渲染标题栏、状态栏、弹窗层并分发 `screens::*::render`；`persist()` 原子写 `state.json`，`restore_history()`、`copy_response()` 也在此。
 - 环境逻辑（均在 `app.rs`）：`EnvVarRow { enabled, secret, key/value/desc: Entity<InputState> }` 是当前激活环境的编辑源；`rebuild_env_rows(window,cx)` 在启动/切换环境/增删变量时重建实体并订阅 `Change`（notify 刷新预览/引用）与 `Blur`（persist）；`current_env_variables(cx)` 读取实体快照；`sync_active_env` 写回 `environments`；`switch_environment/add_env_variable/delete_env_variable/toggle_env_variable_enabled/toggle_env_variable_secret/toggle_reveal_secrets`；`active_variable_map(cx)` = 全局（启用）叠加当前环境启用变量；`send_request` 用它替代旧 `default_variables()`（`APILOGUE_BASE_URL` 仍可覆盖 `base_url`）。
 - `src/theme.rs` + `themes/*.json` + `build.rs`：`build.rs` 自动嵌入 `themes/*.json` 生成注册表；`tokens(ThemeMode)` 解析为 `Tokens`。**新增主题 = 新增 JSON，勿把颜色写回代码**；改 token 后两个主题都要重新截图检查。
 - `src/ui.rs`：共享原语（`txt/mono/paragraph/button/pill/tag/method_tag/icon_btn/card/section_label/...`）。所有组件颜色取 `Tokens` 字段，不要硬编码色值（极少数主题色板/预览缩略图除外）。
@@ -43,7 +43,9 @@
 - 请求标签页：`RequestTab` + `req_tab_btn`（带 id 的点击切换）；`body_editor`/`headers_editor`/`placeholder_editor` 分支；徽章动态计算（`query_param_count`、Headers 有效行数、Body JSON/Text 识别）。
 - 响应标签页：`ResponseTab` + `res_tab_btn`；`Body` 根据 `BodyMode` 用 `body_to_lines(..., pretty)` → `code_scroll`（`overflow_y_scroll`，大响应截断上限 `MAX_BODY_CHARS`/`MAX_RENDER_LINES`）；`Headers`/`Cookies` 用 `headers_panel`/`cookies_panel`；`Sample` 状态的响应来自 `SAMPLE_RESPONSE_TEXT`/`SAMPLE_RESPONSE_RAW` 常量。
 - 历史与持久化：`apilogue_storage::{AppStateData, HistoryEntry, EnvironmentData, VariableData, load_state, save_state, default_data_dir}`；`MAX_HISTORY=50`；`persist(cx: &App)` 从各输入读取当前文本并把 `current_env_variables(cx)` 合并进 environments 后再写盘；`restore_history` 用 `url_input.update(cx, |s, cx| s.set_value(url, window, cx))`。存储文件用 `#[serde(default)]` 兼容旧字段，损坏文件 `load_state` 返回 `None`；旧状态没有 environments 时用 `default_environments()/default_globals()` 兜底。
-- 环境页 `screens/environment.rs`：侧栏渲染 `app.environments`（点击 `switch_environment`）；变量表每行动态绑定 `app.env_rows[idx]` 的实体（`var_input`），Secret 隐藏时显示掩码 + 眼睛按钮 `toggle_reveal_secrets`，类型标签点击 `toggle_env_variable_secret`，垃圾桶 `delete_env_variable`；预览卡用 `resolve_template` 实时解析，引用卡统计 URL/Headers/Body 中 `{{key}}` 出现次数。
+- Query Params 双向同步（`app.rs` + `apilogue_core::{parse_query, build_url_with_query}`）：`param_rows: Vec<ParamRow { enabled, key/value: Entity<InputState> }>`；参数输入 `Change` → `sync_url_from_params(window,cx)` 用 `build_url_with_query` 重写 `url_input`（`set_value` 不触发 Change，避免回环）；URL 输入 `Change` → `on_url_changed` 比较解析结果，变化则 `rebuild_param_rows_from_url` 重建实体与订阅；`restore_history` 后也重建参数行；`toggle_param_enabled`/`delete_param_row`/`add_param_row` 维护 URL 与持久化。
+- 全局变量模式：`switch_to_globals(window,cx)` 把 `viewing_global=true` 并 `rebuild_env_rows` 读取 `globals`；`sync_viewed_scope`/`persist` 按 `viewing_global` 写回 `globals` 或当前环境；`active_variable_map` 在两种模式下都保证 Global < Environment 优先级（全局编辑时环境值取自 `environments` 状态）。
+- 环境页 `screens/environment.rs`：侧栏渲染 `app.environments`（点击 `switch_environment`）与「全局变量」行（点击 `switch_to_globals`）；变量表每行动态绑定 `app.env_rows[idx]` 的实体（`var_input`），Secret 隐藏时显示掩码 + 眼睛按钮 `toggle_reveal_secrets`，类型标签点击 `toggle_env_variable_secret`，垃圾桶 `delete_env_variable`；预览卡用 `resolve_template` 实时解析，引用卡统计 URL/Headers/Body 中 `{{key}}` 出现次数。
 
 ## GPUI 易踩坑
 

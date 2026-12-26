@@ -96,7 +96,7 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
 
     let mut tree = col().flex_1().min_h(px(0.)).px(px(8.)).overflow_hidden();
     for (idx, env) in app.environments.iter().enumerate() {
-        let active = env.id == app.active_environment;
+        let active = env.id == app.active_environment && !app.viewing_global;
         let count = app.enable_count(env).to_string();
         let dot_color = match idx {
             0 => t.accent,
@@ -113,7 +113,43 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
         tree = tree.child(row_el);
     }
 
-    let global_enabled = app.globals.iter().filter(|g| g.enabled).count();
+    let global_enabled = if app.viewing_global {
+        app.env_rows.iter().filter(|r| r.enabled).count()
+    } else {
+        app.globals.iter().filter(|g| g.enabled).count()
+    };
+    let global_row = {
+        let base = row()
+            .relative()
+            .h(px(30.))
+            .px(px(7.))
+            .gap(px(7.))
+            .rounded(px(7.))
+            .cursor_pointer();
+        if app.viewing_global {
+            base.bg(t.sel)
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(7.))
+                        .w(px(2.))
+                        .h(px(16.))
+                        .rounded(px(1.))
+                        .bg(t.accent),
+                )
+                .child(icon(Ic::Globe, t.accent_text, 13.))
+                .child(semibold("全局变量", 12.5, t.text))
+                .child(div().flex_1())
+                .child(count_badge(&t, &global_enabled.to_string()))
+        } else {
+            base.hover(move |s| s.bg(t.panel))
+                .child(icon(Ic::Globe, t.text_muted, 13.))
+                .child(normal("全局变量", 12.5, t.text_2))
+                .child(div().flex_1())
+                .child(count_badge(&t, &global_enabled.to_string()))
+        }
+    };
     tree = tree
         .child(spacer(0., 6.))
         .child(
@@ -134,18 +170,25 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
                             FontWeight::SEMIBOLD,
                         )),
                 )
-                .child(icon_btn(Ic::Plus, t.text_muted, 13., 24., t.panel_2)),
+                .child(
+                    div()
+                        .id("global-add-var")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if !this.viewing_global {
+                                this.switch_to_globals(window, cx);
+                            }
+                            this.add_env_variable(window, cx);
+                        }))
+                        .child(icon_btn(Ic::Plus, t.text_muted, 13., 24., t.panel_2)),
+                ),
         )
         .child(
-            row()
-                .h(px(30.))
-                .px(px(7.))
-                .gap(px(6.))
-                .rounded(px(7.))
-                .child(icon(Ic::Globe, t.text_muted, 13.))
-                .child(normal("全局变量", 12.5, t.text_2))
-                .child(div().flex_1())
-                .child(count_badge(&t, &global_enabled.to_string())),
+            global_row
+                .id("global-vars-row")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.switch_to_globals(window, cx);
+                })),
         )
         .child(
             row()
@@ -284,9 +327,20 @@ fn var_input(
 
 fn main_area(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
+    let viewing_global = app.viewing_global;
     let env_name = app.active_env_name();
     let enabled = app.env_rows.iter().filter(|r| r.enabled).count();
     let total = app.env_rows.len();
+    let title = if viewing_global {
+        "全局变量".to_string()
+    } else {
+        env_name.clone()
+    };
+    let subtitle = if viewing_global {
+        format!("{enabled} 个已启用变量 · 共 {total} 个 · 所有环境共享，同名变量会被环境变量覆盖")
+    } else {
+        format!("{enabled} 个已启用变量 · 共 {total} 个 · 用于本地联调与测试环境")
+    };
 
     let head = row()
         .items_start()
@@ -298,15 +352,15 @@ fn main_area(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> An
                 .child(
                     row()
                         .gap(px(9.))
-                        .child(bold(env_name.clone(), 18., t.text))
-                        .child(pill(&t, Tone::Ok, Some(Ic::Check), "当前激活")),
+                        .child(bold(title, 18., t.text))
+                        .child(if viewing_global {
+                            pill(&t, Tone::Neutral, Some(Ic::Globe), "全局作用域")
+                        } else {
+                            pill(&t, Tone::Ok, Some(Ic::Check), "当前激活")
+                        }),
                 )
                 .child(
-                    div().mt(px(4.)).child(normal(
-                        format!("{enabled} 个已启用变量 · 共 {total} 个 · 用于本地联调与测试环境"),
-                        12.,
-                        t.text_muted,
-                    )),
+                    div().mt(px(4.)).child(normal(subtitle, 12., t.text_muted)),
                 ),
         )
         .child(div().flex_1())
@@ -327,8 +381,20 @@ fn main_area(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> An
         );
 
     // Stats for the scope / preview / reference cards.
-    let vars = app.active_variable_map(cx);
-    let global_enabled = app.globals.iter().filter(|g| g.enabled).count();
+    let global_enabled = if viewing_global {
+        enabled
+    } else {
+        app.globals.iter().filter(|g| g.enabled).count()
+    };
+    let env_enabled = if viewing_global {
+        app.environments
+            .iter()
+            .find(|e| e.id == app.active_environment)
+            .map(|e| e.variables.iter().filter(|v| v.enabled).count())
+            .unwrap_or(0)
+    } else {
+        enabled
+    };
     let url_text = app.url_input.read(cx).value().to_string();
     let headers_text = app.headers_input.read(cx).value().to_string();
     let body_text = app.body_input.read(cx).value().to_string();
@@ -347,13 +413,18 @@ fn main_area(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> An
                 .max_w(px(322.))
                 .h_full()
                 .gap(px(12.))
-                .child(scope_card(&t, &env_name, enabled, global_enabled))
+                .child(scope_card(
+                    &t,
+                    &env_name,
+                    env_enabled,
+                    global_enabled,
+                    viewing_global,
+                ))
                 .child(preview_card(app, &t, cx))
                 .child(refs_card(app, &t, cx, &url_text, &headers_text, &body_text))
                 .child(tip_card(&t)),
         );
 
-    let _ = vars;
     col()
         .flex_1()
         .min_w(px(0.))
@@ -589,7 +660,7 @@ fn variables_card(
             row()
                 .gap(px(7.))
                 .child(icon(Ic::Braces, t.text_muted, 14.))
-                .child(bold("变量", 12.5, t.text)),
+                .child(bold(if app.viewing_global { "全局变量" } else { "变量" }, 12.5, t.text)),
         )
         .child(
             row()
@@ -619,7 +690,13 @@ fn variables_card(
         .into_any_element()
 }
 
-fn scope_card(t: &Tokens, env_name: &str, env_enabled: usize, global_enabled: usize) -> AnyElement {
+fn scope_card(
+    t: &Tokens,
+    env_name: &str,
+    env_enabled: usize,
+    global_enabled: usize,
+    viewing_global: bool,
+) -> AnyElement {
     let t = *t;
     let item = |rank: &'static str,
                 name: &'static str,
@@ -665,9 +742,23 @@ fn scope_card(t: &Tokens, env_name: &str, env_enabled: usize, global_enabled: us
                 .gap(px(2.))
                 .child(item("1", "Local", "运行时 / 脚本".into(), "0".into(), false, true))
                 .child(item("2", "Data", "Runner 数据文件".into(), "0".into(), false, true))
-                .child(item("3", "Environment", env_name.to_string(), env_enabled.to_string(), true, false))
+                .child(item(
+                    "3",
+                    "Environment",
+                    env_name.to_string(),
+                    env_enabled.to_string(),
+                    !viewing_global,
+                    false,
+                ))
                 .child(item("4", "Collection", "用户服务".into(), "2".into(), false, false))
-                .child(item("5", "Global", "全局".into(), global_enabled.to_string(), false, false))
+                .child(item(
+                    "5",
+                    "Global",
+                    "全局".into(),
+                    global_enabled.to_string(),
+                    viewing_global,
+                    false,
+                ))
                 .child(item("6", "Dynamic", "内置动态变量".into(), "$".into(), false, true)),
         )
         .child(
