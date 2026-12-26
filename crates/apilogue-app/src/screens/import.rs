@@ -1,6 +1,6 @@
 //! 05 · 导入与迁移（Postman Collection v2.0 / v2.1 真实解析、预览与导入）
 
-use crate::app::{ApilogueApp, ImportDone};
+use crate::app::{ApilogueApp, ImportDone, ImportSource};
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
 use crate::ui::*;
@@ -23,7 +23,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 .child(bold("导入与迁移", 18., t.text))
                 .child(
                     div().mt(px(4.)).child(normal(
-                        "导入 Postman Collection v2.0 / v2.1 JSON：先解析并预览兼容性，确认后写入本地集合并可随 WebDAV 同步；右侧可将本地集合导出为 Postman v2.1",
+                        "导入 Postman Collection v2.0 / v2.1 或 OpenAPI 3.x / Swagger 2.0（YAML / JSON）：先解析并预览兼容性，确认后写入本地集合并可随 WebDAV 同步；右侧可导出集合与 .apilogue 数据包",
                         12.,
                         t.text_muted,
                     )),
@@ -135,6 +135,44 @@ fn stepper(t: &Tokens, stage: u8) -> AnyElement {
 
 fn src_tab(t: &Tokens, ic: Ic, label: &'static str, active: bool) -> AnyElement {
     let mut el = row().h(px(30.)).px(px(10.)).gap(px(6.)).rounded(px(7.)).border_1();
+    if active {
+        el = el
+            .bg(t.accent_soft)
+            .border_color(t.accent_line)
+            .child(icon(ic, t.accent_text, 13.))
+            .child(semibold(label, 12., t.accent_text));
+    } else {
+        el = el
+            .border_color(rgba(0x00000000))
+            .child(icon(ic, t.text_muted, 13.))
+            .child(normal(label, 12., t.text_muted));
+    }
+    el.into_any_element()
+}
+
+fn source_tab(
+    app: &ApilogueApp,
+    t: &Tokens,
+    source: ImportSource,
+    ic: Ic,
+    label: &'static str,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let active = app.import_source == source;
+    let id = match source {
+        ImportSource::Postman => "import-src-postman",
+        ImportSource::OpenApi => "import-src-openapi",
+    };
+    let mut el = row()
+        .id(id)
+        .h(px(30.))
+        .px(px(10.))
+        .gap(px(6.))
+        .rounded(px(7.))
+        .border_1()
+        .cursor_pointer()
+        .hover(move |s| s.bg(t.panel_2))
+        .on_click(cx.listener(move |this, _, _, cx| this.set_import_source(source, cx)));
     if active {
         el = el
             .bg(t.accent_soft)
@@ -268,6 +306,17 @@ fn source_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
         div().into_any_element()
     };
 
+    let (file_title, file_hint) = match app.import_source {
+        ImportSource::Postman => (
+            "Postman Collection 文件（v2.0 / v2.1）",
+            "选择或粘贴导出的 .postman_collection.json 路径；按 Enter 或点击「读取并预览」解析，确认前不会写入任何本地数据",
+        ),
+        ImportSource::OpenApi => (
+            "OpenAPI / Swagger 文件（OpenAPI 3.x · Swagger 2.0）",
+            "选择或粘贴 OpenAPI / Swagger 文档路径（.yaml / .yml / .json）；支持服务器地址、tags 文件夹、参数变量、$ref 与请求体示例生成，确认前不会写入任何本地数据",
+        ),
+    };
+
     let mut card = col()
         .flex_none()
         .mx(px(18.))
@@ -282,7 +331,7 @@ fn source_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
             row()
                 .gap(px(7.))
                 .child(icon(Ic::File, t.text_muted, 14.))
-                .child(semibold("Postman Collection 文件（v2.0 / v2.1）", 12., t.text_2))
+                .child(semibold(file_title, 12., t.text_2))
                 .child(div().flex_1())
                 .child(status),
         )
@@ -317,11 +366,7 @@ fn source_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                 ),
         )
         .child(
-            div().child(normal(
-                "选择或粘贴导出的 .postman_collection.json 路径；按 Enter 或点击「读取并预览」解析，确认前不会写入任何本地数据",
-                10.5,
-                t.text_faint,
-            )),
+            div().child(normal(file_hint, 10.5, t.text_faint)),
         );
     if let Some(preview) = &app.import_preview {
         card = card.child(
@@ -844,10 +889,24 @@ fn dialog_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                 .gap(px(6.))
                 .px(px(18.))
                 .pt(px(12.))
-                .child(src_tab(t, Ic::Package, "Postman Collection", true))
-                .child(src_tab(t, Ic::Database, "配置数据包 .zip", false))
+                .child(source_tab(
+                    app,
+                    t,
+                    ImportSource::Postman,
+                    Ic::Package,
+                    "Postman Collection",
+                    cx,
+                ))
+                .child(src_tab(t, Ic::Database, "配置数据包 .apilogue", false))
                 .child(src_tab(t, Ic::Terminal, "cURL（工作区侧栏）", false))
-                .child(src_tab(t, Ic::Braces, "OpenAPI", false)),
+                .child(source_tab(
+                    app,
+                    t,
+                    ImportSource::OpenApi,
+                    Ic::Braces,
+                    "OpenAPI / Swagger",
+                    cx,
+                )),
         )
         .child(
             div()

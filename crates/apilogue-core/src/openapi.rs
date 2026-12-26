@@ -1,0 +1,1258 @@
+//! OpenAPI 3.x / Swagger 2.0 import (IO-07).
+//!
+//! Accepts JSON or YAML documents and converts every HTTP operation into a
+//! flattened [`PostmanCollection`] so the existing import preview / confirm
+//! workflow can be reused unchanged:
+//!
+//! - first `servers[0].url` (OpenAPI 3) or `scheme://host/basePath` (Swagger 2)
+//!   becomes the collection variable `base_url`;
+//! - tags become one-level folders;
+//! - path / query / header parameters become `{{parameter}}` placeholders and
+//!   matching collection variables (example / default / enum / empty);
+//! - JSON request bodies are generated from schema examples / types (with local
+//!   `$ref` resolution), multipart form-data and urlencoded bodies become
+//!   structured form fields;
+//! - the first 2xx response (or first status code) generates a simple status
+//!   code test script.
+
+use crate::postman::{
+    PostmanBody, PostmanCollection, PostmanFormField, PostmanRequest, PostmanVariable,
+};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
+
+const HTTP_METHODS: [&str; 7] = ["get", "post", "put", "patch", "delete", "head", "options"];
+
+/// Parse an OpenAPI 3.x or Swagger 2.0 document (YAML or JSON).
+pub fn parse_openapi_document(text: &str) -> Result<PostmanCollection, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("文件内容为空".into());
+    }
+    let value: Value = if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(json_err) => serde_yaml::from_str(trimmed).map_err(|yaml_err| {
+                format!("解析 JSON/YAML 失败：JSON: {json_err}；YAML: {yaml_err}")
+            })?,
+        }
+    } else {
+        serde_yaml::from_str(trimmed).map_err(|e| format!("解析 YAML 失败：{e}"))?
+    };
+    let Some(root) = value.as_object() else {
+        return Err("不是有效的 OpenAPI / Swagger 文档：顶层应为对象".into());
+    };
+
+    let is_swagger2 = if let Some(version) = root.get("openapi").and_then(Value::as_str) {
+        let v = version.trim();
+        if !v.starts_with('3') {
+            return Err(format!(
+                "不支持的 OpenAPI 版本 `{v}`：仅支持 OpenAPI 3.x 与 Swagger 2.0"
+            ));
+        }
+        false
+    } else if let Some(version) = root.get("swagger").and_then(Value::as_str) {
+        let v = version.trim();
+        if v != "2.0" {
+            return Err(format!(
+                "不支持的 Swagger 版本 `{v}`：仅支持 Swagger 2.0 与 OpenAPI 3.x"
+            ));
+        }
+        true
+    } else {
+        return Err(
+            "不是有效的 OpenAPI / Swagger 文档：缺少 `openapi` 或 `swagger` 字段".into(),
+        );
+    };
+    let spec_label = if is_swagger2 {
+        "Swagger 2.0".to_string()
+    } else {
+        format!(
+            "OpenAPI {}",
+            root.get("openapi").and_then(Value::as_str).unwrap_or("3")
+        )
+    };
+
+    let info = root.get("info").and_then(Value::as_object);
+    let name = info
+        .and_then(|i| i.get("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("OpenAPI 导入")
+        .to_string();
+    let mut description = info
+        .and_then(|i| i.get("description"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if let Some(version) = info
+        .and_then(|i| i.get("version"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !description.is_empty() {
+            description.push_str("\n\n");
+        }
+        description.push_str(&format!("{spec_label} · API {version}"));
+    }
+
+    let mut warnings: Vec<String> = Vec::new();
+    let servers = collect_servers(root, is_swagger2);
+    let base_url = servers.first().cloned().unwrap_or_default();
+    if servers.len() > 1 {
+        warnings.push(format!(
+            "检测到 {} 个服务器地址，仅使用第一个：{}",
+            servers.len(),
+            base_url
+        ));
+    }
+    if base_url.is_empty() {
+        warnings.push("未定义服务器地址，`base_url` 变量留空，请导入后手动补填".into());
+    }
+
+    let mut variables: Vec<PostmanVariable> = vec![PostmanVariable {
+        key: "base_url".into(),
+        value: base_url.trim_end_matches('/').to_string(),
+    }];
+
+    let Some(paths) = root.get("paths").and_then(Value::as_object) else {
+        return Err("不是有效的 OpenAPI / Swagger 文档：缺少 `paths` 对象".into());
+    };
+    if paths.is_empty() {
+        warnings.push("`paths` 为空，没有可导入的接口".into());
+    }
+
+    let mut requests: Vec<PostmanRequest> = Vec::new();
+    let mut tag_names: BTreeSet<String> = BTreeSet::new();
+
+    for (path, item) in paths {
+        if path.starts_with("x-") {
+            continue;
+        }
+        let Some(path_obj) = item.as_object() else {
+            warnings.push(format!("路径 `{path}` 格式无效，已跳过"));
+            continue;
+        };
+        let path_params: Vec<Value> = path_obj
+            .get("parameters")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for method in HTTP_METHODS {
+            let Some(op_val) = path_obj.get(method) else {
+                continue;
+            };
+            let Some(op) = op_val.as_object() else {
+                warnings.push(format!(
+                    "操作 {} {path} 格式无效，已跳过",
+                    method.to_uppercase()
+                ));
+                continue;
+            };
+            let request = build_request(
+                &value,
+                &value,
+                path,
+                method,
+                op,
+                &path_params,
+                is_swagger2,
+                &mut variables,
+                &mut tag_names,
+                &mut warnings,
+            );
+            requests.push(request);
+        }
+    }
+
+    if value.pointer("/components/securitySchemes").is_some()
+        || root.get("securityDefinitions").is_some()
+    {
+        warnings.push("安全方案（securitySchemes）暂未自动映射为授权配置，请导入后按需设置授权".into());
+    }
+
+    Ok(PostmanCollection {
+        name,
+        description,
+        schema: spec_label,
+        folders: tag_names.len(),
+        pre_request_script: String::new(),
+        test_script: String::new(),
+        requests,
+        variables,
+        auth: None,
+        warnings,
+    })
+}
+
+fn collect_servers(root: &Map<String, Value>, is_swagger2: bool) -> Vec<String> {
+    if is_swagger2 {
+        let host = root
+            .get("host")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if host.is_empty() {
+            return Vec::new();
+        }
+        let scheme = root
+            .get("schemes")
+            .and_then(Value::as_array)
+            .and_then(|a| a.iter().filter_map(Value::as_str).next())
+            .unwrap_or("https");
+        let base_path = root
+            .get("basePath")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let base_path = if base_path.is_empty() || base_path.starts_with('/') {
+            base_path.to_string()
+        } else {
+            format!("/{base_path}")
+        };
+        return vec![format!("{scheme}://{host}{base_path}")];
+    }
+    let mut servers = Vec::new();
+    if let Some(items) = root.get("servers").and_then(Value::as_array) {
+        for server in items {
+            let Some(url) = server.get("url").and_then(Value::as_str) else {
+                continue;
+            };
+            let mut resolved = url.trim().to_string();
+            if let Some(vars) = server.get("variables").and_then(Value::as_object) {
+                for (key, def) in vars {
+                    if let Some(default) = def.get("default") {
+                        resolved = resolved.replace(
+                            &format!("{{{key}}}"),
+                            &scalar_to_string(default),
+                        );
+                    }
+                }
+            }
+            if !resolved.is_empty() {
+                servers.push(resolved);
+            }
+        }
+    }
+    servers
+}
+
+fn scalar_to_string(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn add_variable(variables: &mut Vec<PostmanVariable>, key: &str, value: String) {
+    if key.trim().is_empty() {
+        return;
+    }
+    if let Some(existing) = variables.iter_mut().find(|v| v.key == key) {
+        if existing.value.is_empty() && !value.is_empty() {
+            existing.value = value;
+        }
+    } else {
+        variables.push(PostmanVariable {
+            key: key.to_string(),
+            value,
+        });
+    }
+}
+
+fn resolve_pointer<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
+    if !reference.starts_with("#/") {
+        return None;
+    }
+    let mut current = root;
+    for raw in reference.trim_start_matches("#/").split('/') {
+        let token = raw.replace("~1", "/").replace("~0", "~");
+        current = current.get(&token)?;
+    }
+    Some(current)
+}
+
+fn resolve_object(root: &Value, value: &Value, warnings: &mut Vec<String>) -> Option<Map<String, Value>> {
+    let mut current = value.clone();
+    let mut depth = 0;
+    while let Some(reference) = current.get("$ref").and_then(Value::as_str) {
+        if depth >= 8 {
+            warnings.push(format!("`$ref` 嵌套过深，已跳过：{reference}"));
+            return None;
+        }
+        let Some(target) = resolve_pointer(root, reference) else {
+            warnings.push(format!("无法解析 `$ref`：{reference}"));
+            return None;
+        };
+        current = target.clone();
+        depth += 1;
+    }
+    current.as_object().cloned()
+}
+
+fn resolve_ref_value(root: &Value, value: &Value, warnings: &mut Vec<String>) -> Value {
+    let mut current = value.clone();
+    let mut depth = 0;
+    while let Some(reference) = current.get("$ref").and_then(Value::as_str) {
+        if depth >= 8 {
+            warnings.push(format!("`$ref` 嵌套过深，已停止解析：{reference}"));
+            return current;
+        }
+        let Some(target) = resolve_pointer(root, reference) else {
+            warnings.push(format!("无法解析 `$ref`：{reference}"));
+            return current;
+        };
+        current = target.clone();
+        depth += 1;
+    }
+    current
+}
+
+fn placeholder(name: &str) -> String {
+    format!("{{{{{name}}}}}")
+}
+
+fn param_variable_value(
+    root: &Value,
+    param: &Map<String, Value>,
+    is_swagger2: bool,
+    warnings: &mut Vec<String>,
+) -> String {
+    if let Some(v) = param.get("example") {
+        return scalar_to_string(v);
+    }
+    if is_swagger2 {
+        if let Some(v) = param.get("default").or_else(|| param.get("x-example")) {
+            return scalar_to_string(v);
+        }
+        if let Some(v) = param.get("enum").and_then(Value::as_array).and_then(|a| a.first()) {
+            return scalar_to_string(v);
+        }
+        return String::new();
+    }
+    let Some(schema_val) = param.get("schema") else {
+        return String::new();
+    };
+    let schema = resolve_ref_value(root, schema_val, warnings);
+    if let Some(v) = schema.get("example").or_else(|| schema.get("default")) {
+        return scalar_to_string(v);
+    }
+    if let Some(v) = schema.get("enum").and_then(Value::as_array).and_then(|a| a.first()) {
+        return scalar_to_string(v);
+    }
+    for (key, example) in param
+        .get("examples")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(v) = example.get("value") {
+            return scalar_to_string(v);
+        }
+        let _ = key;
+    }
+    String::new()
+}
+
+fn generate_example(
+    root: &Value,
+    schema: &Value,
+    warnings: &mut Vec<String>,
+    depth: usize,
+) -> Value {
+    if depth > 10 {
+        warnings.push("schema 嵌套层级过深，示例值已截断".into());
+        return Value::Null;
+    }
+    let Some(obj) = schema.as_object() else {
+        return Value::String(String::new());
+    };
+    if let Some(reference) = obj.get("$ref").and_then(Value::as_str) {
+        let resolved = resolve_ref_value(root, schema, warnings);
+        if resolved.get("$ref").is_some() {
+            return Value::String(String::new());
+        }
+        let _ = reference;
+        return generate_example(root, &resolved, warnings, depth + 1);
+    }
+    if let Some(example) = obj.get("example") {
+        return example.clone();
+    }
+    if let Some(default) = obj.get("default") {
+        return default.clone();
+    }
+    if let Some(first) = obj.get("enum").and_then(Value::as_array).and_then(|a| a.first()) {
+        return first.clone();
+    }
+    if let Some(all_of) = obj.get("allOf").and_then(Value::as_array) {
+        let mut merged = Map::new();
+        let mut all_objects = true;
+        for part in all_of {
+            let sample = generate_example(root, part, warnings, depth + 1);
+            match sample {
+                Value::Object(map) => {
+                    for (k, v) in map {
+                        merged.insert(k, v);
+                    }
+                }
+                other => {
+                    all_objects = false;
+                    if all_of.len() == 1 {
+                        return other;
+                    }
+                }
+            }
+        }
+        if all_objects || !merged.is_empty() {
+            return Value::Object(merged);
+        }
+    }
+    for key in ["oneOf", "anyOf"] {
+        if let Some(first) = obj.get(key).and_then(Value::as_array).and_then(|a| a.first()) {
+            return generate_example(root, first, warnings, depth + 1);
+        }
+    }
+    let schema_type = match obj.get("type") {
+        Some(Value::String(s)) => s.as_str(),
+        Some(Value::Array(types)) => types
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|t| *t != "null")
+            .unwrap_or(""),
+        _ => {
+            if obj.contains_key("properties") {
+                "object"
+            } else if obj.contains_key("items") {
+                "array"
+            } else {
+                "string"
+            }
+        }
+    };
+    match schema_type {
+        "object" => {
+            let mut map = Map::new();
+            if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+                for (key, prop) in props {
+                    map.insert(key.clone(), generate_example(root, prop, warnings, depth + 1));
+                }
+            }
+            Value::Object(map)
+        }
+        "array" => {
+            if let Some(items) = obj.get("items") {
+                vec![generate_example(root, items, warnings, depth + 1)].into()
+            } else {
+                Vec::<Value>::new().into()
+            }
+        }
+        "integer" | "number" => json!(0),
+        "boolean" => json!(true),
+        "string" => {
+            let format = obj.get("format").and_then(Value::as_str).unwrap_or("");
+            let text = match format {
+                "date-time" => "2026-01-01T00:00:00Z",
+                "date" => "2026-01-01",
+                "email" => "user@example.com",
+                "uuid" => "00000000-0000-4000-8000-000000000000",
+                "uri" | "url" => "https://example.com",
+                _ => "",
+            };
+            json!(text)
+        }
+        _ => Value::Null,
+    }
+}
+
+fn collect_parameters(
+    root: &Value,
+    path_params: &[Value],
+    op_params: Option<&Vec<Value>>,
+    warnings: &mut Vec<String>,
+) -> Vec<Map<String, Value>> {
+    let mut result: Vec<Map<String, Value>> = Vec::new();
+    for raw in path_params.iter().chain(op_params.into_iter().flatten()) {
+        let Some(param) = resolve_object(root, raw, warnings) else {
+            continue;
+        };
+        let name = param
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let location = param
+            .get("in")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if let Some(existing) = result
+            .iter_mut()
+            .find(|p| p.get("name").and_then(Value::as_str) == Some(name.as_str()) && p.get("in").and_then(Value::as_str) == Some(location.as_str()))
+        {
+            *existing = param;
+        } else {
+            result.push(param);
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_request(
+    root: &Value,
+    root_value: &Value,
+    path: &str,
+    method: &str,
+    op: &Map<String, Value>,
+    path_params: &[Value],
+    is_swagger2: bool,
+    variables: &mut Vec<PostmanVariable>,
+    tag_names: &mut BTreeSet<String>,
+    warnings: &mut Vec<String>,
+) -> PostmanRequest {
+    let method_upper = method.to_uppercase();
+    let op_id = op.get("operationId").and_then(Value::as_str).unwrap_or("");
+    let summary = op.get("summary").and_then(Value::as_str).unwrap_or("");
+    let name = if !summary.trim().is_empty() {
+        summary.trim().to_string()
+    } else if !op_id.trim().is_empty() {
+        op_id.trim().to_string()
+    } else {
+        format!("{method_upper} {path}")
+    };
+    let tag = op
+        .get("tags")
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().filter_map(Value::as_str).next())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    let folder = if let Some(tag) = &tag {
+        tag_names.insert(tag.clone());
+        vec![tag.clone()]
+    } else {
+        Vec::new()
+    };
+
+    let op_params = op.get("parameters").and_then(Value::as_array).cloned();
+    let params = collect_parameters(root, path_params, op_params.as_ref(), warnings);
+
+    let mut resolved_path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    let mut query_parts: Vec<String> = Vec::new();
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut form_data_params: Vec<&Map<String, Value>> = Vec::new();
+    let mut swagger_body_param: Option<&Map<String, Value>> = None;
+
+    for param in &params {
+        let location = param.get("in").and_then(Value::as_str).unwrap_or("");
+        if location == "body" {
+            swagger_body_param = Some(param);
+            continue;
+        }
+        if location == "formData" {
+            form_data_params.push(param);
+            continue;
+        }
+        let name = param.get("name").and_then(Value::as_str).unwrap_or("").trim();
+        if name.is_empty() {
+            continue;
+        }
+        let sample = param_variable_value(root_value, param, is_swagger2, warnings);
+        match location {
+            "path" => {
+                resolved_path = resolved_path.replace(&format!("{{{name}}}"), &placeholder(name));
+                add_variable(variables, name, sample);
+            }
+            "query" => {
+                query_parts.push(format!("{name}={}", placeholder(name)));
+                add_variable(variables, name, sample);
+            }
+            "header" => {
+                headers.push((name.to_string(), placeholder(name)));
+                add_variable(variables, name, sample);
+            }
+            _ => {}
+        }
+    }
+
+    // Warn about unresolved `{param}` placeholders left in the path.
+    let mut unresolved: Vec<String> = Vec::new();
+    let mut rest = resolved_path.as_str();
+    while let Some(start) = rest.find('{') {
+        if rest[start..].starts_with("{{") {
+            rest = &rest[start + 2..];
+            continue;
+        }
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('}') else { break; };
+        let inner = &after[..end];
+        if !inner.is_empty() && !unresolved.iter().any(|u| u == inner) {
+            unresolved.push(inner.to_string());
+        }
+        rest = &after[end + 1..];
+    }
+    if !unresolved.is_empty() {
+        warnings.push(format!(
+            "操作 {method_upper} {path} 的路径参数未在 parameters 中定义：{}",
+            unresolved
+                .iter()
+                .map(|n| format!("{{{n}}}"))
+                .collect::<Vec<_>>()
+                .join("、")
+        ));
+    }
+
+    if !query_parts.is_empty() {
+        resolved_path.push('?');
+        resolved_path.push_str(&query_parts.join("&"));
+    }
+    let url = format!("{}{}", placeholder("base_url"), resolved_path);
+
+    let consumes: Vec<String> = op
+        .get("consumes")
+        .and_then(Value::as_array)
+        .or_else(|| root.get("consumes").and_then(Value::as_array))
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+
+    let mut body = PostmanBody::None;
+    if is_swagger2 {
+        if !form_data_params.is_empty() {
+            let has_file = form_data_params.iter().any(|p| {
+                p.get("type").and_then(Value::as_str) == Some("file")
+            });
+            let is_urlencoded = !has_file
+                && consumes
+                    .iter()
+                    .any(|c| c.starts_with("application/x-www-form-urlencoded"));
+            let mut fields: Vec<PostmanFormField> = Vec::new();
+            for param in &form_data_params {
+                let key = param.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                if key.trim().is_empty() {
+                    continue;
+                }
+                let is_file = param.get("type").and_then(Value::as_str) == Some("file");
+                let value = if is_file {
+                    param_variable_value(root_value, param, true, warnings)
+                } else {
+                    let sample =
+                        generate_example(root_value, &Value::Object((*param).clone()), warnings, 0);
+                    let text = match sample {
+                        Value::String(s) => s,
+                        Value::Null => param_variable_value(root_value, param, true, warnings),
+                        other => other.to_string(),
+                    };
+                    if text.is_empty() {
+                        placeholder(&key)
+                    } else {
+                        text
+                    }
+                };
+                fields.push(PostmanFormField {
+                    key,
+                    value,
+                    is_file,
+                    enabled: true,
+                });
+            }
+            body = if is_urlencoded {
+                PostmanBody::UrlEncoded { fields }
+            } else {
+                PostmanBody::FormData { fields }
+            };
+        } else if let Some(param) = swagger_body_param {
+            let schema = param.get("schema").cloned().unwrap_or(json!({}));
+            let example = generate_example(root_value, &schema, warnings, 0);
+            let content_type = consumes
+                .iter()
+                .find(|c| c.contains("json"))
+                .cloned()
+                .or_else(|| consumes.first().cloned())
+                .unwrap_or_else(|| "application/json".to_string());
+            let content = if content_type.contains("json") {
+                serde_json::to_string_pretty(&example).unwrap_or_else(|_| "{}".into())
+            } else {
+                match example {
+                    Value::String(s) => s,
+                    other => other.to_string(),
+                }
+            };
+            body = PostmanBody::Raw {
+                content_type,
+                content,
+            };
+        }
+    } else if let Some(request_body) = op.get("requestBody") {
+        if let Some(rb) = resolve_object(root_value, request_body, warnings) {
+            if let Some(content) = rb.get("content").and_then(Value::as_object) {
+                let chosen = content
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("application/json"))
+                    .or_else(|| {
+                        content
+                            .iter()
+                            .find(|(k, _)| k.to_ascii_lowercase().contains("json"))
+                    })
+                    .or_else(|| content.iter().next());
+                if let Some((media_type, media)) = chosen {
+                    let mt_lower = media_type.to_ascii_lowercase();
+                    let schema = media.get("schema");
+                    if mt_lower.starts_with("multipart/form-data") {
+                        let fields = form_fields_from_schema(
+                            root_value,
+                            schema,
+                            true,
+                            variables,
+                            warnings,
+                        );
+                        if !fields.is_empty() {
+                            body = PostmanBody::FormData { fields };
+                        }
+                    } else if mt_lower.starts_with("application/x-www-form-urlencoded") {
+                        let fields = form_fields_from_schema(
+                            root_value,
+                            schema,
+                            false,
+                            variables,
+                            warnings,
+                        );
+                        if !fields.is_empty() {
+                            body = PostmanBody::UrlEncoded { fields };
+                        }
+                    } else {
+                        let example = media
+                            .get("example")
+                            .cloned()
+                            .or_else(|| {
+                                media
+                                    .get("examples")
+                                    .and_then(Value::as_object)
+                                    .and_then(|m| m.values().next())
+                                    .and_then(|e| e.get("value"))
+                                    .cloned()
+                            })
+                            .or_else(|| {
+                                schema.map(|s| generate_example(root_value, s, warnings, 0))
+                            })
+                            .unwrap_or(Value::Null);
+                        let content = if media_type.contains("json") {
+                            serde_json::to_string_pretty(&example)
+                                .unwrap_or_else(|_| "{}".into())
+                        } else {
+                            match example {
+                                Value::String(s) => s,
+                                other => other.to_string(),
+                            }
+                        };
+                        body = PostmanBody::Raw {
+                            content_type: media_type.clone(),
+                            content,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    let test_script = response_test_script(op);
+
+    PostmanRequest {
+        name,
+        folder,
+        method: method_upper,
+        url,
+        headers,
+        body,
+        auth: None,
+        timeout_ms: None,
+        follow_redirects: true,
+        pre_request_script: String::new(),
+        test_script,
+    }
+}
+
+fn form_fields_from_schema(
+    root: &Value,
+    schema: Option<&Value>,
+    allow_files: bool,
+    variables: &mut Vec<PostmanVariable>,
+    warnings: &mut Vec<String>,
+) -> Vec<PostmanFormField> {
+    let Some(schema) = schema else {
+        return Vec::new();
+    };
+    let Some(obj) = resolve_object(root, schema, warnings) else {
+        return Vec::new();
+    };
+    let Some(props) = obj.get("properties").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut fields = Vec::new();
+    for (key, prop) in props {
+        let resolved = resolve_ref_value(root, prop, warnings);
+        let prop_type = resolved.get("type").and_then(Value::as_str).unwrap_or("");
+        let format = resolved.get("format").and_then(Value::as_str).unwrap_or("");
+        let is_file = allow_files && prop_type == "string" && format == "binary";
+        let example = resolved.get("example").cloned();
+        if is_file {
+            let src = example
+                .map(|v| scalar_to_string(&v))
+                .unwrap_or_default();
+            fields.push(PostmanFormField {
+                key: key.clone(),
+                value: src,
+                is_file: true,
+                enabled: true,
+            });
+        } else {
+            let sample = example.unwrap_or_else(|| generate_example(root, &resolved, warnings, 0));
+            let value = match sample {
+                Value::String(s) => s,
+                Value::Null => placeholder(key),
+                other => other.to_string(),
+            };
+            fields.push(PostmanFormField {
+                key: key.clone(),
+                value,
+                is_file: false,
+                enabled: true,
+            });
+        }
+        add_variable(variables, key, String::new());
+    }
+    fields
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn var<'a>(collection: &'a PostmanCollection, key: &str) -> &'a str {
+        collection
+            .variables
+            .iter()
+            .find(|v| v.key == key)
+            .map(|v| v.value.as_str())
+            .unwrap_or_else(|| panic!("missing variable {key}"))
+    }
+
+    #[test]
+    fn parses_openapi3_yaml_with_servers_params_bodies_refs_and_tests() {
+        let doc = r#"
+openapi: 3.0.3
+info:
+  title: 宠物商店
+  description: 示例 API
+  version: 1.2.3
+servers:
+  - url: https://{env}.example.com/v1
+    variables:
+      env:
+        default: api
+paths:
+  /pets/{petId}:
+    parameters:
+      - name: petId
+        in: path
+        required: true
+        schema: { type: string, example: pet-1 }
+    get:
+      summary: 获取宠物
+      tags: [宠物]
+      parameters:
+        - name: verbose
+          in: query
+          schema: { type: boolean, default: false }
+        - name: X-Trace
+          in: header
+          schema: { type: string }
+      responses:
+        '404': { description: missing }
+        '200': { description: ok }
+    post:
+      operationId: updatePet
+      tags: [宠物]
+      parameters:
+        - $ref: '#/components/parameters/PetId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Pet'
+      responses:
+        '201': { description: created }
+  /pets:
+    post:
+      summary: 创建宠物
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                name: { type: string, example: 小白 }
+                photo: { type: string, format: binary }
+      responses:
+        '200': { description: ok }
+components:
+  parameters:
+    PetId:
+      name: petId
+      in: path
+      required: true
+      schema: { type: string }
+  schemas:
+    Pet:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, example: 小白 }
+        age: { type: integer }
+        tags:
+          type: array
+          items: { type: string }
+        owner:
+          $ref: '#/components/schemas/Owner'
+        optionalNote: { type: string }
+    Owner:
+      type: object
+      properties:
+        email: { type: string, format: email }
+"#;
+        let c = parse_openapi_document(doc).unwrap();
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        assert_eq!(c.name, "宠物商店");
+        assert_eq!(c.schema, "OpenAPI 3.0.3");
+        assert!(c.description.contains("示例 API"));
+        assert!(c.description.contains("OpenAPI 3.0.3 · API 1.2.3"));
+        assert_eq!(c.folders, 1);
+        assert_eq!(
+            var(&c, "base_url"),
+            "https://api.example.com/v1"
+        );
+        assert_eq!(var(&c, "petId"), "pet-1");
+        assert_eq!(var(&c, "verbose"), "false");
+        assert_eq!(var(&c, "X-Trace"), "");
+        assert_eq!(c.requests.len(), 3);
+
+        let get = c.requests.iter().find(|r| r.name == "获取宠物").unwrap();
+        assert_eq!(get.method, "GET");
+        assert_eq!(get.folder, vec!["宠物".to_string()]);
+        assert_eq!(get.url, "{{base_url}}/pets/{{petId}}?verbose={{verbose}}");
+        assert_eq!(
+            get.headers,
+            vec![("X-Trace".to_string(), "{{X-Trace}}".to_string())]
+        );
+        assert_eq!(get.body, PostmanBody::None);
+        assert!(get.test_script.contains("Status code is 200"));
+        assert!(get.test_script.contains("pm.response.code).to.equal(200)"));
+
+        let update = c.requests.iter().find(|r| r.name == "updatePet").unwrap();
+        assert_eq!(update.method, "POST");
+        assert_eq!(update.url, "{{base_url}}/pets/{{petId}}");
+        let PostmanBody::Raw {
+            content_type,
+            content,
+        } = &update.body
+        else {
+            panic!("expected raw body, got {:?}", update.body);
+        };
+        assert_eq!(content_type, "application/json");
+        let body: Value = serde_json::from_str(content).unwrap();
+        assert_eq!(body["name"], "小白");
+        assert_eq!(body["age"], 0);
+        assert_eq!(body["tags"], json!([""]));
+        assert_eq!(body["owner"]["email"], "user@example.com");
+        assert_eq!(body["optionalNote"], "");
+        assert!(update.test_script.contains("Status code is 201"));
+
+        let create = c.requests.iter().find(|r| r.name == "创建宠物").unwrap();
+        assert_eq!(
+            create.body,
+            PostmanBody::FormData {
+                fields: vec![
+                    PostmanFormField {
+                        key: "name".into(),
+                        value: "小白".into(),
+                        is_file: false,
+                        enabled: true,
+                    },
+                    PostmanFormField {
+                        key: "photo".into(),
+                        value: String::new(),
+                        is_file: true,
+                        enabled: true,
+                    },
+                ]
+            }
+        );
+        assert!(create.folder.is_empty());
+        assert!(create.test_script.contains("Status code is 200"));
+    }
+
+    #[test]
+    fn parses_swagger2_json_with_host_basepath_formdata_and_body_param() {
+        let doc = json!({
+            "swagger": "2.0",
+            "info": { "title": "旧版接口", "version": "1.0" },
+            "host": "api.old.example.com",
+            "basePath": "/v2",
+            "schemes": ["http", "https"],
+            "consumes": ["application/json"],
+            "paths": {
+                "/upload": {
+                    "post": {
+                        "summary": "上传附件",
+                        "tags": ["文件"],
+                        "consumes": ["multipart/form-data"],
+                        "parameters": [
+                            { "name": "title", "in": "formData", "type": "string", "default": "报告" },
+                            { "name": "file", "in": "formData", "type": "file" },
+                            { "name": "X-Client", "in": "header", "type": "string", "default": "web" }
+                        ],
+                        "responses": { "200": { "description": "ok" } }
+                    }
+                },
+                "/users/{id}": {
+                    "put": {
+                        "summary": "更新用户",
+                        "tags": ["用户"],
+                        "parameters": [
+                            { "name": "id", "in": "path", "required": true, "type": "integer", "default": 42 },
+                            { "name": "body", "in": "body", "schema": { "$ref": "#/definitions/User" } }
+                        ],
+                        "responses": { "204": { "description": "updated" } }
+                    }
+                }
+            },
+            "definitions": {
+                "User": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "example": "林" },
+                        "active": { "type": "boolean" }
+                    }
+                }
+            }
+        });
+        let c = parse_openapi_document(&doc.to_string()).unwrap();
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        assert_eq!(c.name, "旧版接口");
+        assert_eq!(c.schema, "Swagger 2.0");
+        assert_eq!(c.folders, 2);
+        assert_eq!(var(&c, "base_url"), "http://api.old.example.com/v2");
+        assert_eq!(var(&c, "id"), "42");
+        assert_eq!(var(&c, "X-Client"), "web");
+
+        let upload = c.requests.iter().find(|r| r.name == "上传附件").unwrap();
+        assert_eq!(
+            upload.headers,
+            vec![("X-Client".to_string(), "{{X-Client}}".to_string())]
+        );
+        assert_eq!(
+            upload.body,
+            PostmanBody::FormData {
+                fields: vec![
+                    PostmanFormField {
+                        key: "title".into(),
+                        value: "报告".into(),
+                        is_file: false,
+                        enabled: true,
+                    },
+                    PostmanFormField {
+                        key: "file".into(),
+                        value: String::new(),
+                        is_file: true,
+                        enabled: true,
+                    },
+                ]
+            }
+        );
+        assert!(upload.test_script.contains("Status code is 200"));
+
+        let update = c.requests.iter().find(|r| r.name == "更新用户").unwrap();
+        assert_eq!(update.method, "PUT");
+        assert_eq!(update.url, "{{base_url}}/users/{{id}}");
+        let PostmanBody::Raw {
+            content_type,
+            content,
+        } = &update.body
+        else {
+            panic!("expected raw body, got {:?}", update.body);
+        };
+        assert_eq!(content_type, "application/json");
+        let body: Value = serde_json::from_str(content).unwrap();
+        assert_eq!(body["name"], "林");
+        assert_eq!(body["active"], true);
+        assert!(update.test_script.contains("Status code is 204"));
+    }
+
+    #[test]
+    fn openapi3_urlencoded_and_multiple_servers_warning() {
+        let doc = r#"
+openapi: 3.1.0
+info:
+  title: 登录服务
+servers:
+  - url: https://api.example.com/
+  - url: https://backup.example.com/
+paths:
+  /login:
+    post:
+      summary: 登录
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                username: { type: string, example: alice }
+                remember: { type: boolean }
+      responses:
+        '200': { description: ok }
+        '400': { description: bad request }
+  /ping:
+    get:
+      summary: Ping
+      responses: {}
+"#;
+        let c = parse_openapi_document(doc).unwrap();
+        assert_eq!(c.schema, "OpenAPI 3.1.0");
+        assert_eq!(var(&c, "base_url"), "https://api.example.com");
+        assert!(c
+            .warnings
+            .iter()
+            .any(|w| w.contains("检测到 2 个服务器地址")));
+        assert_eq!(c.requests.len(), 2);
+        let login = c.requests.iter().find(|r| r.name == "登录").unwrap();
+        // Field order follows the map implementation (workspace builds enable
+        // serde_json's preserve_order), so assert by key rather than position.
+        let PostmanBody::UrlEncoded { fields } = &login.body else {
+            panic!("expected urlencoded body, got {:?}", login.body);
+        };
+        assert_eq!(fields.len(), 2);
+        let username = fields.iter().find(|f| f.key == "username").unwrap();
+        assert_eq!(username.value, "alice");
+        assert!(!username.is_file && username.enabled);
+        let remember = fields.iter().find(|f| f.key == "remember").unwrap();
+        assert_eq!(remember.value, "true");
+        assert!(!remember.is_file && remember.enabled);
+        assert!(login.test_script.contains("Status code is 200"));
+        let ping = c.requests.iter().find(|r| r.name == "Ping").unwrap();
+        assert_eq!(ping.url, "{{base_url}}/ping");
+        assert_eq!(ping.test_script, "");
+    }
+
+    #[test]
+    fn reports_clear_errors_for_invalid_documents() {
+        assert!(parse_openapi_document("   ").unwrap_err().contains("文件内容为空"));
+        assert!(parse_openapi_document("[]").unwrap_err().contains("顶层应为对象"));
+        assert!(parse_openapi_document("{}").unwrap_err().contains("缺少 `openapi` 或 `swagger`"));
+        assert!(parse_openapi_document(r#"{"openapi":"2.0"}"#)
+            .unwrap_err()
+            .contains("仅支持 OpenAPI 3.x"));
+        assert!(parse_openapi_document(r#"{"swagger":"1.2"}"#)
+            .unwrap_err()
+            .contains("仅支持 Swagger 2.0"));
+        assert!(parse_openapi_document(r#"{"openapi":"3.0.0","info":{"title":"x"}}"#)
+            .unwrap_err()
+            .contains("缺少 `paths` 对象"));
+        assert!(parse_openapi_document("openapi: [unclosed")
+            .unwrap_err()
+            .contains("解析 YAML 失败"));
+
+        let empty = parse_openapi_document(r#"{"openapi":"3.0.0","info":{"title":"空"},"paths":{}}"#)
+            .unwrap();
+        assert!(empty.requests.is_empty());
+        assert!(empty.warnings.iter().any(|w| w.contains("`paths` 为空")));
+        assert!(empty.warnings.iter().any(|w| w.contains("未定义服务器地址")));
+    }
+
+    #[test]
+    fn cyclic_and_unresolved_refs_and_security_schemes_warn_without_crashing() {
+        let doc = r#"
+openapi: 3.0.0
+info:
+  title: 引用测试
+servers:
+  - url: https://api.example.com
+paths:
+  /nodes:
+    post:
+      summary: 创建节点
+      parameters:
+        - $ref: '#/components/parameters/Missing'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Node'
+      responses:
+        '200': { description: ok }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    Node:
+      type: object
+      properties:
+        child:
+          $ref: '#/components/schemas/Node'
+        missing:
+          $ref: '#/components/schemas/Nope'
+"#;
+        let c = parse_openapi_document(doc).unwrap();
+        assert_eq!(c.requests.len(), 1);
+        let req = &c.requests[0];
+        let PostmanBody::Raw { content, .. } = &req.body else {
+            panic!("expected raw body");
+        };
+        let _: Value = serde_json::from_str(content).expect("body should still be valid JSON");
+        assert!(c.warnings.iter().any(|w| w.contains("安全方案")));
+        assert!(c
+            .warnings
+            .iter()
+            .any(|w| w.contains("无法解析 `$ref`：") && w.contains("Missing")));
+        assert!(c
+            .warnings
+            .iter()
+            .any(|w| w.contains("无法解析 `$ref`：") && w.contains("Nope")));
+        assert!(c
+            .warnings
+            .iter()
+            .any(|w| w.contains("schema 嵌套层级过深")));
+    }
+}
+
+fn response_test_script(op: &Map<String, Value>) -> String {
+    let Some(responses) = op.get("responses").and_then(Value::as_object) else {
+        return String::new();
+    };
+    let mut ok_code: Option<u16> = None;
+    let mut first_code: Option<u16> = None;
+    for key in responses.keys() {
+        if let Ok(code) = key.parse::<u16>() {
+            if first_code.is_none() {
+                first_code = Some(code);
+            }
+            if (200..300).contains(&code) && ok_code.is_none_or(|current| code < current) {
+                ok_code = Some(code);
+            }
+        }
+    }
+    let Some(code) = ok_code.or(first_code) else {
+        return String::new();
+    };
+    format!(
+        "pm.test(\"Status code is {code}\", () => {{\n  pm.expect(pm.response.code).to.equal({code});\n}});"
+    )
+}

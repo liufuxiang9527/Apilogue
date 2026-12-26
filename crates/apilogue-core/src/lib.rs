@@ -10,6 +10,7 @@ use std::time::Duration;
 mod curl;
 mod dotenv;
 mod model;
+mod openapi;
 mod postman;
 mod postman_env;
 mod query;
@@ -19,6 +20,7 @@ mod template;
 pub use curl::{export_curl, parse_curl, CurlFormField, CurlRequest};
 pub use dotenv::{format_dotenv, parse_dotenv, DotEnvFile};
 pub use model::{guess_content_type, human_size, Body, FormField, KeyValue, Method, RequestSpec};
+pub use openapi::parse_openapi_document;
 pub use postman::{
     export_postman_collection, parse_postman_collection, PostmanAuth, PostmanBody,
     PostmanCollection, PostmanFormField, PostmanRequest, PostmanVariable,

@@ -154,6 +154,13 @@ pub struct SyncLogEntry {
     pub message: String,
 }
 
+/// Which document format the import page is currently reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportSource {
+    Postman,
+    OpenApi,
+}
+
 /// Parsed Postman collection waiting for import confirmation.
 #[derive(Clone, Debug)]
 pub struct ImportPreview {
@@ -675,7 +682,8 @@ pub struct ApilogueApp {
     pub script_target: Option<ScriptTarget>,
     pub collection_pre_script_input: Entity<TextareaState>,
     pub collection_test_script_input: Entity<TextareaState>,
-    /// Postman import workflow state.
+    /// Import workflow state (Postman Collection or OpenAPI/Swagger source).
+    pub import_source: ImportSource,
     pub import_path_input: Entity<InputState>,
     pub import_preview: Option<ImportPreview>,
     pub import_error: Option<String>,
@@ -1005,7 +1013,7 @@ impl ApilogueApp {
         }
         let import_path_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("C:\\path\\to\\collection.postman_collection.json")
+                .placeholder("Postman Collection JSON 或 OpenAPI / Swagger 文件路径（.yaml / .json）")
         });
         let import_sub = cx.subscribe_in(
             &import_path_input,
@@ -1310,6 +1318,7 @@ impl ApilogueApp {
             script_target: None,
             collection_pre_script_input,
             collection_test_script_input,
+            import_source: ImportSource::Postman,
             import_path_input,
             import_preview: None,
             import_error: None,
@@ -2423,6 +2432,17 @@ impl ApilogueApp {
 
     /* ----------------------------- postman import ----------------------------- */
 
+    pub fn set_import_source(&mut self, source: ImportSource, cx: &mut Context<Self>) {
+        if self.import_source == source {
+            return;
+        }
+        self.import_source = source;
+        self.import_preview = None;
+        self.import_error = None;
+        self.import_done = None;
+        cx.notify();
+    }
+
     pub fn preview_postman_file(&mut self, cx: &mut Context<Self>) {
         let path = self.import_path_input.read(cx).value().to_string();
         self.preview_postman_path(&path, cx);
@@ -2431,7 +2451,10 @@ impl ApilogueApp {
     pub fn preview_postman_path(&mut self, path: &str, cx: &mut Context<Self>) {
         let path = path.trim().to_string();
         if path.is_empty() {
-            self.import_error = Some("请先选择或填写 Postman Collection JSON 文件路径".into());
+            self.import_error = Some(match self.import_source {
+                ImportSource::Postman => "请先选择或填写 Postman Collection JSON 文件路径".into(),
+                ImportSource::OpenApi => "请先选择或填写 OpenAPI / Swagger 文件路径".into(),
+            });
             self.import_preview = None;
             cx.notify();
             return;
@@ -2442,36 +2465,64 @@ impl ApilogueApp {
                 self.import_preview = None;
                 cx.notify();
             }
-            Ok(text) => match apilogue_core::parse_postman_collection(&text) {
-                Ok(collection) => {
-                    let source_name = std::path::Path::new(&path)
-                        .file_name()
-                        .map(|name| name.to_string_lossy().to_string())
-                        .unwrap_or_else(|| path.clone());
-                    self.import_preview = Some(ImportPreview {
-                        source_name,
-                        source_path: path,
-                        collection,
-                    });
-                    self.import_error = None;
-                    self.import_done = None;
-                    cx.notify();
+            Ok(text) => {
+                let parsed = match self.import_source {
+                    ImportSource::Postman => apilogue_core::parse_postman_collection(&text)
+                        .map_err(|err| {
+                            if looks_like_openapi(&text) {
+                                format!(
+                                    "{err}（检测到 OpenAPI / Swagger 文档，请切换到「OpenAPI」标签后再读取）"
+                                )
+                            } else {
+                                err
+                            }
+                        }),
+                    ImportSource::OpenApi => apilogue_core::parse_openapi_document(&text)
+                        .map_err(|err| {
+                            if looks_like_postman_collection(&text) {
+                                format!(
+                                    "{err}（检测到 Postman Collection，请切换到「Postman Collection」标签后再读取）"
+                                )
+                            } else {
+                                err
+                            }
+                        }),
+                };
+                match parsed {
+                    Ok(collection) => {
+                        let source_name = std::path::Path::new(&path)
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.clone());
+                        self.import_preview = Some(ImportPreview {
+                            source_name,
+                            source_path: path,
+                            collection,
+                        });
+                        self.import_error = None;
+                        self.import_done = None;
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        self.import_error = Some(err);
+                        self.import_preview = None;
+                        cx.notify();
+                    }
                 }
-                Err(err) => {
-                    self.import_error = Some(err);
-                    self.import_preview = None;
-                    cx.notify();
-                }
-            },
+            }
         }
     }
 
     pub fn pick_import_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = match self.import_source {
+            ImportSource::Postman => "选择 Postman Collection JSON",
+            ImportSource::OpenApi => "选择 OpenAPI / Swagger 文档（.yaml / .yml / .json）",
+        };
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择 Postman Collection JSON".into()),
+            prompt: Some(prompt.into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -7565,6 +7616,19 @@ fn postman_environment_file_name(name: &str) -> String {
         "{}.postman_environment.json",
         sanitize_file_stem(name, "apilogue-environment")
     )
+}
+
+fn looks_like_openapi(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("\"openapi\"")
+        || lower.contains("openapi:")
+        || lower.contains("\"swagger\"")
+        || lower.contains("swagger:")
+}
+
+fn looks_like_postman_collection(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("schema.getpostman.com") || lower.contains("\"item\"")
 }
 
 fn describe_bundle_summary(mode: BundleImportMode, summary: &BundleApplySummary) -> String {
