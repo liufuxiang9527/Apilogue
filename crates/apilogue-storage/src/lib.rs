@@ -124,6 +124,10 @@ impl Default for RequestData {
 pub struct CollectionData {
     pub id: String,
     pub name: String,
+    /// Collection-level Pre-request Script (runs before request-level scripts).
+    pub pre_request_script: String,
+    /// Collection-level Tests / Post-response Script (runs before request-level tests).
+    pub test_script: String,
     pub requests: Vec<RequestData>,
 }
 
@@ -428,6 +432,8 @@ mod tests {
             collections: vec![CollectionData {
                 id: "col-users".into(),
                 name: "用户服务".into(),
+                pre_request_script: "pm.environment.set('collection_pre', '1');".into(),
+                test_script: "pm.test('collection test', () => {});".into(),
                 requests: vec![RequestData {
                     id: "req-create-user".into(),
                     name: "创建用户".into(),
@@ -490,6 +496,14 @@ mod tests {
         assert_eq!(loaded.webdav.username, "alice");
         assert_eq!(loaded.collections.len(), 1);
         assert_eq!(loaded.collections[0].name, "用户服务");
+        assert_eq!(
+            loaded.collections[0].pre_request_script,
+            "pm.environment.set('collection_pre', '1');"
+        );
+        assert_eq!(
+            loaded.collections[0].test_script,
+            "pm.test('collection test', () => {});"
+        );
         assert_eq!(loaded.collections[0].requests[0].id, "req-create-user");
         assert_eq!(loaded.collections[0].requests[0].method, "POST");
         assert_eq!(loaded.collections[0].requests[0].timeout_ms, 15_000);

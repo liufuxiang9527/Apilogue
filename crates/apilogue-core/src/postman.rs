@@ -15,6 +15,9 @@ pub struct PostmanCollection {
     pub schema: String,
     /// Number of folders encountered (requests are flattened in traversal order).
     pub folders: usize,
+    /// Collection-level scripts (`event` on the collection root).
+    pub pre_request_script: String,
+    pub test_script: String,
     pub requests: Vec<PostmanRequest>,
     pub variables: Vec<PostmanVariable>,
     pub auth: Option<PostmanAuth>,
@@ -167,12 +170,15 @@ pub fn parse_postman_collection(json: &str) -> Result<PostmanCollection, String>
         .get("auth")
         .and_then(|auth| parse_auth(auth, &mut warnings));
     let variables = parse_variables(obj.get("variable"));
+    let (pre_request_script, test_script) = parse_scripts(obj.get("event"));
 
     let mut collection = PostmanCollection {
         name,
         description,
         schema,
         folders: 0,
+        pre_request_script,
+        test_script,
         requests: Vec::new(),
         variables,
         auth: collection_auth.clone(),
@@ -1058,6 +1064,38 @@ mod tests {
             "pm.test('ok', () => {});"
         );
         assert_eq!(c.requests[1].test_script, "");
+    }
+
+    #[test]
+    fn parses_collection_level_scripts_from_root_events() {
+        let doc = json!({
+            "info": {
+                "name": "集合脚本",
+                "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+            },
+            "event": [
+                {
+                    "listen": "prerequest",
+                    "script": { "exec": ["console.log('root pre');", "// line 2"] }
+                },
+                {
+                    "listen": "test",
+                    "script": { "exec": "pm.test('root test', () => {});" }
+                },
+                {
+                    "listen": "test",
+                    "disabled": true,
+                    "script": { "exec": ["ignored"] }
+                }
+            ],
+            "item": [
+                { "name": "x", "request": { "method": "GET", "url": "https://example.com/x" } }
+            ]
+        });
+        let c = parse_postman_collection(&doc.to_string()).unwrap();
+        assert_eq!(c.pre_request_script, "console.log('root pre');\n// line 2");
+        assert_eq!(c.test_script, "pm.test('root test', () => {});");
+        assert_eq!(c.requests[0].test_script, "");
     }
 
     #[test]

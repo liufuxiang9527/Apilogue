@@ -702,6 +702,8 @@ mod tests {
             collections: vec![apilogue_storage::CollectionData {
                 id: "col-users".into(),
                 name: "用户服务".into(),
+                pre_request_script: String::new(),
+                test_script: String::new(),
                 requests: vec![apilogue_storage::RequestData {
                     id: "req-create-user".into(),
                     name: "创建用户".into(),

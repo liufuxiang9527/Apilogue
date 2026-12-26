@@ -525,6 +525,78 @@ const __apilogue = (() => {
     sendRequest: pmSendRequest,
     info: { eventName: input.phase === 'tests' ? 'test' : 'prerequest', iteration: 0, iterationCount: 1 },
   };
+
+  /* ----------------------------- Postman legacy syntax (SCR-13) ----------------------------- */
+
+  const legacyHeaders = input.response ? makeHeaders(input.response.headers || []) : null;
+  if (input.response) {
+    const bodyText = input.response.body == null ? '' : String(input.response.body);
+    globalThis.responseBody = bodyText;
+    globalThis.responseCode = {
+      code: input.response.code,
+      name: input.response.status || '',
+      detail: input.response.status || '',
+    };
+    globalThis.responseHeaders = (input.response.headers || [])
+      .map((p) => `${String(p[0])}: ${String(p[1])}`)
+      .join('\n');
+    globalThis.responseTime = input.response.response_time_ms;
+  } else {
+    globalThis.responseBody = undefined;
+    globalThis.responseCode = undefined;
+  }
+  const legacyScope = (scope, store) =>
+    new Proxy(store, {
+      get(target, prop) {
+        if (prop === 'toObject') return () => Object.assign({}, target);
+        if (typeof prop === 'symbol') return target[prop];
+        return target[prop];
+      },
+      set(target, prop, value) {
+        if (typeof prop === 'symbol') return true;
+        const key = String(prop);
+        const val = value === null ? '' : String(value);
+        target[key] = val;
+        record(scope, key, val);
+        return true;
+      },
+      deleteProperty(target, prop) {
+        if (typeof prop === 'symbol') return true;
+        const key = String(prop);
+        delete target[key];
+        record(scope, key, null);
+        return true;
+      },
+    });
+  globalThis.environment = legacyScope('environment', env);
+  globalThis.globals = legacyScope('globals', globals);
+  globalThis.request = request;
+  globalThis.data = Object.assign({}, iterationData);
+  globalThis.tests = {};
+  globalThis.postman = {
+    setEnvironmentVariable: (key, value) => envApi.set(key, value),
+    getEnvironmentVariable: (key) => envApi.get(key),
+    clearEnvironmentVariable: (key) => envApi.unset(key),
+    setGlobalVariable: (key, value) => globalsApi.set(key, value),
+    getGlobalVariable: (key) => globalsApi.get(key),
+    clearGlobalVariable: (key) => globalsApi.unset(key),
+    getResponseHeader: (name) => (legacyHeaders ? legacyHeaders.get(name) : undefined),
+    getResponseCookie: (name) => {
+      if (!input.response) return undefined;
+      const want = String(name);
+      for (const pair of input.response.headers || []) {
+        if (String(pair[0]).toLowerCase() !== 'set-cookie') continue;
+        const first = String(pair[1]).split(';')[0];
+        const eq = first.indexOf('=');
+        if (eq > 0 && first.slice(0, eq).trim() === want) {
+          return { name: want, value: first.slice(eq + 1).trim() };
+        }
+      }
+      return undefined;
+    },
+    setNextRequest: () => undefined,
+  };
+
   /* ----------------------------- base64 / require() shims (SCR-18) ----------------------------- */
 
   const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -1316,6 +1388,27 @@ const __apilogue = (() => {
         entry._pending = false;
         entry.passed = false;
         entry.error = entry.error || '异步测试未完成：done() 未被调用或 Promise 未结算';
+      }
+    }
+    const legacyTests = globalThis.tests;
+    if (legacyTests && typeof legacyTests === 'object' && !Array.isArray(legacyTests)) {
+      for (const name of Object.keys(legacyTests)) {
+        const entry = { name: String(name), passed: true, error: null };
+        try {
+          let value = legacyTests[name];
+          if (typeof value === 'function') value = value();
+          if (value && typeof value.then === 'function') {
+            entry.passed = false;
+            entry.error = '旧语法 tests[] 不支持异步断言，请改用 pm.test';
+          } else {
+            entry.passed = !!value;
+            if (!entry.passed) entry.error = '旧语法断言返回 false';
+          }
+        } catch (e) {
+          entry.passed = false;
+          entry.error = e && e.message ? String(e.message) : String(e);
+        }
+        state.tests.push(entry);
       }
     }
     return JSON.stringify({

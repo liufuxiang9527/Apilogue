@@ -935,6 +935,93 @@ mod tests {
     }
 
     #[test]
+    fn legacy_postman_syntax_sets_variables_and_collects_tests() {
+        let out = run_tests(
+            r#"
+            var jsonData = { id: 7, role: "admin" };
+            postman.setEnvironmentVariable("token", jsonData.id);
+            postman.setGlobalVariable("legacy_flag", true);
+            tests["Status code is 201"] = responseCode.code === 201;
+            tests["Body has id"] = JSON.parse(responseBody).id === "usr_1";
+            tests["Fails on purpose"] = responseCode.code === 200;
+            tests["Function style check"] = function () { return responseCode.name === "Created"; };
+            "#,
+        );
+        assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
+        assert_eq!(out.tests.len(), 4, "{:?}", out.tests);
+        assert!(out.tests[0].passed, "{:?}", out.tests[0].error);
+        assert!(out.tests[1].passed, "{:?}", out.tests[1].error);
+        assert!(!out.tests[2].passed);
+        assert!(
+            out.tests[2].error.as_deref().unwrap_or("").contains("false"),
+            "{:?}",
+            out.tests[2].error
+        );
+        assert!(out.tests[3].passed, "{:?}", out.tests[3].error);
+        assert!(out.mutations.iter().any(|m| {
+            m.scope == "environment" && m.key == "token" && m.value.as_deref() == Some("7")
+        }));
+        assert!(out.mutations.iter().any(|m| {
+            m.scope == "globals" && m.key == "legacy_flag" && m.value.as_deref() == Some("true")
+        }));
+    }
+
+    #[test]
+    fn legacy_postman_environment_proxy_and_response_helpers_work() {
+        let response = ScriptResponse {
+            code: 201,
+            status: "Created".into(),
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("X-Request-Id".into(), "req_1".into()),
+                ("Set-Cookie".into(), "sid=abc123; Path=/; HttpOnly".into()),
+            ],
+            body: "{\"ok\":true}".into(),
+            response_time_ms: 12,
+            response_size: 11,
+        };
+        let out = run_script(
+            r#"
+            environment.tenant = "acme-two";
+            globals.region = "us-west";
+            delete environment.token;
+            postman.setNextRequest("next-request");
+            tests["proxy mutations"] =
+                environment.tenant === "acme-two" &&
+                postman.getEnvironmentVariable("tenant") === "acme-two" &&
+                globals.region === "us-west" &&
+                postman.getGlobalVariable("region") === "us-west";
+            tests["response helpers"] =
+                postman.getResponseHeader("x-request-id") === "req_1" &&
+                postman.getResponseCookie("sid").value === "abc123" &&
+                responseHeaders.indexOf("X-Request-Id: req_1") >= 0 &&
+                responseTime === 12 &&
+                request.method === "POST";
+            tests["env object export"] = environment.toObject().tenant === "acme-two";
+            "#,
+            ScriptPhase::Tests,
+            &req(),
+            Some(&response),
+            &vars(),
+            3000,
+        );
+        assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
+        assert_eq!(out.tests.len(), 3, "{:?}", out.tests);
+        for test in &out.tests {
+            assert!(test.passed, "{} failed: {:?}", test.name, test.error);
+        }
+        assert!(out.mutations.iter().any(|m| {
+            m.scope == "environment" && m.key == "tenant" && m.value.as_deref() == Some("acme-two")
+        }));
+        assert!(out.mutations.iter().any(|m| {
+            m.scope == "environment" && m.key == "token" && m.value.is_none()
+        }));
+        assert!(out.mutations.iter().any(|m| {
+            m.scope == "globals" && m.key == "region" && m.value.as_deref() == Some("us-west")
+        }));
+    }
+
+    #[test]
     fn pm_send_request_calls_local_http_server() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();

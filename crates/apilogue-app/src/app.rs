@@ -424,6 +424,8 @@ pub fn default_collections() -> Vec<CollectionData> {
         CollectionData {
             id: "col-users".into(),
             name: "用户服务".into(),
+            pre_request_script: String::new(),
+            test_script: String::new(),
             requests: vec![
                 seed_request(
                     "req-users-list",
@@ -462,6 +464,8 @@ pub fn default_collections() -> Vec<CollectionData> {
         CollectionData {
             id: "col-orders".into(),
             name: "订单服务".into(),
+            pre_request_script: String::new(),
+            test_script: String::new(),
             requests: vec![
                 seed_request(
                     "req-orders-create",
@@ -492,6 +496,8 @@ pub fn default_collections() -> Vec<CollectionData> {
         CollectionData {
             id: "col-auth".into(),
             name: "认证接口".into(),
+            pre_request_script: String::new(),
+            test_script: String::new(),
             requests: vec![
                 seed_request(
                     "req-auth-login",
@@ -602,6 +608,11 @@ pub struct ApilogueApp {
     /// Pre-request / Tests scripts of the current request.
     pub pre_script_input: Entity<TextareaState>,
     pub test_script_input: Entity<TextareaState>,
+    /// Collection-level Pre-request / Tests script modal.
+    pub show_collection_scripts: bool,
+    pub script_collection_id: Option<String>,
+    pub collection_pre_script_input: Entity<TextareaState>,
+    pub collection_test_script_input: Entity<TextareaState>,
     /// Postman import workflow state.
     pub import_path_input: Entity<InputState>,
     pub import_preview: Option<ImportPreview>,
@@ -891,6 +902,16 @@ impl ApilogueApp {
                 .rows(6)
                 .default_value(saved_test_script)
                 .placeholder("Tests / Post-response Script（JavaScript）")
+        });
+        let collection_pre_script_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(8)
+                .placeholder("集合级 Pre-request Script（先于请求级脚本执行）")
+        });
+        let collection_test_script_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(8)
+                .placeholder("集合级 Tests Script（先于请求级 Tests 执行）")
         });
         let mut script_subs = Vec::new();
         for input in [&pre_script_input, &test_script_input] {
@@ -1194,6 +1215,10 @@ impl ApilogueApp {
             binary_path_input,
             pre_script_input,
             test_script_input,
+            show_collection_scripts: false,
+            script_collection_id: None,
+            collection_pre_script_input,
+            collection_test_script_input,
             import_path_input,
             import_preview: None,
             import_error: None,
@@ -1479,6 +1504,8 @@ impl ApilogueApp {
         self.collections.push(CollectionData {
             id,
             name: "新建集合".into(),
+            pre_request_script: String::new(),
+            test_script: String::new(),
             requests: Vec::new(),
         });
         self.collapsed_collections.clear();
@@ -1544,6 +1571,72 @@ impl ApilogueApp {
             self.collapsed_collections.push(id.to_string());
         }
         cx.notify();
+    }
+
+    /// Open the collection-level script editor modal for `collection_id`.
+    pub fn open_collection_scripts(
+        &mut self,
+        collection_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(col) = self.collections.iter().find(|c| c.id == collection_id) else {
+            return;
+        };
+        let pre = col.pre_request_script.clone();
+        let test = col.test_script.clone();
+        self.collection_pre_script_input
+            .update(cx, |s, cx| s.set_value(pre, window, cx));
+        self.collection_test_script_input
+            .update(cx, |s, cx| s.set_value(test, window, cx));
+        self.script_collection_id = Some(collection_id.to_string());
+        self.show_collection_scripts = true;
+        cx.notify();
+    }
+
+    pub fn close_collection_scripts(&mut self, cx: &mut Context<Self>) {
+        self.show_collection_scripts = false;
+        self.script_collection_id = None;
+        cx.notify();
+    }
+
+    pub fn save_collection_scripts(&mut self, cx: &mut Context<Self>) {
+        let Some(cid) = self.script_collection_id.clone() else {
+            self.close_collection_scripts(cx);
+            return;
+        };
+        let pre = self.collection_pre_script_input.read(cx).value().to_string();
+        let test = self.collection_test_script_input.read(cx).value().to_string();
+        if let Some(col) = self.collections.iter_mut().find(|c| c.id == cid) {
+            col.pre_request_script = pre;
+            col.test_script = test;
+        }
+        self.show_collection_scripts = false;
+        self.script_collection_id = None;
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Name of the collection whose scripts are open in the modal.
+    pub fn script_collection_name(&self) -> String {
+        self.script_collection_id
+            .as_deref()
+            .and_then(|cid| self.collections.iter().find(|c| c.id == cid))
+            .map(|c| c.name.clone())
+            .unwrap_or_default()
+    }
+
+    /// Collection-level scripts inherited by the active request (collection -> request).
+    fn active_collection_scripts(&self) -> (String, String) {
+        let Some(rid) = self.active_request.as_deref() else {
+            return (String::new(), String::new());
+        };
+        for col in &self.collections {
+            if col.requests.iter().any(|r| r.id == rid) {
+                return (col.pre_request_script.clone(), col.test_script.clone());
+            }
+        }
+        (String::new(), String::new())
     }
 
     pub fn add_request(&mut self, collection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1949,6 +2042,8 @@ impl ApilogueApp {
             self.collections.push(CollectionData {
                 id: new_id("col"),
                 name: "导入的请求".into(),
+                pre_request_script: String::new(),
+                test_script: String::new(),
                 requests: Vec::new(),
             });
             target = self.collections.last().map(|c| c.id.clone());
@@ -2221,11 +2316,19 @@ impl ApilogueApp {
             });
         }
 
+        if !col_data.pre_request_script.trim().is_empty() {
+            scripts += 1;
+        }
+        if !col_data.test_script.trim().is_empty() {
+            scripts += 1;
+        }
         let request_count = requests.len();
         let collection_id = new_id("col");
         self.collections.push(CollectionData {
             id: collection_id.clone(),
             name: collection_name.clone(),
+            pre_request_script: col_data.pre_request_script.clone(),
+            test_script: col_data.test_script.clone(),
             requests,
         });
         self.collapsed_collections.clear();
@@ -2594,8 +2697,17 @@ impl ApilogueApp {
         let mut script_vars = self.script_variables(cx);
         script_vars.iteration_data = iteration_data;
         cx.notify();
+        let collection_pre_script = collection.pre_request_script.clone();
+        let collection_test_script = collection.test_script.clone();
         let task = cx.background_spawn(async move {
-            execute_runner_request(request, iteration, vars, script_vars)
+            execute_runner_request(
+                request,
+                collection_pre_script,
+                collection_test_script,
+                iteration,
+                vars,
+                script_vars,
+            )
         });
         cx.spawn_in(window, async move |this, cx| {
             let output = task.await;
@@ -4185,7 +4297,10 @@ impl ApilogueApp {
 
         let raw_url = self.url_input.read(cx).value().to_string();
         let history_request = self.editor_request_snapshot(cx);
-        let pre_script = self.pre_script_input.read(cx).value().to_string();
+        let (collection_pre_script, collection_test_script) = self.active_collection_scripts();
+        let request_pre_script = self.pre_script_input.read(cx).value().to_string();
+        // SCR-02: collection scripts run first, then request-level scripts.
+        let pre_script = compose_script(&[&collection_pre_script, &request_pre_script]);
         if !pre_script.trim().is_empty() {
             let script_req = self.script_request_snapshot(cx);
             let script_vars = self.script_variables(cx);
@@ -4312,7 +4427,9 @@ impl ApilogueApp {
                 cx.notify();
 
                 let method_str = self.method.as_str().to_string();
-                let test_script = self.test_script_input.read(cx).value().to_string();
+                let request_test_script = self.test_script_input.read(cx).value().to_string();
+                let test_script =
+                    compose_script(&[&collection_test_script, &request_test_script]);
                 let test_request = apilogue_script::ScriptRequest {
                     method: prepared.method.as_str().to_string(),
                     url: prepared.url.clone(),
@@ -4707,6 +4824,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let collection_scripts = if self.show_collection_scripts {
+            Some(screens::workspace::collection_scripts_modal(self, &t, cx))
+        } else {
+            None
+        };
 
         let mut root = div()
             .relative()
@@ -4725,6 +4847,9 @@ impl Render for ApilogueApp {
             root = root.child(update);
         }
         if let Some(modal) = curl_import {
+            root = root.child(modal);
+        }
+        if let Some(modal) = collection_scripts {
             root = root.child(modal);
         }
         root
@@ -4947,8 +5072,21 @@ fn build_runner_report(
     serde_json::to_string_pretty(&report).unwrap_or_default()
 }
 
+/// Join collection/folder/request script layers in execution order (SCR-02),
+/// skipping layers that are empty or whitespace only.
+fn compose_script(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .filter(|part| !part.trim().is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 fn execute_runner_request(
     request: RequestData,
+    collection_pre_script: String,
+    collection_test_script: String,
     iteration: usize,
     mut vars: BTreeMap<String, String>,
     mut script_vars: apilogue_script::ScriptVariables,
@@ -4957,8 +5095,9 @@ fn execute_runner_request(
     let mut logs: Vec<apilogue_script::ConsoleEntry> = Vec::new();
     let mut tests: Vec<apilogue_script::TestResult> = Vec::new();
     let (headers, _) = parse_headers_text(&request.headers_text);
+    let pre_script = compose_script(&[&collection_pre_script, &request.pre_request_script]);
 
-    if !request.pre_request_script.trim().is_empty() {
+    if !pre_script.trim().is_empty() {
         let pre_req = apilogue_script::ScriptRequest {
             method: request.method.clone(),
             url: request.url.clone(),
@@ -4977,7 +5116,7 @@ fn execute_runner_request(
             },
         };
         let outcome = apilogue_script::run_script(
-            &request.pre_request_script,
+            &pre_script,
             apilogue_script::ScriptPhase::PreRequest,
             &pre_req,
             None,
@@ -5095,7 +5234,8 @@ fn execute_runner_request(
                 tests: Vec::new(),
                 logs: Vec::new(),
             };
-            if !request.test_script.trim().is_empty() {
+            let test_script = compose_script(&[&collection_test_script, &request.test_script]);
+            if !test_script.trim().is_empty() {
                 let script_resp = apilogue_script::ScriptResponse {
                     code: data.status,
                     status: data.status_text.clone(),
@@ -5105,7 +5245,7 @@ fn execute_runner_request(
                     response_size: data.body_bytes_len,
                 };
                 let outcome = apilogue_script::run_script(
-                    &request.test_script,
+                    &test_script,
                     apilogue_script::ScriptPhase::Tests,
                     &test_request,
                     Some(&script_resp),
@@ -5252,10 +5392,10 @@ mod tests {
     // Import explicitly: `use super::*` would pull gpui's `test` macro into scope
     // and shadow the built-in `#[test]` attribute.
     use super::{
-        apply_auth, build_runner_report, curl_name_from_url, default_collections, default_open_tabs,
-        header_exists, history_matches, history_request_name, merge_dotenv_vars, next_tab_index,
-        parse_headers_text, request_in, AuthKind, AuthLocation, HistoryEntry, RunResult,
-        VariableData,
+        apply_auth, build_runner_report, compose_script, curl_name_from_url, default_collections,
+        default_open_tabs, header_exists, history_matches, history_request_name, merge_dotenv_vars,
+        next_tab_index, parse_headers_text, request_in, AuthKind, AuthLocation, HistoryEntry,
+        RunResult, VariableData,
     };
     use apilogue_core::{parse_query, KeyValue, Method, RequestSpec};
     use std::collections::{BTreeMap, HashSet};
@@ -5602,6 +5742,16 @@ mod tests {
         assert_eq!(vars[2].value, "secret");
         assert_eq!(vars[2].description, "从 .env 导入");
         assert!(vars[2].enabled);
+    }
+
+    #[test]
+    fn compose_script_orders_collection_then_request_and_skips_empty_layers() {
+        assert_eq!(
+            compose_script(&["collection();", "  \n", "request();"]),
+            "collection();\n\nrequest();"
+        );
+        assert_eq!(compose_script(&["", "  ", "\n"]), "");
+        assert_eq!(compose_script(&["", "only_request();"]), "only_request();");
     }
 
     #[test]

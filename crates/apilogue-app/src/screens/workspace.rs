@@ -663,8 +663,21 @@ fn collection_group(
         .rounded(px(7.))
         .child(main);
     if !renaming {
+        let has_scripts = !collection.pre_request_script.trim().is_empty()
+            || !collection.test_script.trim().is_empty();
         head = head
             .child(count_badge(t, &collection.requests.len().to_string()))
+            .child(tree_btn(
+                t,
+                cx,
+                SharedString::from(format!("col-scripts-{}", cid)),
+                Ic::Terminal,
+                if has_scripts { t.accent_text } else { t.text_faint },
+                {
+                    let cid = cid.clone();
+                    move |this, window, cx| this.open_collection_scripts(&cid, window, cx)
+                },
+            ))
             .child(tree_btn(
                 t,
                 cx,
@@ -3595,6 +3608,151 @@ pub fn curl_import_modal(
                 .child(header)
                 .child(editor)
                 .child(feedback)
+                .child(footer),
+        )
+        .into_any_element()
+}
+
+/// Modal for editing collection-level Pre-request / Tests scripts (SCR-02).
+pub fn collection_scripts_modal(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let name = app.script_collection_name();
+    let header = row()
+        .justify_between()
+        .px(px(16.))
+        .pt(px(14.))
+        .pb(px(10.))
+        .child(
+            row()
+                .gap(px(10.))
+                .child(icon_box(Ic::Terminal, t.accent_text, 16., 32., 9., t.accent_soft))
+                .child(
+                    col()
+                        .gap(px(2.))
+                        .child(bold("集合脚本", 14., t.text))
+                        .child(normal(
+                            format!("{name} · 执行顺序：集合 → 请求"),
+                            11.,
+                            t.text_muted,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .id("coll-scripts-close-x")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.close_collection_scripts(cx)))
+                .child(icon_btn(Ic::Close, t.text_muted, 12., 24., t.panel_2)),
+        );
+
+    let pane = |title: &'static str,
+                hint: &'static str,
+                input: &Entity<gpui_kit::component::input::TextareaState>|
+     -> AnyElement {
+        col()
+            .w_full()
+            .gap(px(6.))
+            .child(
+                row()
+                    .gap(px(6.))
+                    .child(icon(Ic::Terminal, t.text_muted, 12.))
+                    .child(semibold(title, 11.5, t.text_2))
+                    .child(div().flex_1())
+                    .child(normal(hint, 10., t.text_faint)),
+            )
+            .child(
+                div()
+                    .h(px(146.))
+                    .w_full()
+                    .rounded(px(10.))
+                    .bg(t.code_bg)
+                    .border_1()
+                    .border_color(t.line)
+                    .overflow_hidden()
+                    .child(
+                        div().size_full().px(px(10.)).py(px(8.)).child(
+                            Textarea::new(input)
+                                .appearance(false)
+                                .bordered(false)
+                                .h(px(130.))
+                                .w_full()
+                                .text_size(px(11.5))
+                                .font_family(MONO_FONT)
+                                .text_color(t.code_fg),
+                        ),
+                    ),
+            )
+            .into_any_element()
+    };
+
+    let note = row()
+        .mx(px(16.))
+        .mt(px(10.))
+        .items_start()
+        .gap(px(6.))
+        .child(icon(Ic::Info, t.text_faint, 12.))
+        .child(
+            div().flex_1().min_w(px(0.)).child(paragraph(
+                "集合脚本先于请求级脚本执行；同时兼容现代 pm.* API 与旧版 postman.* / tests[] / responseBody 语法。",
+                10.5,
+                t.text_faint,
+            )),
+        );
+
+    let footer = row()
+        .justify_end()
+        .gap(px(8.))
+        .px(px(16.))
+        .pt(px(12.))
+        .pb(px(14.))
+        .child(
+            button(&t, BtnKind::Secondary, None, "取消", 32., false)
+                .id("coll-scripts-cancel")
+                .on_click(cx.listener(|this, _, _, cx| this.close_collection_scripts(cx))),
+        )
+        .child(
+            button(&t, BtnKind::Primary, Some(Ic::Check), "保存脚本", 32., false)
+                .id("coll-scripts-save")
+                .on_click(cx.listener(|this, _, _, cx| this.save_collection_scripts(cx))),
+        );
+
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x040912a6))
+        .child(
+            col()
+                .w(px(720.))
+                .rounded(px(14.))
+                .bg(t.panel)
+                .border_1()
+                .border_color(t.line)
+                .overflow_hidden()
+                .child(header)
+                .child(
+                    col()
+                        .px(px(16.))
+                        .pt(px(8.))
+                        .gap(px(12.))
+                        .child(pane(
+                            "集合 Pre-request Script",
+                            "先于请求级 Pre-request 执行",
+                            &app.collection_pre_script_input,
+                        ))
+                        .child(pane(
+                            "集合 Tests · Post-response",
+                            "先于请求级 Tests 执行",
+                            &app.collection_test_script_input,
+                        )),
+                )
+                .child(note)
                 .child(footer),
         )
         .into_any_element()
