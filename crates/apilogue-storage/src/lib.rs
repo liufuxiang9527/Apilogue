@@ -87,6 +87,8 @@ impl FormFieldData {
 pub struct RequestData {
     pub id: String,
     pub name: String,
+    /// Owning folder inside the collection (`None` = collection root).
+    pub folder_id: Option<String>,
     pub method: String,
     pub url: String,
     pub headers_text: String,
@@ -110,6 +112,7 @@ impl Default for RequestData {
         Self {
             id: String::new(),
             name: String::new(),
+            folder_id: None,
             method: "GET".into(),
             url: String::new(),
             headers_text: String::new(),
@@ -126,16 +129,33 @@ impl Default for RequestData {
     }
 }
 
-/// Top-level collection shown in the sidebar tree (requests listed directly).
+/// A folder inside a collection (may nest via `parent_id`, COL-02).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct FolderData {
+    pub id: String,
+    pub name: String,
+    /// Parent folder id inside the same collection (`None` = collection root).
+    pub parent_id: Option<String>,
+    /// Folder-level Pre-request Script (runs after collection, before request).
+    pub pre_request_script: String,
+    /// Folder-level Tests Script (runs after collection tests, before request tests).
+    pub test_script: String,
+}
+
+/// Top-level collection shown in the sidebar tree: folders (nested) plus a flat
+/// list of requests linked to folders through `RequestData::folder_id`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct CollectionData {
     pub id: String,
     pub name: String,
-    /// Collection-level Pre-request Script (runs before request-level scripts).
+    /// Collection-level Pre-request Script (runs before folder/request scripts).
     pub pre_request_script: String,
-    /// Collection-level Tests / Post-response Script (runs before request-level tests).
+    /// Collection-level Tests / Post-response Script (runs before folder/request tests).
     pub test_script: String,
+    /// Nested folders in display order.
+    pub folders: Vec<FolderData>,
     pub requests: Vec<RequestData>,
 }
 
@@ -382,6 +402,7 @@ mod tests {
                 request: Some(RequestData {
                     id: "hist-req".into(),
                     name: "历史请求".into(),
+                    folder_id: None,
                     method: "POST".into(),
                     url: "{{base_url}}/v1/users".into(),
                     headers_text: "Accept: application/json".into(),
@@ -442,9 +463,17 @@ mod tests {
                 name: "用户服务".into(),
                 pre_request_script: "pm.environment.set('collection_pre', '1');".into(),
                 test_script: "pm.test('collection test', () => {});".into(),
+                folders: vec![FolderData {
+                    id: "fld-users".into(),
+                    name: "用户管理".into(),
+                    parent_id: None,
+                    pre_request_script: "console.log('folder pre');".into(),
+                    test_script: "console.log('folder test');".into(),
+                }],
                 requests: vec![RequestData {
                     id: "req-create-user".into(),
                     name: "创建用户".into(),
+                    folder_id: Some("fld-users".into()),
                     method: "POST".into(),
                     url: "{{base_url}}/{{api_version}}/users".into(),
                     headers_text: "Accept: application/json".into(),
@@ -504,6 +533,21 @@ mod tests {
         assert_eq!(loaded.webdav.username, "alice");
         assert_eq!(loaded.collections.len(), 1);
         assert_eq!(loaded.collections[0].name, "用户服务");
+        assert_eq!(loaded.collections[0].folders.len(), 1);
+        assert_eq!(loaded.collections[0].folders[0].id, "fld-users");
+        assert_eq!(loaded.collections[0].folders[0].name, "用户管理");
+        assert_eq!(
+            loaded.collections[0].folders[0].pre_request_script,
+            "console.log('folder pre');"
+        );
+        assert_eq!(
+            loaded.collections[0].folders[0].test_script,
+            "console.log('folder test');"
+        );
+        assert_eq!(
+            loaded.collections[0].requests[0].folder_id.as_deref(),
+            Some("fld-users")
+        );
         assert_eq!(
             loaded.collections[0].pre_request_script,
             "pm.environment.set('collection_pre', '1');"

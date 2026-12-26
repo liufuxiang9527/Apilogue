@@ -421,7 +421,7 @@ fn compat_card(collection: &PostmanCollection, t: &Tokens) -> AnyElement {
         Ic::Folder,
         t.text_muted,
         format!(
-            "文件夹 {} 个 — 展平为「文件夹 / 请求名」导入（层级折叠后续支持）",
+            "文件夹 {} 个 — 重建为嵌套文件夹树（支持折叠、文件夹级脚本与嵌套新建）",
             collection.folders
         ),
         None,
@@ -947,7 +947,7 @@ fn aside(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEle
     let rule_card = card(t)
         .child(side_head(t, Ic::Info, "导入规则", None))
         .child(rule("新集合：", "始终作为新集合导入，同名时自动追加序号，不覆盖已有集合。"))
-        .child(rule("文件夹：", "展平为「文件夹 / 请求名」保留层级线索，文件夹折叠后续支持。"))
+        .child(rule("文件夹：", "重建为可嵌套文件夹树，保留名称与层级，可折叠并支持文件夹级脚本继承。"))
         .child(rule("变量：", "集合变量生成新环境「集合名 变量」，可用 {{变量}} 引用。"))
         .child(rule("脚本：", "请求级与集合级 Pre-request / Tests 原文保留，发送与运行器按 集合 → 请求 真实执行。"))
         .child(div().h(px(12.)));
@@ -1449,7 +1449,7 @@ pub fn bundle_import_modal(
                 .child(icon(Ic::Copy, t.accent_text, 13.))
                 .child(
                     div().flex_1().min_w(px(0.)).child(paragraph(
-                        "另存为副本：为导入的集合与环境生成新 id 与「（副本）」名称，请求 id 重新生成；全局变量重名自动加后缀；不改本地设置。",
+                        "另存为副本：为导入的集合与环境生成新 id 与「（副本）」名称，请求/文件夹 id 重新生成；全局变量重名自动加后缀；不改本地设置。",
                         11.,
                         t.text_muted,
                     )),

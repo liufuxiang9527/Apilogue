@@ -13,8 +13,8 @@ use apilogue_core::{
 use apilogue_storage::{
     apply_bundle, bundle_from_state, bundle_to_json, parse_bundle_json, AppStateData, AuthData,
     BundleApplySummary, BundleData, BundleExportOptions, BundleImportMode, CollectionData,
-    EnvironmentData, FormFieldData, HistoryEntry, RequestData, VariableData, WebDavData,
-    MAX_HISTORY,
+    EnvironmentData, FolderData, FormFieldData, HistoryEntry, RequestData, VariableData,
+    WebDavData, MAX_HISTORY,
 };
 use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -245,8 +245,16 @@ pub struct RunnerDataInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenameTarget {
     Collection(String),
+    Folder(String),
     Request(String),
     Environment(String),
+}
+
+/// Which collection / folder the script modal is editing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScriptTarget {
+    Collection(String),
+    Folder(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -413,6 +421,7 @@ fn seed_request(
     RequestData {
         id: id.into(),
         name: name.into(),
+        folder_id: None,
         method: method.into(),
         url: url.into(),
         headers_text: headers_text.into(),
@@ -441,6 +450,7 @@ pub fn default_collections() -> Vec<CollectionData> {
             name: "用户服务".into(),
             pre_request_script: String::new(),
             test_script: String::new(),
+            folders: Vec::new(),
             requests: vec![
                 seed_request(
                     "req-users-list",
@@ -481,6 +491,7 @@ pub fn default_collections() -> Vec<CollectionData> {
             name: "订单服务".into(),
             pre_request_script: String::new(),
             test_script: String::new(),
+            folders: Vec::new(),
             requests: vec![
                 seed_request(
                     "req-orders-create",
@@ -513,6 +524,7 @@ pub fn default_collections() -> Vec<CollectionData> {
             name: "认证接口".into(),
             pre_request_script: String::new(),
             test_script: String::new(),
+            folders: Vec::new(),
             requests: vec![
                 seed_request(
                     "req-auth-login",
@@ -625,7 +637,7 @@ pub struct ApilogueApp {
     pub test_script_input: Entity<TextareaState>,
     /// Collection-level Pre-request / Tests script modal.
     pub show_collection_scripts: bool,
-    pub script_collection_id: Option<String>,
+    pub script_target: Option<ScriptTarget>,
     pub collection_pre_script_input: Entity<TextareaState>,
     pub collection_test_script_input: Entity<TextareaState>,
     /// Postman import workflow state.
@@ -720,6 +732,8 @@ pub struct ApilogueApp {
     pub active_request: Option<String>,
     /// Collapsed collection ids in the sidebar tree.
     pub collapsed_collections: Vec<String>,
+    /// Collapsed folder ids in the sidebar tree (session only).
+    pub collapsed_folders: Vec<String>,
     /// Whether the editor has edits not yet written to the active request / disk.
     pub dirty: bool,
     /// Inline rename state for the collection tree / environments.
@@ -1239,7 +1253,7 @@ impl ApilogueApp {
             pre_script_input,
             test_script_input,
             show_collection_scripts: false,
-            script_collection_id: None,
+            script_target: None,
             collection_pre_script_input,
             collection_test_script_input,
             import_path_input,
@@ -1310,6 +1324,7 @@ impl ApilogueApp {
             open_tabs,
             active_request,
             collapsed_collections: Vec::new(),
+            collapsed_folders: Vec::new(),
             dirty: false,
             rename_target: None,
             rename_input,
@@ -1535,6 +1550,7 @@ impl ApilogueApp {
             name: "新建集合".into(),
             pre_request_script: String::new(),
             test_script: String::new(),
+            folders: Vec::new(),
             requests: Vec::new(),
         });
         self.collapsed_collections.clear();
@@ -1551,6 +1567,11 @@ impl ApilogueApp {
             .iter()
             .map(|r| r.id.clone())
             .collect();
+        let removed_folder_ids: Vec<String> = self.collections[pos]
+            .folders
+            .iter()
+            .map(|f| f.id.clone())
+            .collect();
         let was_active = self
             .active_request
             .as_ref()
@@ -1564,6 +1585,15 @@ impl ApilogueApp {
             .position(|t| Some(t) == self.active_request.as_ref());
         self.collections.remove(pos);
         self.collapsed_collections.retain(|c| c != id);
+        self.collapsed_folders
+            .retain(|f| !removed_folder_ids.contains(f));
+        if self.script_target.as_ref().is_some_and(|t| match t {
+            ScriptTarget::Collection(tid) => tid == id,
+            ScriptTarget::Folder(fid) => removed_folder_ids.contains(fid),
+        }) {
+            self.show_collection_scripts = false;
+            self.script_target = None;
+        }
         match &self.rename_target {
             Some(RenameTarget::Collection(t)) if t == id => self.rename_target = None,
             Some(RenameTarget::Request(t)) if removed_ids.contains(t) => self.rename_target = None,
@@ -1602,6 +1632,32 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    pub fn toggle_folder(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(pos) = self.collapsed_folders.iter().position(|f| f == id) {
+            self.collapsed_folders.remove(pos);
+        } else {
+            self.collapsed_folders.push(id.to_string());
+        }
+        cx.notify();
+    }
+
+    fn load_script_modal(
+        &mut self,
+        target: ScriptTarget,
+        pre: String,
+        test: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.collection_pre_script_input
+            .update(cx, |s, cx| s.set_value(pre, window, cx));
+        self.collection_test_script_input
+            .update(cx, |s, cx| s.set_value(test, window, cx));
+        self.script_target = Some(target);
+        self.show_collection_scripts = true;
+        cx.notify();
+    }
+
     /// Open the collection-level script editor modal for `collection_id`.
     pub fn open_collection_scripts(
         &mut self,
@@ -1612,70 +1668,244 @@ impl ApilogueApp {
         let Some(col) = self.collections.iter().find(|c| c.id == collection_id) else {
             return;
         };
-        let pre = col.pre_request_script.clone();
-        let test = col.test_script.clone();
-        self.collection_pre_script_input
-            .update(cx, |s, cx| s.set_value(pre, window, cx));
-        self.collection_test_script_input
-            .update(cx, |s, cx| s.set_value(test, window, cx));
-        self.script_collection_id = Some(collection_id.to_string());
-        self.show_collection_scripts = true;
-        cx.notify();
+        let target = ScriptTarget::Collection(collection_id.to_string());
+        self.load_script_modal(
+            target,
+            col.pre_request_script.clone(),
+            col.test_script.clone(),
+            window,
+            cx,
+        );
+    }
+
+    /// Open the folder-level script editor modal for `folder_id`.
+    pub fn open_folder_scripts(
+        &mut self,
+        folder_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let found = self
+            .collections
+            .iter()
+            .flat_map(|c| c.folders.iter())
+            .find(|f| f.id == folder_id)
+            .map(|f| (f.pre_request_script.clone(), f.test_script.clone()));
+        let Some((pre, test)) = found else {
+            return;
+        };
+        let target = ScriptTarget::Folder(folder_id.to_string());
+        self.load_script_modal(target, pre, test, window, cx);
     }
 
     pub fn close_collection_scripts(&mut self, cx: &mut Context<Self>) {
         self.show_collection_scripts = false;
-        self.script_collection_id = None;
+        self.script_target = None;
         cx.notify();
     }
 
     pub fn save_collection_scripts(&mut self, cx: &mut Context<Self>) {
-        let Some(cid) = self.script_collection_id.clone() else {
+        let Some(target) = self.script_target.clone() else {
             self.close_collection_scripts(cx);
             return;
         };
         let pre = self.collection_pre_script_input.read(cx).value().to_string();
         let test = self.collection_test_script_input.read(cx).value().to_string();
-        if let Some(col) = self.collections.iter_mut().find(|c| c.id == cid) {
-            col.pre_request_script = pre;
-            col.test_script = test;
+        match target {
+            ScriptTarget::Collection(cid) => {
+                if let Some(col) = self.collections.iter_mut().find(|c| c.id == cid) {
+                    col.pre_request_script = pre;
+                    col.test_script = test;
+                }
+            }
+            ScriptTarget::Folder(fid) => {
+                'outer: for col in &mut self.collections {
+                    if let Some(folder) = col.folders.iter_mut().find(|f| f.id == fid) {
+                        folder.pre_request_script = pre;
+                        folder.test_script = test;
+                        break 'outer;
+                    }
+                }
+            }
         }
         self.show_collection_scripts = false;
-        self.script_collection_id = None;
+        self.script_target = None;
         self.persist(cx);
         cx.notify();
     }
 
-    /// Name of the collection whose scripts are open in the modal.
-    pub fn script_collection_name(&self) -> String {
-        self.script_collection_id
-            .as_deref()
-            .and_then(|cid| self.collections.iter().find(|c| c.id == cid))
-            .map(|c| c.name.clone())
-            .unwrap_or_default()
+    /// Title of the script modal target (`集合` or `集合 / 文件夹`).
+    pub fn script_target_title(&self) -> String {
+        match &self.script_target {
+            Some(ScriptTarget::Collection(cid)) => self
+                .collections
+                .iter()
+                .find(|c| &c.id == cid)
+                .map(|c| c.name.clone())
+                .unwrap_or_default(),
+            Some(ScriptTarget::Folder(fid)) => {
+                for col in &self.collections {
+                    if let Some(folder) = col.folders.iter().find(|f| &f.id == fid) {
+                        return format!("{} / {}", col.name, folder.name);
+                    }
+                }
+                String::new()
+            }
+            None => String::new(),
+        }
     }
 
-    /// Collection-level scripts inherited by the active request (collection -> request).
-    fn active_collection_scripts(&self) -> (String, String) {
+    /// Collection + folder-level scripts inherited by the active request
+    /// (collection -> outermost folder -> ... -> innermost folder).
+    fn active_inherited_scripts(&self) -> (String, String) {
         let Some(rid) = self.active_request.as_deref() else {
             return (String::new(), String::new());
         };
         for col in &self.collections {
-            if col.requests.iter().any(|r| r.id == rid) {
-                return (col.pre_request_script.clone(), col.test_script.clone());
+            if let Some(req) = col.requests.iter().find(|r| r.id == rid) {
+                return inherited_scripts_for_request(col, req);
             }
         }
         (String::new(), String::new())
     }
 
-    pub fn add_request(&mut self, collection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Create an empty folder under `collection_id` (optionally nested in `parent_id`).
+    pub fn add_folder(
+        &mut self,
+        collection_id: &str,
+        parent_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = new_id("fld");
+        let Some(col) = self.collections.iter_mut().find(|c| c.id == collection_id) else {
+            return;
+        };
+        let mut name = "新建文件夹".to_string();
+        let mut n = 2;
+        while col.folders.iter().any(|f| f.name == name) {
+            name = format!("新建文件夹 {n}");
+            n += 1;
+        }
+        col.folders.push(FolderData {
+            id,
+            name,
+            parent_id: parent_id.map(str::to_string),
+            pre_request_script: String::new(),
+            test_script: String::new(),
+        });
+        self.collapsed_collections.retain(|c| c != collection_id);
+        if let Some(pid) = parent_id {
+            self.collapsed_folders.retain(|f| f != pid);
+        }
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Delete a folder, its nested folders and every request inside them.
+    pub fn delete_folder(&mut self, folder_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ci) = self
+            .collections
+            .iter()
+            .position(|c| c.folders.iter().any(|f| f.id == folder_id))
+        else {
+            return;
+        };
+        let mut folder_ids = vec![folder_id.to_string()];
+        let mut idx = 0;
+        while idx < folder_ids.len() {
+            let current = folder_ids[idx].clone();
+            for folder in &self.collections[ci].folders {
+                if folder.parent_id.as_deref() == Some(current.as_str()) {
+                    folder_ids.push(folder.id.clone());
+                }
+            }
+            idx += 1;
+        }
+        let removed_requests: Vec<String> = self.collections[ci]
+            .requests
+            .iter()
+            .filter(|r| {
+                r.folder_id
+                    .as_deref()
+                    .is_some_and(|fid| folder_ids.iter().any(|id| id == fid))
+            })
+            .map(|r| r.id.clone())
+            .collect();
+        let was_active = self
+            .active_request
+            .as_ref()
+            .is_some_and(|a| removed_requests.contains(a));
+        if was_active {
+            self.sync_active_request_from_editor(cx);
+        }
+        let old_active_idx = self
+            .open_tabs
+            .iter()
+            .position(|t| Some(t) == self.active_request.as_ref());
+        self.collections[ci]
+            .folders
+            .retain(|f| !folder_ids.contains(&f.id));
+        self.collections[ci]
+            .requests
+            .retain(|r| !removed_requests.contains(&r.id));
+        self.collapsed_folders.retain(|f| !folder_ids.contains(f));
+        self.open_tabs.retain(|t| !removed_requests.contains(t));
+        match &self.rename_target {
+            Some(RenameTarget::Folder(id)) if folder_ids.contains(id) => self.rename_target = None,
+            Some(RenameTarget::Request(id)) if removed_requests.contains(id) => {
+                self.rename_target = None
+            }
+            _ => {}
+        }
+        if self.script_target.as_ref().is_some_and(|t| match t {
+            ScriptTarget::Folder(id) => folder_ids.contains(id),
+            _ => false,
+        }) {
+            self.show_collection_scripts = false;
+            self.script_target = None;
+        }
+        if was_active {
+            let next = old_active_idx
+                .and_then(|i| next_tab_index(self.open_tabs.len(), i))
+                .map(|i| self.open_tabs[i].clone());
+            match next {
+                Some(next_id) => {
+                    let req = request_in(&self.collections, &next_id).cloned();
+                    self.active_request = Some(next_id);
+                    if let Some(req) = req {
+                        self.load_request_into_editor(&req, window, cx);
+                    }
+                }
+                None => {
+                    self.active_request = None;
+                    self.dirty = false;
+                }
+            }
+        }
+        self.persist(cx);
+        cx.notify();
+    }
+
+    fn add_request_with_folder(
+        &mut self,
+        collection_id: &str,
+        folder_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let id = new_id("req");
         let Some(col) = self.collections.iter_mut().find(|c| c.id == collection_id) else {
             return;
         };
+        if let Some(fid) = &folder_id {
+            if !col.folders.iter().any(|f| &f.id == fid) {
+                return;
+            }
+        }
         col.requests.push(RequestData {
             id: id.clone(),
             name: "新建请求".into(),
+            folder_id: folder_id.clone(),
             method: "GET".into(),
             url: "{{base_url}}".into(),
             headers_text: "Accept: application/json".into(),
@@ -1690,7 +1920,24 @@ impl ApilogueApp {
             follow_redirects: true,
         });
         self.collapsed_collections.retain(|c| c != collection_id);
+        if let Some(fid) = &folder_id {
+            self.collapsed_folders.retain(|f| f != fid);
+        }
         self.open_request(id, window, cx);
+    }
+
+    pub fn add_request(&mut self, collection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_request_with_folder(collection_id, None, window, cx);
+    }
+
+    pub fn add_request_in_folder(
+        &mut self,
+        collection_id: &str,
+        folder_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_request_with_folder(collection_id, Some(folder_id.to_string()), window, cx);
     }
 
     pub fn add_request_in_active_collection(
@@ -1698,17 +1945,31 @@ impl ApilogueApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut target = self
+        let mut target: Option<(String, Option<String>)> = self
             .active_request
             .as_deref()
-            .and_then(|id| self.collection_id_of_request(id))
-            .or_else(|| self.collections.first().map(|c| c.id.clone()));
+            .and_then(|id| {
+                self.collections.iter().find_map(|c| {
+                    c.requests
+                        .iter()
+                        .find(|r| r.id == id)
+                        .map(|r| (c.id.clone(), r.folder_id.clone()))
+                })
+            })
+            .or_else(|| {
+                self.collections
+                    .first()
+                    .map(|c| (c.id.clone(), None))
+            });
         if target.is_none() {
             self.add_collection(cx);
-            target = self.collections.last().map(|c| c.id.clone());
+            target = self
+                .collections
+                .last()
+                .map(|c| (c.id.clone(), None));
         }
-        if let Some(cid) = target {
-            self.add_request(&cid, window, cx);
+        if let Some((cid, folder)) = target {
+            self.add_request_with_folder(&cid, folder, window, cx);
         }
     }
 
@@ -1776,6 +2037,12 @@ impl ApilogueApp {
                 .iter()
                 .find(|c| &c.id == id)
                 .map(|c| c.name.clone()),
+            RenameTarget::Folder(id) => self
+                .collections
+                .iter()
+                .flat_map(|c| c.folders.iter())
+                .find(|f| &f.id == id)
+                .map(|f| f.name.clone()),
             RenameTarget::Request(id) => request_in(&self.collections, id).map(|r| r.name.clone()),
             RenameTarget::Environment(id) => self
                 .environments
@@ -1804,6 +2071,14 @@ impl ApilogueApp {
                 RenameTarget::Collection(id) => {
                     if let Some(col) = self.collections.iter_mut().find(|c| &c.id == id) {
                         col.name = name;
+                    }
+                }
+                RenameTarget::Folder(id) => {
+                    'outer: for col in &mut self.collections {
+                        if let Some(folder) = col.folders.iter_mut().find(|f| &f.id == id) {
+                            folder.name = name;
+                            break 'outer;
+                        }
                     }
                 }
                 RenameTarget::Request(id) => {
@@ -2048,6 +2323,7 @@ impl ApilogueApp {
         let request = RequestData {
             id: id.clone(),
             name,
+            folder_id: None,
             method: parsed.method.clone(),
             url: parsed.url.clone(),
             headers_text,
@@ -2073,6 +2349,7 @@ impl ApilogueApp {
                 name: "导入的请求".into(),
                 pre_request_script: String::new(),
                 test_script: String::new(),
+                folders: Vec::new(),
                 requests: Vec::new(),
             });
             target = self.collections.last().map(|c| c.id.clone());
@@ -2244,6 +2521,8 @@ impl ApilogueApp {
 
         let mut warnings = col_data.warnings.clone();
         let mut scripts = 0usize;
+        let mut folders: Vec<FolderData> = Vec::new();
+        let mut folder_paths: Vec<(Vec<String>, String)> = Vec::new();
         let mut requests: Vec<RequestData> = Vec::with_capacity(col_data.requests.len());
         let mut first_request_id: Option<String> = None;
 
@@ -2254,6 +2533,12 @@ impl ApilogueApp {
                 r.folder.join(" / ")
             } else {
                 format!("{} / {}", r.folder.join(" / "), r.name)
+            };
+            let folder_id = ensure_import_folder(&mut folders, &mut folder_paths, &r.folder);
+            let display_name = if r.name.trim().is_empty() {
+                full_name.clone()
+            } else {
+                r.name.clone()
             };
             let method = match Method::from_name(&r.method) {
                 Some(m) => m.as_str().to_string(),
@@ -2379,7 +2664,8 @@ impl ApilogueApp {
             }
             requests.push(RequestData {
                 id,
-                name: full_name,
+                name: display_name,
+                folder_id,
                 method,
                 url: r.url.clone(),
                 headers_text,
@@ -2408,6 +2694,7 @@ impl ApilogueApp {
             name: collection_name.clone(),
             pre_request_script: col_data.pre_request_script.clone(),
             test_script: col_data.test_script.clone(),
+            folders,
             requests,
         });
         self.collapsed_collections.clear();
@@ -3000,8 +3287,8 @@ impl ApilogueApp {
         let mut script_vars = self.script_variables(cx);
         script_vars.iteration_data = iteration_data;
         cx.notify();
-        let collection_pre_script = collection.pre_request_script.clone();
-        let collection_test_script = collection.test_script.clone();
+        let (collection_pre_script, collection_test_script) =
+            inherited_scripts_for_request(&collection, &request);
         let task = cx.background_spawn(async move {
             execute_runner_request(
                 request,
@@ -4467,9 +4754,15 @@ impl ApilogueApp {
             .active_request_names()
             .map(|(_, n)| n)
             .unwrap_or_else(|| "历史请求".to_string());
+        let folder_id = self
+            .active_request
+            .as_deref()
+            .and_then(|id| request_in(&self.collections, id))
+            .and_then(|r| r.folder_id.clone());
         RequestData {
             id: self.active_request.clone().unwrap_or_default(),
             name,
+            folder_id,
             method: self.method.as_str().to_string(),
             url: self.url_input.read(cx).value().to_string(),
             headers_text: self.headers_input.read(cx).value().to_string(),
@@ -4562,6 +4855,7 @@ impl ApilogueApp {
         let mut request = entry.request.clone().unwrap_or_else(|| RequestData {
             id: String::new(),
             name: String::new(),
+            folder_id: None,
             method: entry.method.clone(),
             url: entry.url.clone(),
             headers_text: "Accept: application/json".into(),
@@ -4798,7 +5092,7 @@ impl ApilogueApp {
 
         let raw_url = self.url_input.read(cx).value().to_string();
         let history_request = self.editor_request_snapshot(cx);
-        let (collection_pre_script, collection_test_script) = self.active_collection_scripts();
+        let (collection_pre_script, collection_test_script) = self.active_inherited_scripts();
         let request_pre_script = self.pre_script_input.read(cx).value().to_string();
         // SCR-02: collection scripts run first, then request-level scripts.
         let pre_script = compose_script(&[&collection_pre_script, &request_pre_script]);
@@ -5589,6 +5883,45 @@ fn build_runner_report(
     serde_json::to_string_pretty(&report).unwrap_or_default()
 }
 
+/// Folder ancestry for `folder_id` from outermost to innermost (cycle-safe:
+/// stops after 32 levels or when a parent is missing).
+fn folder_chain_for<'a>(
+    collection: &'a CollectionData,
+    folder_id: Option<&str>,
+) -> Vec<&'a FolderData> {
+    let mut chain: Vec<&'a FolderData> = Vec::new();
+    let mut current = folder_id;
+    let mut guard = 0usize;
+    while let Some(id) = current {
+        if guard >= 32 || chain.iter().any(|f| f.id == id) {
+            break;
+        }
+        let Some(folder) = collection.folders.iter().find(|f| f.id == id) else {
+            break;
+        };
+        chain.push(folder);
+        current = folder.parent_id.as_deref();
+        guard += 1;
+    }
+    chain.reverse();
+    chain
+}
+
+/// Scripts inherited by a request from its collection and folder ancestors
+/// (collection -> outermost folder -> ... -> innermost folder).
+fn inherited_scripts_for_request(
+    collection: &CollectionData,
+    request: &RequestData,
+) -> (String, String) {
+    let mut pre_parts: Vec<&str> = vec![collection.pre_request_script.as_str()];
+    let mut test_parts: Vec<&str> = vec![collection.test_script.as_str()];
+    for folder in folder_chain_for(collection, request.folder_id.as_deref()) {
+        pre_parts.push(folder.pre_request_script.as_str());
+        test_parts.push(folder.test_script.as_str());
+    }
+    (compose_script(&pre_parts), compose_script(&test_parts))
+}
+
 /// Join collection/folder/request script layers in execution order (SCR-02),
 /// skipping layers that are empty or whitespace only.
 fn compose_script(parts: &[&str]) -> String {
@@ -5910,12 +6243,13 @@ mod tests {
     // and shadow the built-in `#[test]` attribute.
     use super::{
         apply_auth, build_runner_report, collection_to_postman, compose_script, curl_name_from_url,
-        default_collections, default_open_tabs, describe_bundle_summary, header_exists,
-        history_matches, history_request_name, merge_dotenv_vars, next_tab_index,
-        parse_headers_text, postman_collection_file_name, postman_environment_file_name, request_in,
-        AuthKind, AuthLocation, HistoryEntry, RunResult, VariableData,
+        default_collections, default_open_tabs, describe_bundle_summary, ensure_import_folder,
+        folder_path_names, header_exists, history_matches, history_request_name,
+        inherited_scripts_for_request, merge_dotenv_vars, next_tab_index, parse_headers_text,
+        postman_collection_file_name, postman_environment_file_name, request_in, AuthKind,
+        AuthLocation, HistoryEntry, RunResult, VariableData,
     };
-    use apilogue_storage::BundleApplySummary;
+    use apilogue_storage::{BundleApplySummary, FolderData};
     use apilogue_core::{
         parse_postman_collection, parse_query, KeyValue, Method, PostmanAuth, PostmanBody,
         PostmanFormField, RequestSpec,
@@ -6284,10 +6618,18 @@ mod tests {
             name: "导出测试".into(),
             pre_request_script: "console.log('collection pre');".into(),
             test_script: "tests[\"collection ok\"] = true;".into(),
+            folders: vec![FolderData {
+                id: "fld-upload".into(),
+                name: "上传".into(),
+                parent_id: None,
+                pre_request_script: String::new(),
+                test_script: String::new(),
+            }],
             requests: vec![
                 RequestData {
                     id: "req-1".into(),
                     name: "创建用户".into(),
+                    folder_id: None,
                     method: "POST".into(),
                     url: "{{base_url}}/users?x=1".into(),
                     headers_text: "Accept: application/json\n# 注释\nX-Tenant: {{tenant}}"
@@ -6309,6 +6651,7 @@ mod tests {
                 RequestData {
                     id: "req-2".into(),
                     name: "上传表单".into(),
+                    folder_id: Some("fld-upload".into()),
                     method: "POST".into(),
                     url: "https://upload.example.com/form".into(),
                     headers_text: String::new(),
@@ -6379,6 +6722,8 @@ mod tests {
         assert_eq!(first.test_script, "pm.test('created', () => {});");
 
         let second = &parsed.requests[1];
+        assert_eq!(second.name, "上传 / 上传表单");
+        assert!(second.folder.is_empty());
         assert_eq!(
             second.body,
             PostmanBody::FormData {
@@ -6407,6 +6752,95 @@ mod tests {
             })
         );
         assert!(second.follow_redirects);
+    }
+
+    #[test]
+    fn inherited_scripts_follow_collection_then_folder_ancestors_and_break_cycles() {
+        let folder = |id: &str, name: &str, parent: Option<&str>, pre: &str, test: &str| FolderData {
+            id: id.into(),
+            name: name.into(),
+            parent_id: parent.map(str::to_string),
+            pre_request_script: pre.into(),
+            test_script: test.into(),
+        };
+        let collection = CollectionData {
+            id: "col".into(),
+            name: "集合".into(),
+            pre_request_script: "col();".into(),
+            test_script: "ctest();".into(),
+            folders: vec![
+                folder("f1", "一级", None, "f1();", "f1t();"),
+                folder("f2", "二级", Some("f1"), "f2();", ""),
+                folder("f3", "三级", Some("f2"), "f3();", "f3t();"),
+            ],
+            requests: Vec::new(),
+        };
+        let at = |folder_id: Option<&str>| RequestData {
+            folder_id: folder_id.map(str::to_string),
+            ..Default::default()
+        };
+        let (pre, test) = inherited_scripts_for_request(&collection, &at(None));
+        assert_eq!(pre, "col();");
+        assert_eq!(test, "ctest();");
+
+        let (pre, test) = inherited_scripts_for_request(&collection, &at(Some("f2")));
+        assert_eq!(pre, "col();\n\nf1();\n\nf2();");
+        assert_eq!(test, "ctest();\n\nf1t();");
+
+        let (pre, test) = inherited_scripts_for_request(&collection, &at(Some("f3")));
+        assert_eq!(pre, "col();\n\nf1();\n\nf2();\n\nf3();");
+        assert_eq!(test, "ctest();\n\nf1t();\n\nf3t();");
+
+        // Unknown folder id is ignored (falls back to collection scripts only).
+        let (pre, _) = inherited_scripts_for_request(&collection, &at(Some("missing")));
+        assert_eq!(pre, "col();");
+
+        // A parent cycle terminates instead of looping forever.
+        let mut cyclic = collection.clone();
+        cyclic.folders[0].parent_id = Some("f3".into());
+        let (pre, test) = inherited_scripts_for_request(&cyclic, &at(Some("f3")));
+        assert_eq!(pre, "col();\n\nf1();\n\nf2();\n\nf3();");
+        assert_eq!(test, "ctest();\n\nf1t();\n\nf3t();");
+    }
+
+    #[test]
+    fn import_folder_helper_builds_nested_tree_and_reuses_existing_folders() {
+        let mut folders: Vec<FolderData> = Vec::new();
+        let mut paths: Vec<(Vec<String>, String)> = Vec::new();
+        let p_user = vec!["用户".to_string()];
+        let p_admin = vec!["用户".to_string(), "管理".to_string()];
+        let p_other = vec!["其他".to_string()];
+
+        let admin = ensure_import_folder(&mut folders, &mut paths, &p_admin).unwrap();
+        assert_eq!(folders.len(), 2);
+        assert_eq!(folders[0].name, "用户");
+        assert_eq!(folders[0].parent_id, None);
+        assert_eq!(folders[1].name, "管理");
+        assert_eq!(folders[1].parent_id.as_deref(), Some(folders[0].id.as_str()));
+        let user_id = folders[0].id.clone();
+        assert_eq!(Some(admin.clone()), Some(folders[1].id.clone()));
+
+        // Existing path segments are reused rather than duplicated.
+        let user = ensure_import_folder(&mut folders, &mut paths, &p_user).unwrap();
+        assert_eq!(user, user_id);
+        let admin_again = ensure_import_folder(&mut folders, &mut paths, &p_admin).unwrap();
+        assert_eq!(admin_again, admin);
+        assert_eq!(folders.len(), 2);
+
+        let other = ensure_import_folder(&mut folders, &mut paths, &p_other).unwrap();
+        assert_eq!(folders.len(), 3);
+        assert_eq!(folders[2].name, "其他");
+        assert_ne!(other, admin);
+        assert_eq!(ensure_import_folder(&mut folders, &mut paths, &[]), None);
+
+        assert_eq!(folder_path_names(&folders, Some(&admin)), vec!["用户", "管理"]);
+        assert_eq!(folder_path_names(&folders, Some(&user_id)), vec!["用户"]);
+        assert!(folder_path_names(&folders, None).is_empty());
+        // Missing / cyclic references never loop.
+        assert!(folder_path_names(&folders, Some("missing")).is_empty());
+        let mut cyclic = folders.clone();
+        cyclic[0].parent_id = Some(cyclic[1].id.clone());
+        assert_eq!(folder_path_names(&cyclic, Some(&cyclic[1].id)), vec!["用户", "管理"]);
     }
 
     #[test]
@@ -6469,23 +6903,75 @@ mod tests {
     }
 }
 
+/// Lazily create nested folders for an imported Postman folder path and return
+/// the innermost folder id (`None` for requests at the collection root).
+fn ensure_import_folder(
+    folders: &mut Vec<FolderData>,
+    folder_paths: &mut Vec<(Vec<String>, String)>,
+    path: &[String],
+) -> Option<String> {
+    let mut parent: Option<String> = None;
+    for depth in 0..path.len() {
+        let prefix = &path[..=depth];
+        if let Some((_, id)) = folder_paths.iter().find(|(p, _)| p.as_slice() == prefix) {
+            parent = Some(id.clone());
+        } else {
+            let id = new_id("fld");
+            folders.push(FolderData {
+                id: id.clone(),
+                name: path[depth].clone(),
+                parent_id: parent.clone(),
+                pre_request_script: String::new(),
+                test_script: String::new(),
+            });
+            folder_paths.push((prefix.to_vec(), id.clone()));
+            parent = Some(id);
+        }
+    }
+    parent
+}
+
+/// Folder names from the outermost ancestor to `folder_id`.
+fn folder_path_names(folders: &[FolderData], folder_id: Option<&str>) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut visited: Vec<&str> = Vec::new();
+    let mut current = folder_id;
+    while let Some(id) = current {
+        if visited.contains(&id) || visited.len() >= 32 {
+            break;
+        }
+        let Some(folder) = folders.iter().find(|f| f.id == id) else {
+            break;
+        };
+        visited.push(id);
+        names.push(folder.name.clone());
+        current = folder.parent_id.as_deref();
+    }
+    names.reverse();
+    names
+}
+
 /// Map a locally stored collection into the core Postman model for export (IO-03).
 fn collection_to_postman(collection: &CollectionData) -> PostmanCollection {
     PostmanCollection {
         name: collection.name.clone(),
         description: String::new(),
         schema: String::new(),
-        folders: 0,
+        folders: collection.folders.len(),
         pre_request_script: collection.pre_request_script.clone(),
         test_script: collection.test_script.clone(),
-        requests: collection.requests.iter().map(request_to_postman).collect(),
+        requests: collection
+            .requests
+            .iter()
+            .map(|r| request_to_postman(r, &collection.folders))
+            .collect(),
         variables: Vec::new(),
         auth: None,
         warnings: Vec::new(),
     }
 }
 
-fn request_to_postman(req: &RequestData) -> PostmanRequest {
+fn request_to_postman(req: &RequestData, folders: &[FolderData]) -> PostmanRequest {
     let (headers, _) = parse_headers_text(&req.headers_text);
     let body = match resolve_body_kind(&req.body_mode, &req.body_text) {
         RequestBodyKind::None => PostmanBody::None,
@@ -6546,7 +7032,7 @@ fn request_to_postman(req: &RequestData) -> PostmanRequest {
     };
     PostmanRequest {
         name: req.name.clone(),
-        folder: Vec::new(),
+        folder: folder_path_names(folders, req.folder_id.as_deref()),
         method: req.method.clone(),
         url: req.url.clone(),
         headers: headers

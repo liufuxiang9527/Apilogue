@@ -385,8 +385,22 @@ pub fn apply_bundle(
                     .map(|c| c.name.clone())
                     .collect();
                 copy.name = unique_copy_name(&names, &base);
+                let mut folder_map: Vec<(String, String)> = Vec::new();
+                for folder in &mut copy.folders {
+                    let old = folder.id.clone();
+                    let fresh = next_id("fld");
+                    folder.id = fresh.clone();
+                    folder_map.push((old, fresh));
+                }
                 for request in &mut copy.requests {
                     request.id = next_id("req");
+                    if let Some(old_folder) = &request.folder_id {
+                        if let Some((_, fresh)) =
+                            folder_map.iter().find(|(old, _)| old == old_folder)
+                        {
+                            request.folder_id = Some(fresh.clone());
+                        }
+                    }
                 }
                 summary.collections_added += 1;
                 summary.requests_added += copy.requests.len();
@@ -427,6 +441,7 @@ mod tests {
         crate::RequestData {
             id: id.into(),
             name: format!("请求 {id}"),
+            folder_id: Some("fld-1".into()),
             method: "POST".into(),
             url: "{{base_url}}/users".into(),
             auth,
@@ -492,6 +507,13 @@ mod tests {
                 name: "用户服务".into(),
                 pre_request_script: "cpre();".into(),
                 test_script: "ctest();".into(),
+                folders: vec![crate::FolderData {
+                    id: "fld-1".into(),
+                    name: "用户管理".into(),
+                    parent_id: None,
+                    pre_request_script: "fpre();".into(),
+                    test_script: "ftest();".into(),
+                }],
                 requests: vec![request(
                     "req-1",
                     AuthData {
@@ -603,6 +625,7 @@ mod tests {
             name: "新集合".into(),
             pre_request_script: String::new(),
             test_script: String::new(),
+            folders: Vec::new(),
             requests: vec![request("req-a", AuthData::default()), request("req-b", AuthData::default())],
         });
         bundle.environments.push(EnvironmentData {
@@ -732,8 +755,13 @@ mod tests {
         let copy = &state.collections[1];
         assert_eq!(copy.name, "用户服务（副本）");
         assert_eq!(copy.id, "col-copy-1");
+        assert_eq!(copy.folders.len(), 1);
+        assert_eq!(copy.folders[0].id, "fld-copy-2");
+        assert_eq!(copy.folders[0].name, "用户管理");
+        assert_eq!(copy.folders[0].pre_request_script, "fpre();");
         assert_ne!(copy.requests[0].id, "req-1");
-        assert_eq!(copy.requests[0].id, "req-copy-2");
+        assert_eq!(copy.requests[0].id, "req-copy-3");
+        assert_eq!(copy.requests[0].folder_id.as_deref(), Some("fld-copy-2"));
         assert_eq!(copy.pre_request_script, "cpre();");
         assert_eq!(state.environments.len(), 2);
         assert_eq!(state.environments[1].name, "开发环境（副本）");

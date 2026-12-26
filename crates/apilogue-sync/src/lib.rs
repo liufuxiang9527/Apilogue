@@ -704,9 +704,11 @@ mod tests {
                 name: "用户服务".into(),
                 pre_request_script: String::new(),
                 test_script: String::new(),
+                folders: Vec::new(),
                 requests: vec![apilogue_storage::RequestData {
                     id: "req-create-user".into(),
                     name: "创建用户".into(),
+                    folder_id: None,
                     method: "POST".into(),
                     url: format!("{{{{base_url}}}}/v1/users?tag={tag}"),
                     headers_text: "Accept: application/json".into(),

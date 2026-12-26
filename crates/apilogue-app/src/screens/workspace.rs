@@ -2,10 +2,10 @@
 
 use crate::app::{
     history_matches, ApilogueApp, AuthKind, AuthLocation, BodyMode, MainScreen, RenameTarget,
-    RequestBodyKind, RequestTab, ResponseState, ResponseTab, SettingsTab, SidebarTab, SyncStatus,
-    View,
+    RequestBodyKind, RequestTab, ResponseState, ResponseTab, ScriptTarget, SettingsTab,
+    SidebarTab, SyncStatus, View,
 };
-use apilogue_storage::{CollectionData, HistoryEntry, RequestData};
+use apilogue_storage::{CollectionData, FolderData, HistoryEntry, RequestData};
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
 use crate::ui::*;
@@ -495,9 +495,27 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
                 let collapsed = app.collapsed_collections.contains(&collection.id);
                 list = list.child(collection_group(app, &t, cx, collection, ci, collapsed));
                 if !collapsed {
+                    let root_folders: Vec<&FolderData> = collection
+                        .folders
+                        .iter()
+                        .filter(|f| {
+                            f.parent_id
+                                .as_deref()
+                                .is_none_or(|pid| !collection.folders.iter().any(|p| p.id == pid))
+                        })
+                        .collect();
+                    for folder in root_folders {
+                        list = list.child(folder_node(app, &t, cx, collection, folder, 0, ci));
+                    }
                     for (ri, req) in collection.requests.iter().enumerate() {
-                        let active = app.active_request.as_deref() == Some(req.id.as_str());
-                        list = list.child(request_leaf(app, &t, cx, req, ci, ri, active));
+                        let at_root = req
+                            .folder_id
+                            .as_deref()
+                            .is_none_or(|fid| !collection.folders.iter().any(|f| f.id == fid));
+                        if at_root {
+                            let active = app.active_request.as_deref() == Some(req.id.as_str());
+                            list = list.child(request_leaf(app, &t, cx, req, ci, ri, active, 27.));
+                        }
                     }
                 }
                 if ci + 1 < app.collections.len() {
@@ -651,7 +669,11 @@ fn collection_group(
             .on_click(
                 cx.listener(move |this, _, _, cx| this.toggle_collection(&toggle_cid, cx)),
             )
-            .child(semibold(collection.name.clone(), 12.5, t.text))
+            .child(
+                div().flex_1().min_w(px(0.)).overflow_hidden().child(
+                    semibold(collection.name.clone(), 12.5, t.text).truncate(),
+                ),
+            )
             .into_any_element()
     };
 
@@ -692,6 +714,17 @@ fn collection_group(
             .child(tree_btn(
                 t,
                 cx,
+                SharedString::from(format!("col-add-folder-{}", cid)),
+                Ic::Folder,
+                t.text_faint,
+                {
+                    let cid = cid.clone();
+                    move |this, _window, cx| this.add_folder(&cid, None, cx)
+                },
+            ))
+            .child(tree_btn(
+                t,
+                cx,
                 SharedString::from(format!("col-rename-{}", cid)),
                 Ic::Pencil,
                 t.text_faint,
@@ -716,6 +749,151 @@ fn collection_group(
     head.into_any_element()
 }
 
+fn folder_node(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    collection: &CollectionData,
+    folder: &FolderData,
+    depth: usize,
+    ci: usize,
+) -> AnyElement {
+    let collapsed = app.collapsed_folders.contains(&folder.id);
+    let renaming = app.rename_target == Some(RenameTarget::Folder(folder.id.clone()));
+    let fid = folder.id.clone();
+    let cid = collection.id.clone();
+    let indent = 14.0 + depth as f32 * 14.0;
+
+    let base_main = row()
+        .flex_1()
+        .min_w(px(0.))
+        .h_full()
+        .gap(px(5.))
+        .cursor_pointer()
+        .child(icon(
+            if collapsed { Ic::ChevRight } else { Ic::ChevDown },
+            t.text_faint,
+            10.,
+        ))
+        .child(icon(Ic::Folder, t.accent_text, 12.));
+    let main: AnyElement = if renaming {
+        base_main.child(rename_inline(app, t)).into_any_element()
+    } else {
+        let toggle_fid = fid.clone();
+        base_main
+            .id(SharedString::from(format!("folder-toggle-{}", fid)))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(&toggle_fid, cx)))
+            .child(
+                div().flex_1().min_w(px(0.)).overflow_hidden().child(
+                    semibold(folder.name.clone(), 12., t.text_2).truncate(),
+                ),
+            )
+            .into_any_element()
+    };
+
+    let has_scripts = !folder.pre_request_script.trim().is_empty()
+        || !folder.test_script.trim().is_empty();
+    let mut head = row()
+        .h(px(29.))
+        .pl(px(indent))
+        .pr(px(2.))
+        .gap(px(2.))
+        .rounded(px(7.))
+        .child(main);
+    if !renaming {
+        head = head
+            .child(tree_btn(
+                t,
+                cx,
+                SharedString::from(format!("folder-scripts-{}", fid)),
+                Ic::Terminal,
+                if has_scripts { t.accent_text } else { t.text_faint },
+                {
+                    let fid = fid.clone();
+                    move |this, window, cx| this.open_folder_scripts(&fid, window, cx)
+                },
+            ))
+            .child(tree_btn(
+                t,
+                cx,
+                SharedString::from(format!("folder-add-{}", fid)),
+                Ic::Plus,
+                t.text_faint,
+                {
+                    let cid = cid.clone();
+                    let fid = fid.clone();
+                    move |this, window, cx| this.add_request_in_folder(&cid, &fid, window, cx)
+                },
+            ))
+            .child(tree_btn(
+                t,
+                cx,
+                SharedString::from(format!("folder-add-sub-{}", fid)),
+                Ic::Folder,
+                t.text_faint,
+                {
+                    let cid = cid.clone();
+                    let fid = fid.clone();
+                    move |this, _window, cx| this.add_folder(&cid, Some(&fid), cx)
+                },
+            ))
+            .child(tree_btn(
+                t,
+                cx,
+                SharedString::from(format!("folder-rename-{}", fid)),
+                Ic::Pencil,
+                t.text_faint,
+                {
+                    let target = RenameTarget::Folder(fid.clone());
+                    move |this, window, cx| this.begin_rename(target.clone(), window, cx)
+                },
+            ))
+            .child(tree_btn(
+                t,
+                cx,
+                SharedString::from(format!("folder-del-{}", fid)),
+                Ic::Trash,
+                t.text_faint,
+                {
+                    let fid = fid.clone();
+                    move |this, window, cx| this.delete_folder(&fid, window, cx)
+                },
+            ));
+    }
+
+    let mut children = col().w_full();
+    if !collapsed {
+        for child in collection
+            .folders
+            .iter()
+            .filter(|f| f.parent_id.as_deref() == Some(folder.id.as_str()))
+        {
+            children = children.child(folder_node(app, t, cx, collection, child, depth + 1, ci));
+        }
+        let child_indent = 27.0 + (depth as f32 + 1.0) * 14.0;
+        for (ri, req) in collection.requests.iter().enumerate() {
+            if req.folder_id.as_deref() == Some(folder.id.as_str()) {
+                let active = app.active_request.as_deref() == Some(req.id.as_str());
+                children = children.child(request_leaf(
+                    app,
+                    t,
+                    cx,
+                    req,
+                    ci,
+                    ri,
+                    active,
+                    child_indent,
+                ));
+            }
+        }
+    }
+    col()
+        .w_full()
+        .child(head)
+        .child(children)
+        .into_any_element()
+}
+
 fn request_leaf(
     app: &ApilogueApp,
     t: &Tokens,
@@ -724,6 +902,7 @@ fn request_leaf(
     ci: usize,
     ri: usize,
     active: bool,
+    indent: f32,
 ) -> AnyElement {
     let renaming = app.rename_target == Some(RenameTarget::Request(req.id.clone()));
     let core = CoreMethod::from_name(&req.method).unwrap_or(CoreMethod::Get);
@@ -732,7 +911,7 @@ fn request_leaf(
     let mut outer = row()
         .relative()
         .h(px(30.))
-        .pl(px(27.))
+        .pl(px(indent))
         .pr(px(3.))
         .gap(px(2.))
         .rounded(px(7.));
@@ -3620,7 +3799,9 @@ pub fn collection_scripts_modal(
     cx: &mut Context<ApilogueApp>,
 ) -> AnyElement {
     let t = *t;
-    let name = app.script_collection_name();
+    let name = app.script_target_title();
+    let is_folder = matches!(app.script_target, Some(ScriptTarget::Folder(_)));
+    let modal_title = if is_folder { "文件夹脚本" } else { "集合脚本" };
     let header = row()
         .justify_between()
         .px(px(16.))
@@ -3633,9 +3814,9 @@ pub fn collection_scripts_modal(
                 .child(
                     col()
                         .gap(px(2.))
-                        .child(bold("集合脚本", 14., t.text))
+                        .child(bold(modal_title, 14., t.text))
                         .child(normal(
-                            format!("{name} · 执行顺序：集合 → 请求"),
+                            format!("{name} · 执行顺序：集合 → 文件夹 → 请求"),
                             11.,
                             t.text_muted,
                         )),
@@ -3697,7 +3878,7 @@ pub fn collection_scripts_modal(
         .child(icon(Ic::Info, t.text_faint, 12.))
         .child(
             div().flex_1().min_w(px(0.)).child(paragraph(
-                "集合脚本先于请求级脚本执行；同时兼容现代 pm.* API 与旧版 postman.* / tests[] / responseBody 语法。",
+                "脚本按 集合 → 外层文件夹 → 内层文件夹 → 请求 顺序执行；同时兼容现代 pm.* API 与旧版 postman.* / tests[] / responseBody 语法。",
                 10.5,
                 t.text_faint,
             )),
