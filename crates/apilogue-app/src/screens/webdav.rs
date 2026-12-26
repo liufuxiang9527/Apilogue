@@ -21,7 +21,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
         .child(page_head(
             &t,
             "WebDAV 同步",
-            "将工作区请求配置、环境与全局变量同步到自托管 WebDAV 服务器，不依赖任何云端账号",
+            "将工作区请求配置、集合、环境与全局变量同步到自托管 WebDAV 服务器，不依赖任何云端账号",
             Some(status_pill(&t, app)),
         ))
         .child(
@@ -317,10 +317,10 @@ fn scope_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 .gap(px(8.))
                 .px(px(16.))
                 .pt(px(10.))
+                .child(opt_on(t, "集合", app.collections.len().to_string()))
                 .child(opt_on(t, "环境", app.environments.len().to_string()))
                 .child(opt_on(t, "全局变量", globals_enabled.to_string()))
                 .child(opt_on(t, "工作区配置", "1".to_string()))
-                .child(opt_off(t, "集合", Some("暂不同步")))
                 .child(opt_off(t, "历史记录", Some("默认不同步"))),
         )
         .child(
@@ -406,7 +406,7 @@ fn scope_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 .child(icon(Ic::Shield, t.text_faint, 13.))
                 .child(
                     div().flex_1().min_w(px(0.)).child(paragraph(
-                        "双向同步会先比较 SHA-256 内容哈希：一致则跳过；本地较新（按 state.json 修改时间与远端更新时间比较）则上传，远端较新则下载；时间相同且内容不同会提示冲突，请改用「仅上传」或「仅下载」。",
+                        "双向同步会先比较 SHA-256 内容哈希：一致则跳过；本地较新（按 state.json 修改时间与远端更新时间比较）则上传，远端较新则下载；时间相同且内容不同会提示冲突，请改用「仅上传」或「仅下载」。集合同步包含集合树与全部已保存请求。",
                         11.,
                         t.text_muted,
                     )),
@@ -448,7 +448,7 @@ fn layout_card(t: &Tokens) -> AnyElement {
         .child(tree_line(vec![
             ("└─ ".into(), faint, false),
             ("workspace.json".into(), t.accent_text, true),
-            ("     # 工作区请求配置 · 环境 · 全局变量".into(), faint, false),
+            ("     # 工作区 · 集合 · 环境 · 全局变量".into(), faint, false),
         ]));
 
     card(t)
@@ -475,7 +475,7 @@ fn same_format_tip(t: &Tokens) -> AnyElement {
                 .gap(px(2.))
                 .child(semibold("上传 / 下载 / 双向同步", 12., t.text))
                 .child(paragraph(
-                    "上传先写 workspace.json 再写 manifest.json；下载按 manifest 的 SHA-256 校验数据完整性；集合（尚未动态化）与历史记录不参与同步。",
+                    "上传先写 workspace.json 再写 manifest.json；下载按 manifest 的 SHA-256 校验数据完整性；同步内容为工作区配置、集合、环境与全局变量，历史记录与 WebDAV 配置不参与同步。",
                     11.,
                     t.text_muted,
                 )),
@@ -608,8 +608,8 @@ fn status_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                                 .py(px(8.))
                                 .border_l_1()
                                 .border_color(t.line)
-                                .child(mono("1", 16., t.text, FontWeight::BOLD))
-                                .child(div().mt(px(1.)).child(normal("工作区配置", 10.5, t.text_faint))),
+                                .child(mono(app.collections.len().to_string(), 16., t.text, FontWeight::BOLD))
+                                .child(div().mt(px(1.)).child(normal("集合", 10.5, t.text_faint))),
                         ),
                 )
                 .child(

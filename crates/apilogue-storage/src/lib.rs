@@ -46,7 +46,46 @@ pub struct EnvironmentData {
     pub variables: Vec<VariableData>,
 }
 
-/// Authorization configuration of the workspace request.
+/// A saved request inside a collection (id + name + editable request config).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RequestData {
+    pub id: String,
+    pub name: String,
+    pub method: String,
+    pub url: String,
+    pub headers_text: String,
+    pub body_text: String,
+    pub auth: AuthData,
+    pub timeout_ms: u64,
+    pub follow_redirects: bool,
+}
+
+impl Default for RequestData {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            method: "GET".into(),
+            url: String::new(),
+            headers_text: String::new(),
+            body_text: String::new(),
+            auth: AuthData::default(),
+            timeout_ms: 30_000,
+            follow_redirects: true,
+        }
+    }
+}
+
+/// Top-level collection shown in the sidebar tree (requests listed directly).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CollectionData {
+    pub id: String,
+    pub name: String,
+    pub requests: Vec<RequestData>,
+}
+
 /// WebDAV server configuration (local, never uploaded to the remote itself).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -123,6 +162,12 @@ pub struct AppStateData {
     pub follow_redirects: bool,
     /// WebDAV server configuration.
     pub webdav: WebDavData,
+    /// Collections + saved requests (sidebar tree).
+    pub collections: Vec<CollectionData>,
+    /// Ids of the open request tabs (in tab order).
+    pub open_tabs: Vec<String>,
+    /// Id of the request currently loaded in the editor.
+    pub active_request: Option<String>,
 }
 
 impl Default for AppStateData {
@@ -142,6 +187,9 @@ impl Default for AppStateData {
             timeout_ms: 30_000,
             follow_redirects: true,
             webdav: WebDavData::default(),
+            collections: Vec::new(),
+            open_tabs: Vec::new(),
+            active_request: None,
         }
     }
 }
@@ -303,6 +351,23 @@ mod tests {
                 username: "alice".into(),
                 password: "app-password".into(),
             },
+            collections: vec![CollectionData {
+                id: "col-users".into(),
+                name: "用户服务".into(),
+                requests: vec![RequestData {
+                    id: "req-create-user".into(),
+                    name: "创建用户".into(),
+                    method: "POST".into(),
+                    url: "{{base_url}}/{{api_version}}/users".into(),
+                    headers_text: "Accept: application/json".into(),
+                    body_text: "{\"name\":\"林知夏\"}".into(),
+                    auth: AuthData::default(),
+                    timeout_ms: 15_000,
+                    follow_redirects: false,
+                }],
+            }],
+            open_tabs: vec!["req-create-user".into()],
+            active_request: Some("req-create-user".into()),
             ..Default::default()
         }
     }
@@ -332,6 +397,14 @@ mod tests {
         assert_eq!(loaded.webdav.base_url, "https://dav.example.com/dav/");
         assert_eq!(loaded.webdav.remote_dir, "Apilogue");
         assert_eq!(loaded.webdav.username, "alice");
+        assert_eq!(loaded.collections.len(), 1);
+        assert_eq!(loaded.collections[0].name, "用户服务");
+        assert_eq!(loaded.collections[0].requests[0].id, "req-create-user");
+        assert_eq!(loaded.collections[0].requests[0].method, "POST");
+        assert_eq!(loaded.collections[0].requests[0].timeout_ms, 15_000);
+        assert!(!loaded.collections[0].requests[0].follow_redirects);
+        assert_eq!(loaded.open_tabs, vec!["req-create-user".to_string()]);
+        assert_eq!(loaded.active_request.as_deref(), Some("req-create-user"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -353,6 +426,9 @@ mod tests {
         assert!(loaded.follow_redirects);
         assert!(loaded.webdav.base_url.is_empty());
         assert_eq!(loaded.webdav.remote_dir, "Apilogue");
+        assert!(loaded.collections.is_empty());
+        assert!(loaded.open_tabs.is_empty());
+        assert!(loaded.active_request.is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 

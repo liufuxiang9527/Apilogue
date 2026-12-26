@@ -4,12 +4,13 @@
 //! Remote layout (under `<base>/<remote_dir>/`):
 //! ```text
 //! manifest.json   # schema_version, app_version, updated_at, device, size, sha256
-//! workspace.json  # SyncSnapshot: workspace request config + environments + globals
+//! workspace.json  # SyncSnapshot: workspace request + collections + environments + globals
 //! ```
-//! Collections are not synced yet because collections are not stored dynamically
-//! in the app; `workspace.json` contains everything that is real today.
+//! History, theme and the WebDAV connection settings are intentionally not synced.
 
-use apilogue_storage::{AuthData, EnvironmentData, VariableData, WebDavData};
+use apilogue_storage::{
+    AuthData, CollectionData, EnvironmentData, VariableData, WebDavData,
+};
 use reqwest::blocking::Client;
 use reqwest::header::CONTENT_TYPE;
 use reqwest::Method;
@@ -22,11 +23,11 @@ use url::Url;
 
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const DATA_FILE: &str = "workspace.json";
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 
 /* ----------------------------- data ----------------------------- */
 
-/// The synced configuration payload (local workspace + environments + globals).
+/// The synced configuration payload (workspace request + collections + environments + globals).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SyncSnapshot {
@@ -40,6 +41,8 @@ pub struct SyncSnapshot {
     pub active_environment: String,
     pub environments: Vec<EnvironmentData>,
     pub globals: Vec<VariableData>,
+    /// Collections with their saved requests (added in schema 2).
+    pub collections: Vec<CollectionData>,
 }
 
 impl Default for SyncSnapshot {
@@ -55,6 +58,7 @@ impl Default for SyncSnapshot {
             active_environment: String::new(),
             environments: Vec::new(),
             globals: Vec::new(),
+            collections: Vec::new(),
         }
     }
 }
@@ -679,6 +683,21 @@ mod tests {
                 secret: false,
                 enabled: true,
             }],
+            collections: vec![apilogue_storage::CollectionData {
+                id: "col-users".into(),
+                name: "用户服务".into(),
+                requests: vec![apilogue_storage::RequestData {
+                    id: "req-create-user".into(),
+                    name: "创建用户".into(),
+                    method: "POST".into(),
+                    url: format!("{{{{base_url}}}}/v1/users?tag={tag}"),
+                    headers_text: "Accept: application/json".into(),
+                    body_text: "{\"name\":\"林知夏\"}".into(),
+                    auth: AuthData::default(),
+                    timeout_ms: 30_000,
+                    follow_redirects: true,
+                }],
+            }],
             ..Default::default()
         }
     }
@@ -828,6 +847,16 @@ mod tests {
             fetch_remote(&client).unwrap_err(),
             SyncError::InvalidManifest(_)
         ));
+    }
+
+    #[test]
+    fn snapshot_without_collections_still_deserializes() {
+        // Schema 1 payloads (before collections were synced) must remain readable.
+        let legacy = r#"{"url":"https://api.example.com","method":"GET","environments":[],"globals":[]}"#;
+        let snapshot: SyncSnapshot = serde_json::from_str(legacy).unwrap();
+        assert_eq!(snapshot.url, "https://api.example.com");
+        assert!(snapshot.collections.is_empty());
+        assert_eq!(snapshot.timeout_ms, 30_000);
     }
 
     #[test]

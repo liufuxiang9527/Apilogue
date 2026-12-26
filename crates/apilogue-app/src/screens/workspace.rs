@@ -1,9 +1,10 @@
 ﻿//! 01 · 请求工作区（深色主界面）
 
 use crate::app::{
-    ApilogueApp, AuthKind, AuthLocation, BodyMode, MainScreen, RequestTab, ResponseState,
-    ResponseTab, SettingsTab, SidebarTab, View,
+    ApilogueApp, AuthKind, AuthLocation, BodyMode, MainScreen, RenameTarget, RequestTab,
+    ResponseState, ResponseTab, SettingsTab, SidebarTab, SyncStatus, View,
 };
+use apilogue_storage::{CollectionData, RequestData};
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
 use crate::ui::*;
@@ -45,6 +46,36 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
 fn tabstrip(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
     let env_name = app.active_env_name();
+    let mut tabs = row()
+        .id("tab-strip-scroll")
+        .flex_1()
+        .min_w(px(0.))
+        .h_full()
+        .overflow_x_scroll()
+        .border_l_1()
+        .border_color(t.line);
+    for id in &app.open_tabs {
+        if let Some(req) = app.find_request(id) {
+            let active = app.active_request.as_deref() == Some(id.as_str());
+            tabs = tabs.child(tab(&t, cx, req, active));
+        }
+    }
+    tabs = tabs.child(
+        div()
+            .id("tab-add-request")
+            .flex_none()
+            .w(px(36.))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.panel_2))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.add_request_in_active_collection(window, cx)
+            }))
+            .child(icon(Ic::Plus, t.text_muted, 13.)),
+    );
     row()
         .flex_none()
         .h(px(40.))
@@ -53,23 +84,7 @@ fn tabstrip(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> Any
         .border_b_1()
         .border_color(t.line)
         .pl(px(10.))
-        .child(tab(&t, Method::Post, "创建用户", true, true))
-        .child(tab(&t, Method::Get, "获取用户列表", false, false))
-        .child(tab(&t, Method::Get, "获取用户详情", false, false))
-        .child(tab(&t, Method::Ws, "实时通知", false, false))
-        .child(
-            div()
-                .w(px(36.))
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .text_color(t.text_muted)
-                .hover(move |s| s.text_color(t.text))
-                .child(icon(Ic::Plus, t.text_muted, 13.)),
-        )
-        .child(div().flex_1())
+        .child(tabs)
         .child(
             div().pr(px(12.)).child(
                 row()
@@ -95,39 +110,69 @@ fn tabstrip(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> Any
         .into_any_element()
 }
 
-fn tab(t: &Tokens, m: Method, name: &'static str, active: bool, first: bool) -> AnyElement {
+fn tab(
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    entry: &RequestData,
+    active: bool,
+) -> AnyElement {
+    let core = CoreMethod::from_name(&entry.method).unwrap_or(CoreMethod::Get);
+    let m = ui_method(core);
+    let open_key = SharedString::from(format!("tab-open-{}", entry.id));
+    let close_key = SharedString::from(format!("tab-close-{}", entry.id));
+    let open_id = entry.id.clone();
+    let close_id = entry.id.clone();
+
+    let label = if active {
+        semibold(entry.name.clone(), 12.5, t.text)
+    } else {
+        normal(entry.name.clone(), 12.5, t.text_muted)
+    };
     let mut el = row()
         .relative()
+        .flex_none()
         .h_full()
-        .pl(px(14.))
-        .pr(px(10.))
-        .gap(px(8.))
         .border_r_1()
         .border_color(t.line)
-        .cursor_pointer();
-    if first {
-        el = el.border_l_1().border_color(t.line);
-    }
+        .child(
+            row()
+                .id(open_key)
+                .h_full()
+                .pl(px(14.))
+                .pr(px(7.))
+                .gap(px(8.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_request(open_id.clone(), window, cx);
+                }))
+                .child(method_tag(t, m, 17., 34., 9.))
+                .child(label),
+        )
+        .child(
+            div()
+                .id(close_key)
+                .h_full()
+                .pl(px(2.))
+                .pr(px(10.))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.panel_2))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.close_tab(&close_id, window, cx);
+                }))
+                .child(icon(Ic::Close, if active { t.text_muted } else { t.text_faint }, 10.)),
+        );
     if active {
-        el = el
-            .bg(t.bg)
-            .child(method_tag(t, m, 17., 34., 9.))
-            .child(semibold(name, 12.5, t.text))
-            .child(icon(Ic::Close, t.text_muted, 10.))
-            .child(
-                div()
-                    .absolute()
-                    .left(px(0.))
-                    .right(px(0.))
-                    .bottom(px(0.))
-                    .h(px(2.))
-                    .bg(t.accent),
-            );
-    } else {
-        el = el
-            .child(method_tag(t, m, 17., 34., 9.))
-            .child(normal(name, 12.5, t.text_muted))
-            .child(icon(Ic::Close, t.text_faint, 10.));
+        el = el.bg(t.bg).child(
+            div()
+                .absolute()
+                .left(px(0.))
+                .right(px(0.))
+                .bottom(px(0.))
+                .h(px(2.))
+                .bg(t.accent),
+        );
     }
     el.into_any_element()
 }
@@ -304,52 +349,79 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
             .pt(px(10.))
             .pb(px(6.))
             .pl(px(16.))
-            .pr(px(12.))
+            .pr(px(8.))
             .child(
                 row()
                     .gap(px(6.))
                     .child(normal("集合", 11., t.text_faint))
-                    .child(txt("5", 11., t.text_muted, FontWeight::SEMIBOLD)),
+                    .child(txt(
+                        app.collections.len().to_string(),
+                        11.,
+                        t.text_muted,
+                        FontWeight::SEMIBOLD,
+                    )),
             )
             .child(
-                row()
-                    .child(icon_btn(Ic::Folder, t.text_muted, 13., 24., t.panel_2))
-                    .child(
-                        div()
-                            .id("col-plus")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.go(View::Main(MainScreen::Import), cx)
-                            }))
-                            .child(icon_btn(Ic::Plus, t.text_muted, 13., 24., t.panel_2)),
-                    ),
+                div()
+                    .id("col-new")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.add_collection(cx)))
+                    .child(icon_btn(Ic::Plus, t.text_muted, 13., 24., t.panel_2)),
             );
 
-        let tree = col()
+        let mut list = col().px(px(8.)).pb(px(8.)).gap(px(1.));
+        if app.collections.is_empty() {
+            list = list.child(
+                col()
+                    .items_center()
+                    .pt(px(52.))
+                    .gap(px(6.))
+                    .child(icon(Ic::Layers, t.text_faint, 20.))
+                    .child(normal("还没有集合", 11.5, t.text_faint))
+                    .child(
+                        div()
+                            .id("col-empty-new")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.add_collection(cx)))
+                            .child(semibold("新建集合", 11.5, t.accent_text)),
+                    ),
+            );
+        } else {
+            for (ci, collection) in app.collections.iter().enumerate() {
+                let collapsed = app.collapsed_collections.contains(&collection.id);
+                list = list.child(collection_group(app, &t, cx, collection, ci, collapsed));
+                if !collapsed {
+                    for (ri, req) in collection.requests.iter().enumerate() {
+                        let active = app.active_request.as_deref() == Some(req.id.as_str());
+                        list = list.child(request_leaf(app, &t, cx, req, ci, ri, active));
+                    }
+                }
+                if ci + 1 < app.collections.len() {
+                    list = list.child(div().h(px(5.)));
+                }
+            }
+        }
+        col()
             .flex_1()
             .min_h(px(0.))
-            .px(px(8.))
-            .overflow_hidden()
-            .child(group_row(&t, Ic::ChevDown, t.accent_text, "用户服务", "4"))
-            .child(leaf_row(&t, Method::Get, "获取用户列表", false))
-            .child(leaf_row(&t, Method::Get, "获取用户详情", false))
-            .child(leaf_row(&t, Method::Post, "创建用户", true))
-            .child(leaf_row(&t, Method::Del, "删除用户", false))
-            .child(spacer(0., 6.))
-            .child(group_row(&t, Ic::ChevDown, t.m_put, "订单服务", "3"))
-            .child(leaf_row(&t, Method::Post, "创建订单", false))
-            .child(leaf_row(&t, Method::Get, "订单详情", false))
-            .child(leaf_row(&t, Method::Del, "取消订单", false))
-            .child(spacer(0., 6.))
-            .child(group_row(&t, Ic::ChevDown, t.m_post, "认证接口", "2"))
-            .child(leaf_row(&t, Method::Post, "登录", false))
-            .child(leaf_row(&t, Method::Post, "刷新 Token", false))
-            .child(spacer(0., 6.))
-            .child(group_row(&t, Ic::ChevRight, t.m_ws, "WebSocket", "2"))
-            .child(spacer(0., 6.))
-            .child(group_row(&t, Ic::ChevRight, t.m_patch, "文件上传", "2"));
-        col().flex_1().min_h(px(0.)).child(head).child(tree).into_any_element()
+            .child(head)
+            .child(
+                div()
+                    .id("collection-tree")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .child(list),
+            )
+            .into_any_element()
     };
 
+    let (sync_title, sync_sub) = match &app.sync_status {
+        SyncStatus::Idle => ("WebDAV 未同步", "点击配置服务器".to_string()),
+        SyncStatus::Busy(msg) => ("WebDAV 同步中", msg.clone()),
+        SyncStatus::Ok(msg) => ("WebDAV 已同步", msg.clone()),
+        SyncStatus::Error(_) => ("WebDAV 同步失败", "点击查看详情".to_string()),
+    };
     let footer = row()
         .flex_none()
         .id("side-webdav")
@@ -367,11 +439,12 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
         .child(icon_box(Ic::Cloud, t.accent_text, 16., 32., 9., t.accent_soft))
         .child(
             col()
+                .flex_1()
+                .min_w(px(0.))
                 .gap(px(2.))
-                .child(semibold("WebDAV 已同步", 12., t.text))
-                .child(normal("坚果云 · 2 分钟前", 11., t.text_faint)),
+                .child(semibold(sync_title, 12., t.text))
+                .child(normal(sync_sub, 11., t.text_faint).truncate()),
         )
-        .child(div().flex_1())
         .child(icon_btn(Ic::Refresh, t.text_muted, 13., 24., t.panel_2));
 
     col()
@@ -399,45 +472,225 @@ fn count_badge(t: &Tokens, label: &str) -> Div {
         .child(mono(label, 10., t.text_faint, FontWeight::SEMIBOLD))
 }
 
-fn group_row(t: &Tokens, chev: Ic, folder: Rgba, name: &'static str, count: &'static str) -> Div {
-    row()
-        .h(px(30.))
-        .px(px(7.))
-        .gap(px(6.))
-        .rounded(px(7.))
-        .child(icon(chev, t.text_faint, 11.))
-        .child(icon(Ic::Folder, folder, 13.))
-        .child(semibold(name, 12.5, t.text))
-        .child(div().flex_1())
-        .child(count_badge(t, count))
+fn tree_btn(
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    id: SharedString,
+    ic: Ic,
+    color: Rgba,
+    handler: impl Fn(&mut ApilogueApp, &mut Window, &mut Context<ApilogueApp>) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex_none()
+        .size(px(22.))
+        .rounded(px(5.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(t.panel_3))
+        .on_click(cx.listener(move |this, _, window, cx| handler(this, window, cx)))
+        .child(icon(ic, color, 11.))
+        .into_any_element()
 }
 
-fn leaf_row(t: &Tokens, m: Method, name: &'static str, active: bool) -> Div {
-    let r = row()
+fn rename_inline(app: &ApilogueApp, t: &Tokens) -> Div {
+    row()
+        .flex_1()
+        .min_w(px(0.))
+        .h(px(24.))
+        .px(px(6.))
+        .rounded(px(5.))
+        .bg(t.input)
+        .border_1()
+        .border_color(t.accent_line)
+        .child(
+            div().flex_1().min_w(px(0.)).child(
+                Input::new(&app.rename_input)
+                    .appearance(false)
+                    .bordered(false)
+                    .focus_bordered(false)
+                    .h(px(22.))
+                    .w_full()
+                    .text_size(px(11.5))
+                    .text_color(t.text),
+            ),
+        )
+}
+
+fn collection_group(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    collection: &CollectionData,
+    ci: usize,
+    collapsed: bool,
+) -> AnyElement {
+    let cid = collection.id.clone();
+    let renaming = app.rename_target == Some(RenameTarget::Collection(cid.clone()));
+
+    let base_main = row()
+        .flex_1()
+        .min_w(px(0.))
+        .h_full()
+        .gap(px(5.))
+        .cursor_pointer()
+        .child(icon(if collapsed { Ic::ChevRight } else { Ic::ChevDown }, t.text_faint, 11.))
+        .child(icon(Ic::Folder, t.accent_text, 13.));
+    let main: AnyElement = if renaming {
+        base_main.child(rename_inline(app, t)).into_any_element()
+    } else {
+        let toggle_cid = cid.clone();
+        base_main
+            .id(SharedString::from(format!("col-toggle-{}", cid)))
+            .on_click(
+                cx.listener(move |this, _, _, cx| this.toggle_collection(&toggle_cid, cx)),
+            )
+            .child(semibold(collection.name.clone(), 12.5, t.text))
+            .into_any_element()
+    };
+
+    let mut head = row()
+        .h(px(30.))
+        .pl(px(3.))
+        .pr(px(2.))
+        .gap(px(2.))
+        .rounded(px(7.))
+        .child(main);
+    if !renaming {
+        head = head
+            .child(count_badge(t, &collection.requests.len().to_string()))
+            .child(tree_btn(
+                t,
+                cx,
+                SharedString::from(format!("col-add-{}", cid)),
+                Ic::Plus,
+                t.text_faint,
+                {
+                    let cid = cid.clone();
+                    move |this, window, cx| this.add_request(&cid, window, cx)
+                },
+            ))
+            .child(tree_btn(
+                t,
+                cx,
+                SharedString::from(format!("col-rename-{}", cid)),
+                Ic::Pencil,
+                t.text_faint,
+                {
+                    let target = RenameTarget::Collection(cid.clone());
+                    move |this, window, cx| this.begin_rename(target.clone(), window, cx)
+                },
+            ))
+            .child(tree_btn(
+                t,
+                cx,
+                SharedString::from(format!("col-del-{}", cid)),
+                Ic::Trash,
+                t.text_faint,
+                {
+                    let cid = cid.clone();
+                    move |this, window, cx| this.delete_collection(&cid, window, cx)
+                },
+            ));
+    }
+    let _ = ci;
+    head.into_any_element()
+}
+
+fn request_leaf(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    req: &RequestData,
+    ci: usize,
+    ri: usize,
+    active: bool,
+) -> AnyElement {
+    let renaming = app.rename_target == Some(RenameTarget::Request(req.id.clone()));
+    let core = CoreMethod::from_name(&req.method).unwrap_or(CoreMethod::Get);
+    let m = ui_method(core);
+
+    let mut outer = row()
         .relative()
         .h(px(30.))
         .pl(px(27.))
-        .pr(px(7.))
-        .gap(px(6.))
+        .pr(px(3.))
+        .gap(px(2.))
         .rounded(px(7.));
     if active {
-        r.bg(t.sel)
-            .child(
-                div()
-                    .absolute()
-                    .left(px(0.))
-                    .top(px(7.))
-                    .w(px(2.))
-                    .h(px(16.))
-                    .rounded(px(1.))
-                    .bg(t.accent),
-            )
-            .child(method_tag(t, m, 17., 34., 9.))
-            .child(semibold(name, 12.5, t.text))
+        outer = outer.bg(t.sel);
     } else {
-        r.child(method_tag(t, m, 17., 34., 9.))
-            .child(normal(name, 12.5, t.text_2))
+        outer = outer.hover(move |s| s.bg(t.panel));
     }
+
+    let base_main = row().flex_1().min_w(px(0.)).h_full().gap(px(6.)).items_center();
+    let main: AnyElement = if renaming {
+        base_main
+            .child(method_tag(t, m, 17., 34., 9.))
+            .child(rename_inline(app, t))
+            .into_any_element()
+    } else {
+        let open_id = req.id.clone();
+        base_main
+            .id(SharedString::from(format!("req-open-{}-{}-{}", req.id, ci, ri)))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_request(open_id.clone(), window, cx)
+            }))
+            .child(method_tag(t, m, 17., 34., 9.))
+            .child(
+                div().flex_1().min_w(px(0.)).overflow_hidden().child(
+                    if active {
+                        semibold(req.name.clone(), 12.5, t.text)
+                    } else {
+                        normal(req.name.clone(), 12.5, t.text_2)
+                    }
+                    .truncate(),
+                ),
+            )
+            .into_any_element()
+    };
+    outer = outer.child(main);
+    if active {
+        outer = outer.child(
+            div()
+                .absolute()
+                .left(px(0.))
+                .top(px(7.))
+                .w(px(2.))
+                .h(px(16.))
+                .rounded(px(1.))
+                .bg(t.accent),
+        );
+    }
+    if !renaming {
+        outer = outer
+            .child(tree_btn(
+                t,
+                cx,
+                SharedString::from(format!("req-rename-{}", req.id)),
+                Ic::Pencil,
+                t.text_faint,
+                {
+                    let target = RenameTarget::Request(req.id.clone());
+                    move |this, window, cx| this.begin_rename(target.clone(), window, cx)
+                },
+            ))
+            .child(tree_btn(
+                t,
+                cx,
+                SharedString::from(format!("req-del-{}", req.id)),
+                Ic::Trash,
+                t.text_faint,
+                {
+                    let id = req.id.clone();
+                    move |this, window, cx| this.delete_request(&id, window, cx)
+                },
+            ));
+    }
+    outer.into_any_element()
 }
 
 /* ----------------------------- main ----------------------------- */
@@ -454,14 +707,18 @@ fn main_panels(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
 }
 
 fn crumbs(app: &ApilogueApp, t: &Tokens) -> Div {
-    let mut el = row()
-        .gap(px(6.))
-        .mb(px(9.))
-        .child(txt("用户服务", 11.5, t.text_2, FontWeight::MEDIUM))
-        .child(normal("/", 11.5, t.text_faint))
-        .child(normal("用户", 11.5, t.text_faint))
-        .child(normal("/", 11.5, t.text_faint))
-        .child(txt("创建用户", 11.5, t.text_2, FontWeight::MEDIUM));
+    let mut el = row().gap(px(6.)).mb(px(9.));
+    match app.active_request_names() {
+        Some((collection, request)) => {
+            el = el
+                .child(txt(collection, 11.5, t.text_2, FontWeight::MEDIUM))
+                .child(normal("/", 11.5, t.text_faint))
+                .child(txt(request, 11.5, t.text_2, FontWeight::MEDIUM));
+        }
+        None => {
+            el = el.child(normal("未保存的草稿", 11.5, t.text_2));
+        }
+    }
     if !app.warnings.is_empty() {
         el = el.child(
             row()
@@ -476,12 +733,25 @@ fn crumbs(app: &ApilogueApp, t: &Tokens) -> Div {
                 )),
         );
     }
-    el.child(div().flex_1()).child(
-        row()
-            .gap(px(4.))
-            .child(icon(Ic::Check, t.text_faint, 11.))
-            .child(normal("已保存", 11.5, t.text_faint)),
-    )
+    el = el.child(div().flex_1());
+    if app.active_request.is_some() {
+        if app.dirty {
+            el = el.child(
+                row()
+                    .gap(px(4.))
+                    .child(dot(6., t.warn))
+                    .child(txt("未保存", 11.5, t.warn_text, FontWeight::MEDIUM)),
+            );
+        } else {
+            el = el.child(
+                row()
+                    .gap(px(4.))
+                    .child(icon(Ic::Check, t.text_faint, 11.))
+                    .child(normal("已保存", 11.5, t.text_faint)),
+            );
+        }
+    }
+    el
 }
 
 fn core_method_color(t: &Tokens, m: CoreMethod) -> Rgba {
@@ -536,10 +806,7 @@ fn request_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
                 .border_color(t.line_2)
                 .cursor_pointer()
                 .hover(move |s| s.bg(t.panel_2))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.method = this.method.next();
-                    cx.notify();
-                }))
+                .on_click(cx.listener(|this, _, _, cx| this.cycle_method(cx)))
                 .child(mono(method.as_str(), 12.5, core_method_color(&t, method), FontWeight::BOLD))
                 .child(icon(Ic::ChevDown, t.text_muted, 11.)),
         )
@@ -633,7 +900,16 @@ fn request_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
                         .child(icon(Ic::Braces, t.text_muted, 12.))
                         .child(normal("格式化", 11., t.text_muted)),
                 )
-                .child(icon_btn(Ic::Save, t.text_muted, 13., 24., t.panel_2)),
+                .child(
+                    div()
+                        .id("req-save")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.persist(cx);
+                            cx.notify();
+                        }))
+                        .child(icon_btn(Ic::Save, t.text_muted, 13., 24., t.panel_2)),
+                ),
         );
 
     let editor: AnyElement = match current_tab {

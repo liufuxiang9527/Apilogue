@@ -6,7 +6,8 @@ use crate::theme::{tokens, ThemeMode, Tokens};
 use crate::ui::*;
 use apilogue_core::{Body, KeyValue, Method, RequestSpec, parse_query, build_url_with_query};
 use apilogue_storage::{
-    AppStateData, AuthData, EnvironmentData, HistoryEntry, VariableData, WebDavData, MAX_HISTORY,
+    AppStateData, AuthData, CollectionData, EnvironmentData, HistoryEntry, RequestData,
+    VariableData, WebDavData, MAX_HISTORY,
 };
 use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -142,6 +143,13 @@ pub struct SyncLogEntry {
     pub message: String,
 }
 
+/// What is currently being renamed inline in the collection tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenameTarget {
+    Collection(String),
+    Request(String),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AuthLocation {
     Header,
@@ -242,6 +250,185 @@ pub fn default_environments() -> Vec<EnvironmentData> {
 }
 
 /// Built-in global variables (lowest user-defined scope).
+fn seed_request(
+    id: &str,
+    name: &str,
+    method: &str,
+    url: &str,
+    headers_text: &str,
+    body_text: &str,
+) -> RequestData {
+    RequestData {
+        id: id.into(),
+        name: name.into(),
+        method: method.into(),
+        url: url.into(),
+        headers_text: headers_text.into(),
+        body_text: body_text.into(),
+        auth: AuthData::default(),
+        timeout_ms: 30_000,
+        follow_redirects: true,
+    }
+}
+
+/// Built-in example collections shown on first launch.
+pub fn default_collections() -> Vec<CollectionData> {
+    let json_headers = "Accept: application/json\nContent-Type: application/json";
+    vec![
+        CollectionData {
+            id: "col-users".into(),
+            name: "用户服务".into(),
+            requests: vec![
+                seed_request(
+                    "req-users-list",
+                    "获取用户列表",
+                    "GET",
+                    "{{base_url}}/{{api_version}}/users",
+                    "Accept: application/json",
+                    "",
+                ),
+                seed_request(
+                    "req-users-detail",
+                    "获取用户详情",
+                    "GET",
+                    "{{base_url}}/{{api_version}}/users/{{user_id}}",
+                    "Accept: application/json",
+                    "",
+                ),
+                seed_request(
+                    "req-users-create",
+                    "创建用户",
+                    "POST",
+                    "{{base_url}}/{{api_version}}/users",
+                    DEFAULT_HEADERS_TEXT,
+                    apilogue_core::DEFAULT_BODY_JSON,
+                ),
+                seed_request(
+                    "req-users-delete",
+                    "删除用户",
+                    "DELETE",
+                    "{{base_url}}/{{api_version}}/users/{{user_id}}",
+                    "Accept: application/json",
+                    "",
+                ),
+            ],
+        },
+        CollectionData {
+            id: "col-orders".into(),
+            name: "订单服务".into(),
+            requests: vec![
+                seed_request(
+                    "req-orders-create",
+                    "创建订单",
+                    "POST",
+                    "{{base_url}}/{{api_version}}/orders",
+                    DEFAULT_HEADERS_TEXT,
+                    "{\n  \"items\": [\n    { \"sku\": \"A-1024\", \"qty\": 2 }\n  ],\n  \"coupon\": \"{{coupon_code}}\"\n}",
+                ),
+                seed_request(
+                    "req-orders-detail",
+                    "订单详情",
+                    "GET",
+                    "{{base_url}}/{{api_version}}/orders/{{order_id}}",
+                    "Accept: application/json",
+                    "",
+                ),
+                seed_request(
+                    "req-orders-cancel",
+                    "取消订单",
+                    "DELETE",
+                    "{{base_url}}/{{api_version}}/orders/{{order_id}}",
+                    "Accept: application/json",
+                    "",
+                ),
+            ],
+        },
+        CollectionData {
+            id: "col-auth".into(),
+            name: "认证接口".into(),
+            requests: vec![
+                seed_request(
+                    "req-auth-login",
+                    "登录",
+                    "POST",
+                    "{{base_url}}/{{api_version}}/auth/login",
+                    json_headers,
+                    "{\n  \"email\": \"{{user_email}}\",\n  \"password\": \"{{password}}\"\n}",
+                ),
+                seed_request(
+                    "req-auth-refresh",
+                    "刷新 Token",
+                    "POST",
+                    "{{base_url}}/{{api_version}}/auth/refresh",
+                    json_headers,
+                    "{\n  \"refresh_token\": \"{{refresh_token}}\"\n}",
+                ),
+            ],
+        },
+    ]
+}
+
+fn default_open_tabs(collections: &[CollectionData]) -> Vec<String> {
+    let preferred = ["req-users-create", "req-users-list", "req-users-detail"];
+    let mut tabs: Vec<String> = preferred
+        .iter()
+        .filter(|id| request_in(collections, id).is_some())
+        .map(|id| id.to_string())
+        .collect();
+    if tabs.is_empty() {
+        if let Some(id) = first_request_id(collections) {
+            tabs.push(id);
+        }
+    }
+    tabs
+}
+
+pub fn request_in<'a>(collections: &'a [CollectionData], id: &str) -> Option<&'a RequestData> {
+    collections
+        .iter()
+        .flat_map(|c| c.requests.iter())
+        .find(|r| r.id == id)
+}
+
+fn request_in_mut<'a>(
+    collections: &'a mut [CollectionData],
+    id: &str,
+) -> Option<&'a mut RequestData> {
+    collections
+        .iter_mut()
+        .flat_map(|c| c.requests.iter_mut())
+        .find(|r| r.id == id)
+}
+
+fn first_request_id(collections: &[CollectionData]) -> Option<String> {
+    collections
+        .iter()
+        .flat_map(|c| c.requests.iter())
+        .next()
+        .map(|r| r.id.clone())
+}
+
+/// Index of the tab that becomes active after closing the tab at `closed_index`
+/// (0-based index within the list *after* removal). `None` when no tabs remain.
+fn next_tab_index(len_after: usize, closed_index: usize) -> Option<usize> {
+    if len_after == 0 {
+        None
+    } else {
+        Some(closed_index.min(len_after - 1))
+    }
+}
+
+fn new_id(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("{prefix}-{ms:x}-{n:x}")
+}
+
 pub fn default_globals() -> Vec<VariableData> {
     vec![
         var("user_agent", "Apilogue/0.6", "全局 User-Agent", false, true),
@@ -306,6 +493,19 @@ pub struct ApilogueApp {
     pub sync_direction: SyncDirection,
     pub sync_status: SyncStatus,
     pub sync_logs: Vec<SyncLogEntry>,
+    /// Collections + saved requests shown in the sidebar tree (source of truth).
+    pub collections: Vec<CollectionData>,
+    /// Request ids of the open tabs, in tab order.
+    pub open_tabs: Vec<String>,
+    /// Request id currently loaded in the editor (`None` = unsaved draft).
+    pub active_request: Option<String>,
+    /// Collapsed collection ids in the sidebar tree.
+    pub collapsed_collections: Vec<String>,
+    /// Whether the editor has edits not yet written to the active request / disk.
+    pub dirty: bool,
+    /// Inline rename state for the collection tree.
+    pub rename_target: Option<RenameTarget>,
+    pub rename_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
     _env_subscriptions: Vec<Subscription>,
     _param_subscriptions: Vec<Subscription>,
@@ -327,6 +527,66 @@ impl ApilogueApp {
         let data_dir = apilogue_storage::default_data_dir();
         let saved = apilogue_storage::load_state(&data_dir).unwrap_or_default();
 
+        // Collections: seed examples on first launch (or when upgrading a state file
+        // from before collections existed) and migrate the legacy workspace editor
+        // content into the seeded "创建用户" request so nothing is lost.
+        let legacy_collections = saved.collections.is_empty();
+        let mut collections = if legacy_collections {
+            default_collections()
+        } else {
+            saved.collections.clone()
+        };
+        if legacy_collections {
+            if let Some(req) = request_in_mut(&mut collections, "req-users-create") {
+                if let Some(m) = Method::from_name(&saved.method) {
+                    req.method = m.as_str().to_string();
+                }
+                if !saved.url.trim().is_empty() {
+                    req.url = saved.url.clone();
+                }
+                if !saved.headers_text.trim().is_empty() {
+                    req.headers_text = saved.headers_text.clone();
+                }
+                if !saved.body_text.trim().is_empty() {
+                    req.body_text = saved.body_text.clone();
+                }
+                if !saved.auth.kind.is_empty() {
+                    req.auth = saved.auth.clone();
+                }
+                req.timeout_ms = saved.timeout_ms.max(1);
+                req.follow_redirects = saved.follow_redirects;
+            }
+        }
+        let mut open_tabs: Vec<String> = if legacy_collections {
+            default_open_tabs(&collections)
+        } else {
+            saved
+                .open_tabs
+                .iter()
+                .filter(|id| request_in(&collections, id).is_some())
+                .cloned()
+                .collect()
+        };
+        let mut active_request = saved
+            .active_request
+            .clone()
+            .filter(|id| request_in(&collections, id).is_some());
+        if legacy_collections {
+            active_request = Some("req-users-create".to_string())
+                .filter(|id| request_in(&collections, id).is_some())
+                .or_else(|| open_tabs.first().cloned());
+        } else if let Some(id) = &active_request {
+            if !open_tabs.contains(id) {
+                open_tabs.push(id.clone());
+            }
+        } else if active_request.is_none() && !open_tabs.is_empty() {
+            active_request = open_tabs.first().cloned();
+        }
+        let initial_request = active_request
+            .as_deref()
+            .and_then(|id| request_in(&collections, id))
+            .cloned();
+
         let theme = match std::env::var("APILOGUE_THEME") {
             Ok(v) if v == "light" => ThemeMode::Light,
             Ok(_) => ThemeMode::Dark,
@@ -338,22 +598,40 @@ impl ApilogueApp {
                 }
             }
         };
-        let method = Method::from_name(&saved.method).unwrap_or(Method::Post);
+        let method = match &initial_request {
+            Some(req) => Method::from_name(&req.method).unwrap_or(Method::Post),
+            None => Method::from_name(&saved.method).unwrap_or(Method::Post),
+        };
         let default_url = apilogue_core::default_request().url;
-        let saved_url = if saved.url.trim().is_empty() {
-            default_url
-        } else {
-            saved.url.clone()
+        let saved_url = match &initial_request {
+            Some(req) => req.url.clone(),
+            None => {
+                if saved.url.trim().is_empty() {
+                    default_url
+                } else {
+                    saved.url.clone()
+                }
+            }
         };
-        let saved_headers = if saved.headers_text.trim().is_empty() {
-            DEFAULT_HEADERS_TEXT.to_string()
-        } else {
-            saved.headers_text.clone()
+        let saved_headers = match &initial_request {
+            Some(req) => req.headers_text.clone(),
+            None => {
+                if saved.headers_text.trim().is_empty() {
+                    DEFAULT_HEADERS_TEXT.to_string()
+                } else {
+                    saved.headers_text.clone()
+                }
+            }
         };
-        let saved_body = if saved.body_text.trim().is_empty() {
-            apilogue_core::DEFAULT_BODY_JSON.to_string()
-        } else {
-            saved.body_text.clone()
+        let saved_body = match &initial_request {
+            Some(req) => req.body_text.clone(),
+            None => {
+                if saved.body_text.trim().is_empty() {
+                    apilogue_core::DEFAULT_BODY_JSON.to_string()
+                } else {
+                    saved.body_text.clone()
+                }
+            }
         };
 
         let url_input = cx.new(|cx| {
@@ -381,7 +659,10 @@ impl ApilogueApp {
                 InputEvent::PressEnter { secondary, shift } if !*secondary && !*shift => {
                     this.send_request(cx)
                 }
-                InputEvent::Change => this.on_url_changed(window, cx),
+                InputEvent::Change => {
+                    this.mark_dirty(cx);
+                    this.on_url_changed(window, cx);
+                }
                 InputEvent::Blur => this.persist(cx),
                 _ => {}
             },
@@ -390,7 +671,10 @@ impl ApilogueApp {
             &headers_input,
             window,
             |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
-                InputEvent::Change => cx.notify(),
+                InputEvent::Change => {
+                    this.mark_dirty(cx);
+                    cx.notify();
+                }
                 InputEvent::Blur => this.persist(cx),
                 _ => {}
             },
@@ -399,16 +683,28 @@ impl ApilogueApp {
             &body_input,
             window,
             |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
-                InputEvent::Change => cx.notify(),
+                InputEvent::Change => {
+                    this.mark_dirty(cx);
+                    cx.notify();
+                }
                 InputEvent::Blur => this.persist(cx),
                 _ => {}
             },
         );
 
         // Authorization + request settings inputs.
-        let saved_auth = saved.auth.clone();
-        let saved_timeout = saved.timeout_ms.max(1);
-        let saved_follow = saved.follow_redirects;
+        let saved_auth = initial_request
+            .as_ref()
+            .map(|r| r.auth.clone())
+            .unwrap_or_else(|| saved.auth.clone());
+        let saved_timeout = initial_request
+            .as_ref()
+            .map(|r| r.timeout_ms.max(1))
+            .unwrap_or(saved.timeout_ms.max(1));
+        let saved_follow = initial_request
+            .as_ref()
+            .map(|r| r.follow_redirects)
+            .unwrap_or(saved.follow_redirects);
         let auth_kind = AuthKind::from_id(&saved_auth.kind);
         let auth_location = AuthLocation::from_id(&saved_auth.api_key_in);
         let auth_token_input = cx.new(|cx| {
@@ -478,6 +774,21 @@ impl ApilogueApp {
             &auth_key_name_input,
             &auth_key_value_input,
             &timeout_input,
+        ] {
+            form_subs.push(cx.subscribe_in(
+                input,
+                window,
+                |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                    InputEvent::Change => {
+                        this.mark_dirty(cx);
+                        cx.notify();
+                    }
+                    InputEvent::Blur => this.persist(cx),
+                    _ => {}
+                },
+            ));
+        }
+        for input in [
             &webdav_url_input,
             &webdav_dir_input,
             &webdav_user_input,
@@ -493,6 +804,17 @@ impl ApilogueApp {
                 },
             ));
         }
+        let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("名称"));
+        let rename_sub = cx.subscribe_in(
+            &rename_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::PressEnter { .. } | InputEvent::Blur => this.commit_rename(cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            },
+        );
+        form_subs.push(rename_sub);
         let mut subscriptions = vec![url_sub, headers_sub, body_sub];
         subscriptions.extend(form_subs);
 
@@ -551,6 +873,13 @@ impl ApilogueApp {
             sync_direction: SyncDirection::Both,
             sync_status: SyncStatus::Idle,
             sync_logs: Vec::new(),
+            collections,
+            open_tabs,
+            active_request,
+            collapsed_collections: Vec::new(),
+            dirty: false,
+            rename_target: None,
+            rename_input,
             _subscriptions: subscriptions,
             _env_subscriptions: Vec::new(),
             _param_subscriptions: Vec::new(),
@@ -577,6 +906,375 @@ impl ApilogueApp {
     pub fn toggle_follow_redirects(&mut self, cx: &mut Context<Self>) {
         self.follow_redirects = !self.follow_redirects;
         self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn cycle_method(&mut self, cx: &mut Context<Self>) {
+        self.method = self.method.next();
+        self.mark_dirty(cx);
+        cx.notify();
+    }
+
+    /* ----------------------------- collections & tabs ----------------------------- */
+
+    pub fn find_request(&self, id: &str) -> Option<&RequestData> {
+        request_in(&self.collections, id)
+    }
+
+    /// (collection name, request name) for the request loaded in the editor.
+    pub fn active_request_names(&self) -> Option<(String, String)> {
+        let id = self.active_request.as_deref()?;
+        for col in &self.collections {
+            if let Some(req) = col.requests.iter().find(|r| r.id == id) {
+                return Some((col.name.clone(), req.name.clone()));
+            }
+        }
+        None
+    }
+
+    pub fn collection_id_of_request(&self, id: &str) -> Option<String> {
+        self.collections
+            .iter()
+            .find(|c| c.requests.iter().any(|r| r.id == id))
+            .map(|c| c.id.clone())
+    }
+
+    /// Mark the editor dirty and mirror its fields into the active saved request.
+    pub fn mark_dirty(&mut self, cx: &App) {
+        self.dirty = true;
+        self.sync_active_request_from_editor(cx);
+    }
+
+    /// Copy the current editor fields into the active saved request (in memory).
+    pub fn sync_active_request_from_editor(&mut self, cx: &App) -> bool {
+        let Some(id) = self.active_request.clone() else {
+            return false;
+        };
+        let method = self.method.as_str().to_string();
+        let url = self.url_input.read(cx).value().to_string();
+        let headers_text = self.headers_input.read(cx).value().to_string();
+        let body_text = self.body_input.read(cx).value().to_string();
+        let auth = AuthData {
+            kind: self.auth_kind.id().to_string(),
+            token: self.auth_token_input.read(cx).value().to_string(),
+            username: self.auth_user_input.read(cx).value().to_string(),
+            password: self.auth_pass_input.read(cx).value().to_string(),
+            api_key_name: self.auth_key_name_input.read(cx).value().to_string(),
+            api_key_value: self.auth_key_value_input.read(cx).value().to_string(),
+            api_key_in: self.auth_location.id().to_string(),
+        };
+        let timeout_ms = self.timeout_setting(cx).0;
+        let follow_redirects = self.follow_redirects;
+        let Some(req) = request_in_mut(&mut self.collections, &id) else {
+            return false;
+        };
+        req.method = method;
+        req.url = url;
+        req.headers_text = headers_text;
+        req.body_text = body_text;
+        req.auth = auth;
+        req.timeout_ms = timeout_ms;
+        req.follow_redirects = follow_redirects;
+        true
+    }
+
+    fn load_request_into_editor(
+        &mut self,
+        req: &RequestData,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.method = Method::from_name(&req.method).unwrap_or(Method::Get);
+        self.url_input
+            .update(cx, |s, cx| s.set_value(req.url.clone(), window, cx));
+        self.headers_input
+            .update(cx, |s, cx| s.set_value(req.headers_text.clone(), window, cx));
+        self.body_input
+            .update(cx, |s, cx| s.set_value(req.body_text.clone(), window, cx));
+        self.auth_kind = AuthKind::from_id(&req.auth.kind);
+        self.auth_location = AuthLocation::from_id(&req.auth.api_key_in);
+        self.auth_token_input
+            .update(cx, |s, cx| s.set_value(req.auth.token.clone(), window, cx));
+        self.auth_user_input
+            .update(cx, |s, cx| s.set_value(req.auth.username.clone(), window, cx));
+        self.auth_pass_input
+            .update(cx, |s, cx| s.set_value(req.auth.password.clone(), window, cx));
+        self.auth_key_name_input
+            .update(cx, |s, cx| s.set_value(req.auth.api_key_name.clone(), window, cx));
+        self.auth_key_value_input
+            .update(cx, |s, cx| s.set_value(req.auth.api_key_value.clone(), window, cx));
+        let timeout_ms = req.timeout_ms.max(1);
+        self.timeout_ms = timeout_ms;
+        self.timeout_input
+            .update(cx, |s, cx| s.set_value(timeout_ms.to_string(), window, cx));
+        self.follow_redirects = req.follow_redirects;
+        self.rebuild_param_rows_from_url(window, cx);
+        self.warnings.clear();
+        self.dirty = false;
+    }
+
+    /// Open a saved request in a tab (adding the tab when needed) and load it.
+    pub fn open_request(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(req) = request_in(&self.collections, &id).cloned() else {
+            return;
+        };
+        if self.active_request.as_deref() != Some(id.as_str()) {
+            // Auto-save the outgoing request before switching.
+            self.persist(cx);
+            self.load_request_into_editor(&req, window, cx);
+            self.active_request = Some(id.clone());
+            self.dirty = false;
+        }
+        if !self.open_tabs.contains(&id) {
+            self.open_tabs.push(id);
+        }
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Close a tab; the request stays in its collection. Auto-saves first.
+    pub fn close_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pos) = self.open_tabs.iter().position(|t| t == id) else {
+            return;
+        };
+        let was_active = self.active_request.as_deref() == Some(id);
+        if was_active {
+            self.persist(cx);
+        }
+        self.open_tabs.remove(pos);
+        if self.rename_target == Some(RenameTarget::Request(id.to_string())) {
+            self.rename_target = None;
+        }
+        if was_active {
+            let next = next_tab_index(self.open_tabs.len(), pos)
+                .map(|idx| self.open_tabs[idx].clone());
+            match next {
+                Some(next_id) => {
+                    let req = request_in(&self.collections, &next_id).cloned();
+                    self.active_request = Some(next_id);
+                    if let Some(req) = req {
+                        self.load_request_into_editor(&req, window, cx);
+                    }
+                }
+                None => {
+                    // No tabs left: keep the editor content as an unsaved draft.
+                    self.active_request = None;
+                    self.dirty = false;
+                }
+            }
+        }
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn add_collection(&mut self, cx: &mut Context<Self>) {
+        let id = new_id("col");
+        self.collections.push(CollectionData {
+            id,
+            name: "新建集合".into(),
+            requests: Vec::new(),
+        });
+        self.collapsed_collections.clear();
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn delete_collection(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pos) = self.collections.iter().position(|c| c.id == id) else {
+            return;
+        };
+        let removed_ids: Vec<String> = self.collections[pos]
+            .requests
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        let was_active = self
+            .active_request
+            .as_ref()
+            .is_some_and(|a| removed_ids.contains(a));
+        if was_active {
+            self.sync_active_request_from_editor(cx);
+        }
+        let old_active_idx = self
+            .open_tabs
+            .iter()
+            .position(|t| Some(t) == self.active_request.as_ref());
+        self.collections.remove(pos);
+        self.collapsed_collections.retain(|c| c != id);
+        match &self.rename_target {
+            Some(RenameTarget::Collection(t)) if t == id => self.rename_target = None,
+            Some(RenameTarget::Request(t)) if removed_ids.contains(t) => self.rename_target = None,
+            _ => {}
+        }
+        self.open_tabs
+            .retain(|t| request_in(&self.collections, t).is_some());
+        if was_active {
+            let next = old_active_idx
+                .and_then(|idx| next_tab_index(self.open_tabs.len(), idx))
+                .map(|idx| self.open_tabs[idx].clone());
+            match next {
+                Some(next_id) => {
+                    let req = request_in(&self.collections, &next_id).cloned();
+                    self.active_request = Some(next_id);
+                    if let Some(req) = req {
+                        self.load_request_into_editor(&req, window, cx);
+                    }
+                }
+                None => {
+                    self.active_request = None;
+                    self.dirty = false;
+                }
+            }
+        }
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_collection(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(pos) = self.collapsed_collections.iter().position(|c| c == id) {
+            self.collapsed_collections.remove(pos);
+        } else {
+            self.collapsed_collections.push(id.to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn add_request(&mut self, collection_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let id = new_id("req");
+        let Some(col) = self.collections.iter_mut().find(|c| c.id == collection_id) else {
+            return;
+        };
+        col.requests.push(RequestData {
+            id: id.clone(),
+            name: "新建请求".into(),
+            method: "GET".into(),
+            url: "{{base_url}}".into(),
+            headers_text: "Accept: application/json".into(),
+            body_text: String::new(),
+            auth: AuthData::default(),
+            timeout_ms: 30_000,
+            follow_redirects: true,
+        });
+        self.collapsed_collections.retain(|c| c != collection_id);
+        self.open_request(id, window, cx);
+    }
+
+    pub fn add_request_in_active_collection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut target = self
+            .active_request
+            .as_deref()
+            .and_then(|id| self.collection_id_of_request(id))
+            .or_else(|| self.collections.first().map(|c| c.id.clone()));
+        if target.is_none() {
+            self.add_collection(cx);
+            target = self.collections.last().map(|c| c.id.clone());
+        }
+        if let Some(cid) = target {
+            self.add_request(&cid, window, cx);
+        }
+    }
+
+    pub fn delete_request(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pos) = self
+            .collections
+            .iter()
+            .position(|c| c.requests.iter().any(|r| r.id == id))
+        else {
+            return;
+        };
+        let was_active = self.active_request.as_deref() == Some(id);
+        if was_active {
+            self.persist(cx);
+        }
+        let ci = self
+            .collections
+            .iter()
+            .position(|c| c.requests.iter().any(|r| r.id == id))
+            .unwrap_or(pos);
+        let ri = self.collections[ci]
+            .requests
+            .iter()
+            .position(|r| r.id == id)
+            .unwrap_or(0);
+        self.collections[ci].requests.remove(ri);
+        let tab_pos = self.open_tabs.iter().position(|t| t == id);
+        if let Some(tp) = tab_pos {
+            self.open_tabs.remove(tp);
+        }
+        if self.rename_target == Some(RenameTarget::Request(id.to_string())) {
+            self.rename_target = None;
+        }
+        if was_active {
+            let next = tab_pos
+                .and_then(|tp| next_tab_index(self.open_tabs.len(), tp))
+                .map(|idx| self.open_tabs[idx].clone());
+            match next {
+                Some(next_id) => {
+                    let req = request_in(&self.collections, &next_id).cloned();
+                    self.active_request = Some(next_id);
+                    if let Some(req) = req {
+                        self.load_request_into_editor(&req, window, cx);
+                    }
+                }
+                None => {
+                    self.active_request = None;
+                    self.dirty = false;
+                }
+            }
+        }
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn begin_rename(
+        &mut self,
+        target: RenameTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = match &target {
+            RenameTarget::Collection(id) => self
+                .collections
+                .iter()
+                .find(|c| &c.id == id)
+                .map(|c| c.name.clone()),
+            RenameTarget::Request(id) => request_in(&self.collections, id).map(|r| r.name.clone()),
+        };
+        let Some(name) = current else {
+            return;
+        };
+        self.rename_target = Some(target);
+        self.rename_input.update(cx, |state, cx| {
+            state.set_value(name, window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.rename_target.take() else {
+            return;
+        };
+        let name = self.rename_input.read(cx).value().trim().to_string();
+        if !name.is_empty() {
+            match &target {
+                RenameTarget::Collection(id) => {
+                    if let Some(col) = self.collections.iter_mut().find(|c| &c.id == id) {
+                        col.name = name;
+                    }
+                }
+                RenameTarget::Request(id) => {
+                    if let Some(req) = request_in_mut(&mut self.collections, id) {
+                        req.name = name;
+                    }
+                }
+            }
+            self.persist(cx);
+        }
         cx.notify();
     }
 
@@ -613,7 +1311,8 @@ impl ApilogueApp {
         self.sync_logs.truncate(50);
     }
 
-    fn build_sync_snapshot(&self, cx: &App) -> apilogue_sync::SyncSnapshot {
+    fn build_sync_snapshot(&mut self, cx: &App) -> apilogue_sync::SyncSnapshot {
+        self.sync_active_request_from_editor(cx);
         let mut environments = self.environments.clone();
         let mut globals = self.globals.clone();
         if self.viewing_global {
@@ -644,6 +1343,7 @@ impl ApilogueApp {
             active_environment: self.active_environment.clone(),
             environments,
             globals,
+            collections: self.collections.clone(),
         }
     }
 
@@ -700,6 +1400,44 @@ impl ApilogueApp {
             self.environments[0].id.clone()
         };
         self.viewing_global = false;
+        self.collections = if snapshot.collections.is_empty() {
+            default_collections()
+        } else {
+            snapshot.collections.clone()
+        };
+        let valid_ids: Vec<String> = self
+            .collections
+            .iter()
+            .flat_map(|c| c.requests.iter().map(|r| r.id.clone()))
+            .collect();
+        self.open_tabs.retain(|id| valid_ids.contains(id));
+        let keep_active = self
+            .active_request
+            .as_deref()
+            .map(|a| valid_ids.iter().any(|id| id == a))
+            .unwrap_or(false);
+        if !keep_active {
+            self.active_request = self
+                .open_tabs
+                .first()
+                .cloned()
+                .or_else(|| first_request_id(&self.collections));
+        }
+        if let Some(id) = &self.active_request {
+            if !self.open_tabs.contains(id) {
+                self.open_tabs.push(id.clone());
+            }
+        }
+        self.rename_target = None;
+        self.dirty = false;
+        let active_req = self
+            .active_request
+            .as_deref()
+            .and_then(|id| request_in(&self.collections, id))
+            .cloned();
+        if let Some(req) = active_req {
+            self.load_request_into_editor(&req, window, cx);
+        }
         self.rebuild_env_rows(window, cx);
         self.rebuild_param_rows_from_url(window, cx);
         self.warnings.clear();
@@ -794,7 +1532,7 @@ impl ApilogueApp {
                         this.apply_sync_snapshot(snapshot, window, cx);
                         this.push_sync_log(
                             SyncLogLevel::Down,
-                            "下载成功 · 已应用远端配置（工作区 / 环境 / 全局变量）",
+                            "下载成功 · 已应用远端配置（工作区 / 集合 / 环境 / 全局变量）",
                         );
                         this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
                     }
@@ -917,6 +1655,7 @@ impl ApilogueApp {
             |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.sync_url_from_params(window, cx);
+                    this.mark_dirty(cx);
                     cx.notify();
                 }
                 InputEvent::Blur => this.persist(cx),
@@ -1209,7 +1948,9 @@ impl ApilogueApp {
     }
 
     /// Save the editable workspace state to the local data directory.
-    pub fn persist(&self, cx: &App) {
+    pub fn persist(&mut self, cx: &App) {
+        self.sync_active_request_from_editor(cx);
+        self.dirty = false;
         let mut environments = self.environments.clone();
         let mut globals = self.globals.clone();
         if self.viewing_global {
@@ -1246,6 +1987,9 @@ impl ApilogueApp {
             timeout_ms: self.timeout_setting(cx).0,
             follow_redirects: self.follow_redirects,
             webdav: self.webdav_config(cx),
+            collections: self.collections.clone(),
+            open_tabs: self.open_tabs.clone(),
+            active_request: self.active_request.clone(),
         };
         if let Err(err) = apilogue_storage::save_state(&self.data_dir, &state) {
             eprintln!("apilogue: failed to save local state: {err}");
@@ -1465,14 +2209,20 @@ impl ApilogueApp {
             .child(kbd(&t, "K"));
 
         let settings_active = self.is_settings();
+        let (sync_dot, sync_text) = match &self.sync_status {
+            SyncStatus::Idle => (t.text_faint, "WebDAV 未同步".to_string()),
+            SyncStatus::Busy(_) => (t.accent, "正在同步…".to_string()),
+            SyncStatus::Ok(_) => (t.ok, "已同步 · 刚刚".to_string()),
+            SyncStatus::Error(_) => (t.danger, "同步失败".to_string()),
+        };
         let mut right = row().flex_1().justify_end().h_full().gap(px(6.));
         right = right
             .child(
                 row()
                     .gap(px(6.))
                     .px(px(6.))
-                    .child(dot(7., t.ok))
-                    .child(normal("已同步 · 14:32", 11.5, t.text_muted)),
+                    .child(dot(7., sync_dot))
+                    .child(normal(sync_text, 11.5, t.text_muted)),
             )
             .child(
                 row()
@@ -1580,37 +2330,34 @@ impl ApilogueApp {
             }
         }
 
+        let (sync_dot, sync_label) = match &self.sync_status {
+            SyncStatus::Idle => (faint, "WebDAV 未同步"),
+            SyncStatus::Busy(_) => (t.accent, "WebDAV 同步中"),
+            SyncStatus::Ok(_) => (t.ok, "WebDAV 已同步"),
+            SyncStatus::Error(_) => (t.danger, "WebDAV 同步失败"),
+        };
+        let sync_chip = || {
+            row()
+                .gap(px(5.))
+                .child(dot(6., sync_dot))
+                .child(normal(sync_label, 11., faint))
+        };
         let mut right = row().gap(px(14.));
         match self.view {
             View::Main(MainScreen::Workspace) | View::Main(MainScreen::Environment) => {
                 right = right
                     .child(self.status_item(Some(Ic::Braces), "UTF-8 · JSON", faint))
-                    .child(
-                        row()
-                            .gap(px(5.))
-                            .child(dot(6., t.ok))
-                            .child(normal("WebDAV 已同步", 11., faint)),
-                    );
+                    .child(sync_chip());
             }
             View::Main(MainScreen::Runner) => {
                 right = right
                     .child(self.status_item(Some(Ic::Globe), "简体中文", faint))
-                    .child(
-                        row()
-                            .gap(px(5.))
-                            .child(dot(6., t.ok))
-                            .child(normal("WebDAV 已同步", 11., faint)),
-                    );
+                    .child(sync_chip());
             }
             View::Main(MainScreen::Import) | View::Settings(SettingsTab::WebDav) => {
                 right = right
                     .child(self.status_item(Some(Ic::Globe), "简体中文", faint))
-                    .child(
-                        row()
-                            .gap(px(5.))
-                            .child(dot(6., t.ok))
-                            .child(normal("WebDAV 已同步", 11., faint)),
-                    );
+                    .child(sync_chip());
             }
             View::Settings(SettingsTab::Appearance) => {
                 right = right
@@ -1619,12 +2366,7 @@ impl ApilogueApp {
                         format!("主题：{}", self.theme.name()),
                         faint,
                     ))
-                    .child(
-                        row()
-                            .gap(px(5.))
-                            .child(dot(6., t.ok))
-                            .child(normal("WebDAV 已同步", 11., faint)),
-                    );
+                    .child(sync_chip());
             }
         }
 
@@ -1740,9 +2482,12 @@ fn now_hms() -> String {
 mod tests {
     // Import explicitly: `use super::*` would pull gpui's `test` macro into scope
     // and shadow the built-in `#[test]` attribute.
-    use super::{apply_auth, parse_headers_text, AuthKind, AuthLocation};
+    use super::{
+        apply_auth, default_collections, default_open_tabs, next_tab_index, parse_headers_text,
+        request_in, AuthKind, AuthLocation,
+    };
     use apilogue_core::{parse_query, KeyValue, Method, RequestSpec};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashSet};
 
     fn vars() -> BTreeMap<String, String> {
         BTreeMap::from([
@@ -1886,6 +2631,39 @@ mod tests {
         );
         assert!(spec.headers.is_empty());
         assert!(warnings.iter().any(|w| w.contains("nope")));
+    }
+
+    #[test]
+    fn default_collections_have_unique_ids_and_open_tabs() {
+        let collections = default_collections();
+        assert!(collections.len() >= 3);
+        let mut ids = HashSet::new();
+        let mut names = HashSet::new();
+        for col in &collections {
+            assert!(ids.insert(col.id.clone()), "duplicate collection id {}", col.id);
+            assert!(!col.requests.is_empty());
+            for req in &col.requests {
+                assert!(ids.insert(req.id.clone()), "duplicate request id {}", req.id);
+                assert!(names.insert(req.name.clone()), "duplicate request name {}", req.name);
+                assert!(Method::from_name(&req.method).is_some());
+            }
+        }
+        let active = request_in(&collections, "req-users-create").unwrap();
+        assert_eq!(active.method, "POST");
+        assert!(serde_json::from_str::<serde_json::Value>(&active.body_text).is_ok());
+
+        let tabs = default_open_tabs(&collections);
+        assert_eq!(tabs.first().map(String::as_str), Some("req-users-create"));
+        assert_eq!(tabs.len(), 3);
+        assert!(tabs.iter().all(|id| request_in(&collections, id).is_some()));
+    }
+
+    #[test]
+    fn next_tab_index_selects_neighbor_or_previous() {
+        assert_eq!(next_tab_index(0, 0), None);
+        assert_eq!(next_tab_index(3, 1), Some(1));
+        assert_eq!(next_tab_index(2, 5), Some(1));
+        assert_eq!(next_tab_index(1, 0), Some(0));
     }
 
     #[test]
