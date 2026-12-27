@@ -69,7 +69,10 @@ impl Render for DragGhost {
 
 const LINE_H: f32 = 23.5;
 const MAX_BODY_CHARS: usize = 200_000;
-const MAX_RENDER_LINES: usize = 400;
+/// Rows per response Body page (RES-11) and line limit for the Preview text.
+pub(crate) const RESPONSE_PAGE_SIZE: usize = 400;
+/// Hard cap on indexed response lines; keeps huge newline-heavy bodies bounded.
+const MAX_TOTAL_LINES: usize = 20_000;
 /// Maximum bytes rendered in the Hex body view (RES-12; 384 lines of 16 bytes,
 /// leaving room for the truncation note inside the 400-line render limit).
 const MAX_HEX_BYTES: usize = 6_144;
@@ -3703,6 +3706,7 @@ fn hex_body_panel(
         None,
         sidebar_width,
         None,
+        None,
         cx,
     )
 }
@@ -4133,15 +4137,19 @@ fn preview_panel(
             ));
         }
         let note = parts.join("；");
+        let collapsed = &app.response_collapsed_folds;
+        let visible = visible_source_indices(&lines, Some(collapsed));
+        let display = display_code_lines(&lines, &visible);
         return code_scroll(
             &t,
-            &lines,
+            &display.lines,
             Some(note.as_str()),
             &app.response_view,
             None,
             None,
             app.sidebar_width as f32,
-            Some(&app.response_collapsed_folds),
+            Some(collapsed),
+            Some(&display.sources),
             cx,
         );
     }
@@ -4945,7 +4953,7 @@ fn format_xml_lines(input: &str, t: &Tokens) -> Option<Vec<CodeLine>> {
     Some(out)
 }
 
-fn body_to_lines(
+fn build_body_lines(
     body: &str,
     t: &Tokens,
     original_len: usize,
@@ -4982,14 +4990,54 @@ fn body_to_lines(
         raw_lines(&text, t)
     };
 
-    if lines.len() > MAX_RENDER_LINES {
-        lines.truncate(MAX_RENDER_LINES);
+    if lines.len() > MAX_TOTAL_LINES {
+        lines.truncate(MAX_TOTAL_LINES);
         note = Some(match note {
-            Some(existing) => format!("{existing}；仅显示前 {MAX_RENDER_LINES} 行"),
-            None => format!("仅显示前 {MAX_RENDER_LINES} 行"),
+            Some(existing) => format!("{existing}；仅索引前 {MAX_TOTAL_LINES} 行"),
+            None => format!("仅索引前 {MAX_TOTAL_LINES} 行"),
         });
     }
     (lines, note)
+}
+
+/// Full (bounded) response lines used by the paged Body viewer and response
+/// search (RES-11 / RES-19).
+fn build_body_lines_full(
+    body: &str,
+    t: &Tokens,
+    original_len: usize,
+    pretty: bool,
+) -> (Vec<CodeLine>, Option<String>) {
+    build_body_lines(body, t, original_len, pretty)
+}
+
+/// Legacy helper for non-paginated views (Preview text / sample / Hex):
+/// renders only the first page of lines and appends a truncation note.
+fn body_to_lines(
+    body: &str,
+    t: &Tokens,
+    original_len: usize,
+    pretty: bool,
+) -> (Vec<CodeLine>, Option<String>) {
+    let (mut lines, mut note) = build_body_lines(body, t, original_len, pretty);
+    if lines.len() > RESPONSE_PAGE_SIZE {
+        lines.truncate(RESPONSE_PAGE_SIZE);
+        note = Some(match note {
+            Some(existing) => format!("{existing}；仅显示前 {RESPONSE_PAGE_SIZE} 行"),
+            None => format!("仅显示前 {RESPONSE_PAGE_SIZE} 行"),
+        });
+    }
+    (lines, note)
+}
+
+/// Clamp `page` and compute `(current_page, page_count, start, end)` over the
+/// visible rows of the paged response Body viewer (RES-11).
+fn page_window(total_rows: usize, page: usize) -> (usize, usize, usize, usize) {
+    let page_count = total_rows.div_ceil(RESPONSE_PAGE_SIZE).max(1);
+    let current = page.min(page_count - 1);
+    let start = (current * RESPONSE_PAGE_SIZE).min(total_rows);
+    let end = (start + RESPONSE_PAGE_SIZE).min(total_rows);
+    (current, page_count, start, end)
 }
 
 /// Lines hidden by the active JSON object / array folds. The opening and
@@ -5207,7 +5255,7 @@ fn response_search_lines(app: &ApilogueApp) -> Option<Vec<CodeLine>> {
         _ => return None,
     };
     let t = crate::theme::tokens(app.theme);
-    let (lines, _) = body_to_lines(&data.body_text, &t, data.body_bytes_len, pretty);
+    let (lines, _) = build_body_lines_full(&data.body_text, &t, data.body_bytes_len, pretty);
     Some(lines)
 }
 
@@ -5219,30 +5267,71 @@ pub(crate) fn response_search_line_texts(app: &ApilogueApp) -> Option<Vec<String
 /// Scroll the response body view so the visual row containing
 /// `(source_line, byte_offset)` sits at the top of the viewport (RES-19).
 pub(crate) fn scroll_response_to_match(app: &ApilogueApp, source_line: usize, byte_offset: usize) {
+    let page_start = app.response_page.saturating_mul(RESPONSE_PAGE_SIZE);
     let target = if app.response_view.wrap_lines {
         response_search_lines(app)
             .map(|lines| {
+                let start = page_start.min(lines.len());
+                let end = (start + RESPONSE_PAGE_SIZE).min(lines.len());
+                let page_slice = &lines[start..end];
                 let visual =
-                    visual_lines_for(&lines, &app.response_view, app.sidebar_width as f32);
+                    visual_lines_for(page_slice, &app.response_view, app.sidebar_width as f32);
+                let rel = source_line.saturating_sub(start);
                 visual
                     .iter()
                     .position(|v| {
-                        v.source_line == source_line
+                        v.source_line == rel
                             && v.byte_start <= byte_offset
                             && byte_offset < v.byte_end
                     })
                     .or_else(|| {
                         visual
                             .iter()
-                            .position(|v| v.source_line == source_line && v.line_no.is_some())
+                            .position(|v| v.source_line == rel && v.line_no.is_some())
                     })
-                    .unwrap_or(source_line)
+                    .unwrap_or(rel)
             })
-            .unwrap_or(source_line)
+            .unwrap_or_else(|| source_line.saturating_sub(page_start))
     } else {
-        source_line
+        source_line.saturating_sub(page_start)
     };
     app.response_scroll_handle.scroll_to_top_of_item(target);
+}
+
+/// Source indices of lines that are visible after applying the active folds.
+fn visible_source_indices(
+    lines: &[CodeLine],
+    collapsed: Option<&BTreeSet<String>>,
+) -> Vec<usize> {
+    let hidden = collapsed
+        .map(|set| fold_hidden_lines(lines, set))
+        .unwrap_or_else(|| vec![false; lines.len()]);
+    (0..lines.len())
+        .filter(|idx| !hidden.get(*idx).copied().unwrap_or(false))
+        .collect()
+}
+
+struct DisplayCodeLines {
+    lines: Vec<CodeLine>,
+    sources: Vec<usize>,
+}
+
+/// Materialize a subset (a page, or all visible lines in Preview) of source
+/// lines while keeping their original absolute source indices for line
+/// numbers, search marks and fold metadata (RES-11 / RES-02).
+fn display_code_lines(lines: &[CodeLine], sources: &[usize]) -> DisplayCodeLines {
+    let mut out = Vec::with_capacity(sources.len());
+    let mut map = Vec::with_capacity(sources.len());
+    for &source in sources {
+        if let Some(line) = lines.get(source) {
+            out.push(line.clone());
+            map.push(source);
+        }
+    }
+    DisplayCodeLines {
+        lines: out,
+        sources: map,
+    }
 }
 
 fn code_scroll(
@@ -5254,6 +5343,7 @@ fn code_scroll(
     scroll: Option<&ScrollHandle>,
     sidebar_width: f32,
     collapsed: Option<&BTreeSet<String>>,
+    sources: Option<&[usize]>,
     cx: &mut Context<ApilogueApp>,
 ) -> AnyElement {
     let t = *t;
@@ -5279,30 +5369,25 @@ fn code_scroll(
         );
     }
     let visual_lines = visual_lines_for(lines, view, sidebar_width);
-    let hidden = collapsed
-        .map(|set| fold_hidden_lines(lines, set))
-        .unwrap_or_else(|| vec![false; lines.len()]);
     for (vis_idx, visual) in visual_lines.iter().enumerate() {
-        if hidden
-            .get(visual.source_line)
+        let display_idx = visual.source_line;
+        let abs_idx = sources
+            .and_then(|map| map.get(display_idx))
             .copied()
-            .unwrap_or(false)
-        {
-            continue;
-        }
+            .unwrap_or(display_idx);
         let line = &visual.line;
         let fold_info = collapsed.and_then(|set| {
             if visual.line_no.is_none() {
                 return None;
             }
-            let source = lines.get(visual.source_line)?;
+            let source = lines.get(display_idx)?;
             let end = source.fold_end?;
             let path = source.fold_path.clone()?;
             let folded = set.contains(&path);
             Some((path, folded, end))
         });
         let visible_ranges: Vec<(usize, usize, bool)> = marks
-            .and_then(|all| all.get(visual.source_line))
+            .and_then(|all| all.get(abs_idx))
             .map(|ranges| {
                 ranges
                     .iter()
@@ -5417,7 +5502,7 @@ fn code_scroll(
             }
         }
         if let Some((_, true, end)) = &fold_info {
-            let hidden_count = end.saturating_sub(visual.source_line + 1);
+            let hidden_count = end.saturating_sub(abs_idx + 1);
             code_row = code_row.child(
                 div()
                     .flex_none()
@@ -5434,10 +5519,7 @@ fn code_scroll(
         let gutter_text = if visual.continuation {
             "↪".to_string()
         } else {
-            visual
-                .line_no
-                .map(|n| n.to_string())
-                .unwrap_or_default()
+            (abs_idx + 1).to_string()
         };
         let mut line_row = row()
             .id(SharedString::from(format!("response-line-{vis_idx}")))
@@ -5478,10 +5560,7 @@ fn code_scroll(
         if let Some((path, folded, _)) = fold_info {
             gutter = gutter.child(
                 div()
-                    .id(SharedString::from(format!(
-                        "response-fold-{}",
-                        visual.source_line
-                    )))
+                    .id(SharedString::from(format!("response-fold-{}", abs_idx)))
                     .absolute()
                     .left(px(3.))
                     .top(px(0.))
@@ -5595,6 +5674,102 @@ fn compute_response_search(
     }
 }
 
+fn pager_button(
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    id: &'static str,
+    label: &'static str,
+    target: usize,
+    enabled: bool,
+) -> AnyElement {
+    if enabled {
+        div()
+            .id(id)
+            .flex_none()
+            .h(px(24.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .bg(t.panel)
+            .border_1()
+            .border_color(t.line)
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.panel_2))
+            .on_click(cx.listener(move |this, _, _, cx| this.set_response_page(target, cx)))
+            .child(normal(label, 11., t.text_2))
+            .into_any_element()
+    } else {
+        div()
+            .flex_none()
+            .h(px(24.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(t.line)
+            .child(normal(label, 11., t.text_faint))
+            .into_any_element()
+    }
+}
+
+/// Pager bar shown under the paged response Body viewer (RES-11).
+fn response_pager(
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    current_page: usize,
+    page_count: usize,
+    start: usize,
+    end: usize,
+    total_rows: usize,
+) -> AnyElement {
+    let t = *t;
+    row()
+        .id("res-pager")
+        .flex_none()
+        .h(px(32.))
+        .w_full()
+        .px(px(4.))
+        .gap(px(8.))
+        .items_center()
+        .child(icon(Ic::Layers, t.text_faint, 12.))
+        .child(normal(
+            format!(
+                "分页预览 · 第 {}-{} 行 / 共 {} 行（每页 {} 行）",
+                start + 1,
+                end,
+                total_rows,
+                RESPONSE_PAGE_SIZE
+            ),
+            10.5,
+            t.text_muted,
+        ))
+        .child(div().flex_1())
+        .child(pager_button(
+            &t,
+            cx,
+            "res-page-prev",
+            "上一页",
+            current_page.saturating_sub(1),
+            current_page > 0,
+        ))
+        .child(normal(
+            format!("{}/{}", current_page + 1, page_count),
+            11.,
+            t.text_2,
+        ))
+        .child(pager_button(
+            &t,
+            cx,
+            "res-page-next",
+            "下一页",
+            (current_page + 1).min(page_count - 1),
+            current_page + 1 < page_count,
+        ))
+        .into_any_element()
+}
+
 fn success_panel(
     app: &ApilogueApp,
     t: &Tokens,
@@ -5704,7 +5879,7 @@ fn success_panel(
             } else {
                 let pretty = app.body_mode == BodyMode::Pretty;
                 let (lines, mut note) =
-                    body_to_lines(&data.body_text, &t, data.body_bytes_len, pretty);
+                    build_body_lines_full(&data.body_text, &t, data.body_bytes_len, pretty);
                 let mut extra: Vec<String> = Vec::new();
                 if data.is_binary {
                     extra.push("检测到二进制响应，建议切换到 Hex 查看原始字节".to_string());
@@ -5730,9 +5905,18 @@ fn success_panel(
                         None => extra.join("；"),
                     });
                 }
-                code_scroll(
+                let folded = if search_query.is_empty() {
+                    Some(&app.response_collapsed_folds)
+                } else {
+                    None
+                };
+                let visible_sources = visible_source_indices(&lines, folded);
+                let (current_page, page_count, page_start, page_end) =
+                    page_window(visible_sources.len(), app.response_page);
+                let display = display_code_lines(&lines, &visible_sources[page_start..page_end]);
+                let code_view = code_scroll(
                     &t,
-                    &lines,
+                    &display.lines,
                     note.as_deref(),
                     &app.response_view,
                     if search_marks.is_empty() {
@@ -5742,13 +5926,29 @@ fn success_panel(
                     },
                     Some(&app.response_scroll_handle),
                     app.sidebar_width as f32,
-                    if search_query.is_empty() {
-                        Some(&app.response_collapsed_folds)
-                    } else {
-                        None
-                    },
+                    folded,
+                    Some(&display.sources),
                     cx,
-                )
+                );
+                if page_count > 1 {
+                    col()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .w_full()
+                        .child(code_view)
+                        .child(response_pager(
+                            &t,
+                            cx,
+                            current_page,
+                            page_count,
+                            page_start,
+                            page_end,
+                            visible_sources.len(),
+                        ))
+                        .into_any_element()
+                } else {
+                    code_view
+                }
             }
         }
     };
@@ -5975,6 +6175,7 @@ fn sample_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
                     None,
                     None,
                     app.sidebar_width as f32,
+                    None,
                     None,
                     cx,
                 )
@@ -8325,7 +8526,10 @@ pub fn response_field_menu_overlay(
 #[cfg(test)]
 mod tests {
     // Keep imports explicit: `use super::*` would pull gpui's `test` macro in.
-    use super::{body_to_lines, code_line_text, fold_hidden_lines};
+    use super::{
+        body_to_lines, code_line_text, display_code_lines, fold_hidden_lines, page_window,
+        visible_source_indices, RESPONSE_PAGE_SIZE,
+    };
     use crate::theme::{tokens, ThemeMode};
     use std::collections::BTreeSet;
 
@@ -8359,6 +8563,10 @@ mod tests {
         assert_eq!(
             hidden,
             vec![false, false, true, true, true, true, true, false, false, false]
+        );
+        assert_eq!(
+            visible_source_indices(&lines, Some(&collapsed)),
+            vec![0, 1, 7, 8, 9]
         );
 
         // Collapsing only the nested array hides its two elements.
@@ -8481,5 +8689,51 @@ mod tests {
         assert!(plain
             .iter()
             .all(|l| l.fold_end.is_none() && l.fold_path.is_none()));
+    }
+
+    #[test]
+    fn response_page_window_clamps_and_display_maps_source_lines() {
+        assert_eq!(page_window(0, 0), (0, 1, 0, 0));
+        assert_eq!(page_window(0, 9), (0, 1, 0, 0));
+        assert_eq!(
+            page_window(RESPONSE_PAGE_SIZE, 0),
+            (0, 1, 0, RESPONSE_PAGE_SIZE)
+        );
+        assert_eq!(
+            page_window(RESPONSE_PAGE_SIZE + 1, 0),
+            (0, 2, 0, RESPONSE_PAGE_SIZE)
+        );
+        assert_eq!(
+            page_window(RESPONSE_PAGE_SIZE + 1, 1),
+            (1, 2, RESPONSE_PAGE_SIZE, RESPONSE_PAGE_SIZE + 1)
+        );
+        // Out-of-range pages clamp to the last page.
+        assert_eq!(
+            page_window(RESPONSE_PAGE_SIZE + 1, 99),
+            (1, 2, RESPONSE_PAGE_SIZE, RESPONSE_PAGE_SIZE + 1)
+        );
+        assert_eq!(
+            page_window(RESPONSE_PAGE_SIZE * 3, 5),
+            (2, 3, RESPONSE_PAGE_SIZE * 2, RESPONSE_PAGE_SIZE * 3)
+        );
+
+        let t = tokens(ThemeMode::Dark);
+        let raw = "{\"a\":1,\"b\":2,\"c\":3}";
+        let (lines, _) = body_to_lines(raw, &t, raw.len(), true);
+        let window = [0usize, 2, 4];
+        let display = display_code_lines(&lines, &window);
+        assert_eq!(display.sources, window);
+        assert_eq!(
+            code_line_text(&display.lines[0]),
+            code_line_text(&lines[0])
+        );
+        assert_eq!(
+            code_line_text(&display.lines[1]),
+            code_line_text(&lines[2])
+        );
+        assert_eq!(
+            code_line_text(&display.lines[2]),
+            code_line_text(&lines[4])
+        );
     }
 }

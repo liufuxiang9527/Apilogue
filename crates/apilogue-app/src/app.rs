@@ -924,6 +924,8 @@ pub struct ApilogueApp {
     pub response_search_regex: bool,
     /// Currently selected response search match index, 0-based (session only).
     pub response_search_current: usize,
+    /// Current 0-based page in the paged response Body viewer (RES-11).
+    pub response_page: usize,
     /// Scroll handle attached to the response code view for match jumps (RES-19).
     pub response_scroll_handle: ScrollHandle,
     /// Collapsed JSON object / array JSONPaths in the Pretty response viewer
@@ -1826,6 +1828,7 @@ impl ApilogueApp {
             response_search_case_sensitive: false,
             response_search_regex: false,
             response_search_current: 0,
+            response_page: 0,
             response_collapsed_folds: BTreeSet::new(),
             response_scroll_handle: ScrollHandle::new(),
             response_headers_raw: false,
@@ -6762,9 +6765,20 @@ impl ApilogueApp {
         {
             let match_start = ranges[line_idx][match_idx].0;
             self.response_tab = ResponseTab::Body;
+            self.response_page =
+                line_idx / crate::screens::workspace::RESPONSE_PAGE_SIZE;
             crate::screens::workspace::scroll_response_to_match(self, line_idx, match_start);
         }
         cx.notify();
+    }
+
+    /// Jump to a 0-based page in the paged response Body viewer (RES-11).
+    pub fn set_response_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        if self.response_page != page {
+            self.response_page = page;
+            self.response_scroll_handle.scroll_to_top_of_item(0);
+            cx.notify();
+        }
     }
 
     /// Collapse / expand a JSON object or array in the Pretty response body
@@ -6800,6 +6814,7 @@ impl ApilogueApp {
         let normalized = label.filter(|l| !l.is_empty() && l != "auto");
         self.response_charset_override = normalized.clone();
         self.show_charset_menu = false;
+        self.response_page = 0;
         if let ResponseState::Success(data) = &mut self.response {
             let content_type = data
                 .headers
@@ -7318,6 +7333,7 @@ impl ApilogueApp {
         self.response_saved = None;
         self.response_preview_image = None;
         self.response_search_current = 0;
+        self.response_page = 0;
         self.response_collapsed_folds.clear();
         self.response_charset_override = None;
         self.show_charset_menu = false;
