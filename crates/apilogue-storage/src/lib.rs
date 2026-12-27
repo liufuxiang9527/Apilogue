@@ -150,6 +150,14 @@ pub struct FolderData {
 pub struct CollectionData {
     pub id: String,
     pub name: String,
+    /// Markdown description shown in the collection config modal (COL-06).
+    pub description: String,
+    /// Collection-level authorization used by requests whose auth kind is
+    /// `inherit` (COL-06).
+    pub auth: AuthData,
+    /// Collection-level variables (`pm.collectionVariables` and `{{name}}`
+    /// resolution, priority between globals and environments, COL-06).
+    pub variables: Vec<VariableData>,
     /// Collection-level Pre-request Script (runs before folder/request scripts).
     pub pre_request_script: String,
     /// Collection-level Tests / Post-response Script (runs before folder/request tests).
@@ -486,6 +494,19 @@ mod tests {
             collections: vec![CollectionData {
                 id: "col-users".into(),
                 name: "用户服务".into(),
+                description: "集合说明".into(),
+                auth: AuthData {
+                    kind: "bearer".into(),
+                    token: "{{token}}".into(),
+                    ..Default::default()
+                },
+                variables: vec![VariableData {
+                    key: "user_id".into(),
+                    value: "usr_1".into(),
+                    description: String::new(),
+                    secret: false,
+                    enabled: true,
+                }],
                 pre_request_script: "pm.environment.set('collection_pre', '1');".into(),
                 test_script: "pm.test('collection test', () => {});".into(),
                 folders: vec![FolderData {

@@ -743,6 +743,20 @@ fn done_view(done: &ImportDone, t: &Tokens, cx: &mut Context<ApilogueApp>) -> An
                     t.text_2,
                 )),
         );
+    } else if done.variables > 0 {
+        card = card.child(
+            row()
+                .gap(px(6.))
+                .child(icon(Ic::Layers, t.accent_text, 13.))
+                .child(normal(
+                    format!(
+                        "已导入 {} 个集合变量，可在集合配置中查看和编辑；请求可通过 {{{{变量名}}}} 或 pm.collectionVariables 直接引用",
+                        done.variables
+                    ),
+                    11.5,
+                    t.text_2,
+                )),
+        );
     }
     if done.warnings.is_empty() {
         card = card.child(

@@ -196,6 +196,12 @@ fn scrub_auth(auth: &mut AuthData) {
 fn scrub_bundle_credentials(bundle: &mut BundleData) {
     scrub_auth(&mut bundle.settings.auth);
     for collection in &mut bundle.collections {
+        scrub_auth(&mut collection.auth);
+        for var in &mut collection.variables {
+            if var.secret {
+                var.value.clear();
+            }
+        }
         for request in &mut collection.requests {
             scrub_auth(&mut request.auth);
         }
@@ -505,6 +511,28 @@ mod tests {
             collections: vec![CollectionData {
                 id: "col-users".into(),
                 name: "用户服务".into(),
+                description: "用户相关接口".into(),
+                auth: AuthData {
+                    kind: "bearer".into(),
+                    token: "collection-token".into(),
+                    ..AuthData::default()
+                },
+                variables: vec![
+                    VariableData {
+                        key: "region".into(),
+                        value: "cn-east".into(),
+                        description: "区域".into(),
+                        secret: false,
+                        enabled: true,
+                    },
+                    VariableData {
+                        key: "collection_secret".into(),
+                        value: "collection-secret-value".into(),
+                        description: String::new(),
+                        secret: true,
+                        enabled: true,
+                    },
+                ],
                 pre_request_script: "cpre();".into(),
                 test_script: "ctest();".into(),
                 folders: vec![crate::FolderData {
@@ -560,6 +588,13 @@ mod tests {
         assert_eq!(req_auth.password, "");
         assert_eq!(req_auth.token, "");
         assert_eq!(req_auth.api_key_value, "{{api_key}}");
+        let col = &bundle.collections[0];
+        assert_eq!(col.auth.token, "");
+        assert_eq!(col.auth.kind, "bearer");
+        assert_eq!(col.variables[0].value, "cn-east");
+        assert_eq!(col.variables[1].value, "");
+        assert!(col.variables[1].secret);
+        assert_eq!(col.description, "用户相关接口");
         let env_vars = &bundle.environments[0].variables;
         assert_eq!(env_vars[0].value, "https://api.example.com");
         assert_eq!(env_vars[1].value, "");
@@ -578,6 +613,8 @@ mod tests {
         assert_eq!(full.environments[0].variables[1].value, "super-secret");
         assert_eq!(full.settings.webdav.password, "dav-password");
         assert_eq!(full.collections[0].requests[0].auth.password, "request-password");
+        assert_eq!(full.collections[0].auth.token, "collection-token");
+        assert_eq!(full.collections[0].variables[1].value, "collection-secret-value");
     }
 
     #[test]
@@ -627,6 +664,7 @@ mod tests {
             test_script: String::new(),
             folders: Vec::new(),
             requests: vec![request("req-a", AuthData::default()), request("req-b", AuthData::default())],
+            ..Default::default()
         });
         bundle.environments.push(EnvironmentData {
             id: "prod".into(),

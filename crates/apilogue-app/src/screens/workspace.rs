@@ -1,9 +1,10 @@
 //! 01 · 请求工作区（深色主界面）
 
 use crate::app::{
-    format_raw_headers, history_matches, html_preview_text, ApilogueApp, AuthKind, AuthLocation,
-    BodyMode, ContextMenuTarget, DragItem, MainScreen, RenameTarget, RequestBodyKind, RequestTab,
-    ResponseState, ResponseTab, ScriptTarget, SettingsTab, SidebarTab, SyncStatus, View,
+    describe_auth, format_raw_headers, history_matches, html_preview_text, ApilogueApp, AuthKind,
+    AuthLocation, BodyMode, CollectionModalTab, ContextMenuTarget, DragItem, MainScreen,
+    RenameTarget, RequestBodyKind, RequestTab, ResponseState, ResponseTab, ScriptTarget,
+    SettingsTab, SidebarTab, SyncStatus, View,
 };
 use apilogue_storage::{CollectionData, FolderData, HistoryEntry, RequestData};
 use crate::icons::{icon, Ic};
@@ -2206,6 +2207,7 @@ fn auth_kind_chip(
         AuthKind::Bearer => "auth-bearer",
         AuthKind::Basic => "auth-basic",
         AuthKind::ApiKey => "auth-apikey",
+        AuthKind::Inherit => "auth-inherit",
     };
     let base = row()
         .h(px(30.))
@@ -2272,6 +2274,7 @@ fn auth_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
         .child(
             row()
                 .gap(px(8.))
+                .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::Inherit, "继承集合"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::None, "无授权"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::Bearer, "Bearer Token"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::Basic, "Basic Auth"))
@@ -2279,6 +2282,43 @@ fn auth_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
         );
 
     match app.auth_kind {
+        AuthKind::Inherit => {
+            let (col_name, summary) = match app.active_collection() {
+                Some(col) => (col.name.clone(), describe_auth(&col.auth)),
+                None => ("当前集合".to_string(), "无授权".to_string()),
+            };
+            let (title, detail) = if summary == "无授权" {
+                (
+                    format!("继承集合「{col_name}」的授权（当前未配置）"),
+                    "所属集合尚未配置授权，本次请求不会携带授权信息。可在集合配置的「授权」标签中设置 Bearer / Basic / API Key；选择上方其他类型可为此请求单独覆盖。".to_string(),
+                )
+            } else {
+                (
+                    format!("继承集合「{col_name}」的授权：{summary}"),
+                    "发送请求（以及集合运行器）会自动使用集合级授权配置；如需为此请求单独设置，点击上方其他授权类型即可覆盖。".to_string(),
+                )
+            };
+            form = form.child(
+                row()
+                    .items_start()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(9.))
+                    .bg(t.panel)
+                    .border_1()
+                    .border_color(t.line)
+                    .child(icon(Ic::Shield, t.accent_text, 15.))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(2.))
+                            .child(semibold(title, 12., t.text_2))
+                            .child(paragraph(detail, 11., t.text_faint)),
+                    ),
+            );
+        }
         AuthKind::None => {
             form = form.child(
                 row()
@@ -4216,7 +4256,8 @@ pub fn curl_import_modal(
         .into_any_element()
 }
 
-/// Modal for editing collection-level Pre-request / Tests scripts (SCR-02).
+/// Modal for collection configuration (COL-06: scripts / variables / auth /
+/// description) and folder-level scripts (SCR-02).
 pub fn collection_scripts_modal(
     app: &ApilogueApp,
     t: &Tokens,
@@ -4225,7 +4266,17 @@ pub fn collection_scripts_modal(
     let t = *t;
     let name = app.script_target_title();
     let is_folder = matches!(app.script_target, Some(ScriptTarget::Folder(_)));
-    let modal_title = if is_folder { "文件夹脚本" } else { "集合脚本" };
+    let active_tab = if is_folder {
+        CollectionModalTab::Scripts
+    } else {
+        app.collection_modal_tab
+    };
+    let modal_title = if is_folder { "文件夹脚本" } else { "集合配置" };
+    let subtitle = if is_folder {
+        format!("{name} · 执行顺序：集合 → 文件夹 → 请求")
+    } else {
+        format!("{name} · 脚本 / 变量 / 授权 / 描述")
+    };
     let header = row()
         .justify_between()
         .px(px(16.))
@@ -4234,16 +4285,19 @@ pub fn collection_scripts_modal(
         .child(
             row()
                 .gap(px(10.))
-                .child(icon_box(Ic::Terminal, t.accent_text, 16., 32., 9., t.accent_soft))
+                .child(icon_box(
+                    if is_folder { Ic::Terminal } else { Ic::Layers },
+                    t.accent_text,
+                    16.,
+                    32.,
+                    9.,
+                    t.accent_soft,
+                ))
                 .child(
                     col()
                         .gap(px(2.))
                         .child(bold(modal_title, 14., t.text))
-                        .child(normal(
-                            format!("{name} · 执行顺序：集合 → 文件夹 → 请求"),
-                            11.,
-                            t.text_muted,
-                        )),
+                        .child(normal(subtitle, 11., t.text_muted)),
                 ),
         )
         .child(
@@ -4254,46 +4308,144 @@ pub fn collection_scripts_modal(
                 .child(icon_btn(Ic::Close, t.text_muted, 12., 24., t.panel_2)),
         );
 
-    let pane = |title: &'static str,
-                hint: &'static str,
-                input: &Entity<gpui_kit::component::input::TextareaState>|
-     -> AnyElement {
-        col()
-            .w_full()
-            .gap(px(6.))
-            .child(
-                row()
-                    .gap(px(6.))
-                    .child(icon(Ic::Terminal, t.text_muted, 12.))
-                    .child(semibold(title, 11.5, t.text_2))
-                    .child(div().flex_1())
-                    .child(normal(hint, 10., t.text_faint)),
-            )
-            .child(
-                div()
-                    .h(px(146.))
-                    .w_full()
-                    .rounded(px(10.))
-                    .bg(t.code_bg)
-                    .border_1()
+    let tabs_el: Option<AnyElement> = if is_folder {
+        None
+    } else {
+        let mut tabs = row().px(px(16.)).pb(px(10.)).gap(px(6.));
+        for tab in [
+            CollectionModalTab::Scripts,
+            CollectionModalTab::Variables,
+            CollectionModalTab::Auth,
+            CollectionModalTab::Description,
+        ] {
+            let active = active_tab == tab;
+            let label = match tab {
+                CollectionModalTab::Variables if !app.collection_var_rows.is_empty() => {
+                    format!("{} {}", tab.label(), app.collection_var_rows.len())
+                }
+                _ => tab.label().to_string(),
+            };
+            let ic = match tab {
+                CollectionModalTab::Scripts => Ic::Terminal,
+                CollectionModalTab::Variables => Ic::Braces,
+                CollectionModalTab::Auth => Ic::Shield,
+                CollectionModalTab::Description => Ic::File,
+            };
+            let base = row()
+                .id(SharedString::from(format!("coll-tab-{}", collection_tab_id(tab))))
+                .h(px(28.))
+                .px(px(10.))
+                .gap(px(5.))
+                .rounded(px(7.))
+                .border_1()
+                .cursor_pointer()
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.set_collection_modal_tab(tab, cx)),
+                );
+            let chip = if active {
+                base.bg(t.accent_soft)
+                    .border_color(t.accent_line)
+                    .child(icon(ic, t.accent_text, 11.))
+                    .child(semibold(label, 11.5, t.text))
+            } else {
+                base.bg(t.input)
                     .border_color(t.line)
-                    .overflow_hidden()
-                    .child(
-                        div().size_full().px(px(10.)).py(px(8.)).child(
-                            Textarea::new(input)
-                                .appearance(false)
-                                .bordered(false)
-                                .h(px(130.))
-                                .w_full()
-                                .text_size(px(11.5))
-                                .font_family(MONO_FONT)
-                                .text_color(t.code_fg),
+                    .child(icon(ic, t.text_faint, 11.))
+                    .child(normal(label, 11.5, t.text_muted))
+            };
+            tabs = tabs.child(chip);
+        }
+        Some(tabs.into_any_element())
+    };
+
+    let scripts_body = {
+        let pane = |title: &'static str,
+                    hint: &'static str,
+                    input: &Entity<gpui_kit::component::input::TextareaState>|
+         -> AnyElement {
+            col()
+                .w_full()
+                .gap(px(6.))
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .child(icon(Ic::Terminal, t.text_muted, 12.))
+                        .child(semibold(title, 11.5, t.text_2))
+                        .child(div().flex_1())
+                        .child(normal(hint, 10., t.text_faint)),
+                )
+                .child(
+                    div()
+                        .h(px(146.))
+                        .w_full()
+                        .rounded(px(10.))
+                        .bg(t.code_bg)
+                        .border_1()
+                        .border_color(t.line)
+                        .overflow_hidden()
+                        .child(
+                            div().size_full().px(px(10.)).py(px(8.)).child(
+                                Textarea::new(input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .h(px(130.))
+                                    .w_full()
+                                    .text_size(px(11.5))
+                                    .font_family(MONO_FONT)
+                                    .text_color(t.code_fg),
+                            ),
                         ),
-                    ),
-            )
+                )
+                .into_any_element()
+        };
+        let pre_title = if is_folder {
+            "文件夹 Pre-request Script"
+        } else {
+            "集合 Pre-request Script"
+        };
+        let test_title = if is_folder {
+            "文件夹 Tests · Post-response"
+        } else {
+            "集合 Tests · Post-response"
+        };
+        col()
+            .px(px(16.))
+            .pt(px(6.))
+            .gap(px(12.))
+            .child(pane(
+                pre_title,
+                "先于请求级 Pre-request 执行",
+                &app.collection_pre_script_input,
+            ))
+            .child(pane(
+                test_title,
+                "先于请求级 Tests 执行",
+                &app.collection_test_script_input,
+            ))
             .into_any_element()
     };
 
+    let body: AnyElement = match active_tab {
+        CollectionModalTab::Scripts => scripts_body,
+        CollectionModalTab::Variables => collection_variables_pane(app, &t, cx),
+        CollectionModalTab::Auth => collection_auth_pane(app, &t, cx),
+        CollectionModalTab::Description => collection_description_pane(app, &t),
+    };
+
+    let note_text: &'static str = match active_tab {
+        CollectionModalTab::Scripts => {
+            "脚本按 集合 → 外层文件夹 → 内层文件夹 → 请求 顺序执行；同时兼容现代 pm.* API 与旧版 postman.* / tests[] / responseBody 语法。"
+        }
+        CollectionModalTab::Variables => {
+            "集合变量优先级：全局 < 集合 < 环境；请求通过 {{变量名}} 引用，脚本中可用 pm.collectionVariables.get/set/unset 读写。"
+        }
+        CollectionModalTab::Auth => {
+            "集合授权供授权方式为「继承集合」的请求使用（可在请求授权标签中覆盖）；支持 {{变量}}，发送时自动注入。"
+        }
+        CollectionModalTab::Description => {
+            "集合描述保存在本地 state.json 中，随 WebDAV 同步与 .apilogue 数据包迁移，也可随 Postman 集合导出。"
+        }
+    };
     let note = row()
         .mx(px(16.))
         .mt(px(10.))
@@ -4301,13 +4453,13 @@ pub fn collection_scripts_modal(
         .gap(px(6.))
         .child(icon(Ic::Info, t.text_faint, 12.))
         .child(
-            div().flex_1().min_w(px(0.)).child(paragraph(
-                "脚本按 集合 → 外层文件夹 → 内层文件夹 → 请求 顺序执行；同时兼容现代 pm.* API 与旧版 postman.* / tests[] / responseBody 语法。",
-                10.5,
-                t.text_faint,
-            )),
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .child(paragraph(note_text, 10.5, t.text_faint)),
         );
 
+    let save_label = if is_folder { "保存脚本" } else { "保存配置" };
     let footer = row()
         .justify_end()
         .gap(px(8.))
@@ -4320,45 +4472,484 @@ pub fn collection_scripts_modal(
                 .on_click(cx.listener(|this, _, _, cx| this.close_collection_scripts(cx))),
         )
         .child(
-            button(&t, BtnKind::Primary, Some(Ic::Check), "保存脚本", 32., false)
+            button(&t, BtnKind::Primary, Some(Ic::Check), save_label, 32., false)
                 .id("coll-scripts-save")
                 .on_click(cx.listener(|this, _, _, cx| this.save_collection_scripts(cx))),
         );
 
+    let mut panel = col()
+        .w(px(760.))
+        .rounded(px(14.))
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.line)
+        .overflow_hidden()
+        .child(header);
+    if let Some(tabs) = tabs_el {
+        panel = panel.child(tabs);
+    }
     div()
+        .id("collection-config-backdrop")
         .absolute()
         .inset_0()
         .flex()
         .items_center()
         .justify_center()
         .bg(rgba(0x040912a6))
+        .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, _| {}))
+        .on_mouse_down(MouseButton::Right, cx.listener(|_, _, _, _| {}))
         .child(
-            col()
-                .w(px(720.))
-                .rounded(px(14.))
-                .bg(t.panel)
+            panel
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(384.))
+                        .overflow_hidden()
+                        .child(body),
+                )
+                .child(note)
+                .child(footer),
+        )
+        .into_any_element()
+}
+
+fn collection_tab_id(tab: CollectionModalTab) -> &'static str {
+    match tab {
+        CollectionModalTab::Scripts => "scripts",
+        CollectionModalTab::Variables => "variables",
+        CollectionModalTab::Auth => "auth",
+        CollectionModalTab::Description => "description",
+    }
+}
+
+/// Compact input used inside the collection config modal.
+fn modal_input(
+    entity: &Entity<gpui_kit::component::input::InputState>,
+    t: &Tokens,
+    mono_font: bool,
+    color: Rgba,
+) -> Div {
+    let input = Input::new(entity)
+        .appearance(false)
+        .bordered(false)
+        .focus_bordered(false)
+        .h(px(26.))
+        .w_full()
+        .text_size(px(11.5))
+        .text_color(color);
+    let input = if mono_font {
+        input.font_family(MONO_FONT)
+    } else {
+        input
+    };
+    row()
+        .h(px(28.))
+        .px(px(7.))
+        .rounded(px(6.))
+        .bg(t.input)
+        .border_1()
+        .border_color(t.line)
+        .child(div().flex_1().min_w(px(0.)).child(input))
+}
+
+fn collection_variables_pane(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let header = row()
+        .h(px(30.))
+        .px(px(10.))
+        .gap(px(8.))
+        .bg(t.bg_2)
+        .border_t_1()
+        .border_b_1()
+        .border_color(t.line)
+        .child(div().w(px(16.)).child(normal("启用", 10.5, t.text_faint)))
+        .child(div().w(px(150.)).child(normal("变量名", 10.5, t.text_faint)))
+        .child(div().w(px(210.)).child(normal("值", 10.5, t.text_faint)))
+        .child(div().w(px(58.)).child(normal("类型", 10.5, t.text_faint)))
+        .child(div().flex_1().child(normal("说明", 10.5, t.text_faint)))
+        .child(div().w(px(24.)));
+
+    let mut rows = col().w_full();
+    if app.collection_var_rows.is_empty() {
+        rows = rows.child(
+            row()
+                .h(px(76.))
+                .justify_center()
+                .child(normal(
+                    "暂无集合变量，点击下方「添加变量」创建",
+                    11.5,
+                    t.text_faint,
+                )),
+        );
+    }
+    for (idx, row_data) in app.collection_var_rows.iter().enumerate() {
+        let is_secret = row_data.secret;
+        let hidden_secret = is_secret && !app.reveal_secrets;
+        let mut line = row()
+            .h(px(42.))
+            .px(px(10.))
+            .gap(px(8.))
+            .border_b_1()
+            .border_color(t.line);
+
+        let check_box = if row_data.enabled {
+            div()
+                .flex_none()
+                .size(px(15.))
+                .rounded(px(4.))
+                .bg(t.accent)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(Ic::Check, t.on_accent, 10.))
+        } else {
+            div()
+                .flex_none()
+                .size(px(15.))
+                .rounded(px(4.))
+                .bg(t.input)
+                .border_1()
+                .border_color(t.line_3)
+        };
+        line = line.child(
+            div()
+                .id(SharedString::from(format!("coll-var-check-{idx}")))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_collection_variable_enabled(idx, cx);
+                }))
+                .child(check_box),
+        );
+        line = line.child(
+            div()
+                .w(px(150.))
+                .child(modal_input(&row_data.key, &t, true, t.text)),
+        );
+
+        let eye_btn = if is_secret {
+            let ic = if app.reveal_secrets {
+                Ic::Eye
+            } else {
+                Ic::EyeOff
+            };
+            Some(
+                div()
+                    .id(SharedString::from(format!("coll-var-eye-{idx}")))
+                    .flex_none()
+                    .cursor_pointer()
+                    .rounded(px(6.))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_reveal_secrets(cx)))
+                    .child(icon_btn(ic, t.text_faint, 12., 22., t.panel_2)),
+            )
+        } else {
+            None
+        };
+        if hidden_secret {
+            let mut v = row()
+                .w(px(210.))
+                .gap(px(6.))
+                .child(mono("••••••••••••", 12., t.text_2, FontWeight::NORMAL));
+            v = v.child(div().flex_1());
+            if let Some(eye) = eye_btn {
+                v = v.child(eye);
+            }
+            line = line.child(v);
+        } else {
+            let mut v = row().w(px(210.)).gap(px(6.)).child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(modal_input(&row_data.value, &t, true, t.text_2)),
+            );
+            if let Some(eye) = eye_btn {
+                v = v.child(eye);
+            }
+            line = line.child(v);
+        }
+
+        let type_el = if is_secret {
+            row()
+                .flex_none()
+                .h(px(20.))
+                .px(px(5.))
+                .gap(px(3.))
+                .rounded(px(5.))
+                .bg(t.warn_soft)
+                .child(icon(Ic::Lock, t.warn_text, 10.))
+                .child(txt("Secret", 9.5, t.warn_text, FontWeight::SEMIBOLD))
+        } else {
+            tag(&t, t.text_muted, t.panel_2, "默认")
+        };
+        line = line.child(
+            row().w(px(58.)).child(
+                div()
+                    .id(SharedString::from(format!("coll-var-type-{idx}")))
+                    .cursor_pointer()
+                    .rounded(px(5.))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_collection_variable_secret(idx, cx);
+                    }))
+                    .child(type_el),
+            ),
+        );
+        line = line.child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .child(modal_input(&row_data.desc, &t, false, t.text_muted)),
+        );
+        line = line.child(
+            div()
+                .id(SharedString::from(format!("coll-var-del-{idx}")))
+                .cursor_pointer()
+                .rounded(px(7.))
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.delete_collection_variable(idx, cx)),
+                )
+                .child(icon_btn(Ic::Trash, t.text_faint, 12., 24., t.danger_soft)),
+        );
+        rows = rows.child(line);
+    }
+
+    let add_row = row()
+        .id("coll-var-add")
+        .h(px(34.))
+        .px(px(10.))
+        .gap(px(6.))
+        .rounded(px(8.))
+        .border_1()
+        .border_dashed()
+        .border_color(t.line_2)
+        .cursor_pointer()
+        .hover(move |s| s.bg(t.bg_2))
+        .on_click(cx.listener(|this, _, window, cx| this.add_collection_variable(window, cx)))
+        .child(icon(Ic::Plus, t.text_muted, 12.))
+        .child(normal("添加变量", 11.5, t.text_muted));
+
+    col()
+        .px(px(16.))
+        .pt(px(4.))
+        .gap(px(10.))
+        .child(
+            div()
+                .w_full()
+                .rounded(px(10.))
+                .bg(t.code_bg)
                 .border_1()
                 .border_color(t.line)
                 .overflow_hidden()
                 .child(header)
                 .child(
                     col()
-                        .px(px(16.))
-                        .pt(px(8.))
-                        .gap(px(12.))
-                        .child(pane(
-                            "集合 Pre-request Script",
-                            "先于请求级 Pre-request 执行",
-                            &app.collection_pre_script_input,
-                        ))
-                        .child(pane(
-                            "集合 Tests · Post-response",
-                            "先于请求级 Tests 执行",
-                            &app.collection_test_script_input,
-                        )),
+                        .id("coll-vars-scroll")
+                        .max_h(px(280.))
+                        .overflow_y_scroll()
+                        .child(rows),
+                ),
+        )
+        .child(add_row)
+        .into_any_element()
+}
+
+fn collection_auth_pane(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let kind_chip = |kind: AuthKind, label: &'static str| -> AnyElement {
+        let active = app.collection_auth_kind == kind;
+        let base = row()
+            .id(SharedString::from(format!("cauth-kind-{}", kind.id())))
+            .h(px(28.))
+            .px(px(9.))
+            .gap(px(5.))
+            .rounded(px(7.))
+            .border_1()
+            .cursor_pointer()
+            .on_click(
+                cx.listener(move |this, _, _, cx| this.set_collection_auth_kind(kind, cx)),
+            );
+        let chip = if active {
+            base.bg(t.accent_soft)
+                .border_color(t.accent_line)
+                .child(icon(Ic::Check, t.accent_text, 10.))
+                .child(semibold(label, 11.5, t.text))
+        } else {
+            base.bg(t.input)
+                .border_color(t.line)
+                .child(normal(label, 11.5, t.text_muted))
+        };
+        chip.into_any_element()
+    };
+    let loc_chip = |location: AuthLocation, label: &'static str| -> AnyElement {
+        let active = app.collection_auth_location == location;
+        let id = match location {
+            AuthLocation::Header => "cauth-loc-header",
+            AuthLocation::Query => "cauth-loc-query",
+        };
+        let base = row()
+            .id(id)
+            .h(px(34.))
+            .px(px(10.))
+            .justify_center()
+            .rounded(px(8.))
+            .border_1()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_collection_auth_location(location, cx)
+            }));
+        let chip = if active {
+            base.bg(t.accent_soft)
+                .border_color(t.accent_line)
+                .child(semibold(label, 11.5, t.accent_text))
+        } else {
+            base.bg(t.input)
+                .border_color(t.line)
+                .child(normal(label, 11.5, t.text_muted))
+        };
+        chip.into_any_element()
+    };
+
+    let mut form = col()
+        .w_full()
+        .gap(px(10.))
+        .child(
+            row()
+                .gap(px(8.))
+                .child(kind_chip(AuthKind::None, "无授权"))
+                .child(kind_chip(AuthKind::Bearer, "Bearer Token"))
+                .child(kind_chip(AuthKind::Basic, "Basic Auth"))
+                .child(kind_chip(AuthKind::ApiKey, "API Key")),
+        );
+
+    match app.collection_auth_kind {
+        AuthKind::None | AuthKind::Inherit => {
+            form = form.child(hint_text(
+                &t,
+                "集合未配置授权：请求的授权方式为「继承集合」时不会注入任何授权信息。选择上方类型后，所有继承集合授权的请求都会自动带上。",
+            ));
+        }
+        AuthKind::Bearer => {
+            form = form
+                .child(
+                    col()
+                        .gap(px(6.))
+                        .child(field_label(&t, "Token"))
+                        .child(form_input(&app.collection_auth_token_input, &t, true)),
                 )
-                .child(note)
-                .child(footer),
+                .child(hint_text(
+                    &t,
+                    "支持 {{变量}}，可引用环境变量或集合变量；发送时自动添加 Authorization: Bearer <token>。",
+                ));
+        }
+        AuthKind::Basic => {
+            form = form
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "用户名"))
+                                .child(form_input(&app.collection_auth_user_input, &t, true)),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "密码"))
+                                .child(form_input(&app.collection_auth_pass_input, &t, true)),
+                        ),
+                )
+                .child(hint_text(
+                    &t,
+                    "支持 {{变量}}；发送时自动添加 Authorization: Basic <base64(用户名:密码)>。",
+                ));
+        }
+        AuthKind::ApiKey => {
+            form = form
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Key 名称"))
+                                .child(form_input(&app.collection_auth_key_name_input, &t, true)),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Key 值"))
+                                .child(form_input(&app.collection_auth_key_value_input, &t, true)),
+                        )
+                        .child(
+                            col()
+                                .flex_none()
+                                .gap(px(6.))
+                                .child(field_label(&t, "添加到"))
+                                .child(
+                                    row()
+                                        .gap(px(6.))
+                                        .child(loc_chip(AuthLocation::Header, "Header"))
+                                        .child(loc_chip(AuthLocation::Query, "Query Param")),
+                                ),
+                        ),
+                )
+                .child(hint_text(
+                    &t,
+                    "支持 {{变量}}；Header 方式追加到请求头，Query 方式追加到 URL 查询参数。",
+                ));
+        }
+    }
+
+    div()
+        .px(px(16.))
+        .pt(px(4.))
+        .child(div().w_full().child(form))
+        .into_any_element()
+}
+
+fn collection_description_pane(app: &ApilogueApp, t: &Tokens) -> AnyElement {
+    let t = *t;
+    col()
+        .px(px(16.))
+        .pt(px(4.))
+        .gap(px(8.))
+        .child(
+            div()
+                .w_full()
+                .h(px(230.))
+                .rounded(px(10.))
+                .bg(t.code_bg)
+                .border_1()
+                .border_color(t.line)
+                .overflow_hidden()
+                .child(
+                    div().size_full().px(px(10.)).py(px(8.)).child(
+                        Textarea::new(&app.collection_description_input)
+                            .appearance(false)
+                            .bordered(false)
+                            .h(px(210.))
+                            .w_full()
+                            .text_size(px(12.))
+                            .text_color(t.code_fg),
+                    ),
+                ),
         )
         .into_any_element()
 }

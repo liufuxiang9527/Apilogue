@@ -8,7 +8,7 @@ use apilogue_core::{
     build_url_with_query, export_postman_collection, export_postman_environment,
     parse_postman_environment, parse_query, Body, FormField, KeyValue, Method, PostmanAuth,
     PostmanBody, PostmanCollection, PostmanEnvValue, PostmanEnvironment, PostmanFormField,
-    PostmanRequest, RequestSpec,
+    PostmanRequest, PostmanVariable, RequestSpec,
 };
 use apilogue_storage::{
     apply_bundle, bundle_from_state, bundle_to_json, parse_bundle_json, AppStateData, AuthData,
@@ -93,6 +93,8 @@ pub enum AuthKind {
     Bearer,
     Basic,
     ApiKey,
+    /// Use the owning collection's auth (COL-06).
+    Inherit,
 }
 
 impl AuthKind {
@@ -102,6 +104,7 @@ impl AuthKind {
             AuthKind::Bearer => "bearer",
             AuthKind::Basic => "basic",
             AuthKind::ApiKey => "api_key",
+            AuthKind::Inherit => "inherit",
         }
     }
 
@@ -110,6 +113,7 @@ impl AuthKind {
             "bearer" => AuthKind::Bearer,
             "basic" => AuthKind::Basic,
             "api_key" => AuthKind::ApiKey,
+            "inherit" => AuthKind::Inherit,
             _ => AuthKind::None,
         }
     }
@@ -120,6 +124,27 @@ impl AuthKind {
             AuthKind::Bearer => Some("Bearer"),
             AuthKind::Basic => Some("Basic"),
             AuthKind::ApiKey => Some("API Key"),
+            AuthKind::Inherit => Some("继承"),
+        }
+    }
+}
+
+/// Tabs of the collection configuration modal (COL-06).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CollectionModalTab {
+    Scripts,
+    Variables,
+    Auth,
+    Description,
+}
+
+impl CollectionModalTab {
+    pub fn label(self) -> &'static str {
+        match self {
+            CollectionModalTab::Scripts => "脚本",
+            CollectionModalTab::Variables => "变量",
+            CollectionModalTab::Auth => "授权",
+            CollectionModalTab::Description => "描述",
         }
     }
 }
@@ -510,7 +535,10 @@ fn seed_request(
         },
         form_fields: Vec::new(),
         binary_path: String::new(),
-        auth: AuthData::default(),
+        auth: AuthData {
+            kind: "inherit".into(),
+            ..AuthData::default()
+        },
         timeout_ms: 30_000,
         follow_redirects: true,
     }
@@ -523,6 +551,15 @@ pub fn default_collections() -> Vec<CollectionData> {
         CollectionData {
             id: "col-users".into(),
             name: "用户服务".into(),
+            description: "用户管理接口示例：列表、详情、创建与删除。".into(),
+            auth: AuthData::default(),
+            variables: vec![var(
+                "user_id",
+                "usr_8f3a2c",
+                "示例用户 ID（集合变量）",
+                false,
+                true,
+            )],
             pre_request_script: String::new(),
             test_script: String::new(),
             folders: Vec::new(),
@@ -564,6 +601,15 @@ pub fn default_collections() -> Vec<CollectionData> {
         CollectionData {
             id: "col-orders".into(),
             name: "订单服务".into(),
+            description: "订单接口示例：创建、详情与取消订单。".into(),
+            auth: AuthData::default(),
+            variables: vec![var(
+                "order_id",
+                "ord_20261226",
+                "示例订单 ID（集合变量）",
+                false,
+                true,
+            )],
             pre_request_script: String::new(),
             test_script: String::new(),
             folders: Vec::new(),
@@ -597,6 +643,15 @@ pub fn default_collections() -> Vec<CollectionData> {
         CollectionData {
             id: "col-auth".into(),
             name: "认证接口".into(),
+            description: "登录与刷新 Token 接口示例。".into(),
+            auth: AuthData::default(),
+            variables: vec![var(
+                "refresh_token",
+                "rt_demo_refresh_token",
+                "示例刷新令牌（集合变量）",
+                true,
+                true,
+            )],
             pre_request_script: String::new(),
             test_script: String::new(),
             folders: Vec::new(),
@@ -713,8 +768,22 @@ pub struct ApilogueApp {
     /// Collection-level Pre-request / Tests script modal.
     pub show_collection_scripts: bool,
     pub script_target: Option<ScriptTarget>,
+    /// Active tab of the collection config modal (COL-06).
+    pub collection_modal_tab: CollectionModalTab,
     pub collection_pre_script_input: Entity<TextareaState>,
     pub collection_test_script_input: Entity<TextareaState>,
+    /// Editable collection description (Markdown, COL-06).
+    pub collection_description_input: Entity<TextareaState>,
+    /// Editable collection-level auth (COL-06).
+    pub collection_auth_kind: AuthKind,
+    pub collection_auth_location: AuthLocation,
+    pub collection_auth_token_input: Entity<InputState>,
+    pub collection_auth_user_input: Entity<InputState>,
+    pub collection_auth_pass_input: Entity<InputState>,
+    pub collection_auth_key_name_input: Entity<InputState>,
+    pub collection_auth_key_value_input: Entity<InputState>,
+    /// Editable collection variable rows inside the config modal (COL-06).
+    pub collection_var_rows: Vec<EnvVarRow>,
     /// Import workflow state (Postman Collection or OpenAPI/Swagger source).
     pub import_source: ImportSource,
     pub import_path_input: Entity<InputState>,
@@ -837,6 +906,7 @@ pub struct ApilogueApp {
     _env_subscriptions: Vec<Subscription>,
     _param_subscriptions: Vec<Subscription>,
     _form_subscriptions: Vec<Subscription>,
+    _collection_var_subscriptions: Vec<Subscription>,
 }
 
 impl ApilogueApp {
@@ -1038,6 +1108,53 @@ impl ApilogueApp {
                 .rows(8)
                 .placeholder("集合级 Tests Script（先于请求级 Tests 执行）")
         });
+        let collection_description_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(10)
+                .placeholder("集合说明（Markdown）：接口分组说明、鉴权方式、注意事项…")
+        });
+        let collection_auth_token_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("集合 Bearer Token，支持 {{变量}}")
+        });
+        let collection_auth_user_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("用户名，支持 {{变量}}")
+        });
+        let collection_auth_pass_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("密码，支持 {{变量}}")
+        });
+        let collection_auth_key_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("例如 X-API-Key")
+        });
+        let collection_auth_key_value_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Key 值，支持 {{变量}}")
+        });
+        let mut collection_field_subs = Vec::new();
+        collection_field_subs.push(cx.subscribe_in(
+            &collection_description_input,
+            window,
+            |_this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
+        for input in [
+            &collection_auth_token_input,
+            &collection_auth_user_input,
+            &collection_auth_pass_input,
+            &collection_auth_key_name_input,
+            &collection_auth_key_value_input,
+        ] {
+            collection_field_subs.push(cx.subscribe_in(
+                input,
+                window,
+                |_this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ));
+        }
         let mut script_subs = Vec::new();
         for input in [&pre_script_input, &test_script_input] {
             script_subs.push(cx.subscribe_in(
@@ -1358,6 +1475,7 @@ impl ApilogueApp {
         ];
         subscriptions.extend(script_subs);
         subscriptions.extend(form_subs);
+        subscriptions.extend(collection_field_subs);
 
         let mut environments = saved.environments;
         if environments.is_empty() {
@@ -1387,8 +1505,18 @@ impl ApilogueApp {
             test_script_input,
             show_collection_scripts: false,
             script_target: None,
+            collection_modal_tab: CollectionModalTab::Scripts,
             collection_pre_script_input,
             collection_test_script_input,
+            collection_description_input,
+            collection_auth_kind: AuthKind::None,
+            collection_auth_location: AuthLocation::Header,
+            collection_auth_token_input,
+            collection_auth_user_input,
+            collection_auth_pass_input,
+            collection_auth_key_name_input,
+            collection_auth_key_value_input,
+            collection_var_rows: Vec::new(),
             import_source: ImportSource::Postman,
             import_path_input,
             import_preview: None,
@@ -1477,6 +1605,7 @@ impl ApilogueApp {
             _env_subscriptions: Vec::new(),
             _param_subscriptions: Vec::new(),
             _form_subscriptions: Vec::new(),
+            _collection_var_subscriptions: Vec::new(),
         };
         app.rebuild_form_rows(&saved_form_fields, window, cx);
         app.rebuild_env_rows(window, cx);
@@ -1534,6 +1663,39 @@ impl ApilogueApp {
             .map(|c| c.id.clone())
     }
 
+    /// Collection that owns the currently active request (if any).
+    pub fn active_collection(&self) -> Option<&CollectionData> {
+        let id = self.active_request.as_deref()?;
+        self.collections
+            .iter()
+            .find(|c| c.requests.iter().any(|r| r.id == id))
+    }
+
+    /// Auth currently typed in the request editor's Auth tab.
+    fn editor_auth_data(&self, cx: &App) -> AuthData {
+        AuthData {
+            kind: self.auth_kind.id().to_string(),
+            token: self.auth_token_input.read(cx).value().to_string(),
+            username: self.auth_user_input.read(cx).value().to_string(),
+            password: self.auth_pass_input.read(cx).value().to_string(),
+            api_key_name: self.auth_key_name_input.read(cx).value().to_string(),
+            api_key_value: self.auth_key_value_input.read(cx).value().to_string(),
+            api_key_in: self.auth_location.id().to_string(),
+        }
+    }
+
+    /// Auth that will actually be applied for the active editor request:
+    /// explicit request auth, or the owning collection's auth when "继承".
+    pub fn effective_editor_auth(&self, cx: &App) -> AuthData {
+        if self.auth_kind == AuthKind::Inherit {
+            self.active_collection()
+                .map(|c| concrete_auth(&c.auth))
+                .unwrap_or_default()
+        } else {
+            concrete_auth(&self.editor_auth_data(cx))
+        }
+    }
+
     /// Mark the editor dirty and mirror its fields into the active saved request.
     pub fn mark_dirty(&mut self, cx: &App) {
         self.dirty = true;
@@ -1550,15 +1712,7 @@ impl ApilogueApp {
         let url = self.url_input.read(cx).value().to_string();
         let headers_text = self.headers_input.read(cx).value().to_string();
         let body_text = self.body_input.read(cx).value().to_string();
-        let auth = AuthData {
-            kind: self.auth_kind.id().to_string(),
-            token: self.auth_token_input.read(cx).value().to_string(),
-            username: self.auth_user_input.read(cx).value().to_string(),
-            password: self.auth_pass_input.read(cx).value().to_string(),
-            api_key_name: self.auth_key_name_input.read(cx).value().to_string(),
-            api_key_value: self.auth_key_value_input.read(cx).value().to_string(),
-            api_key_in: self.auth_location.id().to_string(),
-        };
+        let auth = self.editor_auth_data(cx);
         let body_mode = self.request_body_kind.id().to_string();
         let form_fields = self.current_form_fields(cx);
         let binary_path = self.binary_path_input.read(cx).value().to_string();
@@ -1693,6 +1847,7 @@ impl ApilogueApp {
             test_script: String::new(),
             folders: Vec::new(),
             requests: Vec::new(),
+            ..Default::default()
         });
         self.collapsed_collections.clear();
         self.persist(cx);
@@ -1799,17 +1954,39 @@ impl ApilogueApp {
         cx.notify();
     }
 
-    /// Open the collection-level script editor modal for `collection_id`.
+    /// Open the collection configuration modal on the Scripts tab (COL-06).
     pub fn open_collection_scripts(
         &mut self,
         collection_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(col) = self.collections.iter().find(|c| c.id == collection_id) else {
+        self.open_collection_config(
+            collection_id,
+            CollectionModalTab::Scripts,
+            window,
+            cx,
+        );
+    }
+
+    /// Open the collection configuration modal on a specific tab (COL-06).
+    pub fn open_collection_config(
+        &mut self,
+        collection_id: &str,
+        tab: CollectionModalTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(col) = self
+            .collections
+            .iter()
+            .find(|c| c.id == collection_id)
+            .cloned()
+        else {
             return;
         };
         let target = ScriptTarget::Collection(collection_id.to_string());
+        self.collection_modal_tab = tab;
         self.load_script_modal(
             target,
             col.pre_request_script.clone(),
@@ -1817,6 +1994,27 @@ impl ApilogueApp {
             window,
             cx,
         );
+        self.collection_description_input
+            .update(cx, |s, cx| s.set_value(col.description.clone(), window, cx));
+        let collection_auth = concrete_auth(&col.auth);
+        self.collection_auth_kind = AuthKind::from_id(&collection_auth.kind);
+        if self.collection_auth_kind == AuthKind::Inherit {
+            self.collection_auth_kind = AuthKind::None;
+        }
+        self.collection_auth_location = AuthLocation::from_id(&collection_auth.api_key_in);
+        self.collection_auth_token_input
+            .update(cx, |s, cx| s.set_value(collection_auth.token.clone(), window, cx));
+        self.collection_auth_user_input
+            .update(cx, |s, cx| s.set_value(collection_auth.username.clone(), window, cx));
+        self.collection_auth_pass_input
+            .update(cx, |s, cx| s.set_value(collection_auth.password.clone(), window, cx));
+        self.collection_auth_key_name_input.update(cx, |s, cx| {
+            s.set_value(collection_auth.api_key_name.clone(), window, cx)
+        });
+        self.collection_auth_key_value_input.update(cx, |s, cx| {
+            s.set_value(collection_auth.api_key_value.clone(), window, cx)
+        });
+        self.rebuild_collection_var_rows(&col.variables, window, cx);
     }
 
     /// Open the folder-level script editor modal for `folder_id`.
@@ -1835,6 +2033,7 @@ impl ApilogueApp {
         let Some((pre, test)) = found else {
             return;
         };
+        self.collection_modal_tab = CollectionModalTab::Scripts;
         let target = ScriptTarget::Folder(folder_id.to_string());
         self.load_script_modal(target, pre, test, window, cx);
     }
@@ -1842,7 +2041,120 @@ impl ApilogueApp {
     pub fn close_collection_scripts(&mut self, cx: &mut Context<Self>) {
         self.show_collection_scripts = false;
         self.script_target = None;
+        self.collection_var_rows.clear();
+        self._collection_var_subscriptions.clear();
         cx.notify();
+    }
+
+    pub fn set_collection_modal_tab(&mut self, tab: CollectionModalTab, cx: &mut Context<Self>) {
+        if matches!(self.script_target, Some(ScriptTarget::Folder(_))) {
+            return;
+        }
+        self.collection_modal_tab = tab;
+        cx.notify();
+    }
+
+    pub fn set_collection_auth_kind(&mut self, kind: AuthKind, cx: &mut Context<Self>) {
+        if kind == AuthKind::Inherit {
+            return;
+        }
+        self.collection_auth_kind = kind;
+        cx.notify();
+    }
+
+    pub fn set_collection_auth_location(
+        &mut self,
+        location: AuthLocation,
+        cx: &mut Context<Self>,
+    ) {
+        self.collection_auth_location = location;
+        cx.notify();
+    }
+
+    /// Rebuild the editable collection variable rows for `vars`.
+    fn rebuild_collection_var_rows(
+        &mut self,
+        vars: &[VariableData],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.collection_var_rows.clear();
+        self._collection_var_subscriptions.clear();
+        for v in vars {
+            self.push_collection_var_row(v.clone(), window, cx);
+        }
+        cx.notify();
+    }
+
+    fn push_collection_var_row(
+        &mut self,
+        v: VariableData,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = cx.new(|cx| InputState::new(window, cx).default_value(v.key));
+        let value = cx.new(|cx| InputState::new(window, cx).default_value(v.value));
+        let desc = cx.new(|cx| InputState::new(window, cx).default_value(v.description));
+        for input in [&key, &value, &desc] {
+            let sub = cx.subscribe_in(
+                input,
+                window,
+                |_this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            );
+            self._collection_var_subscriptions.push(sub);
+        }
+        self.collection_var_rows.push(EnvVarRow {
+            enabled: v.enabled,
+            secret: v.secret,
+            key,
+            value,
+            desc,
+        });
+    }
+
+    pub fn add_collection_variable(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let v = var("", "", "", false, true);
+        self.push_collection_var_row(v, window, cx);
+        cx.notify();
+    }
+
+    pub fn delete_collection_variable(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.collection_var_rows.len() {
+            self.collection_var_rows.remove(index);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_collection_variable_enabled(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(row) = self.collection_var_rows.get_mut(index) {
+            row.enabled = !row.enabled;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_collection_variable_secret(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(row) = self.collection_var_rows.get_mut(index) {
+            row.secret = !row.secret;
+            cx.notify();
+        }
+    }
+
+    /// Snapshot of the editable collection variable rows in the config modal.
+    pub fn current_collection_variables(&self, cx: &App) -> Vec<VariableData> {
+        self.collection_var_rows
+            .iter()
+            .map(|row| VariableData {
+                key: row.key.read(cx).value().to_string(),
+                value: row.value.read(cx).value().to_string(),
+                description: row.desc.read(cx).value().to_string(),
+                secret: row.secret,
+                enabled: row.enabled,
+            })
+            .collect()
     }
 
     pub fn save_collection_scripts(&mut self, cx: &mut Context<Self>) {
@@ -1854,9 +2166,35 @@ impl ApilogueApp {
         let test = self.collection_test_script_input.read(cx).value().to_string();
         match target {
             ScriptTarget::Collection(cid) => {
+                let description = self
+                    .collection_description_input
+                    .read(cx)
+                    .value()
+                    .to_string();
+                let auth = AuthData {
+                    kind: self.collection_auth_kind.id().to_string(),
+                    token: self.collection_auth_token_input.read(cx).value().to_string(),
+                    username: self.collection_auth_user_input.read(cx).value().to_string(),
+                    password: self.collection_auth_pass_input.read(cx).value().to_string(),
+                    api_key_name: self
+                        .collection_auth_key_name_input
+                        .read(cx)
+                        .value()
+                        .to_string(),
+                    api_key_value: self
+                        .collection_auth_key_value_input
+                        .read(cx)
+                        .value()
+                        .to_string(),
+                    api_key_in: self.collection_auth_location.id().to_string(),
+                };
+                let variables = self.current_collection_variables(cx);
                 if let Some(col) = self.collections.iter_mut().find(|c| c.id == cid) {
                     col.pre_request_script = pre;
                     col.test_script = test;
+                    col.description = description;
+                    col.auth = auth;
+                    col.variables = variables;
                 }
             }
             ScriptTarget::Folder(fid) => {
@@ -1871,6 +2209,8 @@ impl ApilogueApp {
         }
         self.show_collection_scripts = false;
         self.script_target = None;
+        self.collection_var_rows.clear();
+        self._collection_var_subscriptions.clear();
         self.persist(cx);
         cx.notify();
     }
@@ -2219,7 +2559,11 @@ impl ApilogueApp {
             binary_path: String::new(),
             pre_request_script: String::new(),
             test_script: String::new(),
-            auth: AuthData::default(),
+            // New requests inherit the collection-level auth by default (COL-06).
+            auth: AuthData {
+                kind: "inherit".into(),
+                ..AuthData::default()
+            },
             timeout_ms: 30_000,
             follow_redirects: true,
         });
@@ -2478,39 +2822,33 @@ impl ApilogueApp {
         }
         let mut url = url_text;
         let mut basic_auth = None;
-        match self.auth_kind {
-            AuthKind::None => {}
+        let auth = self.effective_editor_auth(cx);
+        let auth_location = AuthLocation::from_id(&auth.api_key_in);
+        match AuthKind::from_id(&auth.kind) {
+            AuthKind::None | AuthKind::Inherit => {}
             AuthKind::Bearer => {
-                let token = self.auth_token_input.read(cx).value().trim().to_string();
+                let token = auth.token.trim().to_string();
                 if !token.is_empty() && !header_exists(&headers, "authorization") {
                     headers.push(KeyValue::new("Authorization", format!("Bearer {token}")));
                 }
             }
             AuthKind::Basic => {
-                let user = self.auth_user_input.read(cx).value().to_string();
-                let pass = self.auth_pass_input.read(cx).value().to_string();
-                if !user.is_empty() || !pass.is_empty() {
-                    basic_auth = Some((user, pass));
+                if !auth.username.is_empty() || !auth.password.is_empty() {
+                    basic_auth = Some((auth.username.clone(), auth.password.clone()));
                 }
             }
             AuthKind::ApiKey => {
-                let name = self
-                    .auth_key_name_input
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .to_string();
-                let value = self.auth_key_value_input.read(cx).value().to_string();
-                if !name.is_empty() && !value.is_empty() {
-                    match self.auth_location {
+                let name = auth.api_key_name.trim().to_string();
+                if !name.is_empty() && !auth.api_key_value.is_empty() {
+                    match auth_location {
                         AuthLocation::Header => {
                             if !header_exists(&headers, &name) {
-                                headers.push(KeyValue::new(name, value));
+                                headers.push(KeyValue::new(name, auth.api_key_value.clone()));
                             }
                         }
                         AuthLocation::Query => {
                             let mut params = parse_query(&url);
-                            params.push(KeyValue::new(name, value));
+                            params.push(KeyValue::new(name, auth.api_key_value.clone()));
                             url = build_url_with_query(&url, &params);
                         }
                     }
@@ -2655,6 +2993,7 @@ impl ApilogueApp {
                 test_script: String::new(),
                 folders: Vec::new(),
                 requests: Vec::new(),
+                ..Default::default()
             });
             target = self.collections.last().map(|c| c.id.clone());
         }
@@ -2837,9 +3176,9 @@ impl ApilogueApp {
         .detach();
     }
 
-    /// Confirm the previewed Postman collection: create a new collection, an
-    /// environment for collection variables, and keep scripts verbatim.
-    pub fn submit_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Confirm the previewed Postman collection: create a new collection with
+    /// its variables / auth / scripts and keep request scripts verbatim.
+    pub fn submit_import(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(preview) = self.import_preview.clone() else {
             return;
         };
@@ -2973,30 +3312,21 @@ impl ApilogueApp {
                 .map(|(k, v)| format!("{k}: {v}"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            let auth = match &r.auth {
-                Some(apilogue_core::PostmanAuth::Bearer { token }) => AuthData {
-                    kind: "bearer".into(),
-                    token: token.clone(),
+            let explicit_collection_auth = col_data
+                .auth
+                .as_ref()
+                .filter(|a| !matches!(a, PostmanAuth::NoAuth));
+            let auth = if explicit_collection_auth.is_some()
+                && r.auth.as_ref() == explicit_collection_auth
+            {
+                // The Postman request inherited the collection auth: keep the
+                // inheritance link instead of copying credentials.
+                AuthData {
+                    kind: "inherit".into(),
                     ..AuthData::default()
-                },
-                Some(apilogue_core::PostmanAuth::Basic { username, password }) => AuthData {
-                    kind: "basic".into(),
-                    username: username.clone(),
-                    password: password.clone(),
-                    ..AuthData::default()
-                },
-                Some(apilogue_core::PostmanAuth::ApiKey {
-                    key,
-                    value,
-                    in_query,
-                }) => AuthData {
-                    kind: "api_key".into(),
-                    api_key_name: key.clone(),
-                    api_key_value: value.clone(),
-                    api_key_in: if *in_query { "query".into() } else { "header".into() },
-                    ..AuthData::default()
-                },
-                _ => AuthData::default(),
+                }
+            } else {
+                postman_auth_to_auth_data(r.auth.as_ref())
             };
             if !r.pre_request_script.trim().is_empty() {
                 scripts += 1;
@@ -3034,10 +3364,29 @@ impl ApilogueApp {
             scripts += 1;
         }
         let request_count = requests.len();
+        // Postman collection variables now live on the collection itself
+        // (COL-06: pm.collectionVariables / {{name}} resolution).
+        let variables: Vec<VariableData> = col_data
+            .variables
+            .iter()
+            .filter(|v| !v.key.trim().is_empty())
+            .map(|v| VariableData {
+                key: v.key.trim().to_string(),
+                value: v.value.clone(),
+                description: "Postman 集合变量".into(),
+                secret: false,
+                enabled: true,
+            })
+            .collect();
+        let variable_count = variables.len();
+        let collection_auth = postman_auth_to_auth_data(col_data.auth.as_ref());
         let collection_id = new_id("col");
         self.collections.push(CollectionData {
             id: collection_id.clone(),
             name: collection_name.clone(),
+            description: col_data.description.clone(),
+            auth: collection_auth,
+            variables,
             pre_request_script: col_data.pre_request_script.clone(),
             test_script: col_data.test_script.clone(),
             folders,
@@ -3045,46 +3394,12 @@ impl ApilogueApp {
         });
         self.collapsed_collections.clear();
 
-        let mut env_name: Option<String> = None;
-        let mut variable_count = 0usize;
-        if !col_data.variables.is_empty() {
-            let mut name = format!("{base_name} 变量");
-            let mut n = 2;
-            while self.environments.iter().any(|e| e.name == name) {
-                name = format!("{base_name} 变量 ({n})");
-                n += 1;
-            }
-            let variables: Vec<VariableData> = col_data
-                .variables
-                .iter()
-                .map(|v| VariableData {
-                    key: v.key.clone(),
-                    value: v.value.clone(),
-                    description: "Postman 集合变量".into(),
-                    secret: false,
-                    enabled: true,
-                })
-                .collect();
-            variable_count = variables.len();
-            self.sync_viewed_scope(cx);
-            let env_id = new_id("env");
-            self.environments.push(EnvironmentData {
-                id: env_id.clone(),
-                name: name.clone(),
-                variables,
-            });
-            self.active_environment = env_id;
-            self.viewing_global = false;
-            self.rebuild_env_rows(window, cx);
-            env_name = Some(name);
-        }
-
         self.import_preview = None;
         self.import_error = None;
         self.import_done = Some(ImportDone {
             collection_name,
             requests: request_count,
-            env_name,
+            env_name: None,
             variables: variable_count,
             scripts,
             warnings,
@@ -3798,7 +4113,8 @@ impl ApilogueApp {
         let job_index = self.runner_done;
         let req_index = job_index % collection.requests.len();
         let iteration = job_index / collection.requests.len() + 1;
-        let request = collection.requests[req_index].clone();
+        let mut request = collection.requests[req_index].clone();
+        request.auth = effective_request_auth(&collection, &request);
         let request_id = request.id.clone();
         let run_id = self.runner_run_id;
         let job_delay_ms = self.runner_delay_ms;
@@ -3808,7 +4124,7 @@ impl ApilogueApp {
             .as_ref()
             .and_then(|data| data.rows.get(iteration.saturating_sub(1)).cloned())
             .unwrap_or_default();
-        let mut vars = self.active_variable_map(cx);
+        let mut vars = self.variable_map_for(Some(&collection.id), cx);
         for (key, value) in &iteration_data {
             vars.insert(key.clone(), value.clone());
         }
@@ -3818,8 +4134,9 @@ impl ApilogueApp {
                 vars.insert("base_url".to_string(), base.to_string());
             }
         }
-        let mut script_vars = self.script_variables(cx);
+        let mut script_vars = self.script_variables_for(Some(&collection.id), cx);
         script_vars.iteration_data = iteration_data;
+        let mutation_cid = collection.id.clone();
         cx.notify();
         let (collection_pre_script, collection_test_script) =
             inherited_scripts_for_request(&collection, &request);
@@ -3845,7 +4162,12 @@ impl ApilogueApp {
                     return;
                 }
                 if !output.mutations.is_empty() {
-                    this.apply_script_mutations(&output.mutations, window, cx);
+                    this.apply_script_mutations(
+                        &output.mutations,
+                        Some(&mutation_cid),
+                        window,
+                        cx,
+                    );
                 }
                 this.runner_done += 1;
                 let result = output.result;
@@ -4700,16 +5022,27 @@ impl ApilogueApp {
         cx.notify();
     }
 
-    /// Resolve variables in scope order: global < active environment (enabled only).
-    pub fn active_variable_map(&self, cx: &App) -> BTreeMap<String, String> {
-        let mut vars = BTreeMap::new();
+    /// Snapshot of the three variable scopes for `collection_id`: globals,
+    /// collection variables (enabled only) and active environment (enabled only).
+    fn variable_scopes(
+        &self,
+        collection_id: Option<&str>,
+        cx: &App,
+    ) -> (
+        BTreeMap<String, String>,
+        BTreeMap<String, String>,
+        BTreeMap<String, String>,
+    ) {
+        let mut globals = BTreeMap::new();
+        let mut collection = BTreeMap::new();
+        let mut environment = BTreeMap::new();
         if self.viewing_global {
             // globals currently live in `env_rows`; the active env lives in `environments`.
             for row in &self.env_rows {
                 let key = row.key.read(cx).value().to_string();
                 let key = key.trim();
                 if row.enabled && !key.is_empty() {
-                    vars.insert(key.to_string(), row.value.read(cx).value().to_string());
+                    globals.insert(key.to_string(), row.value.read(cx).value().to_string());
                 }
             }
             if let Some(env) = self
@@ -4720,7 +5053,7 @@ impl ApilogueApp {
                 for v in &env.variables {
                     let key = v.key.trim();
                     if v.enabled && !key.is_empty() {
-                        vars.insert(key.to_string(), v.value.clone());
+                        environment.insert(key.to_string(), v.value.clone());
                     }
                 }
             }
@@ -4728,18 +5061,43 @@ impl ApilogueApp {
             for g in &self.globals {
                 let key = g.key.trim();
                 if g.enabled && !key.is_empty() {
-                    vars.insert(key.to_string(), g.value.clone());
+                    globals.insert(key.to_string(), g.value.clone());
                 }
             }
             for row in &self.env_rows {
                 let key = row.key.read(cx).value().to_string();
                 let key = key.trim();
                 if row.enabled && !key.is_empty() {
-                    vars.insert(key.to_string(), row.value.read(cx).value().to_string());
+                    environment.insert(key.to_string(), row.value.read(cx).value().to_string());
                 }
             }
         }
-        vars
+        if let Some(col) = collection_id.and_then(|cid| self.collections.iter().find(|c| c.id == cid)) {
+            for v in &col.variables {
+                let key = v.key.trim();
+                if v.enabled && !key.is_empty() {
+                    collection.insert(key.to_string(), v.value.clone());
+                }
+            }
+        }
+        (globals, collection, environment)
+    }
+
+    /// Resolve variables for a specific collection in scope order:
+    /// global < collection variables < active environment (COL-06).
+    pub fn variable_map_for(
+        &self,
+        collection_id: Option<&str>,
+        cx: &App,
+    ) -> BTreeMap<String, String> {
+        let (globals, collection, environment) = self.variable_scopes(collection_id, cx);
+        merge_variable_scopes(globals, collection, environment)
+    }
+
+    /// Resolve variables in scope order: global < collection < active environment.
+    pub fn active_variable_map(&self, cx: &App) -> BTreeMap<String, String> {
+        let cid = self.active_collection().map(|c| c.id.clone());
+        self.variable_map_for(cid.as_deref(), cx)
     }
 
     pub fn enable_count(&self, env: &EnvironmentData) -> usize {
@@ -5513,44 +5871,16 @@ impl ApilogueApp {
         cx.notify();
     }
 
-    fn script_variables(&self, cx: &App) -> apilogue_script::ScriptVariables {
-        let mut environment = BTreeMap::new();
-        let mut globals = BTreeMap::new();
-        if self.viewing_global {
-            for row in &self.env_rows {
-                let key = row.key.read(cx).value().trim().to_string();
-                if row.enabled && !key.is_empty() {
-                    globals.insert(key, row.value.read(cx).value().to_string());
-                }
-            }
-            if let Some(env) = self
-                .environments
-                .iter()
-                .find(|e| e.id == self.active_environment)
-            {
-                for v in &env.variables {
-                    if v.enabled && !v.key.trim().is_empty() {
-                        environment.insert(v.key.trim().to_string(), v.value.clone());
-                    }
-                }
-            }
-        } else {
-            for g in &self.globals {
-                if g.enabled && !g.key.trim().is_empty() {
-                    globals.insert(g.key.trim().to_string(), g.value.clone());
-                }
-            }
-            for row in &self.env_rows {
-                let key = row.key.read(cx).value().trim().to_string();
-                if row.enabled && !key.is_empty() {
-                    environment.insert(key, row.value.read(cx).value().to_string());
-                }
-            }
-        }
+    fn script_variables_for(
+        &self,
+        collection_id: Option<&str>,
+        cx: &App,
+    ) -> apilogue_script::ScriptVariables {
+        let (globals, collection, environment) = self.variable_scopes(collection_id, cx);
         apilogue_script::ScriptVariables {
             environment,
             globals,
-            collection: BTreeMap::new(),
+            collection,
             iteration_data: BTreeMap::new(),
             local: BTreeMap::new(),
         }
@@ -5577,16 +5907,22 @@ impl ApilogueApp {
         }
     }
 
-    /// Apply variable mutations requested by a script (environment / globals).
+    /// Apply variable mutations requested by a script (environment / globals /
+    /// collection variables). `collection_id` picks which collection receives
+    /// `pm.collectionVariables` writes (active request's collection by default).
     fn apply_script_mutations(
         &mut self,
         mutations: &[apilogue_script::VariableMutation],
+        collection_id: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let mut changed = false;
         let mut touched_env = false;
         let mut touched_globals = false;
+        let target_collection = collection_id
+            .map(str::to_string)
+            .or_else(|| self.active_collection().map(|c| c.id.clone()));
         for m in mutations {
             let key = m.key.trim().to_string();
             if key.is_empty() {
@@ -5630,6 +5966,28 @@ impl ApilogueApp {
                     changed = true;
                     touched_globals = true;
                 }
+                "collection" => {
+                    if let Some(col) = target_collection
+                        .as_deref()
+                        .and_then(|cid| self.collections.iter_mut().find(|c| c.id == cid))
+                    {
+                        match &m.value {
+                            Some(value) => {
+                                if let Some(existing) =
+                                    col.variables.iter_mut().find(|v| v.key == key)
+                                {
+                                    existing.value = value.clone();
+                                    existing.enabled = true;
+                                } else {
+                                    col.variables
+                                        .push(var(&key, value, "由脚本设置", false, true));
+                                }
+                            }
+                            None => col.variables.retain(|v| v.key != key),
+                        }
+                        changed = true;
+                    }
+                }
                 _ => {}
             }
         }
@@ -5655,13 +6013,14 @@ impl ApilogueApp {
 
         let raw_url = self.url_input.read(cx).value().to_string();
         let history_request = self.editor_request_snapshot(cx);
+        let active_cid = self.active_collection().map(|c| c.id.clone());
         let (collection_pre_script, collection_test_script) = self.active_inherited_scripts();
         let request_pre_script = self.pre_script_input.read(cx).value().to_string();
         // SCR-02: collection scripts run first, then request-level scripts.
         let pre_script = compose_script(&[&collection_pre_script, &request_pre_script]);
         if !pre_script.trim().is_empty() {
             let script_req = self.script_request_snapshot(cx);
-            let script_vars = self.script_variables(cx);
+            let script_vars = self.script_variables_for(active_cid.as_deref(), cx);
             let outcome = apilogue_script::run_script(
                 &pre_script,
                 apilogue_script::ScriptPhase::PreRequest,
@@ -5673,7 +6032,12 @@ impl ApilogueApp {
             self.script_logs.extend(outcome.logs);
             self.test_results.extend(outcome.tests);
             if !outcome.mutations.is_empty() {
-                self.apply_script_mutations(&outcome.mutations, window, cx);
+                self.apply_script_mutations(
+                    &outcome.mutations,
+                    active_cid.as_deref(),
+                    window,
+                    cx,
+                );
             }
             if let Some(err) = outcome.error {
                 let first_line = err.lines().next().unwrap_or(&err).to_string();
@@ -5750,7 +6114,7 @@ impl ApilogueApp {
         spec.timeout_ms = Some(timeout_ms);
         spec.follow_redirects = self.follow_redirects;
 
-        let mut vars = self.active_variable_map(cx);
+        let mut vars = self.variable_map_for(active_cid.as_deref(), cx);
         // Developer/demo override, e.g. point {{base_url}} at a local test server.
         if let Ok(base) = std::env::var("APILOGUE_BASE_URL") {
             let base = base.trim();
@@ -5763,15 +6127,16 @@ impl ApilogueApp {
         if let Some(w) = timeout_warning {
             pre_warnings.push(w);
         }
+        let effective_auth = self.effective_editor_auth(cx);
         apply_auth(
             &mut spec,
-            self.auth_kind,
-            self.auth_location,
-            &self.auth_token_input.read(cx).value(),
-            &self.auth_user_input.read(cx).value(),
-            &self.auth_pass_input.read(cx).value(),
-            &self.auth_key_name_input.read(cx).value(),
-            &self.auth_key_value_input.read(cx).value(),
+            AuthKind::from_id(&effective_auth.kind),
+            AuthLocation::from_id(&effective_auth.api_key_in),
+            &effective_auth.token,
+            &effective_auth.username,
+            &effective_auth.password,
+            &effective_auth.api_key_name,
+            &effective_auth.api_key_value,
             &vars,
             &mut pre_warnings,
         );
@@ -5798,6 +6163,7 @@ impl ApilogueApp {
                         .map(|bytes| String::from_utf8_lossy(bytes).to_string()),
                 };
                 let history_snapshot = history_request;
+                let script_cid = active_cid.clone();
                 let background = cx.background_spawn(async move { apilogue_http::send(&prepared) });
                 cx.spawn_in(window, async move |this, cx| {
                     let result = background.await;
@@ -5812,7 +6178,7 @@ impl ApilogueApp {
                                     response_time_ms: data.elapsed_ms as u64,
                                     response_size: data.body_bytes_len,
                                 };
-                                let vars = this.script_variables(cx);
+                                let vars = this.script_variables_for(script_cid.as_deref(), cx);
                                 let outcome = apilogue_script::run_script(
                                     &test_script,
                                     apilogue_script::ScriptPhase::Tests,
@@ -5824,7 +6190,12 @@ impl ApilogueApp {
                                 this.script_logs.extend(outcome.logs);
                                 this.test_results.extend(outcome.tests);
                                 if !outcome.mutations.is_empty() {
-                                    this.apply_script_mutations(&outcome.mutations, window, cx);
+                                    this.apply_script_mutations(
+                                        &outcome.mutations,
+                                        script_cid.as_deref(),
+                                        window,
+                                        cx,
+                                    );
                                 }
                                 if let Some(err) = outcome.error {
                                     this.script_error = Some(format!("Tests 脚本错误：{err}"));
@@ -6416,23 +6787,47 @@ fn apply_mutations_to_maps(
                 }
                 None => {
                     script_vars.environment.remove(&key);
-                    if let Some(global) = script_vars.globals.get(&key) {
+                    if let Some(value) = script_vars.collection.get(&key) {
+                        vars.insert(key, value.clone());
+                    } else if let Some(global) = script_vars.globals.get(&key) {
                         vars.insert(key, global.clone());
                     } else {
                         vars.remove(&key);
                     }
                 }
             },
-            "globals" => match &m.value {
+            "collection" => match &m.value {
                 Some(value) => {
-                    script_vars.globals.insert(key.clone(), value.clone());
+                    script_vars.collection.insert(key.clone(), value.clone());
                     if !script_vars.environment.contains_key(&key) {
                         vars.insert(key, value.clone());
                     }
                 }
                 None => {
-                    script_vars.globals.remove(&key);
+                    script_vars.collection.remove(&key);
                     if !script_vars.environment.contains_key(&key) {
+                        if let Some(global) = script_vars.globals.get(&key) {
+                            vars.insert(key, global.clone());
+                        } else {
+                            vars.remove(&key);
+                        }
+                    }
+                }
+            },
+            "globals" => match &m.value {
+                Some(value) => {
+                    script_vars.globals.insert(key.clone(), value.clone());
+                    if !script_vars.environment.contains_key(&key)
+                        && !script_vars.collection.contains_key(&key)
+                    {
+                        vars.insert(key, value.clone());
+                    }
+                }
+                None => {
+                    script_vars.globals.remove(&key);
+                    if !script_vars.environment.contains_key(&key)
+                        && !script_vars.collection.contains_key(&key)
+                    {
                         vars.remove(&key);
                     }
                 }
@@ -7173,6 +7568,53 @@ fn folder_chain_for<'a>(
     chain
 }
 
+/// Merge variable scopes in priority order: global < collection < environment.
+fn merge_variable_scopes(
+    mut globals: BTreeMap<String, String>,
+    collection: BTreeMap<String, String>,
+    environment: BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    globals.extend(collection);
+    globals.extend(environment);
+    globals
+}
+
+/// Collection-level auth treating empty / inherited kinds as "no auth".
+fn concrete_auth(auth: &AuthData) -> AuthData {
+    if auth.kind.is_empty() || auth.kind == "inherit" {
+        AuthData::default()
+    } else {
+        auth.clone()
+    }
+}
+
+/// Effective auth of a saved request: requests whose auth kind is `inherit`
+/// use their collection's auth; all others use their own config (COL-06).
+fn effective_request_auth(collection: &CollectionData, request: &RequestData) -> AuthData {
+    if request.auth.kind == "inherit" {
+        concrete_auth(&collection.auth)
+    } else {
+        concrete_auth(&request.auth)
+    }
+}
+
+/// Human-readable label of an auth config, used by the collection config UI.
+pub fn describe_auth(auth: &AuthData) -> String {
+    match AuthKind::from_id(&auth.kind) {
+        AuthKind::Bearer => "Bearer Token".to_string(),
+        AuthKind::Basic => "Basic Auth".to_string(),
+        AuthKind::ApiKey => {
+            let name = auth.api_key_name.trim();
+            if name.is_empty() {
+                "API Key".to_string()
+            } else {
+                format!("API Key（{name}）")
+            }
+        }
+        AuthKind::None | AuthKind::Inherit => "无授权".to_string(),
+    }
+}
+
 /// Scripts inherited by a request from its collection and folder ancestors
 /// (collection -> outermost folder -> ... -> innermost folder).
 fn inherited_scripts_for_request(
@@ -7508,15 +7950,15 @@ mod tests {
     // Import explicitly: `use super::*` would pull gpui's `test` macro into scope
     // and shadow the built-in `#[test]` attribute.
     use super::{
-        apply_auth, build_runner_html_report, build_runner_junit_report, build_runner_report,
-        collection_to_postman, compose_script, curl_name_from_url,
-        default_collections, default_open_tabs, describe_bundle_summary, ensure_import_folder,
-        folder_path_names, format_raw_headers, header_exists, history_matches, history_request_name,
-        html_preview_text,
-        inherited_scripts_for_request, merge_dotenv_vars, next_tab_index, parse_headers_text,
-        parse_runner_delay, postman_collection_file_name, postman_environment_file_name, request_in,
-        search_workspace, AuthKind, AuthLocation, HistoryEntry, RunResult, SearchAction, SearchKind,
-        VariableData,
+        apply_auth, apply_mutations_to_maps, auth_data_to_postman, build_runner_html_report,
+        build_runner_junit_report, build_runner_report, collection_to_postman, compose_script,
+        curl_name_from_url, default_collections, default_open_tabs, describe_auth,
+        describe_bundle_summary, effective_request_auth, ensure_import_folder, folder_path_names,
+        format_raw_headers, header_exists, history_matches, history_request_name,
+        html_preview_text, inherited_scripts_for_request, merge_dotenv_vars, merge_variable_scopes,
+        next_tab_index, parse_headers_text, parse_runner_delay, postman_auth_to_auth_data,
+        postman_collection_file_name, postman_environment_file_name, request_in, search_workspace,
+        AuthKind, AuthLocation, HistoryEntry, RunResult, SearchAction, SearchKind, VariableData,
     };
     use apilogue_storage::{BundleApplySummary, EnvironmentData, FolderData};
     use apilogue_core::{
@@ -7688,6 +8130,22 @@ mod tests {
         let active = request_in(&collections, "req-users-create").unwrap();
         assert_eq!(active.method, "POST");
         assert!(serde_json::from_str::<serde_json::Value>(&active.body_text).is_ok());
+
+        // COL-06: sample collections ship collection variables and requests inherit auth.
+        let users = collections
+            .iter()
+            .find(|c| c.id == "col-users")
+            .expect("users collection");
+        assert!(users.variables.iter().any(|v| v.key == "user_id" && v.enabled));
+        assert!(users.requests.iter().all(|r| r.auth.kind == "inherit"));
+        let auth_col = collections
+            .iter()
+            .find(|c| c.id == "col-auth")
+            .expect("auth collection");
+        assert!(auth_col
+            .variables
+            .iter()
+            .any(|v| v.key == "refresh_token" && v.secret));
 
         let tabs = default_open_tabs(&collections);
         assert_eq!(tabs.first().map(String::as_str), Some("req-users-create"));
@@ -8014,6 +8472,28 @@ mod tests {
         let collection = CollectionData {
             id: "col-export".into(),
             name: "导出测试".into(),
+            description: "导出说明".into(),
+            auth: AuthData {
+                kind: "bearer".into(),
+                token: "{{token}}".into(),
+                ..AuthData::default()
+            },
+            variables: vec![
+                VariableData {
+                    key: "user_id".into(),
+                    value: "42".into(),
+                    description: "用户 ID".into(),
+                    secret: false,
+                    enabled: true,
+                },
+                VariableData {
+                    key: "disabled_var".into(),
+                    value: "x".into(),
+                    description: String::new(),
+                    secret: false,
+                    enabled: false,
+                },
+            ],
             pre_request_script: "console.log('collection pre');".into(),
             test_script: "tests[\"collection ok\"] = true;".into(),
             folders: vec![FolderData {
@@ -8086,6 +8566,20 @@ mod tests {
         let parsed = parse_postman_collection(&exported).unwrap();
         assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
         assert_eq!(parsed.name, "导出测试");
+        assert_eq!(parsed.description, "导出说明");
+        assert_eq!(
+            parsed.auth,
+            Some(PostmanAuth::Bearer {
+                token: "{{token}}".into()
+            })
+        );
+        assert_eq!(
+            parsed.variables,
+            vec![apilogue_core::PostmanVariable {
+                key: "user_id".into(),
+                value: "42".into(),
+            }]
+        );
         assert_eq!(parsed.pre_request_script, "console.log('collection pre');");
         assert_eq!(parsed.test_script, "tests[\"collection ok\"] = true;");
         assert_eq!(parsed.requests.len(), 2);
@@ -8172,6 +8666,7 @@ mod tests {
                 folder("f3", "三级", Some("f2"), "f3();", "f3t();"),
             ],
             requests: Vec::new(),
+            ..Default::default()
         };
         let at = |folder_id: Option<&str>| RequestData {
             folder_id: folder_id.map(str::to_string),
@@ -8273,6 +8768,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            ..Default::default()
         }];
         let environments = vec![EnvironmentData {
             id: "dev".into(),
@@ -8413,6 +8909,219 @@ mod tests {
         );
         assert_eq!(notes.len(), 2);
     }
+
+    #[test]
+    fn effective_auth_inherits_collection_and_explicit_requests_override() {
+        let collection = CollectionData {
+            id: "c".into(),
+            name: "集合".into(),
+            auth: AuthData {
+                kind: "bearer".into(),
+                token: "{{token}}".into(),
+                ..AuthData::default()
+            },
+            ..Default::default()
+        };
+        let inherit = RequestData {
+            auth: AuthData {
+                kind: "inherit".into(),
+                ..AuthData::default()
+            },
+            ..Default::default()
+        };
+        let effective = effective_request_auth(&collection, &inherit);
+        assert_eq!(effective.kind, "bearer");
+        assert_eq!(effective.token, "{{token}}");
+
+        let explicit = RequestData {
+            auth: AuthData {
+                kind: "basic".into(),
+                username: "alice".into(),
+                password: "pw".into(),
+                ..AuthData::default()
+            },
+            ..Default::default()
+        };
+        let effective = effective_request_auth(&collection, &explicit);
+        assert_eq!(effective.kind, "basic");
+        assert_eq!(effective.username, "alice");
+
+        // No collection auth / collection set to inherit => resolves to none.
+        assert_eq!(effective_request_auth(&CollectionData::default(), &inherit).kind, "none");
+        let mut no_auth = collection.clone();
+        no_auth.auth = AuthData::default();
+        assert_eq!(effective_request_auth(&no_auth, &inherit).kind, "none");
+        let mut inherit_collection = collection.clone();
+        inherit_collection.auth = AuthData {
+            kind: "inherit".into(),
+            ..AuthData::default()
+        };
+        assert_eq!(
+            effective_request_auth(&inherit_collection, &inherit).kind,
+            "none"
+        );
+
+        assert_eq!(describe_auth(&collection.auth), "Bearer Token");
+        assert_eq!(
+            describe_auth(&AuthData {
+                kind: "api_key".into(),
+                api_key_name: "X-Key".into(),
+                ..AuthData::default()
+            }),
+            "API Key（X-Key）"
+        );
+        assert_eq!(describe_auth(&AuthData::default()), "无授权");
+        assert_eq!(
+            describe_auth(&AuthData {
+                kind: "inherit".into(),
+                ..AuthData::default()
+            }),
+            "无授权"
+        );
+    }
+
+    #[test]
+    fn variable_scopes_merge_global_collection_and_environment_in_priority_order() {
+        let globals = BTreeMap::from([
+            ("a".to_string(), "global-a".to_string()),
+            ("b".to_string(), "global-b".to_string()),
+            ("c".to_string(), "global-c".to_string()),
+        ]);
+        let collection = BTreeMap::from([
+            ("b".to_string(), "collection-b".to_string()),
+            ("c".to_string(), "collection-c".to_string()),
+            ("d".to_string(), "collection-d".to_string()),
+        ]);
+        let environment = BTreeMap::from([
+            ("c".to_string(), "env-c".to_string()),
+            ("e".to_string(), "env-e".to_string()),
+        ]);
+        let merged = merge_variable_scopes(globals, collection, environment);
+        assert_eq!(merged.get("a").map(String::as_str), Some("global-a"));
+        assert_eq!(merged.get("b").map(String::as_str), Some("collection-b"));
+        assert_eq!(merged.get("c").map(String::as_str), Some("env-c"));
+        assert_eq!(merged.get("d").map(String::as_str), Some("collection-d"));
+        assert_eq!(merged.get("e").map(String::as_str), Some("env-e"));
+    }
+
+    #[test]
+    fn collection_variable_mutations_shadow_and_fall_back_across_scopes() {
+        let mut vars = BTreeMap::from([
+            ("g".to_string(), "g0".to_string()),
+            ("c".to_string(), "col-c".to_string()),
+            ("ci".to_string(), "col-i".to_string()),
+            ("e".to_string(), "env-e".to_string()),
+        ]);
+        let mut sv = apilogue_script::ScriptVariables {
+            globals: BTreeMap::from([
+                ("g".to_string(), "g0".to_string()),
+                ("c".to_string(), "global-c".to_string()),
+            ]),
+            collection: BTreeMap::from([
+                ("c".to_string(), "col-c".to_string()),
+                ("ci".to_string(), "col-i".to_string()),
+            ]),
+            environment: BTreeMap::from([("e".to_string(), "env-e".to_string())]),
+            ..Default::default()
+        };
+        let m = |scope: &str, key: &str, value: Option<&str>| {
+            apilogue_script::VariableMutation {
+                scope: scope.into(),
+                key: key.into(),
+                value: value.map(str::to_string),
+            }
+        };
+        // Updating a collection variable is visible unless an env var shadows it.
+        apply_mutations_to_maps(
+            &[
+                m("collection", "c", Some("col-c2")),
+                m("collection", "e", Some("col-e")),
+            ],
+            &mut vars,
+            &mut sv,
+        );
+        assert_eq!(sv.collection["c"], "col-c2");
+        assert_eq!(vars["c"], "col-c2");
+        assert_eq!(sv.collection["e"], "col-e");
+        assert_eq!(vars["e"], "env-e");
+        // Unsetting a collection variable falls back to globals / env.
+        apply_mutations_to_maps(
+            &[
+                m("collection", "c", None),
+                m("collection", "e", None),
+            ],
+            &mut vars,
+            &mut sv,
+        );
+        assert_eq!(sv.collection.get("c"), None);
+        assert_eq!(vars["c"], "global-c");
+        assert_eq!(vars["e"], "env-e");
+        // Unsetting an env var falls back to the collection variable.
+        sv.collection.insert("e".to_string(), "col-e".to_string());
+        apply_mutations_to_maps(&[m("environment", "e", None)], &mut vars, &mut sv);
+        assert_eq!(sv.environment.get("e"), None);
+        assert_eq!(vars["e"], "col-e");
+        // Setting a global does not override the collection value.
+        apply_mutations_to_maps(&[m("globals", "ci", Some("global-i")), m("globals", "g", Some("g1"))], &mut vars, &mut sv);
+        assert_eq!(sv.globals["ci"], "global-i");
+        assert_eq!(vars["ci"], "col-i");
+        assert_eq!(vars["g"], "g1");
+    }
+
+    #[test]
+    fn postman_collection_auth_and_inherit_roundtrip_helpers() {
+        let bearer = AuthData {
+            kind: "bearer".into(),
+            token: "{{token}}".into(),
+            ..AuthData::default()
+        };
+        assert_eq!(
+            auth_data_to_postman(&bearer, true),
+            Some(PostmanAuth::Bearer {
+                token: "{{token}}".into()
+            })
+        );
+        let inherit = AuthData {
+            kind: "inherit".into(),
+            ..AuthData::default()
+        };
+        assert_eq!(auth_data_to_postman(&inherit, true), None);
+        assert_eq!(auth_data_to_postman(&AuthData::default(), false), None);
+        assert_eq!(
+            auth_data_to_postman(&AuthData::default(), true),
+            Some(PostmanAuth::NoAuth)
+        );
+        assert_eq!(
+            postman_auth_to_auth_data(auth_data_to_postman(&bearer, true).as_ref()),
+            bearer
+        );
+        let basic = AuthData {
+            kind: "basic".into(),
+            username: "alice".into(),
+            password: "pw".into(),
+            ..AuthData::default()
+        };
+        assert_eq!(
+            postman_auth_to_auth_data(auth_data_to_postman(&basic, true).as_ref()),
+            basic
+        );
+        let api = AuthData {
+            kind: "api_key".into(),
+            api_key_name: "X-Key".into(),
+            api_key_value: "v".into(),
+            api_key_in: "query".into(),
+            ..AuthData::default()
+        };
+        assert_eq!(
+            postman_auth_to_auth_data(auth_data_to_postman(&api, true).as_ref()),
+            api
+        );
+        assert_eq!(
+            postman_auth_to_auth_data(Some(&PostmanAuth::NoAuth)),
+            AuthData::default()
+        );
+        assert_eq!(postman_auth_to_auth_data(None), AuthData::default());
+    }
 }
 
 /// Lazily create nested folders for an imported Postman folder path and return
@@ -8463,11 +9172,61 @@ fn folder_path_names(folders: &[FolderData], folder_id: Option<&str>) -> Vec<Str
     names
 }
 
+/// Convert an effective Postman auth block into the local storage model.
+fn postman_auth_to_auth_data(auth: Option<&PostmanAuth>) -> AuthData {
+    match auth {
+        Some(PostmanAuth::Bearer { token }) => AuthData {
+            kind: "bearer".into(),
+            token: token.clone(),
+            ..AuthData::default()
+        },
+        Some(PostmanAuth::Basic { username, password }) => AuthData {
+            kind: "basic".into(),
+            username: username.clone(),
+            password: password.clone(),
+            ..AuthData::default()
+        },
+        Some(PostmanAuth::ApiKey {
+            key,
+            value,
+            in_query,
+        }) => AuthData {
+            kind: "api_key".into(),
+            api_key_name: key.clone(),
+            api_key_value: value.clone(),
+            api_key_in: if *in_query { "query".into() } else { "header".into() },
+            ..AuthData::default()
+        },
+        _ => AuthData::default(),
+    }
+}
+
+/// Convert a local auth config into a Postman auth block. `inherit` returns
+/// `None` (so requests omit `auth` and inherit collection auth in Postman).
+fn auth_data_to_postman(auth: &AuthData, explicit_none: bool) -> Option<PostmanAuth> {
+    match auth.kind.as_str() {
+        "bearer" => Some(PostmanAuth::Bearer {
+            token: auth.token.clone(),
+        }),
+        "basic" => Some(PostmanAuth::Basic {
+            username: auth.username.clone(),
+            password: auth.password.clone(),
+        }),
+        "api_key" => Some(PostmanAuth::ApiKey {
+            key: auth.api_key_name.clone(),
+            value: auth.api_key_value.clone(),
+            in_query: auth.api_key_in == "query",
+        }),
+        "none" | "" if explicit_none => Some(PostmanAuth::NoAuth),
+        _ => None,
+    }
+}
+
 /// Map a locally stored collection into the core Postman model for export (IO-03).
 fn collection_to_postman(collection: &CollectionData) -> PostmanCollection {
     PostmanCollection {
         name: collection.name.clone(),
-        description: String::new(),
+        description: collection.description.clone(),
         schema: String::new(),
         folders: collection.folders.len(),
         pre_request_script: collection.pre_request_script.clone(),
@@ -8477,8 +9236,16 @@ fn collection_to_postman(collection: &CollectionData) -> PostmanCollection {
             .iter()
             .map(|r| request_to_postman(r, &collection.folders))
             .collect(),
-        variables: Vec::new(),
-        auth: None,
+        variables: collection
+            .variables
+            .iter()
+            .filter(|v| v.enabled && !v.key.trim().is_empty())
+            .map(|v| PostmanVariable {
+                key: v.key.trim().to_string(),
+                value: v.value.clone(),
+            })
+            .collect(),
+        auth: auth_data_to_postman(&collection.auth, false),
         warnings: Vec::new(),
     }
 }
@@ -8527,21 +9294,6 @@ fn request_to_postman(req: &RequestData, folders: &[FolderData]) -> PostmanReque
             path: req.binary_path.clone(),
         },
     };
-    let auth = match req.auth.kind.as_str() {
-        "bearer" => PostmanAuth::Bearer {
-            token: req.auth.token.clone(),
-        },
-        "basic" => PostmanAuth::Basic {
-            username: req.auth.username.clone(),
-            password: req.auth.password.clone(),
-        },
-        "api_key" => PostmanAuth::ApiKey {
-            key: req.auth.api_key_name.clone(),
-            value: req.auth.api_key_value.clone(),
-            in_query: req.auth.api_key_in == "query",
-        },
-        _ => PostmanAuth::NoAuth,
-    };
     PostmanRequest {
         name: req.name.clone(),
         folder: folder_path_names(folders, req.folder_id.as_deref()),
@@ -8552,7 +9304,8 @@ fn request_to_postman(req: &RequestData, folders: &[FolderData]) -> PostmanReque
             .map(|h| (h.name, h.value))
             .collect(),
         body,
-        auth: Some(auth),
+        // Requests with `inherit` omit `auth` and inherit the collection auth.
+        auth: auth_data_to_postman(&req.auth, true),
         timeout_ms: Some(req.timeout_ms.max(1)),
         follow_redirects: req.follow_redirects,
         pre_request_script: req.pre_request_script.clone(),
@@ -8698,7 +9451,7 @@ fn apply_auth(
     warnings: &mut Vec<String>,
 ) {
     match kind {
-        AuthKind::None => {}
+        AuthKind::None | AuthKind::Inherit => {}
         AuthKind::Bearer => {
             let (token, complete) = resolve_field(token, "Bearer Token", vars, warnings);
             if !complete {

@@ -65,8 +65,8 @@ fn build_items(target: &ContextMenuTarget, app: &ApilogueApp) -> Vec<MenuItem> {
                 false,
             ),
             item(
-                Ic::Terminal,
-                "集合脚本",
+                Ic::Layers,
+                "集合配置",
                 MenuAction::OpenCollectionScripts(cid.clone()),
                 false,
             ),

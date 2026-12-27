@@ -553,6 +553,61 @@ mod tests {
     }
 
     #[test]
+    fn collection_variables_sit_between_environment_and_globals() {
+        let mut with_collection = vars();
+        with_collection
+            .collection
+            .insert("token".into(), "collection-token".into());
+        with_collection
+            .collection
+            .insert("tenant".into(), "collection-tenant".into());
+        with_collection
+            .collection
+            .insert("collection_only".into(), "c1".into());
+        let out = run_script(
+            r#"
+            pm.test("collection priority", () => {
+                pm.expect(pm.collectionVariables.get("collection_only")).to.equal("c1");
+                pm.expect(pm.collectionVariables.get("token")).to.equal("collection-token");
+                pm.expect(pm.variables.get("token")).to.equal("env-token");
+                pm.expect(pm.variables.get("tenant")).to.equal("acme");
+                pm.expect(pm.variables.replaceIn("{{collection_only}}/{{region}}")).to.equal("c1/cn");
+            });
+            pm.collectionVariables.set("collection_only", "c2");
+            pm.collectionVariables.set("fresh", "new");
+            pm.collectionVariables.unset("tenant");
+            "#,
+            ScriptPhase::Tests,
+            &req(),
+            Some(&resp()),
+            &with_collection,
+            3000,
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert!(out.tests[0].passed, "{:?}", out.tests[0].error);
+        assert_eq!(
+            out.mutations,
+            vec![
+                VariableMutation {
+                    scope: "collection".into(),
+                    key: "collection_only".into(),
+                    value: Some("c2".into()),
+                },
+                VariableMutation {
+                    scope: "collection".into(),
+                    key: "fresh".into(),
+                    value: Some("new".into()),
+                },
+                VariableMutation {
+                    scope: "collection".into(),
+                    key: "tenant".into(),
+                    value: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn pm_response_exposes_fields_headers_and_json() {
         let out = run_tests(
             r#"

@@ -812,6 +812,9 @@ pub fn export_postman_collection(collection: &PostmanCollection) -> String {
             .collect();
         root.insert("variable".into(), Value::Array(variables));
     }
+    if let Some(auth) = collection.auth.as_ref().and_then(export_auth) {
+        root.insert("auth".into(), auth);
+    }
     let events = export_events(&collection.pre_request_script, &collection.test_script);
     if !events.is_empty() {
         root.insert("event".into(), Value::Array(events));
@@ -1618,5 +1621,37 @@ mod tests {
         // Explicit `noauth` parses back as "no auth" (inherited-less).
         assert_eq!(parsed.requests[3].auth, None);
         assert_eq!(parsed.requests[4].body, collection.requests[4].body);
+    }
+
+    #[test]
+    fn export_postman_collection_writes_collection_auth_and_roundtrips_inherited_requests() {
+        let collection = PostmanCollection {
+            name: "带集合授权".into(),
+            description: "共享 Bearer".into(),
+            auth: Some(PostmanAuth::Bearer {
+                token: "{{token}}".into(),
+            }),
+            variables: vec![PostmanVariable {
+                key: "token".into(),
+                value: "tpl".into(),
+            }],
+            requests: vec![PostmanRequest {
+                name: "继承授权".into(),
+                method: "GET".into(),
+                url: "https://example.com/me".into(),
+                auth: None,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let text = export_postman_collection(&collection);
+        let root: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(root["auth"]["type"], "bearer");
+        assert_eq!(root["auth"]["bearer"][0]["key"], "token");
+        assert!(root["item"][0]["request"].get("auth").is_none());
+
+        let parsed = parse_postman_collection(&text).unwrap();
+        assert_eq!(parsed.auth, collection.auth);
+        assert_eq!(parsed.requests[0].auth, collection.auth);
     }
 }

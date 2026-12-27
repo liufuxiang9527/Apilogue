@@ -702,6 +702,15 @@ mod tests {
             collections: vec![apilogue_storage::CollectionData {
                 id: "col-users".into(),
                 name: "用户服务".into(),
+                description: String::new(),
+                auth: AuthData::default(),
+                variables: vec![apilogue_storage::VariableData {
+                    key: "user_id".into(),
+                    value: "usr_1".into(),
+                    description: String::new(),
+                    secret: false,
+                    enabled: true,
+                }],
                 pre_request_script: String::new(),
                 test_script: String::new(),
                 folders: Vec::new(),
