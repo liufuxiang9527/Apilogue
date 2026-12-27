@@ -895,6 +895,9 @@ pub struct ApilogueApp {
     pub form_rows: Vec<FormRow>,
     /// File path for the binary body kind.
     pub binary_path_input: Entity<InputState>,
+    /// Inline success / error feedback for raw request body formatting (REQ-27,
+    /// session only; cleared when the body text changes or the request switches).
+    pub body_format_feedback: Option<(bool, String)>,
     /// Pre-request / Tests scripts of the current request.
     pub pre_script_input: Entity<TextareaState>,
     pub test_script_input: Entity<TextareaState>,
@@ -1665,6 +1668,7 @@ impl ApilogueApp {
             window,
             |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
                 InputEvent::Change => {
+                    this.body_format_feedback = None;
                     this.mark_dirty(cx);
                     cx.notify();
                 }
@@ -1907,6 +1911,7 @@ impl ApilogueApp {
             request_body_kind: saved_body_kind,
             form_rows: Vec::new(),
             binary_path_input,
+            body_format_feedback: None,
             pre_script_input,
             test_script_input,
             show_collection_scripts: false,
@@ -2343,6 +2348,7 @@ impl ApilogueApp {
         self.rebuild_path_rows(&req.path_vars, window, cx);
         self.warnings.clear();
         self.script_snippet_notice = None;
+        self.body_format_feedback = None;
         self.dirty = false;
         self.curl_copied = false;
         self.clean_request_snapshot = Some(req.clone());
@@ -6361,8 +6367,82 @@ impl ApilogueApp {
             return;
         }
         self.request_body_kind = kind;
+        self.body_format_feedback = None;
         self.mark_dirty(cx);
         cx.notify();
+    }
+
+    /// Format the raw request body as JSON or XML (REQ-27). Invalid syntax keeps
+    /// the body unchanged and reports line / column in the inline strip + Toast.
+    pub fn format_request_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.request_body_kind != RequestBodyKind::Raw {
+            let message = "仅 raw 请求体支持格式化".to_string();
+            self.body_format_feedback = Some((false, message.clone()));
+            self.push_toast(ToastTone::Error, message, cx);
+            cx.notify();
+            return;
+        }
+        let text = self.body_input.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            self.body_format_feedback = Some((false, "请求体为空，无法格式化".to_string()));
+            cx.notify();
+            return;
+        }
+        match apilogue_core::format_request_body(&text) {
+            Ok((formatted, kind)) => {
+                self.body_input
+                    .update(cx, |state, cx| state.set_value(formatted.clone(), window, cx));
+                self.body_format_feedback = Some((
+                    true,
+                    format!("已格式化 {kind}（保留字段顺序、转义与数字写法）"),
+                ));
+                self.mark_dirty(cx);
+                self.push_toast(ToastTone::Success, format!("已格式化 {kind} 请求体"), cx);
+                cx.notify();
+            }
+            Err(err) => {
+                let message = err.to_string();
+                self.body_format_feedback = Some((false, message.clone()));
+                self.push_toast(ToastTone::Error, message, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Minify the raw JSON request body (REQ-07 / REQ-27).
+    pub fn minify_request_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.request_body_kind != RequestBodyKind::Raw {
+            let message = "仅 raw 请求体支持 JSON 压缩".to_string();
+            self.body_format_feedback = Some((false, message.clone()));
+            self.push_toast(ToastTone::Error, message, cx);
+            cx.notify();
+            return;
+        }
+        let text = self.body_input.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            self.body_format_feedback = Some((false, "请求体为空，无法压缩".to_string()));
+            cx.notify();
+            return;
+        }
+        match apilogue_core::minify_json(&text) {
+            Ok(minified) => {
+                let before = text.chars().count();
+                let after = minified.chars().count();
+                self.body_input
+                    .update(cx, |state, cx| state.set_value(minified, window, cx));
+                self.body_format_feedback =
+                    Some((true, format!("已压缩 JSON（{before} → {after} 字符）")));
+                self.mark_dirty(cx);
+                self.push_toast(ToastTone::Success, "已压缩 JSON 请求体", cx);
+                cx.notify();
+            }
+            Err(err) => {
+                let message = err.to_string();
+                self.body_format_feedback = Some((false, message.clone()));
+                self.push_toast(ToastTone::Error, message, cx);
+                cx.notify();
+            }
+        }
     }
 
     pub fn add_form_row(&mut self, is_file: bool, window: &mut Window, cx: &mut Context<Self>) {

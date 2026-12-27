@@ -1766,6 +1766,7 @@ fn request_panel(
                 .gap(px(6.))
                 .child(
                     row()
+                        .id("req-format-body")
                         .h(px(24.))
                         .px(px(8.))
                         .gap(px(5.))
@@ -1773,8 +1774,31 @@ fn request_panel(
                         .bg(t.panel)
                         .border_1()
                         .border_color(t.line)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.panel_2))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.format_request_body(window, cx)
+                        }))
                         .child(icon(Ic::Braces, t.text_muted, 12.))
                         .child(normal("格式化", 11., t.text_muted)),
+                )
+                .child(
+                    row()
+                        .id("req-minify-body")
+                        .h(px(24.))
+                        .px(px(8.))
+                        .gap(px(5.))
+                        .rounded(px(6.))
+                        .bg(t.panel)
+                        .border_1()
+                        .border_color(t.line)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.panel_2))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.minify_request_body(window, cx)
+                        }))
+                        .child(icon(Ic::Min, t.text_muted, 12.))
+                        .child(normal("压缩", 11., t.text_muted)),
                 )
                 .child(
                     row()
@@ -2007,13 +2031,45 @@ fn body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
         RequestBodyKind::Binary => binary_body_editor(app, &t, cx),
     };
 
-    col()
+    let feedback: Option<AnyElement> = app.body_format_feedback.as_ref().map(|(ok, message)| {
+        let (fg, bg, border, ic) = if *ok {
+            (t.ok_text, t.ok_soft, alpha_hex(0x34d399, 0.28), Ic::Check)
+        } else {
+            (
+                t.danger_text,
+                t.danger_soft,
+                alpha_hex(0xf87171, 0.28),
+                Ic::Alert,
+            )
+        };
+        row()
+            .flex_none()
+            .mb(px(6.))
+            .px(px(9.))
+            .py(px(6.))
+            .gap(px(6.))
+            .rounded(px(8.))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .child(icon(ic, fg, 12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(paragraph(message.clone(), 10.5, fg)),
+            )
+            .into_any_element()
+    });
+    let mut container = col()
         .flex_1()
         .min_h(px(0.))
         .w_full()
-        .child(switcher)
-        .child(content)
-        .into_any_element()
+        .child(switcher);
+    if let Some(feedback) = feedback {
+        container = container.child(feedback);
+    }
+    container.child(content).into_any_element()
 }
 
 fn raw_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {

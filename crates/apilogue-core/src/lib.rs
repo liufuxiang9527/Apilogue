@@ -10,6 +10,7 @@ use std::time::Duration;
 mod cookie;
 mod curl;
 mod dotenv;
+mod format;
 mod model;
 mod openapi;
 mod path;
@@ -26,6 +27,9 @@ pub use cookie::{
 };
 pub use curl::{export_curl, parse_curl, CurlFormField, CurlRequest};
 pub use dotenv::{format_dotenv, parse_dotenv, DotEnvFile};
+pub use format::{
+    format_json, format_request_body, format_xml, minify_json, FormatError,
+};
 pub use model::{guess_content_type, human_size, Body, FormField, KeyValue, Method, RequestSpec};
 pub use openapi::parse_openapi_document;
 pub use path::{
