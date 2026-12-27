@@ -8,7 +8,7 @@ use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
 use std::fmt;
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -41,6 +41,18 @@ pub struct HttpResponseData {
     pub elapsed_ms: u128,
     /// Size of the (decompressed) body in bytes.
     pub body_bytes_len: usize,
+    /// Size of the encoded payload read from the wire before decompression
+    /// (RES-18; equals `body_bytes_len` when no Content-Encoding was used).
+    pub wire_bytes_len: usize,
+    /// Content-Encoding tokens actually decoded, in the order they were
+    /// applied by the server (e.g. `["gzip"]`); empty when identity.
+    pub encodings: Vec<String>,
+    /// Set when decompression failed / is unsupported and the raw payload was
+    /// kept as a fallback (RES-18).
+    pub encoding_note: Option<String>,
+    /// True when charset decoding produced replacement characters (invalid
+    /// byte sequences for the selected encoding; RES-18).
+    pub decode_error: bool,
     /// Estimated size of the final response status line + headers in bytes.
     pub headers_bytes_len: usize,
     /// Time from sending the final hop until response headers arrived.
@@ -103,6 +115,11 @@ fn client() -> &'static Client {
     CLIENT.get_or_init(|| {
         Client::builder()
             .redirect(Policy::none())
+            // RES-18: decompress manually so the wire size is measured and
+            // gzip/deflate/br bombs stay capped by `max_body_bytes`.
+            .no_gzip()
+            .no_brotli()
+            .no_deflate()
             .user_agent(concat!("Apilogue/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("failed to build HTTP client")
@@ -182,6 +199,13 @@ pub fn send_with_limit(
     let mut method = reqwest::Method::from_bytes(req.method.as_str().as_bytes())
         .map_err(|e| HttpError::RequestBuild(e.to_string()))?;
     let mut headers = header_map(&req.headers)?;
+    // Ask for compressed responses unless the caller set Accept-Encoding.
+    if !headers.contains_key(reqwest::header::ACCEPT_ENCODING) {
+        headers.insert(
+            reqwest::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, deflate, br"),
+        );
+    }
     let mut current_url = req.url.clone();
     let mut body = req.body.clone();
     let mut redirects: Vec<RedirectHop> = Vec::new();
@@ -279,27 +303,79 @@ pub fn send_with_limit(
             .map(|(_, v)| v.clone())
             .unwrap_or_default();
         let charset_label = parse_charset(&content_type);
-        // Stream the (already decompressed by reqwest) body up to the limit so a
-        // gzip bomb cannot allocate unbounded memory (RES-11 / RES-18).
+        // RES-18: read the encoded payload first (bounded), then decompress
+        // gzip / deflate / brotli manually with the same hard output cap so
+        // decompression bombs cannot allocate unbounded memory.
         let mut reader = response.take(max_body_bytes as u64 + 1);
-        let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes).map_err(map_io_body_error)?;
-        let body_truncated = bytes.len() > max_body_bytes;
+        let mut wire_bytes = Vec::new();
+        reader.read_to_end(&mut wire_bytes).map_err(map_io_body_error)?;
+        let mut body_truncated = wire_bytes.len() > max_body_bytes;
         if body_truncated {
-            bytes.truncate(max_body_bytes);
+            wire_bytes.truncate(max_body_bytes);
         }
+        let wire_bytes_len = wire_bytes.len();
+        let encodings: Vec<String> = response_headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+            .flat_map(|(_, v)| v.split(','))
+            .map(|token| token.trim().to_ascii_lowercase())
+            .filter(|token| !token.is_empty() && token != "identity")
+            .collect();
+        let mut encoding_note: Option<String> = None;
+        let mut bytes = if encodings.is_empty() {
+            wire_bytes
+        } else {
+            let original = wire_bytes;
+            let mut current = original.clone();
+            if body_truncated {
+                encoding_note =
+                    Some("传输内容超过上限，未解压并保留原始字节".to_string());
+                original
+            } else {
+                let mut failed = false;
+                for encoding in encodings.iter().rev() {
+                    match decompress_bytes(encoding, &current, max_body_bytes) {
+                        Ok((decoded, truncated)) => {
+                            current = decoded;
+                            if truncated {
+                                body_truncated = true;
+                            }
+                        }
+                        Err(err) => {
+                            encoding_note = Some(format!(
+                                "{} 解压失败：{}；已回退原始字节",
+                                encoding.to_ascii_uppercase(),
+                                err
+                            ));
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                if failed {
+                    original
+                } else {
+                    current
+                }
+            }
+        };
         let hop_total = hop_start.elapsed();
         let elapsed_ms = started.elapsed().as_millis();
         let is_binary = looks_binary(&bytes, &content_type);
-        let (body_text, charset) = decode_body(&bytes, charset_label.as_deref());
+        let (body_text, charset, decode_error) = decode_body(&bytes, charset_label.as_deref());
         let headers_bytes_len =
             header_size(&http_version, status_code, &status_text, &response_headers);
+        bytes.shrink_to_fit();
         return Ok(HttpResponseData {
             status: status_code,
             status_text,
             http_version,
             elapsed_ms,
             body_bytes_len: bytes.len(),
+            wire_bytes_len,
+            encodings,
+            encoding_note,
+            decode_error,
             headers_bytes_len,
             ttfb_ms: ttfb.as_millis() as u64,
             download_ms: hop_total.saturating_sub(ttfb).as_millis() as u64,
@@ -420,15 +496,78 @@ fn parse_charset(content_type: &str) -> Option<String> {
     })
 }
 
-fn decode_body(bytes: &[u8], charset_label: Option<&str>) -> (String, String) {
+fn decode_body(bytes: &[u8], charset_label: Option<&str>) -> (String, String, bool) {
     if let Some(label) = charset_label {
         if let Some(encoding) = encoding_rs::Encoding::for_label(label.as_bytes()) {
-            let (decoded, used, _) = encoding.decode(bytes);
-            return (decoded.into_owned(), used.name().to_string());
+            let (decoded, used, had_errors) = encoding.decode(bytes);
+            return (decoded.into_owned(), used.name().to_string(), had_errors);
         }
     }
-    let (decoded, used, _) = encoding_rs::UTF_8.decode(bytes);
-    (decoded.into_owned(), used.name().to_string())
+    if let Some((encoding, _)) = encoding_rs::Encoding::for_bom(bytes) {
+        let (decoded, used, had_errors) = encoding.decode(bytes);
+        return (decoded.into_owned(), used.name().to_string(), had_errors);
+    }
+    let (decoded, used, had_errors) = encoding_rs::UTF_8.decode(bytes);
+    (decoded.into_owned(), used.name().to_string(), had_errors)
+}
+
+/// Decode response bytes with an optional charset override (RES-18).
+///
+/// `override_label = None` follows the `Content-Type` charset, then BOM
+/// sniffing / UTF-8. Returns `(text, charset_used, had_errors)`; when the
+/// bytes are invalid for the chosen encoding, replacement characters are used
+/// (`had_errors = true`) while the raw bytes remain available in Hex.
+pub fn decode_text(
+    bytes: &[u8],
+    content_type: &str,
+    override_label: Option<&str>,
+) -> (String, String, bool) {
+    let label = override_label
+        .map(str::to_string)
+        .or_else(|| parse_charset(content_type));
+    decode_body(bytes, label.as_deref())
+}
+
+/// Read a decompression stream up to `limit + 1` bytes; returns the capped
+/// bytes and whether the stream exceeded the limit (RES-18).
+fn read_limited<R: Read>(reader: R, limit: usize) -> Result<(Vec<u8>, bool), String> {
+    let mut reader = reader.take(limit as u64 + 1);
+    let mut out = Vec::new();
+    reader.read_to_end(&mut out).map_err(|e| e.to_string())?;
+    let truncated = out.len() > limit;
+    if truncated {
+        out.truncate(limit);
+    }
+    Ok((out, truncated))
+}
+
+/// Decompress a single `Content-Encoding` layer with a hard output cap.
+fn decompress_bytes(
+    encoding: &str,
+    input: &[u8],
+    limit: usize,
+) -> Result<(Vec<u8>, bool), String> {
+    match encoding {
+        "gzip" | "x-gzip" => {
+            let decoder = flate2::read::GzDecoder::new(Cursor::new(input));
+            read_limited(decoder, limit)
+        }
+        "deflate" => {
+            let zlib = flate2::read::ZlibDecoder::new(Cursor::new(input));
+            match read_limited(zlib, limit) {
+                Ok(out) => Ok(out),
+                Err(_) => {
+                    let raw = flate2::read::DeflateDecoder::new(Cursor::new(input));
+                    read_limited(raw, limit)
+                }
+            }
+        }
+        "br" => {
+            let decoder = brotli::Decompressor::new(Cursor::new(input), 4096);
+            read_limited(decoder, limit)
+        }
+        other => Err(format!("不支持的 Content-Encoding `{other}`")),
+    }
 }
 
 /* ----------------------------- tests ----------------------------- */
@@ -731,6 +870,11 @@ mod tests {
         assert_eq!(captured.method, "GET");
         assert_eq!(captured.target, "/v1/users?page=2");
         assert_eq!(captured.header("accept"), Some("application/json"));
+        assert_eq!(
+            captured.header("accept-encoding"),
+            Some("gzip, deflate, br"),
+            "transport should request compressed responses by default"
+        );
         assert_eq!(res.status, 200);
         assert_eq!(res.status_text, "OK");
         assert_eq!(res.http_version, "HTTP/1.1");
@@ -885,8 +1029,142 @@ mod tests {
         let _ = handle.join();
         assert!(res.body_truncated);
         assert_eq!(res.body_bytes_len, 1024);
+        assert_eq!(res.wire_bytes_len, gz.len());
+        assert_eq!(res.encodings, vec!["gzip".to_string()]);
+        assert!(res.encoding_note.is_none());
+        assert!(res
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("content-encoding") && v == "gzip"));
         assert_eq!(res.body_text, "a".repeat(1024));
         assert!(!res.is_binary);
+    }
+
+    #[test]
+    fn deflate_brotli_and_unknown_encodings_are_handled_with_fallback() {
+        use flate2::write::{DeflateEncoder, ZlibEncoder};
+        use flate2::Compression;
+        use std::io::Write as _;
+
+        let plain = b"compressed payload from server";
+        let ct = ("Content-Type", "text/plain; charset=utf-8");
+
+        // zlib-wrapped deflate.
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+        z.write_all(plain).unwrap();
+        let zlib = z.finish().unwrap();
+        let (base, _rx, handle) = one_shot_server(raw_response(
+            "HTTP/1.1 200 OK",
+            &[ct, ("Content-Encoding", "deflate")],
+            &zlib,
+        ));
+        let res = send(&base_request(Method::Get, format!("{base}/zlib"))).unwrap();
+        let _ = _rx.recv_timeout(Duration::from_secs(2));
+        handle.join().unwrap();
+        assert_eq!(res.body_text, "compressed payload from server");
+        assert_eq!(res.wire_bytes_len, zlib.len());
+        assert_eq!(res.body_bytes_len, plain.len());
+        assert_eq!(res.encodings, vec!["deflate".to_string()]);
+        assert!(res.encoding_note.is_none());
+
+        // Raw deflate (no zlib header) fallback.
+        let mut d = DeflateEncoder::new(Vec::new(), Compression::default());
+        d.write_all(plain).unwrap();
+        let raw = d.finish().unwrap();
+        let (base, _rx, handle) = one_shot_server(raw_response(
+            "HTTP/1.1 200 OK",
+            &[ct, ("Content-Encoding", "deflate")],
+            &raw,
+        ));
+        let res = send(&base_request(Method::Get, format!("{base}/raw"))).unwrap();
+        let _ = _rx.recv_timeout(Duration::from_secs(2));
+        handle.join().unwrap();
+        assert_eq!(res.body_text, "compressed payload from server");
+        assert_eq!(res.wire_bytes_len, raw.len());
+
+        // Brotli.
+        let mut br = Vec::new();
+        {
+            let mut writer = brotli::CompressorWriter::new(&mut br, 4096, 5, 22);
+            writer.write_all(plain).unwrap();
+        }
+        let (base, _rx, handle) = one_shot_server(raw_response(
+            "HTTP/1.1 200 OK",
+            &[ct, ("Content-Encoding", "br")],
+            &br,
+        ));
+        let res = send(&base_request(Method::Get, format!("{base}/br"))).unwrap();
+        let _ = _rx.recv_timeout(Duration::from_secs(2));
+        handle.join().unwrap();
+        assert_eq!(res.body_text, "compressed payload from server");
+        assert_eq!(res.wire_bytes_len, br.len());
+        assert_eq!(res.encodings, vec!["br".to_string()]);
+
+        // Unknown encoding (zstd) keeps raw bytes and reports a readable note.
+        let unsupported = b"zstd-not-supported";
+        let (base, _rx, handle) = one_shot_server(raw_response(
+            "HTTP/1.1 200 OK",
+            &[ct, ("Content-Encoding", "zstd")],
+            unsupported,
+        ));
+        let res = send(&base_request(Method::Get, format!("{base}/zstd"))).unwrap();
+        let _ = _rx.recv_timeout(Duration::from_secs(2));
+        handle.join().unwrap();
+        assert_eq!(res.body_text, "zstd-not-supported");
+        assert_eq!(res.body_bytes, unsupported.to_vec());
+        assert_eq!(res.encodings, vec!["zstd".to_string()]);
+        assert_eq!(res.wire_bytes_len, unsupported.len());
+        let note = res.encoding_note.expect("fallback note");
+        assert!(
+            note.contains("ZSTD") && note.contains("回退原始字节"),
+            "{note}"
+        );
+
+        // Corrupt gzip likewise falls back to the raw payload.
+        let corrupt = b"not-really-gzip";
+        let (base, _rx, handle) = one_shot_server(raw_response(
+            "HTTP/1.1 200 OK",
+            &[ct, ("Content-Encoding", "gzip")],
+            corrupt,
+        ));
+        let res = send(&base_request(Method::Get, format!("{base}/bad"))).unwrap();
+        let _ = _rx.recv_timeout(Duration::from_secs(2));
+        handle.join().unwrap();
+        assert_eq!(res.body_bytes, corrupt.to_vec());
+        let note = res.encoding_note.expect("gzip failure note");
+        assert!(note.contains("GZIP") && note.contains("回退原始字节"), "{note}");
+    }
+
+    #[test]
+    fn manual_charset_override_and_decode_errors_are_reported() {
+        let (gbk, _, _) = encoding_rs::GBK.encode("你好，Apilogue");
+        let ct = "text/plain; charset=gbk";
+        let (text, used, err) = decode_text(&gbk, ct, None);
+        assert_eq!(text, "你好，Apilogue");
+        assert!(used.eq_ignore_ascii_case("gbk"), "used={used}");
+        assert!(!err);
+
+        // Forcing UTF-8 on GBK bytes reports decode errors with replacement chars.
+        let (text, used, err) = decode_text(&gbk, ct, Some("utf-8"));
+        assert!(text.contains('\u{FFFD}'), "{text}");
+        assert!(used.eq_ignore_ascii_case("utf-8"));
+        assert!(err);
+
+        let (text, used, err) = decode_text(&gbk, ct, Some("gb18030"));
+        assert_eq!(text, "你好，Apilogue");
+        assert!(used.eq_ignore_ascii_case("gb18030"));
+        assert!(!err);
+
+        let (_, used, _) = decode_text(&gbk, ct, Some("windows-1252"));
+        assert!(used.eq_ignore_ascii_case("windows-1252"));
+
+        // No charset in Content-Type → BOM sniffing then UTF-8 fallback.
+        let mut bom_text = vec![0xEF, 0xBB, 0xBF];
+        bom_text.extend_from_slice("ok".as_bytes());
+        let (text, used, err) = decode_text(&bom_text, "text/plain", None);
+        assert_eq!(text, "ok");
+        assert!(used.eq_ignore_ascii_case("utf-8"));
+        assert!(!err);
     }
 
     #[test]

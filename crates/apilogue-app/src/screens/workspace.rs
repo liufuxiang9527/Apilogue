@@ -1,12 +1,13 @@
 //! 01 · 请求工作区（深色主界面）
 
 use crate::app::{
-    collection_matches_filter, describe_auth, favorite_first_order, folder_matches_filter,
-    format_raw_headers, hex_dump, history_matches, html_preview_text, locate_response_match,
-    request_matches_filter, response_search_analysis, ApilogueApp, AuthKind, AuthLocation,
-    BodyMode, CollectionModalTab, ContextMenuTarget,
-    DragItem, MainScreen, PendingAction, RenameTarget, RequestBodyKind, RequestTab, ResponseState,
-    ResponseTab, ScriptTarget, SettingsTab, SidebarTab, SyncStatus, UnsavedChoice, View,
+    charset_key_label, collection_matches_filter, describe_auth, favorite_first_order,
+    folder_matches_filter, format_raw_headers, hex_dump, history_matches, html_preview_text,
+    locate_response_match, request_matches_filter, response_search_analysis, ApilogueApp,
+    AuthKind, AuthLocation, BodyMode, CollectionModalTab, ContextMenuTarget,
+    DragItem, MainScreen, RESPONSE_CHARSET_OPTIONS, PendingAction, RenameTarget, RequestBodyKind,
+    RequestTab, ResponseState, ResponseTab, ScriptTarget, SettingsTab, SidebarTab, SyncStatus,
+    UnsavedChoice, View,
 };
 use apilogue_storage::{
     CollectionData, FolderData, HistoryEntry, RequestData, ResponseLayout, ResponseViewData,
@@ -3665,12 +3666,21 @@ fn headers_panel(
         );
 
     // RES-15: header / body / total size + approximate timing breakdown.
-    let size_line = format!(
+    let mut size_line = format!(
         "Header {} · Body {} · 总计 {}",
         human_size(data.headers_bytes_len),
         human_size(data.body_bytes_len),
         human_size(data.headers_bytes_len + data.body_bytes_len)
     );
+    // RES-18: show compressed wire size vs decompressed size when applicable.
+    if !data.encodings.is_empty() && data.wire_bytes_len != data.body_bytes_len {
+        size_line.push_str(&format!(
+            " · {} 传输 {} → 解压 {}",
+            data.encodings.join("+").to_ascii_uppercase(),
+            human_size(data.wire_bytes_len),
+            human_size(data.body_bytes_len)
+        ));
+    }
     let timing_line = format!(
         "首字节 {} ms · 下载 {} ms · 总耗时 {} ms",
         data.ttfb_ms, data.download_ms, data.elapsed_ms
@@ -4903,6 +4913,15 @@ fn success_panel(
                         human_size(apilogue_http::MAX_RESPONSE_BYTES)
                     ));
                 }
+                if let Some(enc_note) = &data.encoding_note {
+                    extra.push(enc_note.clone());
+                }
+                if data.decode_error {
+                    extra.push(format!(
+                        "按 {} 解码存在非法字节，已用替换字符回退；可点击底部解码标签切换字符集或查看 Hex",
+                        data.charset
+                    ));
+                }
                 if !extra.is_empty() {
                     note = Some(match note {
                         Some(existing) => format!("{existing}；{}", extra.join("；")),
@@ -4979,10 +4998,66 @@ fn success_panel(
     if data.is_binary {
         strip = strip.child(info_chip(&t, "二进制响应 · 可切换 Hex".to_string()));
     }
+    // RES-18: compressed wire size vs decompressed body size.
+    if !data.encodings.is_empty() && data.wire_bytes_len != data.body_bytes_len {
+        strip = strip.child(info_chip(
+            &t,
+            format!(
+                "{} · {} → {}",
+                data.encodings.join("+").to_ascii_uppercase(),
+                human_size(data.wire_bytes_len),
+                human_size(data.body_bytes_len)
+            ),
+        ));
+    }
+    if data.encoding_note.is_some() {
+        strip = strip.child(pill(&t, Tone::Warn, Some(Ic::Alert), "解压失败 · 回退原始字节"));
+    }
+    // RES-18: clickable decode chip opens the manual charset selector.
+    let charset_override = app.response_charset_override.as_deref();
+    let charset_label = match charset_override {
+        Some(key) => charset_key_label(key).to_string(),
+        None => format!("自动 · {}", data.charset),
+    };
+    let charset_tone = if data.decode_error {
+        (t.warn_soft, alpha_hex(0xfbbf24, 0.34), t.warn_text)
+    } else if charset_override.is_some() {
+        (t.accent_soft, t.accent_line, t.accent_text)
+    } else {
+        (t.panel, t.line, t.text_2)
+    };
+    strip = strip.child(
+        row()
+            .id("res-charset-open")
+            .flex_none()
+            .h(px(24.))
+            .px(px(8.))
+            .gap(px(4.))
+            .rounded(px(6.))
+            .bg(charset_tone.0)
+            .border_1()
+            .border_color(charset_tone.1)
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.panel_2))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_charset_menu(cx)))
+            .child(txt(
+                format!("解码 · {charset_label}"),
+                11.5,
+                charset_tone.2,
+                FontWeight::MEDIUM,
+            ))
+            .child(icon(Ic::ChevDown, t.text_faint, 10.)),
+    );
+    if data.decode_error {
+        strip = strip.child(pill(
+            &t,
+            Tone::Warn,
+            Some(Ic::Alert),
+            "解码含非法字节 · 已回退",
+        ));
+    }
     if app.test_results.is_empty() {
-        strip = strip
-            .child(info_chip(&t, format!("Content-Type: {ct_short}")))
-            .child(info_chip(&t, format!("解码 · {}", data.charset)));
+        strip = strip.child(info_chip(&t, format!("Content-Type: {ct_short}")));
     } else {
         let passed = app.test_results.iter().filter(|r| r.passed).count();
         let failed = app.test_results.len() - passed;
@@ -6711,6 +6786,158 @@ pub fn trash_modal(
             cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
                 this.close_trash(cx);
+            }),
+        )
+        .child(panel)
+        .into_any_element()
+}
+
+/// Modal selecting the manual response decoding charset (RES-18).
+pub fn charset_modal(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let current_key = app.response_charset_override.as_deref().unwrap_or("auto");
+    let auto_charset = match &app.response {
+        ResponseState::Success(data) => data.charset.clone(),
+        _ => "UTF-8".to_string(),
+    };
+    let subtitle = if app.response_charset_override.is_some() {
+        format!(
+            "当前手动解码：{}（选择「自动」恢复按 Content-Type 解码）",
+            charset_key_label(current_key)
+        )
+    } else {
+        format!("当前自动解码：{auto_charset}（Content-Type charset / BOM / UTF-8）")
+    };
+    let header = row()
+        .justify_between()
+        .px(px(16.))
+        .pt(px(14.))
+        .pb(px(10.))
+        .child(
+            row()
+                .gap(px(10.))
+                .child(icon_box(Ic::Globe, t.accent_text, 16., 32., 9., t.accent_soft))
+                .child(
+                    col()
+                        .gap(px(2.))
+                        .child(bold("响应解码字符集", 14., t.text))
+                        .child(
+                            div()
+                                .max_w(px(340.))
+                                .child(normal(subtitle, 11., t.text_muted)),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .id("charset-close-x")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.close_charset_menu(cx)))
+                .child(icon_btn(Ic::Close, t.text_muted, 12., 24., t.panel_2)),
+        );
+
+    let mut list = col().px(px(12.)).pb(px(10.)).gap(px(2.));
+    for (key, label) in RESPONSE_CHARSET_OPTIONS {
+        let active = key == current_key;
+        let select_key = if key == "auto" {
+            None
+        } else {
+            Some(key.to_string())
+        };
+        let mut option = row()
+            .id(SharedString::from(format!("charset-opt-{key}")))
+            .h(px(34.))
+            .px(px(10.))
+            .gap(px(8.))
+            .rounded(px(7.))
+            .cursor_pointer()
+            .bg(if active {
+                t.accent_soft
+            } else {
+                rgba(0x00000000)
+            })
+            .hover(move |s| s.bg(t.panel_2))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_response_charset(select_key.clone(), cx)
+            }))
+            .child(icon(
+                if active { Ic::Check } else { Ic::Globe },
+                if active { t.accent_text } else { t.text_faint },
+                12.,
+            ))
+            .child(normal(label, 12., if active { t.text } else { t.text_2 }));
+        if key == "auto" {
+            option = option
+                .child(div().flex_1())
+                .child(normal(format!("解析为 {auto_charset}"), 10.5, t.text_faint));
+        }
+        list = list.child(option);
+    }
+
+    let footer = row()
+        .justify_between()
+        .gap(px(10.))
+        .px(px(16.))
+        .pt(px(10.))
+        .pb(px(12.))
+        .border_t_1()
+        .border_color(t.line)
+        .child(
+            div().flex_1().min_w(px(0.)).child(paragraph(
+                "手动切换仅重新解码当前响应；若字节与所选编码不符会显示替换字符并提示，原始字节仍可在 Hex 查看。",
+                10.5,
+                t.text_faint,
+            )),
+        )
+        .child(
+            button(&t, BtnKind::Secondary, None, "关闭", 32., false)
+                .id("charset-close")
+                .on_click(cx.listener(|this, _, _, cx| this.close_charset_menu(cx))),
+        );
+
+    let panel = col()
+        .w(px(460.))
+        .rounded(px(14.))
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.line)
+        .overflow_hidden()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .child(header)
+        .child(list)
+        .child(footer);
+
+    div()
+        .id("charset-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x040912a6))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.close_charset_menu(cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.close_charset_menu(cx);
             }),
         )
         .child(panel)

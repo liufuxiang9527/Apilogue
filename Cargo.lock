@@ -316,6 +316,7 @@ name = "apilogue-http"
 version = "0.1.0"
 dependencies = [
  "apilogue-core",
+ "brotli",
  "encoding_rs",
  "flate2",
  "http",

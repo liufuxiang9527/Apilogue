@@ -899,6 +899,10 @@ pub struct ApilogueApp {
     pub response_scroll_handle: ScrollHandle,
     /// Whether the response Headers tab shows the raw header block (RES-05).
     pub response_headers_raw: bool,
+    /// Manual response charset override (`None` = auto, RES-18).
+    pub response_charset_override: Option<String>,
+    /// Whether the manual charset selector overlay is open (RES-18, session).
+    pub show_charset_menu: bool,
     /// Temp file holding the latest image response body for preview (RES-04).
     pub response_preview_image: Option<PathBuf>,
     /// Global search / command palette overlay (COL-09).
@@ -1727,6 +1731,8 @@ impl ApilogueApp {
             response_search_current: 0,
             response_scroll_handle: ScrollHandle::new(),
             response_headers_raw: false,
+            response_charset_override: None,
+            show_charset_menu: false,
             response_preview_image: None,
             show_search: false,
             search_input,
@@ -6640,6 +6646,49 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    /// Open / close the manual response charset selector (RES-18).
+    pub fn toggle_charset_menu(&mut self, cx: &mut Context<Self>) {
+        self.show_charset_menu = !self.show_charset_menu;
+        if self.show_charset_menu {
+            self.show_response_view = false;
+            self.context_menu = None;
+            self.show_tab_menu = false;
+        }
+        cx.notify();
+    }
+
+    pub fn close_charset_menu(&mut self, cx: &mut Context<Self>) {
+        if self.show_charset_menu {
+            self.show_charset_menu = false;
+            cx.notify();
+        }
+    }
+
+    /// Re-decode the current response body with the selected charset; `None`
+    /// restores automatic Content-Type / BOM / UTF-8 detection (RES-18).
+    pub fn set_response_charset(&mut self, label: Option<String>, cx: &mut Context<Self>) {
+        let normalized = label.filter(|l| !l.is_empty() && l != "auto");
+        self.response_charset_override = normalized.clone();
+        self.show_charset_menu = false;
+        if let ResponseState::Success(data) = &mut self.response {
+            let content_type = data
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            let (text, used, had_errors) = apilogue_http::decode_text(
+                &data.body_bytes,
+                &content_type,
+                normalized.as_deref(),
+            );
+            data.body_text = text;
+            data.charset = used;
+            data.decode_error = had_errors;
+        }
+        cx.notify();
+    }
+
     /// Copy the raw response headers (status line + headers) to the clipboard.
     pub fn copy_response_headers(&mut self, cx: &mut Context<Self>) {
         let text = match &self.response {
@@ -6805,6 +6854,8 @@ impl ApilogueApp {
         self.response_saved = None;
         self.response_preview_image = None;
         self.response_search_current = 0;
+        self.response_charset_override = None;
+        self.show_charset_menu = false;
         self.test_results.clear();
         self.script_logs.clear();
         self.script_error = None;
@@ -7436,6 +7487,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let charset_modal = if self.show_charset_menu {
+            Some(screens::workspace::charset_modal(self, &t, cx))
+        } else {
+            None
+        };
 
         let mut root = div()
             .id("app-root")
@@ -7473,6 +7529,9 @@ impl Render for ApilogueApp {
                         } else if this.show_search {
                             cx.stop_propagation();
                             this.close_search(cx);
+                        } else if this.show_charset_menu {
+                            cx.stop_propagation();
+                            this.close_charset_menu(cx);
                         } else if this.show_tab_menu {
                             cx.stop_propagation();
                             this.close_tab_menu(cx);
@@ -7535,6 +7594,9 @@ impl Render for ApilogueApp {
             root = root.child(modal);
         }
         if let Some(modal) = trash_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = charset_modal {
             root = root.child(modal);
         }
         root
@@ -8197,6 +8259,30 @@ footer { color: #64748b; font-size: 12px; margin-top: 18px; }
     }
     html.push_str("</tbody>\n</table>\n<footer>由 Apilogue 集合运行器生成</footer>\n</main>\n</body>\n</html>\n");
     html
+}
+
+/// Manual response decoding choices (RES-18). `"auto"` follows Content-Type.
+pub const RESPONSE_CHARSET_OPTIONS: [(&str, &str); 7] = [
+    ("auto", "自动（Content-Type / BOM / UTF-8）"),
+    ("utf-8", "UTF-8"),
+    ("gbk", "GBK / GB2312"),
+    ("gb18030", "GB18030"),
+    ("big5", "Big5"),
+    ("shift_jis", "Shift_JIS"),
+    ("windows-1252", "Latin-1 / Windows-1252"),
+];
+
+/// Short display label for a charset override key (RES-18).
+pub fn charset_key_label(key: &str) -> &'static str {
+    match key {
+        "utf-8" => "UTF-8",
+        "gbk" => "GBK",
+        "gb18030" => "GB18030",
+        "big5" => "Big5",
+        "shift_jis" => "Shift_JIS",
+        "windows-1252" => "Latin-1",
+        _ => "自动",
+    }
 }
 
 /// Next selected index in the global search results, wrapping at both ends (COL-09).
