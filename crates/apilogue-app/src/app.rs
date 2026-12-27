@@ -904,6 +904,10 @@ pub struct ApilogueApp {
     /// Global search / command palette overlay (COL-09).
     pub show_search: bool,
     pub search_input: Entity<InputState>,
+    /// Selected result index in the global search palette (COL-09, session only).
+    pub search_selected: usize,
+    /// Scroll handle for keyboard navigation in the search results (COL-09).
+    pub search_scroll_handle: ScrollHandle,
     /// Right-click context menu in the collection tree (COL-05).
     pub context_menu: Option<ContextMenuState>,
     /// Path the response body was last saved to (shown in the response strip).
@@ -1413,9 +1417,13 @@ impl ApilogueApp {
             &search_input,
             window,
             |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => cx.notify(),
+                InputEvent::Change => {
+                    this.search_selected = 0;
+                    this.search_scroll_handle.scroll_to_item(0);
+                    cx.notify();
+                }
                 InputEvent::PressEnter { secondary, shift } if !*secondary && !*shift => {
-                    this.submit_search_first(window, cx)
+                    this.submit_search_selected(window, cx)
                 }
                 _ => {}
             },
@@ -1722,6 +1730,8 @@ impl ApilogueApp {
             response_preview_image: None,
             show_search: false,
             search_input,
+            search_selected: 0,
+            search_scroll_handle: ScrollHandle::new(),
             context_menu: None,
             response_saved: None,
             environments,
@@ -4183,6 +4193,8 @@ impl ApilogueApp {
         self.context_menu = None;
         self.show_response_view = false;
         self.show_search = true;
+        self.search_selected = 0;
+        self.search_scroll_handle.scroll_to_item(0);
         self.search_input.update(cx, |state, cx| {
             state.set_value("", window, cx);
             state.focus(window, cx);
@@ -4195,15 +4207,41 @@ impl ApilogueApp {
         cx.notify();
     }
 
-    /// Run the current query and open the highest-ranked result (Enter).
-    pub fn submit_search_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Move the selected search result by `delta` (wraps around, COL-09).
+    pub fn move_search_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         let query = self.search_input.read(cx).value().to_string();
-        let first = search_workspace(&self.collections, &self.environments, &self.globals, &query)
-            .into_iter()
-            .next();
-        if let Some(hit) = first {
-            self.open_search_result(hit.action, window, cx);
+        let total = search_workspace(&self.collections, &self.environments, &self.globals, &query)
+            .len();
+        if total == 0 {
+            return;
         }
+        let next = move_selection_index(self.search_selected, total, delta);
+        if next != self.search_selected {
+            self.search_selected = next;
+            self.search_scroll_handle.scroll_to_item(next);
+            cx.notify();
+        }
+    }
+
+    /// Select a search result under the pointer (COL-09).
+    pub fn select_search_hit(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.search_selected != index {
+            self.search_selected = index;
+            cx.notify();
+        }
+    }
+
+    /// Run the current query and open the selected result (Enter, COL-09).
+    pub fn submit_search_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.search_input.read(cx).value().to_string();
+        let hits: Vec<SearchHit> =
+            search_workspace(&self.collections, &self.environments, &self.globals, &query);
+        if hits.is_empty() {
+            return;
+        }
+        let idx = self.search_selected.min(hits.len() - 1);
+        let hit = hits.into_iter().nth(idx).unwrap();
+        self.open_search_result(hit.action, window, cx);
     }
 
     /// Execute a global-search result: jump to the request / environment / page or run a command.
@@ -7411,20 +7449,30 @@ impl Render for ApilogueApp {
             .font_family(UI_FONT)
             .on_key_down(cx.listener(
                 |this, event: &gpui_kit::KeyDownEvent, window, cx| {
-                    if event.keystroke.modifiers.control
-                        && event.keystroke.key.eq_ignore_ascii_case("k")
-                    {
+                    let key = event.keystroke.key.to_ascii_lowercase();
+                    if event.keystroke.modifiers.control && key.eq_ignore_ascii_case("k") {
                         cx.stop_propagation();
                         this.open_search(window, cx);
-                    } else if event.keystroke.key.eq_ignore_ascii_case("escape")
-                        || event.keystroke.key.eq_ignore_ascii_case("esc")
+                    } else if this.show_search
+                        && matches!(key.as_str(), "up" | "arrowup" | "arrow_up")
                     {
+                        cx.stop_propagation();
+                        this.move_search_selection(-1, cx);
+                    } else if this.show_search
+                        && matches!(key.as_str(), "down" | "arrowdown" | "arrow_down")
+                    {
+                        cx.stop_propagation();
+                        this.move_search_selection(1, cx);
+                    } else if key == "escape" || key == "esc" {
                         if this.show_unsaved_prompt {
                             cx.stop_propagation();
                             this.cancel_unsaved(cx);
                         } else if this.show_trash {
                             cx.stop_propagation();
                             this.close_trash(cx);
+                        } else if this.show_search {
+                            cx.stop_propagation();
+                            this.close_search(cx);
                         } else if this.show_tab_menu {
                             cx.stop_propagation();
                             this.close_tab_menu(cx);
@@ -8149,6 +8197,15 @@ footer { color: #64748b; font-size: 12px; margin-top: 18px; }
     }
     html.push_str("</tbody>\n</table>\n<footer>由 Apilogue 集合运行器生成</footer>\n</main>\n</body>\n</html>\n");
     html
+}
+
+/// Next selected index in the global search results, wrapping at both ends (COL-09).
+pub fn move_selection_index(current: usize, total: usize, delta: isize) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let cur = (current % total) as isize;
+    (cur + delta).rem_euclid(total as isize) as usize
 }
 
 /// Search requests (name / method / URL / collection / folder path), environments,
@@ -9223,13 +9280,13 @@ mod tests {
         effective_request_auth, ensure_import_folder, favorite_first_order, folder_matches_filter,
         folder_path_names, format_raw_headers, header_exists, hex_dump, history_matches,
         history_request_name, html_preview_text, inherited_scripts_for_request,
-        locate_response_match, merge_dotenv_vars, merge_variable_scopes, next_response_match,
-        next_tab_index, normalized_response_view, normalized_sidebar_width, parse_headers_text,
-        parse_runner_delay, postman_auth_to_auth_data, postman_collection_file_name,
-        postman_environment_file_name, request_in, request_matches_filter, response_match_ranges,
-        response_search_analysis, restore_draft, restore_trashed_entry_into, search_workspace,
-        AuthKind, AuthLocation, HistoryEntry, RunResult, SearchAction, SearchKind, SidebarTab,
-        VariableData,
+        locate_response_match, merge_dotenv_vars, merge_variable_scopes, move_selection_index,
+        next_response_match, next_tab_index, normalized_response_view, normalized_sidebar_width,
+        parse_headers_text, parse_runner_delay, postman_auth_to_auth_data,
+        postman_collection_file_name, postman_environment_file_name, request_in,
+        request_matches_filter, response_match_ranges, response_search_analysis, restore_draft,
+        restore_trashed_entry_into, search_workspace, AuthKind, AuthLocation, HistoryEntry,
+        RunResult, SearchAction, SearchKind, SidebarTab, VariableData,
     };
     use apilogue_storage::{BundleApplySummary, EnvironmentData, FolderData};
     use apilogue_core::{
@@ -10742,6 +10799,17 @@ mod tests {
         assert_eq!(SidebarTab::from_id("history"), SidebarTab::History);
         assert_eq!(SidebarTab::from_id("collections"), SidebarTab::Collections);
         assert_eq!(SidebarTab::from_id("unknown"), SidebarTab::Collections);
+    }
+
+    #[test]
+    fn search_selection_index_wraps_at_both_ends() {
+        assert_eq!(move_selection_index(0, 0, 1), 0);
+        assert_eq!(move_selection_index(0, 3, 1), 1);
+        assert_eq!(move_selection_index(2, 3, 1), 0);
+        assert_eq!(move_selection_index(0, 3, -1), 2);
+        assert_eq!(move_selection_index(1, 3, -1), 0);
+        assert_eq!(move_selection_index(99, 3, 1), 1);
+        assert_eq!(move_selection_index(0, 3, 7), 1);
     }
 }
 

@@ -42,6 +42,11 @@ pub fn search_modal(
     let query = app.search_input.read(cx).value().to_string();
     let hits: Vec<SearchHit> =
         search_workspace(&app.collections, &app.environments, &app.globals, &query);
+    let selected = if hits.is_empty() {
+        0
+    } else {
+        app.search_selected.min(hits.len() - 1)
+    };
 
     let header = row()
         .flex_none()
@@ -71,7 +76,14 @@ pub fn search_modal(
                 .child(icon_btn(Ic::Close, t.text_muted, 12., 24., t.panel_2)),
         );
 
-    let mut list = col().w_full();
+    let mut list = col()
+        .id("search-results-scroll")
+        .w_full()
+        .flex_1()
+        .min_h(px(0.))
+        .max_h(px(430.))
+        .overflow_y_scroll()
+        .track_scroll(&app.search_scroll_handle);
     if hits.is_empty() {
         let msg = if query.trim().is_empty() {
             "没有可用命令"
@@ -80,6 +92,7 @@ pub fn search_modal(
         };
         list = list.child(
             col()
+                .w_full()
                 .items_center()
                 .py(px(42.))
                 .gap(px(6.))
@@ -90,14 +103,34 @@ pub fn search_modal(
     } else {
         for (idx, hit) in hits.iter().enumerate() {
             let action = hit.action.clone();
+            let is_selected = idx == selected;
+            let arrow_color = if is_selected {
+                t.accent_text
+            } else {
+                t.text_faint
+            };
             list = list.child(
                 row()
                     .id(SharedString::from(format!("search-hit-{idx}")))
                     .h(px(46.))
                     .px(px(12.))
                     .gap(px(10.))
+                    .border_1()
+                    .border_color(if is_selected {
+                        t.accent_line
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .bg(if is_selected {
+                        t.accent_soft
+                    } else {
+                        rgba(0x00000000)
+                    })
                     .cursor_pointer()
                     .hover(move |s| s.bg(t.panel_2))
+                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        this.select_search_hit(idx, cx)
+                    }))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_search_result(action.clone(), window, cx)
                     }))
@@ -114,15 +147,20 @@ pub fn search_modal(
                                 ),
                             ),
                     )
-                    .child(icon(Ic::ArrowRight, t.text_faint, 12.)),
+                    .child(icon(Ic::ArrowRight, arrow_color, 12.)),
             );
         }
     }
 
     let empty_hint = if query.trim().is_empty() {
-        "输入关键字开始搜索；当前显示全部命令"
+        "输入关键字开始搜索；↑↓ 选择 · Enter 执行 · Esc 关闭"
     } else {
-        "Enter 打开首项 · 点击结果跳转"
+        "↑↓ 选择 · Enter 打开选中项 · 点击结果跳转 · Esc 关闭"
+    };
+    let count_text = if hits.is_empty() {
+        "0 个结果".to_string()
+    } else {
+        format!("{} / {} 个结果", selected + 1, hits.len())
     };
     let footer = row()
         .flex_none()
@@ -134,15 +172,7 @@ pub fn search_modal(
         .child(icon(Ic::Info, t.text_faint, 12.))
         .child(normal(empty_hint, 10.5, t.text_faint))
         .child(div().flex_1())
-        .child(normal(format!("{} 个结果", hits.len()), 10.5, t.text_faint));
-
-    let body = div()
-        .id("search-results-scroll")
-        .flex_1()
-        .min_h(px(0.))
-        .max_h(px(430.))
-        .overflow_y_scroll()
-        .child(list);
+        .child(normal(count_text, 10.5, t.text_faint));
 
     div()
         .absolute()
@@ -161,7 +191,7 @@ pub fn search_modal(
                 .border_color(t.line)
                 .overflow_hidden()
                 .child(header)
-                .child(body)
+                .child(list)
                 .child(footer),
         )
         .into_any_element()
