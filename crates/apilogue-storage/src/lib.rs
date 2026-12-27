@@ -219,6 +219,29 @@ impl Default for AuthData {
 }
 
 /// Last-used collection runner configuration (RUN-14).
+/// Local response viewer preferences (RES-17): soft wrap, code font size and
+/// Pretty JSON indentation width.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ResponseViewData {
+    /// Soft-wrap long response lines in Pretty / Raw / Hex views.
+    pub wrap_lines: bool,
+    /// Code font size in pixels (10–18).
+    pub font_size: u32,
+    /// Pretty JSON indentation width in spaces (2 or 4).
+    pub indent_width: u32,
+}
+
+impl Default for ResponseViewData {
+    fn default() -> Self {
+        Self {
+            wrap_lines: false,
+            font_size: 12,
+            indent_width: 2,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct RunnerConfigData {
@@ -281,6 +304,8 @@ pub struct AppStateData {
     pub active_request: Option<String>,
     /// Last-used collection runner configuration (RUN-14).
     pub runner: RunnerConfigData,
+    /// Local response viewer preferences (RES-17).
+    pub response_view: ResponseViewData,
 }
 
 impl Default for AppStateData {
@@ -309,6 +334,7 @@ impl Default for AppStateData {
             open_tabs: Vec::new(),
             active_request: None,
             runner: RunnerConfigData::default(),
+            response_view: ResponseViewData::default(),
         }
     }
 }
@@ -839,6 +865,26 @@ mod tests {
         let mut expected = state.clone();
         expected.schema_version = STATE_SCHEMA_VERSION;
         assert_eq!(loaded, expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn response_view_settings_default_and_roundtrip() {
+        let defaults = ResponseViewData::default();
+        assert!(!defaults.wrap_lines);
+        assert_eq!(defaults.font_size, 12);
+        assert_eq!(defaults.indent_width, 2);
+
+        let dir = temp_dir("response-view");
+        let mut state = AppStateData::default();
+        state.response_view = ResponseViewData {
+            wrap_lines: true,
+            font_size: 14,
+            indent_width: 4,
+        };
+        save_state(&dir, &state).unwrap();
+        let loaded = load_state(&dir).unwrap();
+        assert_eq!(loaded.response_view, state.response_view);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -2,7 +2,7 @@
 
 对标 Postman 的本地优先、离线可用的桌面端 API 调试工具，使用 **Rust + GPUI** 构建。
 
-> 当前阶段：**静态 UI 原型 + 集合与多标签页 + 核心请求链路 + 环境变量管理 + WebDAV 同步核心 + 本地持久化**。7 个界面已按 `docs/design/` 设计稿实现；主工作区已可管理集合树（新增 / 复制 / 重命名 / 删除集合与请求、可嵌套文件夹、拖拽排序与跨层级移动、右键菜单、**集合配置（脚本 / 变量 / 授权 / 描述）**）、多标签页打开与切换、导入 / 导出 cURL 命令、在各自请求中编辑 URL / Query 参数表 / Headers / 请求体（无 / raw / form-data / x-www-form-urlencoded / binary）/ 授权（支持继承集合授权）/ 请求设置 / Pre-request 与 Tests 脚本并真实发送 HTTP 请求（脚本由内置 QuickJS 沙箱真实执行：变量读写、断言、Console、`pm.sendRequest`）、切换响应 Body/Headers/Cookies/测试与 Pretty/Raw/Preview/Hex（含重定向历史、Header/Body/总计大小分解、首字节/下载耗时与复制原始响应头）、记录请求历史；「环境与变量」页已可新建 / 复制 / 重命名 / 删除 / 切换环境，编辑多环境与全局变量并驱动 `{{变量}}` 替换；「导入与迁移」页已可真实读取 **Postman Collection v2.0 / v2.1 JSON** 与 **OpenAPI 3.x / Swagger 2.0（YAML / JSON）**，先预览兼容性再导入集合、请求、集合变量与集合授权；WebDAV 设置页可配置服务器、测试连接并执行上传 / 下载 / 双向同步（含集合同步）；「集合运行器」页可按集合顺序运行请求（多迭代、实时队列、断言与 Console、可停止）；数据持久化到本地。脚本沙箱已支持异步 `await` / 定时器、`require()` 内置模块（crypto-js / lodash / moment / uuid）与 Postman 旧语法；集合变量 / 集合授权继承 / 三层脚本继承与数据文件驱动运行器均已接入。
+> 当前阶段：**静态 UI 原型 + 集合与多标签页 + 核心请求链路 + 环境变量管理 + WebDAV 同步核心 + 本地持久化**。7 个界面已按 `docs/design/` 设计稿实现；主工作区已可管理集合树（新增 / 复制 / 重命名 / 删除集合与请求、可嵌套文件夹、拖拽排序与跨层级移动、右键菜单、**集合配置（脚本 / 变量 / 授权 / 描述）**）、多标签页打开与切换、导入 / 导出 cURL 命令、在各自请求中编辑 URL / Query 参数表 / Headers / 请求体（无 / raw / form-data / x-www-form-urlencoded / binary）/ 授权（支持继承集合授权）/ 请求设置 / Pre-request 与 Tests 脚本并真实发送 HTTP 请求（脚本由内置 QuickJS 沙箱真实执行：变量读写、断言、Console、`pm.sendRequest`）、切换响应 Body/Headers/Cookies/测试与 Pretty/Raw/Preview/Hex（含重定向历史、Header/Body/总计大小分解、首字节/下载耗时与复制原始响应头）、响应视图设置（自动换行 / 字体大小 / Pretty 缩进宽度，持久化）、记录请求历史；「环境与变量」页已可新建 / 复制 / 重命名 / 删除 / 切换环境，编辑多环境与全局变量并驱动 `{{变量}}` 替换；「导入与迁移」页已可真实读取 **Postman Collection v2.0 / v2.1 JSON** 与 **OpenAPI 3.x / Swagger 2.0（YAML / JSON）**，先预览兼容性再导入集合、请求、集合变量与集合授权；WebDAV 设置页可配置服务器、测试连接并执行上传 / 下载 / 双向同步（含集合同步）；「集合运行器」页可按集合顺序运行请求（多迭代、实时队列、断言与 Console、可停止）；数据持久化到本地。脚本沙箱已支持异步 `await` / 定时器、`require()` 内置模块（crypto-js / lodash / moment / uuid）与 Postman 旧语法；集合变量 / 集合授权继承 / 三层脚本继承与数据文件驱动运行器均已接入。
 
 ## 文档
 
@@ -19,7 +19,7 @@
 # $env:CARGO_HTTP_PROXY = "http://127.0.0.1:7890"
 cargo run -p apilogue-app
 
-# 单元测试（核心模型 / 请求体构建 / cURL 解析导出 / Postman v2.1 解析与导出 / Postman Environment 导入导出 / 运行器数据文件 / 动态变量 / .env 解析导出 / JS 脚本沙箱（含异步、require 内置模块与旧语法）/ OpenAPI 与 Swagger 解析 / HTTP 传输 / 本地存储与 .apilogue 数据包 / WebDAV 同步 / 授权与设置辅助 / 集合与文件夹辅助 / 集合变量与授权继承 / 全局搜索 / 运行器数据文件与报告 / 响应预览、原始头、重定向记录与 Hex 视图 / 凭据加密存储 / 历史辅助，共 164 个）
+# 单元测试（核心模型 / 请求体构建 / cURL 解析导出 / Postman v2.1 解析与导出 / Postman Environment 导入导出 / 运行器数据文件 / 动态变量 / .env 解析导出 / JS 脚本沙箱（含异步、require 内置模块与旧语法）/ OpenAPI 与 Swagger 解析 / HTTP 传输 / 本地存储与 .apilogue 数据包 / WebDAV 同步 / 授权与设置辅助 / 集合与文件夹辅助 / 集合变量与授权继承 / 全局搜索 / 运行器数据文件与报告 / 响应预览、原始头、重定向记录、Hex 视图与视图设置 / 凭据加密存储 / 历史辅助，共 166 个）
 cargo test --workspace
 ```
 
@@ -232,6 +232,12 @@ cargo test --workspace
   - **响应大小分解与粗粒度耗时（RES-15）**：`Headers` 标签展示 `Header X · Body Y · 总计 Z` 以及 `首字节 / 下载 / 总耗时`；Header 大小按状态行 + 响应头文本字节估算。
   - **Hex / ASCII 视图（RES-12）**：`Body` 工具栏新增 `Hex`，按 `offset + 16 字节十六进制 + ASCII` 显示原始响应字节（最多显示前 6 KB 并提示截断），适合 binary / 图片 / 乱码响应；搜索框仅作用于 Pretty / Raw。
   - **复制原始响应头（RES-10）**：`Headers` 标签工具栏的复制按钮把 `HTTP/x.y code text` 状态行 + 全部 Header 行写入剪贴板（底部提示「已复制到剪贴板」）。
+  - **响应视图设置（RES-17）**：响应工具栏右侧设置按钮（`response-view-settings`）打开浮层（点击空白处关闭），提供：
+    - **自动换行**：长行按可用宽度折行（ASCII 占 1 列、中文等宽字符占 2 列，沿用语法配色），续行在行号栏显示 `↪`；
+    - **字体大小**：11 / 12 / 13 / 14 px，同时作用于 Pretty / Raw / Hex / Preview 文本并相应调整行高；
+    - **Pretty JSON 缩进**：2 空格 / 4 空格两档；
+    - **恢复默认**：关闭换行、12px、2 空格。
+    设置实时生效并保存到 `state.json` 的 `response_view`，重启后保留。
   - **Body Preview（RES-04）**：
     - HTML（`text/html` / `application/xhtml+xml`）：安全文本预览——跳过 `script` / `style` 内容（不执行脚本、不加载外部资源），解码常见命名/数字 HTML 实体，保留标题、段落、换行、列表项（`• `）与表格单元格间距，按纯文本排版展示（最多约 40000 字符）；顶部提示「HTML 安全预览」。
     - 图片（`image/png` / `image/jpeg` / `image/gif` / `image/webp`）：响应体保存到数据目录临时文件（`response-preview.<ext>`）后用 GPUI 图片元素按比例居中展示，显示 MIME 与字节数；其他图片格式 / SVG / PDF 给出不支持提示（不执行 SVG 脚本）。
@@ -312,7 +318,7 @@ apilogue/
 ├─ crates/apilogue-http/        # HTTP 传输层（reqwest blocking）
 │  └─ src/lib.rs                # 发送、超时、逐跳重定向与 RedirectHop 记录、响应头/首字节/下载耗时/大小测量、错误分类、charset 解码、响应解析（11 个单测）
 ├─ crates/apilogue-storage/     # 本地持久化（状态文件、原子写入、凭据加密、历史、环境、集合/请求、WebDAV 配置、.apilogue 数据包）
-│  ├─ src/lib.rs                # 数据目录、load/save、损坏回退、schema 版本、加密集成（11 个单测）
+│  ├─ src/lib.rs                # 数据目录、load/save、损坏回退、schema 版本、加密集成、响应视图设置（12 个单测）
 │  ├─ src/secrets.rs            # 凭据静态加密（Windows DPAPI / 其他平台 AES-256-GCM + credentials.key，enc:v1: 标记）
 │  └─ src/bundle.rs             # CollectionData/FolderData 数据包：.apilogue 导出/凭据剔除/校验/合并/覆盖/副本（6 个单测）
 ├─ crates/apilogue-sync/        # WebDAV 同步核心（reqwest blocking + sha2）
@@ -331,13 +337,13 @@ apilogue/
 │     ├─ ui.rs                  # 共享 UI 原语（按钮、标签、方法徽章、卡片…）
 │     ├─ icons.rs               # 内联 SVG 图标（与设计稿一致）
 │     ├─ screens/               # 7 个页面 + 共用设置侧栏
-│     └─ (app.rs 内含授权注入 / Headers 解析 / 集合种子数据 / cURL 辅助 / 运行报告 / 历史辅助 / .env 合并 / 脚本层级拼接 / 文件夹链与导入路径 / 集合导出映射 / 文件名清洗 / 数据包摘要 / 全局搜索排序与脱敏 / 运行器 HTML 与 JUnit 报告 / 运行器间隔解析 / 原始 Headers、HTML 安全预览与 Hex dump 等 29 个单元测试)
+│     └─ (app.rs 内含授权注入 / Headers 解析 / 集合种子数据 / cURL 辅助 / 运行报告 / 历史辅助 / .env 合并 / 脚本层级拼接 / 文件夹链与导入路径 / 集合导出映射 / 文件名清洗 / 数据包摘要 / 全局搜索排序与脱敏 / 运行器 HTML 与 JUnit 报告 / 运行器间隔解析 / 原始 Headers、HTML 安全预览与 Hex dump 、响应视图设置归一化等 30 个单元测试)
 ├─ scripts/shot.ps1             # 启动指定界面并抓图（Windows）
 └─ docs/                        # 需求、设计规范、设计稿源文件与导出图
 ```
 
 ## 当前范围说明
 
-- 已实现：7 个页面的静态布局与视觉、页面导航、深/亮主题实时切换（含持久化）、更新弹窗开关；**集合树与多标签页**（示例集合、集合/请求/嵌套文件夹增删改、展开折叠、**拖拽排序与跨文件夹/集合同步移动**、**集合/文件夹/请求右键菜单**、标签打开/切换/关闭、每个请求独立配置与自动保存、集合/文件夹/标签持久化）；**主工作区真实请求链路**（URL / Query Params 表格 / Headers / 请求体类型（无 / raw / form-data 文本与文件 / x-www-form-urlencoded / binary 文件）/ 授权 / 请求设置编辑、方法切换、变量替换与未定义变量警告、发送/加载/成功/错误状态、真实响应头/耗时/大小/版本、charset 解码、响应 Body/Headers/Cookies 与 Pretty/Raw 切换、复制响应体、JSON 高亮与滚动）；**环境与变量管理**（多环境新建 / 复制 / 重命名 / 删除 / 切换、全局变量编辑、变量增删改、启用/Secret、掩码切换、实时预览与引用统计、`.env` 与 Postman Environment 导入导出、`{{$guid}}` 等动态变量，驱动请求变量解析）；**cURL 导入 / 导出与请求复制**（弹窗粘贴解析、复制为 cURL、复制请求副本）；**Postman Collection v2.0 / v2.1 与 OpenAPI 3.x / Swagger 2.0 导入**（来源标签切换、文件读取与预览、兼容性报告、请求体/认证/参数变量/集合变量/脚本映射、新集合与集合变量/授权写入；OpenAPI 支持 YAML/JSON、servers→`base_url`、tags→文件夹、`$ref`/allOf/oneOf、JSON/form-data/urlencoded 请求体与状态码测试生成）；**Postman Collection 导出**（本地集合导出为标准 v2.1 JSON，导入迁移页点击下载）；**配置数据包 `.apilogue`**（全量备份导出：默认剔除凭据与 Secret、可选历史与明文凭据；导入前校验与预览，支持合并 / 覆盖 / 另存为副本，覆盖含主题与 WebDAV 配置）；**脚本执行与断言**（`apilogue-script` QuickJS 沙箱：Pre-request 变量改写与中止、Tests 断言、Console、`pm.sendRequest` 回调/Promise、异步 await/定时器、`require()` 内置 crypto-js/lodash/moment/uuid 与 `btoa/atob`、Postman 旧语法 `postman.*`/`tests[]`/`responseBody`、集合 → 文件夹链 → 请求脚本继承与集合/文件夹脚本弹窗、5s 超时、响应「测试」标签与底部测试条）；**集合运行器**（集合选择、1–50 次迭代或 CSV/JSON 数据文件每行一次迭代（UTF-8 / GBK / GB18030）、`pm.iterationData` 与 `{{列名}}`、请求间隔 0–60000 ms、开始 / 暂停 / 继续 / 停止、上次集合 / 迭代 / 数据文件 / 间隔配置持久化、实时队列与进度、结果明细、断言统计、Console、脚本变量改写持久化、导出 JSON / HTML / JUnit XML 报告）；**WebDAV 同步核心**（连接配置、连接测试、上传 / 下载 / 双向同步、manifest + SHA-256 校验、状态与日志、集合同步）；**请求历史**（请求快照记录 / 搜索 / 完整恢复 / 另存为请求 / 单条删除 / 清空）、**全局搜索与命令面板**（标题栏点击 / Ctrl+K，搜索请求 / 文件夹路径 / URL / 方法 / 环境 / 变量名 / 内置命令，Secret 值不参与搜索，点击或 Enter 跳转执行）、**响应增强**（Body 搜索过滤、保存响应体到文件、Body Preview 安全预览 HTML / 图片 / 文本、Hex 十六进制视图、Headers 列表 / 原始视图与复制原始响应头、重定向历史、Header / Body / 总计大小分解与首字节 / 下载耗时）、**凭据静态加密**（WebDAV 密码 / Auth 凭据 / Secret 变量在 `state.json` 中以 Windows DPAPI（其他平台 AES-256-GCM）加密为 `enc:v1:` 密文，加载时透明解密，旧明文自动迁移）与**本地持久化**（原子写入、损坏回退）。
-- 尚未实现（后续迭代）：`require()` 兼容模块的剩余部分（cheerio、xml2js、ajv/tv4、CryptoJS.AES 等）、真实浏览器级 HTML 渲染 / PDF 预览、当前集合内快速过滤与搜索结果键盘上下选择、拖拽时的放置高亮提示、删除确认与回收站、基于 DNS/TCP/TLS 分段的网络时间线（当前仅提供首字节与下载粗粒度耗时）、数据包加密 / 按项勾选增量导入 / ZIP 格式、主密码保护与系统 keyring 多平台适配（当前凭据加密已接入 Windows DPAPI / AES-256-GCM）、OpenAPI 安全方案映射与 GraphQL/外部 `$ref`、在线更新逻辑等。
+- 已实现：7 个页面的静态布局与视觉、页面导航、深/亮主题实时切换（含持久化）、更新弹窗开关；**集合树与多标签页**（示例集合、集合/请求/嵌套文件夹增删改、展开折叠、**拖拽排序与跨文件夹/集合同步移动**、**集合/文件夹/请求右键菜单**、标签打开/切换/关闭、每个请求独立配置与自动保存、集合/文件夹/标签持久化）；**主工作区真实请求链路**（URL / Query Params 表格 / Headers / 请求体类型（无 / raw / form-data 文本与文件 / x-www-form-urlencoded / binary 文件）/ 授权 / 请求设置编辑、方法切换、变量替换与未定义变量警告、发送/加载/成功/错误状态、真实响应头/耗时/大小/版本、charset 解码、响应 Body/Headers/Cookies 与 Pretty/Raw 切换、复制响应体、JSON 高亮与滚动）；**环境与变量管理**（多环境新建 / 复制 / 重命名 / 删除 / 切换、全局变量编辑、变量增删改、启用/Secret、掩码切换、实时预览与引用统计、`.env` 与 Postman Environment 导入导出、`{{$guid}}` 等动态变量，驱动请求变量解析）；**cURL 导入 / 导出与请求复制**（弹窗粘贴解析、复制为 cURL、复制请求副本）；**Postman Collection v2.0 / v2.1 与 OpenAPI 3.x / Swagger 2.0 导入**（来源标签切换、文件读取与预览、兼容性报告、请求体/认证/参数变量/集合变量/脚本映射、新集合与集合变量/授权写入；OpenAPI 支持 YAML/JSON、servers→`base_url`、tags→文件夹、`$ref`/allOf/oneOf、JSON/form-data/urlencoded 请求体与状态码测试生成）；**Postman Collection 导出**（本地集合导出为标准 v2.1 JSON，导入迁移页点击下载）；**配置数据包 `.apilogue`**（全量备份导出：默认剔除凭据与 Secret、可选历史与明文凭据；导入前校验与预览，支持合并 / 覆盖 / 另存为副本，覆盖含主题与 WebDAV 配置）；**脚本执行与断言**（`apilogue-script` QuickJS 沙箱：Pre-request 变量改写与中止、Tests 断言、Console、`pm.sendRequest` 回调/Promise、异步 await/定时器、`require()` 内置 crypto-js/lodash/moment/uuid 与 `btoa/atob`、Postman 旧语法 `postman.*`/`tests[]`/`responseBody`、集合 → 文件夹链 → 请求脚本继承与集合/文件夹脚本弹窗、5s 超时、响应「测试」标签与底部测试条）；**集合运行器**（集合选择、1–50 次迭代或 CSV/JSON 数据文件每行一次迭代（UTF-8 / GBK / GB18030）、`pm.iterationData` 与 `{{列名}}`、请求间隔 0–60000 ms、开始 / 暂停 / 继续 / 停止、上次集合 / 迭代 / 数据文件 / 间隔配置持久化、实时队列与进度、结果明细、断言统计、Console、脚本变量改写持久化、导出 JSON / HTML / JUnit XML 报告）；**WebDAV 同步核心**（连接配置、连接测试、上传 / 下载 / 双向同步、manifest + SHA-256 校验、状态与日志、集合同步）；**请求历史**（请求快照记录 / 搜索 / 完整恢复 / 另存为请求 / 单条删除 / 清空）、**全局搜索与命令面板**（标题栏点击 / Ctrl+K，搜索请求 / 文件夹路径 / URL / 方法 / 环境 / 变量名 / 内置命令，Secret 值不参与搜索，点击或 Enter 跳转执行）、**响应增强**（Body 搜索过滤、保存响应体到文件、Body Preview 安全预览 HTML / 图片 / 文本、Hex 十六进制视图、Headers 列表 / 原始视图与复制原始响应头、重定向历史、Header / Body / 总计大小分解与首字节 / 下载耗时）、**响应视图设置**（自动换行 / 字号 11–14px / Pretty 缩进 2 或 4 空格，持久化到 `state.json`）、**凭据静态加密**（WebDAV 密码 / Auth 凭据 / Secret 变量在 `state.json` 中以 Windows DPAPI（其他平台 AES-256-GCM）加密为 `enc:v1:` 密文，加载时透明解密，旧明文自动迁移）与**本地持久化**（原子写入、损坏回退）。
+- 尚未实现（后续迭代）：`require()` 兼容模块的剩余部分（cheerio、xml2js、ajv/tv4、CryptoJS.AES 等）、真实浏览器级 HTML 渲染 / PDF 预览、当前集合内快速过滤与搜索结果键盘上下选择、拖拽时的放置高亮提示、删除确认与回收站、基于 DNS/TCP/TLS 分段的网络时间线（当前仅提供首字节与下载粗粒度耗时）、响应视图设置中的行高/字体族自定义与按内容类型自动切换查看模式、数据包加密 / 按项勾选增量导入 / ZIP 格式、主密码保护与系统 keyring 多平台适配（当前凭据加密已接入 Windows DPAPI / AES-256-GCM）、OpenAPI 安全方案映射与 GraphQL/外部 `$ref`、在线更新逻辑等。
 - 主题系统已按 M18 资源化：`crates/apilogue-app/themes/<id>.json` 提供 Token 与语法配色，由 `build.rs` 自动嵌入注册表；新增主题只需添加 JSON 文件（并在设置页加入对应入口/卡片）。

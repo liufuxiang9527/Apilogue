@@ -6,7 +6,7 @@ use crate::app::{
     RenameTarget, RequestBodyKind, RequestTab, ResponseState, ResponseTab, ScriptTarget,
     SettingsTab, SidebarTab, SyncStatus, View,
 };
-use apilogue_storage::{CollectionData, FolderData, HistoryEntry, RequestData};
+use apilogue_storage::{CollectionData, FolderData, HistoryEntry, RequestData, ResponseViewData};
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
 use crate::ui::*;
@@ -3040,7 +3040,28 @@ fn response_tools(
                     ),
                 ),
         )
-        .child(icon_btn(Ic::Link, t.text_muted, 13., 24., t.panel_2))
+        .child(
+            div()
+                .id("response-view-settings")
+                .rounded(px(7.))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_response_view_panel(cx)))
+                .child(icon_btn(
+                    Ic::Settings,
+                    if app.show_response_view {
+                        t.accent_text
+                    } else {
+                        t.text_muted
+                    },
+                    13.,
+                    24.,
+                    if app.show_response_view {
+                        t.accent_soft
+                    } else {
+                        t.panel_2
+                    },
+                )),
+        )
         .into_any_element()
 }
 
@@ -3092,7 +3113,7 @@ fn headers_view_btn(
     .into_any_element()
 }
 
-fn hex_body_panel(t: &Tokens, bytes: &[u8]) -> AnyElement {
+fn hex_body_panel(t: &Tokens, bytes: &[u8], view: &ResponseViewData) -> AnyElement {
     let t = *t;
     let dump = hex_dump(bytes, MAX_HEX_BYTES);
     let note = if bytes.len() > MAX_HEX_BYTES {
@@ -3105,7 +3126,7 @@ fn hex_body_panel(t: &Tokens, bytes: &[u8]) -> AnyElement {
         None
     };
     let (lines, _) = body_to_lines(&dump, &t, dump.len(), false);
-    code_scroll(&t, &lines, note.as_deref())
+    code_scroll(&t, &lines, note.as_deref(), view)
 }
 
 fn headers_panel(
@@ -3515,7 +3536,7 @@ fn preview_panel(
         note = Some(
             note.unwrap_or_else(|| "预览：文本 / JSON 按 Pretty 展示".to_string()),
         );
-        return code_scroll(&t, &lines, note.as_deref());
+        return code_scroll(&t, &lines, note.as_deref(), &app.response_view);
     }
     code_placeholder(
         &t,
@@ -3597,11 +3618,13 @@ fn info_chip(t: &Tokens, label: String) -> AnyElement {
         .into_any_element()
 }
 
+#[derive(Clone)]
 struct CodeTok {
     text: String,
     color: Rgba,
 }
 
+#[derive(Clone)]
 struct CodeLine {
     indent: usize,
     toks: Vec<CodeTok>,
@@ -3811,13 +3834,106 @@ fn raw_lines(text: &str, t: &Tokens) -> Vec<CodeLine> {
         .collect()
 }
 
-fn code_scroll(t: &Tokens, lines: &[CodeLine], note: Option<&str>) -> AnyElement {
+struct VisualCodeLine {
+    line_no: Option<usize>,
+    continuation: bool,
+    line: CodeLine,
+}
+
+fn push_pending_tok(toks: &mut Vec<CodeTok>, text: &mut String, color: Option<Rgba>) {
+    if let Some(color) = color {
+        if !text.is_empty() {
+            toks.push(CodeTok {
+                text: std::mem::take(text),
+                color,
+            });
+        }
+    }
+}
+
+/// Soft-wrap code lines to `max_cols` display columns (ASCII = 1, CJK = 2),
+/// preserving token colors and indentation width (RES-17).
+fn wrap_code_lines(
+    lines: &[CodeLine],
+    max_cols: usize,
+    indent_width: usize,
+) -> Vec<VisualCodeLine> {
+    let max_cols = max_cols.max(16);
+    let mut out = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let cont_indent = line.indent + 1;
+        let mut cur_indent = line.indent;
+        let mut cur_cols = (cur_indent * indent_width).min(max_cols.saturating_sub(8));
+        let mut cur_toks: Vec<CodeTok> = Vec::new();
+        let mut pending_text = String::new();
+        let mut pending_color: Option<Rgba> = None;
+        let mut visual: Vec<(CodeLine, bool)> = Vec::new();
+        for tok in &line.toks {
+            for ch in tok.text.chars() {
+                let w = if ch.is_ascii() { 1 } else { 2 };
+                if cur_cols + w > max_cols && cur_cols > 0 {
+                    push_pending_tok(&mut cur_toks, &mut pending_text, pending_color);
+                    pending_color = None;
+                    if !cur_toks.is_empty() {
+                        let continuation = !visual.is_empty();
+                        visual.push((
+                            CodeLine {
+                                indent: cur_indent,
+                                toks: std::mem::take(&mut cur_toks),
+                            },
+                            continuation,
+                        ));
+                        cur_indent = cont_indent;
+                        cur_cols = (cur_indent * indent_width).min(max_cols.saturating_sub(8));
+                    }
+                }
+                if pending_color != Some(tok.color) {
+                    push_pending_tok(&mut cur_toks, &mut pending_text, pending_color);
+                    pending_color = Some(tok.color);
+                }
+                pending_text.push(ch);
+                cur_cols += w;
+            }
+        }
+        push_pending_tok(&mut cur_toks, &mut pending_text, pending_color);
+        if !cur_toks.is_empty() || visual.is_empty() {
+            let continuation = !visual.is_empty();
+            visual.push((
+                CodeLine {
+                    indent: cur_indent,
+                    toks: cur_toks,
+                },
+                continuation,
+            ));
+        }
+        for (j, (code_line, continuation)) in visual.into_iter().enumerate() {
+            out.push(VisualCodeLine {
+                line_no: if j == 0 { Some(idx + 1) } else { None },
+                continuation,
+                line: code_line,
+            });
+        }
+    }
+    out
+}
+
+fn code_scroll(
+    t: &Tokens,
+    lines: &[CodeLine],
+    note: Option<&str>,
+    view: &ResponseViewData,
+) -> AnyElement {
     let t = *t;
+    let font_size = view.font_size.clamp(10, 18) as f32;
+    let indent_width = if view.indent_width >= 4 { 4 } else { 2 };
+    let indent_px = indent_width as f32 * 7.5;
+    let line_h = (font_size * 1.9).max(22.0);
+    let gutter_font = (font_size - 1.0).max(10.0);
     let mut list = col().py(px(12.));
     if lines.is_empty() {
         list = list.child(
             row()
-                .h(px(LINE_H))
+                .h(px(line_h))
                 .pl(px(16.))
                 .child(normal(
                     if note.is_some() {
@@ -3830,24 +3946,61 @@ fn code_scroll(t: &Tokens, lines: &[CodeLine], note: Option<&str>) -> AnyElement
                 )),
         );
     }
-    for (idx, line) in lines.iter().enumerate() {
+    let visual_lines: Vec<VisualCodeLine> = if view.wrap_lines {
+        let char_w = (font_size * 0.62).max(6.0);
+        // Window is a fixed 1568px: subtract sidebar (286), response padding
+        // (40), gutter (40) and inner breathing room (28).
+        let avail = (1568.0_f32 - 286.0 - 40.0 - 40.0 - 28.0).max(420.0);
+        let cols = ((avail / char_w).floor() as usize).max(24);
+        wrap_code_lines(lines, cols, indent_width as usize)
+    } else {
+        lines
+            .iter()
+            .enumerate()
+            .map(|(idx, line)| VisualCodeLine {
+                line_no: Some(idx + 1),
+                continuation: false,
+                line: line.clone(),
+            })
+            .collect()
+    };
+    for visual in &visual_lines {
+        let line = &visual.line;
         let mut code_row = row().h_full().items_center();
         if line.indent > 0 {
-            code_row = code_row.pl(px(16. * line.indent as f32));
+            code_row = code_row.pl(px(indent_px * line.indent as f32));
         }
         for tok in &line.toks {
             if let Some(trimmed) = tok.text.strip_suffix(' ') {
                 if !trimmed.is_empty() {
-                    code_row = code_row.child(mono(trimmed.to_string(), 12.5, tok.color, FontWeight::NORMAL));
+                    code_row = code_row.child(mono(
+                        trimmed.to_string(),
+                        font_size,
+                        tok.color,
+                        FontWeight::NORMAL,
+                    ));
                 }
                 code_row = code_row.child(spacer(4., 0.));
             } else if !tok.text.is_empty() {
-                code_row = code_row.child(mono(tok.text.clone(), 12.5, tok.color, FontWeight::NORMAL));
+                code_row = code_row.child(mono(
+                    tok.text.clone(),
+                    font_size,
+                    tok.color,
+                    FontWeight::NORMAL,
+                ));
             }
         }
+        let gutter_text = if visual.continuation {
+            "↪".to_string()
+        } else {
+            visual
+                .line_no
+                .map(|n| n.to_string())
+                .unwrap_or_default()
+        };
         list = list.child(
             row()
-                .h(px(LINE_H))
+                .h(px(line_h))
                 .items_center()
                 .child(
                     div()
@@ -3861,7 +4014,12 @@ fn code_scroll(t: &Tokens, lines: &[CodeLine], note: Option<&str>) -> AnyElement
                         .bg(t.code_gutter)
                         .border_r_1()
                         .border_color(t.line)
-                        .child(mono((idx + 1).to_string(), 11.5, t.text_faint, FontWeight::NORMAL)),
+                        .child(mono(
+                            gutter_text,
+                            gutter_font,
+                            t.text_faint,
+                            FontWeight::NORMAL,
+                        )),
                 )
                 .child(code_row),
         );
@@ -3869,7 +4027,7 @@ fn code_scroll(t: &Tokens, lines: &[CodeLine], note: Option<&str>) -> AnyElement
     if let Some(note) = note {
         list = list.child(
             row()
-                .h(px(LINE_H))
+                .h(px(line_h))
                 .pl(px(16.))
                 .child(txt(note.to_string(), 11., t.warn_text, FontWeight::MEDIUM)),
         );
@@ -3984,7 +4142,7 @@ fn success_panel(
             if app.body_mode == BodyMode::Preview {
                 preview_panel(app, &t, &data)
             } else if app.body_mode == BodyMode::Hex {
-                hex_body_panel(&t, &data.body_bytes)
+                hex_body_panel(&t, &data.body_bytes, &app.response_view)
             } else {
                 let pretty = app.body_mode == BodyMode::Pretty;
                 let (lines, mut note) =
@@ -4007,7 +4165,7 @@ fn success_panel(
                     ));
                     matched
                 };
-                code_scroll(&t, &lines, note.as_deref())
+                code_scroll(&t, &lines, note.as_deref(), &app.response_view)
             }
         }
     };
@@ -4132,11 +4290,11 @@ fn sample_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
             if app.body_mode == BodyMode::Preview {
                 code_placeholder(&t, "发送请求后可在此预览 HTML / 图片响应")
             } else if app.body_mode == BodyMode::Hex {
-                hex_body_panel(&t, SAMPLE_RESPONSE_RAW.as_bytes())
+                hex_body_panel(&t, SAMPLE_RESPONSE_RAW.as_bytes(), &app.response_view)
             } else if app.body_mode == BodyMode::Raw {
                 let (lines, note) =
                     body_to_lines(SAMPLE_RESPONSE_RAW, &t, SAMPLE_RESPONSE_RAW.len(), false);
-                code_scroll(&t, &lines, note.as_deref())
+                code_scroll(&t, &lines, note.as_deref(), &app.response_view)
             } else {
                 // response JSON (static design sample)
                 let mut code = col().flex_1().min_w(px(0.)).pt(px(12.));
@@ -5124,5 +5282,184 @@ fn collection_description_pane(app: &ApilogueApp, t: &Tokens) -> AnyElement {
                     ),
                 ),
         )
+        .into_any_element()
+}
+
+/// Floating popover for response viewer preferences (RES-17): soft wrap,
+/// font size and Pretty JSON indentation width.
+pub fn response_view_overlay(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let view = &app.response_view;
+    let font_chip = |size: u32| -> AnyElement {
+        let active = view.font_size == size;
+        let base = row()
+            .id(SharedString::from(format!("resp-font-{size}")))
+            .h(px(26.))
+            .px(px(9.))
+            .rounded(px(6.))
+            .border_1()
+            .cursor_pointer()
+            .on_click(
+                cx.listener(move |this, _, _, cx| this.set_response_font_size(size, cx)),
+            );
+        let el = if active {
+            base.bg(t.accent_soft)
+                .border_color(t.accent_line)
+                .child(semibold(format!("{size}px"), 11., t.accent_text))
+        } else {
+            base.bg(t.input)
+                .border_color(t.line)
+                .child(normal(format!("{size}px"), 11., t.text_muted))
+        };
+        el.into_any_element()
+    };
+    let indent_chip = |width: u32, label: &'static str| -> AnyElement {
+        let active = view.indent_width == width;
+        let base = row()
+            .id(SharedString::from(format!("resp-indent-{width}")))
+            .h(px(26.))
+            .px(px(10.))
+            .rounded(px(6.))
+            .border_1()
+            .cursor_pointer()
+            .on_click(
+                cx.listener(move |this, _, _, cx| this.set_response_indent_width(width, cx)),
+            );
+        let el = if active {
+            base.bg(t.accent_soft)
+                .border_color(t.accent_line)
+                .child(semibold(label, 11., t.accent_text))
+        } else {
+            base.bg(t.input)
+                .border_color(t.line)
+                .child(normal(label, 11., t.text_muted))
+        };
+        el.into_any_element()
+    };
+    let wrap_el = if view.wrap_lines {
+        row()
+            .h(px(24.))
+            .px(px(9.))
+            .gap(px(4.))
+            .rounded(px(12.))
+            .bg(t.accent_soft)
+            .border_1()
+            .border_color(t.accent_line)
+            .child(icon(Ic::Check, t.accent_text, 10.))
+            .child(semibold("开启", 10.5, t.accent_text))
+    } else {
+        row()
+            .h(px(24.))
+            .px(px(9.))
+            .gap(px(4.))
+            .rounded(px(12.))
+            .bg(t.input)
+            .border_1()
+            .border_color(t.line)
+            .child(normal("关闭", 10.5, t.text_muted))
+    };
+    let panel = col()
+        .absolute()
+        .top(px(552.))
+        .right(px(36.))
+        .w(px(276.))
+        .p(px(12.))
+        .gap(px(10.))
+        .rounded(px(10.))
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.line)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .child(
+            row()
+                .justify_between()
+                .items_center()
+                .child(semibold("响应视图设置", 12., t.text))
+                .child(
+                    div()
+                        .id("resp-view-close")
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.close_response_view_panel(cx)))
+                        .child(icon_btn(Ic::Close, t.text_muted, 11., 22., t.panel_2)),
+                ),
+        )
+        .child(
+            row()
+                .justify_between()
+                .items_center()
+                .child(normal("自动换行", 11.5, t.text_2))
+                .child(
+                    div()
+                        .id("resp-wrap-toggle")
+                        .rounded(px(12.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_response_wrap(cx)))
+                        .child(wrap_el),
+                ),
+        )
+        .child(
+            col()
+                .gap(px(5.))
+                .child(normal("字体大小", 11.5, t.text_2))
+                .child(
+                    row()
+                        .gap(px(5.))
+                        .child(font_chip(11))
+                        .child(font_chip(12))
+                        .child(font_chip(13))
+                        .child(font_chip(14)),
+                ),
+        )
+        .child(
+            col()
+                .gap(px(5.))
+                .child(normal("Pretty JSON 缩进", 11.5, t.text_2))
+                .child(
+                    row()
+                        .gap(px(5.))
+                        .child(indent_chip(2, "2 空格"))
+                        .child(indent_chip(4, "4 空格")),
+                ),
+        )
+        .child(
+            row()
+                .justify_between()
+                .items_center()
+                .child(normal("作用于 Pretty / Raw / Hex / 预览", 10., t.text_faint))
+                .child(
+                    div()
+                        .id("resp-view-reset")
+                        .cursor_pointer()
+                        .rounded(px(6.))
+                        .on_click(cx.listener(|this, _, _, cx| this.reset_response_view(cx)))
+                        .child(normal("恢复默认", 10.5, t.accent_text)),
+                ),
+        );
+
+    div()
+        .id("response-view-backdrop")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.close_response_view_panel(cx)),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| this.close_response_view_panel(cx)),
+        )
+        .child(panel)
         .into_any_element()
 }

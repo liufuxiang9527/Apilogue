@@ -13,8 +13,8 @@ use apilogue_core::{
 use apilogue_storage::{
     apply_bundle, bundle_from_state, bundle_to_json, parse_bundle_json, AppStateData, AuthData,
     BundleApplySummary, BundleData, BundleExportOptions, BundleImportMode, CollectionData,
-    EnvironmentData, FolderData, FormFieldData, HistoryEntry, RequestData, RunnerConfigData,
-    VariableData, WebDavData, MAX_HISTORY,
+    EnvironmentData, FolderData, FormFieldData, HistoryEntry, RequestData, ResponseViewData,
+    RunnerConfigData, VariableData, WebDavData, MAX_HISTORY,
 };
 use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -822,6 +822,10 @@ pub struct ApilogueApp {
     pub request_tab: RequestTab,
     pub response_tab: ResponseTab,
     pub body_mode: BodyMode,
+    /// Response viewer preferences (wrap / font size / JSON indent, RES-17).
+    pub response_view: ResponseViewData,
+    /// Whether the response view settings popover is open (session only).
+    pub show_response_view: bool,
     pub sidebar_tab: SidebarTab,
     pub response: ResponseState,
     /// Test results / console output from the latest Pre-request + Tests run.
@@ -1549,6 +1553,8 @@ impl ApilogueApp {
             request_tab: RequestTab::Body,
             response_tab: ResponseTab::Body,
             body_mode: BodyMode::Pretty,
+            response_view: normalized_response_view(saved.response_view),
+            show_response_view: false,
             sidebar_tab: SidebarTab::Collections,
             response: ResponseState::Sample,
             test_results: Vec::new(),
@@ -2376,6 +2382,7 @@ impl ApilogueApp {
         y: f32,
         cx: &mut Context<Self>,
     ) {
+        self.show_response_view = false;
         self.context_menu = Some(ContextMenuState { target, x, y });
         cx.notify();
     }
@@ -3651,6 +3658,7 @@ impl ApilogueApp {
 
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.show_response_view = false;
         self.show_search = true;
         self.search_input.update(cx, |state, cx| {
             state.set_value("", window, cx);
@@ -5659,6 +5667,7 @@ impl ApilogueApp {
                     .to_string(),
                 delay_ms: parse_runner_delay(&self.runner_delay_input.read(cx).value()),
             },
+            response_view: normalized_response_view(self.response_view.clone()),
         }
     }
 
@@ -5859,6 +5868,44 @@ impl ApilogueApp {
             }
         })
         .detach();
+    }
+
+    /// Open / close the response view settings popover (RES-17).
+    pub fn toggle_response_view_panel(&mut self, cx: &mut Context<Self>) {
+        self.show_response_view = !self.show_response_view;
+        self.context_menu = None;
+        cx.notify();
+    }
+
+    pub fn close_response_view_panel(&mut self, cx: &mut Context<Self>) {
+        if self.show_response_view {
+            self.show_response_view = false;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_response_wrap(&mut self, cx: &mut Context<Self>) {
+        self.response_view.wrap_lines = !self.response_view.wrap_lines;
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn set_response_font_size(&mut self, size: u32, cx: &mut Context<Self>) {
+        self.response_view.font_size = size.clamp(10, 18);
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn set_response_indent_width(&mut self, width: u32, cx: &mut Context<Self>) {
+        self.response_view.indent_width = if width >= 4 { 4 } else { 2 };
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn reset_response_view(&mut self, cx: &mut Context<Self>) {
+        self.response_view = ResponseViewData::default();
+        self.persist(cx);
+        cx.notify();
     }
 
     /// Copy the raw response headers (status line + headers) to the clipboard.
@@ -6626,6 +6673,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let response_view_overlay = if self.show_response_view {
+            Some(screens::workspace::response_view_overlay(self, &t, cx))
+        } else {
+            None
+        };
         let context_menu = if self.context_menu.is_some() {
             Some(screens::context_menu::context_menu_overlay(self, &t, cx))
         } else {
@@ -6675,6 +6727,9 @@ impl Render for ApilogueApp {
         }
         if let Some(modal) = bundle_import {
             root = root.child(modal);
+        }
+        if let Some(panel) = response_view_overlay {
+            root = root.child(panel);
         }
         if let Some(menu) = context_menu {
             root = root.child(menu);
@@ -7562,6 +7617,15 @@ pub fn search_workspace(
     hits
 }
 
+/// Clamp persisted response viewer settings to supported values (RES-17).
+fn normalized_response_view(mut view: ResponseViewData) -> ResponseViewData {
+    if !(10..=18).contains(&view.font_size) {
+        view.font_size = 12;
+    }
+    view.indent_width = if view.indent_width >= 4 { 4 } else { 2 };
+    view
+}
+
 /// Format bytes as a classic `offset  hex bytes  |ascii|` dump, showing at
 /// most `max_bytes` bytes and appending a truncation note when clipped (RES-12).
 pub fn hex_dump(bytes: &[u8], max_bytes: usize) -> String {
@@ -8017,16 +8081,17 @@ mod tests {
         describe_bundle_summary, effective_request_auth, ensure_import_folder, folder_path_names,
         format_raw_headers, header_exists, hex_dump, history_matches, history_request_name,
         html_preview_text, inherited_scripts_for_request, merge_dotenv_vars, merge_variable_scopes,
-        next_tab_index, parse_headers_text, parse_runner_delay, postman_auth_to_auth_data,
-        postman_collection_file_name, postman_environment_file_name, request_in, search_workspace,
-        AuthKind, AuthLocation, HistoryEntry, RunResult, SearchAction, SearchKind, VariableData,
+        next_tab_index, normalized_response_view, parse_headers_text, parse_runner_delay,
+        postman_auth_to_auth_data, postman_collection_file_name, postman_environment_file_name,
+        request_in, search_workspace, AuthKind, AuthLocation, HistoryEntry, RunResult,
+        SearchAction, SearchKind, VariableData,
     };
     use apilogue_storage::{BundleApplySummary, EnvironmentData, FolderData};
     use apilogue_core::{
         parse_postman_collection, parse_query, KeyValue, Method, PostmanAuth, PostmanBody,
         PostmanFormField, RequestSpec,
     };
-    use apilogue_storage::{AuthData, CollectionData, FormFieldData, RequestData};
+    use apilogue_storage::{AuthData, CollectionData, FormFieldData, RequestData, ResponseViewData};
     use std::collections::{BTreeMap, HashSet};
 
     fn vars() -> BTreeMap<String, String> {
@@ -9206,6 +9271,31 @@ mod tests {
         assert!(clipped.contains("00000010  10 11 12 13"), "{clipped}");
         assert!(clipped.contains("… 已截断：仅显示前 20 / 40 字节"), "{clipped}");
         assert_eq!(hex_dump(&[], 16), "");
+    }
+
+    #[test]
+    fn response_view_settings_normalize_invalid_values() {
+        let valid = ResponseViewData {
+            wrap_lines: true,
+            font_size: 14,
+            indent_width: 4,
+        };
+        assert_eq!(normalized_response_view(valid.clone()), valid);
+        let fixed = normalized_response_view(ResponseViewData {
+            wrap_lines: false,
+            font_size: 99,
+            indent_width: 3,
+        });
+        assert_eq!(fixed.font_size, 12);
+        assert_eq!(fixed.indent_width, 2);
+        let low = normalized_response_view(ResponseViewData {
+            wrap_lines: false,
+            font_size: 4,
+            indent_width: 0,
+        });
+        assert_eq!(low.font_size, 12);
+        assert_eq!(low.indent_width, 2);
+        assert!(!low.wrap_lines);
     }
 }
 
