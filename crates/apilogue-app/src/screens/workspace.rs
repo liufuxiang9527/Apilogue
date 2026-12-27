@@ -1,8 +1,8 @@
 //! 01 · 请求工作区（深色主界面）
 
 use crate::app::{
-    describe_auth, format_raw_headers, history_matches, html_preview_text, ApilogueApp, AuthKind,
-    AuthLocation, BodyMode, CollectionModalTab, ContextMenuTarget, DragItem, MainScreen,
+    describe_auth, format_raw_headers, hex_dump, history_matches, html_preview_text, ApilogueApp,
+    AuthKind, AuthLocation, BodyMode, CollectionModalTab, ContextMenuTarget, DragItem, MainScreen,
     RenameTarget, RequestBodyKind, RequestTab, ResponseState, ResponseTab, ScriptTarget,
     SettingsTab, SidebarTab, SyncStatus, View,
 };
@@ -62,6 +62,9 @@ impl Render for DragGhost {
 const LINE_H: f32 = 23.5;
 const MAX_BODY_CHARS: usize = 200_000;
 const MAX_RENDER_LINES: usize = 400;
+/// Maximum bytes rendered in the Hex body view (RES-12; 384 lines of 16 bytes,
+/// leaving room for the truncation note inside the 400-line render limit).
+const MAX_HEX_BYTES: usize = 6_144;
 
 /// Pretty sample response shown before the first request is sent (design 01).
 pub const SAMPLE_RESPONSE_TEXT: &str = "{\n  \"id\": \"usr_8f3a2c\",\n  \"name\": \"林知夏\",\n  \"email\": \"zhixia@example.com\",\n  \"role\": \"admin\",\n  \"status\": \"active\",\n  \"createdAt\": \"2026-12-26T08:14:22Z\"\n}";
@@ -2964,6 +2967,7 @@ fn body_mode_btn(
         BodyMode::Pretty => "body-pretty",
         BodyMode::Raw => "body-raw",
         BodyMode::Preview => "body-preview",
+        BodyMode::Hex => "body-hex",
     };
     let el = row()
         .id(id)
@@ -3009,7 +3013,8 @@ fn response_tools(
                     BodyMode::Preview,
                     "Preview",
                     app.body_mode == BodyMode::Preview,
-                )),
+                ))
+                .child(body_mode_btn(t, cx, BodyMode::Hex, "Hex", app.body_mode == BodyMode::Hex)),
         )
         .child(
             row()
@@ -3087,14 +3092,31 @@ fn headers_view_btn(
     .into_any_element()
 }
 
+fn hex_body_panel(t: &Tokens, bytes: &[u8]) -> AnyElement {
+    let t = *t;
+    let dump = hex_dump(bytes, MAX_HEX_BYTES);
+    let note = if bytes.len() > MAX_HEX_BYTES {
+        Some(format!(
+            "Hex 视图已截断：仅显示前 {} / {} 字节",
+            MAX_HEX_BYTES,
+            bytes.len()
+        ))
+    } else {
+        None
+    };
+    let (lines, _) = body_to_lines(&dump, &t, dump.len(), false);
+    code_scroll(&t, &lines, note.as_deref())
+}
+
 fn headers_panel(
     app: &ApilogueApp,
     t: &Tokens,
     cx: &mut Context<ApilogueApp>,
-    headers: &[(String, String)],
+    data: &HttpResponseData,
     raw_text: &str,
 ) -> AnyElement {
     let t = *t;
+    let headers = &data.headers;
     let toolbar = row()
         .flex_none()
         .justify_between()
@@ -3113,15 +3135,152 @@ fn headers_panel(
         ))
         .child(
             row()
-                .p(px(2.))
-                .gap(px(2.))
-                .rounded(px(7.))
-                .border_1()
-                .border_color(t.line)
-                .bg(t.input)
-                .child(headers_view_btn(&t, cx, false, "列表", !app.response_headers_raw))
-                .child(headers_view_btn(&t, cx, true, "原始", app.response_headers_raw)),
+                .gap(px(6.))
+                .items_center()
+                .child(
+                    div()
+                        .id("headers-copy-raw")
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_response_headers(cx)))
+                        .child(icon_btn(Ic::Copy, t.text_muted, 12., 24., t.panel_2)),
+                )
+                .child(
+                    row()
+                        .p(px(2.))
+                        .gap(px(2.))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(t.line)
+                        .bg(t.input)
+                        .child(headers_view_btn(&t, cx, false, "列表", !app.response_headers_raw))
+                        .child(headers_view_btn(&t, cx, true, "原始", app.response_headers_raw)),
+                ),
         );
+
+    // RES-15: header / body / total size + approximate timing breakdown.
+    let size_line = format!(
+        "Header {} · Body {} · 总计 {}",
+        human_size(data.headers_bytes_len),
+        human_size(data.body_bytes_len),
+        human_size(data.headers_bytes_len + data.body_bytes_len)
+    );
+    let timing_line = format!(
+        "首字节 {} ms · 下载 {} ms · 总耗时 {} ms",
+        data.ttfb_ms, data.download_ms, data.elapsed_ms
+    );
+    let meta = row()
+        .flex_none()
+        .px(px(12.))
+        .py(px(6.))
+        .gap(px(8.))
+        .border_b_1()
+        .border_color(t.line)
+        .child(icon(Ic::Info, t.text_faint, 11.))
+        .child(normal(size_line, 10.5, t.text_faint))
+        .child(div().flex_1())
+        .child(normal(timing_line, 10.5, t.text_faint));
+
+    // RES-14: redirect history (every hop's status + Location).
+    let redirects_block: Option<AnyElement> = if data.redirects.is_empty() {
+        None
+    } else {
+        let mut rows = col().w_full();
+        for (idx, hop) in data.redirects.iter().enumerate() {
+            let status_text = if hop.status_text.trim().is_empty() {
+                hop.status.to_string()
+            } else {
+                format!("{} {}", hop.status, hop.status_text.trim())
+            };
+            let mut entry = col().gap(px(2.)).min_w(px(0.));
+            entry = entry.child(
+                row()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(mono(
+                        format!("#{}", idx + 1),
+                        10.5,
+                        t.text_faint,
+                        FontWeight::SEMIBOLD,
+                    ))
+                    .child(pill(&t, status_tone(hop.status), None, status_text))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .child(
+                                mono(
+                                    format!("Location: {}", hop.location),
+                                    11.,
+                                    t.syn_str,
+                                    FontWeight::NORMAL,
+                                )
+                                .text_ellipsis(),
+                            ),
+                    )
+                    .child(mono(
+                        format!("{} ms", hop.elapsed_ms),
+                        10.5,
+                        t.text_faint,
+                        FontWeight::NORMAL,
+                    )),
+            );
+            if hop.target_url != hop.location {
+                entry = entry.child(
+                    row().pl(px(26.)).min_w(px(0.)).child(
+                        div().flex_1().min_w(px(0.)).overflow_hidden().child(
+                            mono(
+                                format!("→ {}", hop.target_url),
+                                10.5,
+                                t.text_faint,
+                                FontWeight::NORMAL,
+                            )
+                            .text_ellipsis(),
+                        ),
+                    ),
+                );
+            }
+            rows = rows.child(
+                div()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .border_t_1()
+                    .border_color(t.line)
+                    .child(entry),
+            );
+        }
+        Some(
+            col()
+                .flex_none()
+                .w_full()
+                .border_b_1()
+                .border_color(t.line)
+                .child(
+                    row()
+                        .px(px(12.))
+                        .py(px(6.))
+                        .gap(px(6.))
+                        .child(icon(Ic::Refresh, t.warn_text, 11.))
+                        .child(semibold(
+                            format!("重定向历史（{} 跳）", data.redirects.len()),
+                            11.,
+                            t.text_2,
+                        ))
+                        .child(div().flex_1())
+                        .child(normal("按请求顺序列出 3xx 状态码与 Location", 10., t.text_faint)),
+                )
+                .child(
+                    div()
+                        .id("response-redirects-scroll")
+                        .max_h(px(148.))
+                        .overflow_y_scroll()
+                        .child(rows),
+                )
+                .into_any_element(),
+        )
+    };
+
     let content: AnyElement = if app.response_headers_raw {
         let mut body = col().px(px(12.)).py(px(10.)).w_full();
         for (idx, line) in raw_text.lines().enumerate() {
@@ -3191,7 +3350,7 @@ fn headers_panel(
             .child(list)
             .into_any_element()
     };
-    div()
+    let mut panel = div()
         .id("response-headers")
         .flex_1()
         .min_h(px(0.))
@@ -3202,8 +3361,11 @@ fn headers_panel(
         .rounded(px(10.))
         .overflow_hidden()
         .child(toolbar)
-        .child(content)
-        .into_any_element()
+        .child(meta);
+    if let Some(redirects) = redirects_block {
+        panel = panel.child(redirects);
+    }
+    panel.child(content).into_any_element()
 }
 
 fn preview_note(t: &Tokens, text: &str) -> AnyElement {
@@ -3753,7 +3915,7 @@ fn success_panel(
         _ => Ic::Close,
     };
 
-    let head = row()
+    let mut head = row()
         .h(px(28.))
         .mb(px(8.))
         .gap(px(9.))
@@ -3761,9 +3923,16 @@ fn success_panel(
         .child(pill(&t, tone, Some(status_icon), status_label))
         .child(meta(&t, Some(Ic::Zap), format!("{} ms", data.elapsed_ms), true))
         .child(meta(&t, None, human_size(data.body_bytes_len), true))
-        .child(meta(&t, None, data.http_version.clone(), true))
-        .child(div().flex_1())
-        .child(response_actions(&t, cx));
+        .child(meta(&t, None, data.http_version.clone(), true));
+    if !data.redirects.is_empty() {
+        head = head.child(pill(
+            &t,
+            Tone::Warn,
+            Some(Ic::Refresh),
+            format!("{} 跳重定向", data.redirects.len()),
+        ));
+    }
+    head = head.child(div().flex_1()).child(response_actions(&t, cx));
 
     let cookie_count = data
         .headers
@@ -3808,12 +3977,14 @@ fn success_panel(
         &data.headers,
     );
     let editor: AnyElement = match app.response_tab {
-        ResponseTab::Headers => headers_panel(app, &t, cx, &data.headers, &raw_headers),
+        ResponseTab::Headers => headers_panel(app, &t, cx, &data, &raw_headers),
         ResponseTab::Cookies => cookies_panel(&t, &data.headers),
         ResponseTab::Tests => tests_panel(app, &t),
         ResponseTab::Body => {
             if app.body_mode == BodyMode::Preview {
                 preview_panel(app, &t, &data)
+            } else if app.body_mode == BodyMode::Hex {
+                hex_body_panel(&t, &data.body_bytes)
             } else {
                 let pretty = app.body_mode == BodyMode::Pretty;
                 let (lines, mut note) =
@@ -3960,6 +4131,8 @@ fn sample_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
         ResponseTab::Body => {
             if app.body_mode == BodyMode::Preview {
                 code_placeholder(&t, "发送请求后可在此预览 HTML / 图片响应")
+            } else if app.body_mode == BodyMode::Hex {
+                hex_body_panel(&t, SAMPLE_RESPONSE_RAW.as_bytes())
             } else if app.body_mode == BodyMode::Raw {
                 let (lines, note) =
                     body_to_lines(SAMPLE_RESPONSE_RAW, &t, SAMPLE_RESPONSE_RAW.len(), false);

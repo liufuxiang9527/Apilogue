@@ -13,6 +13,20 @@ use std::time::Instant;
 
 const MAX_REDIRECTS: usize = 10;
 
+/// One hop of a followed redirect chain (RES-14).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedirectHop {
+    pub status: u16,
+    pub status_text: String,
+    /// Raw `Location` header value returned by this hop.
+    pub location: String,
+    /// Absolute URL requested for this hop.
+    pub url: String,
+    /// Resolved absolute target URL for the next hop.
+    pub target_url: String,
+    pub elapsed_ms: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct HttpResponseData {
     pub status: u16,
@@ -21,6 +35,14 @@ pub struct HttpResponseData {
     pub elapsed_ms: u128,
     /// Size of the (decompressed) body in bytes.
     pub body_bytes_len: usize,
+    /// Estimated size of the final response status line + headers in bytes.
+    pub headers_bytes_len: usize,
+    /// Time from sending the final hop until response headers arrived.
+    pub ttfb_ms: u64,
+    /// Time spent reading the final response body after headers arrived.
+    pub download_ms: u64,
+    /// Every redirect hop that was followed (empty when disabled or none).
+    pub redirects: Vec<RedirectHop>,
     pub headers: Vec<(String, String)>,
     pub body_text: String,
     /// Raw (decompressed) response body bytes, kept for binary previews (RES-04).
@@ -62,88 +84,199 @@ impl fmt::Display for HttpError {
 
 impl std::error::Error for HttpError {}
 
-fn client(follow_redirects: bool) -> &'static Client {
-    static FOLLOW: OnceLock<Client> = OnceLock::new();
-    static NO_FOLLOW: OnceLock<Client> = OnceLock::new();
-    let slot = if follow_redirects { &FOLLOW } else { &NO_FOLLOW };
-    slot.get_or_init(|| {
+/// Single shared client with automatic redirects disabled: redirects are
+/// followed manually so every hop can be recorded (RES-14) and timed.
+fn client() -> &'static Client {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
         Client::builder()
-            .redirect(if follow_redirects {
-                Policy::limited(MAX_REDIRECTS)
-            } else {
-                Policy::none()
-            })
+            .redirect(Policy::none())
             .user_agent(concat!("Apilogue/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("failed to build HTTP client")
     })
 }
 
-/// Execute the request and decode the response body using the charset from
-/// `Content-Type` (falling back to UTF-8 / BOM sniffing).
-pub fn send(req: &PreparedRequest) -> Result<HttpResponseData, HttpError> {
-    let method = reqwest::Method::from_bytes(req.method.as_str().as_bytes())
-        .map_err(|e| HttpError::RequestBuild(e.to_string()))?;
-
-    let mut headers = HeaderMap::new();
-    for (name, value) in &req.headers {
-        let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
-            HttpError::InvalidHeader {
+fn header_map(headers: &[(String, String)]) -> Result<HeaderMap, HttpError> {
+    let mut map = HeaderMap::new();
+    for (name, value) in headers {
+        let header_name =
+            HeaderName::from_bytes(name.as_bytes()).map_err(|e| HttpError::InvalidHeader {
                 name: name.clone(),
                 reason: e.to_string(),
-            }
-        })?;
+            })?;
         let header_value =
             HeaderValue::from_bytes(value.as_bytes()).map_err(|e| HttpError::InvalidHeader {
                 name: name.clone(),
                 reason: e.to_string(),
             })?;
-        headers.append(header_name, header_value);
+        map.append(header_name, header_value);
     }
+    Ok(map)
+}
 
-    let mut builder = client(req.follow_redirects)
-        .request(method, &req.url)
-        .headers(headers)
-        .timeout(req.timeout);
-    if let Some(body) = &req.body {
-        builder = builder.body(body.clone());
+fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// Method used for the next hop after a redirect (matches browser/reqwest rules).
+fn redirect_method(method: &reqwest::Method, status: u16) -> reqwest::Method {
+    if status == 303 {
+        if method == reqwest::Method::HEAD {
+            reqwest::Method::HEAD
+        } else {
+            reqwest::Method::GET
+        }
+    } else if (status == 301 || status == 302) && method == reqwest::Method::POST {
+        reqwest::Method::GET
+    } else {
+        method.clone()
     }
+}
 
+fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn header_size(
+    http_version: &str,
+    status: u16,
+    status_text: &str,
+    headers: &[(String, String)],
+) -> usize {
+    let mut total = format!("{http_version} {status} {status_text}\r\n").len();
+    for (name, value) in headers {
+        total += name.len() + 2 + value.len() + 2;
+    }
+    total + 2
+}
+
+/// Execute the request and decode the response body using the charset from
+/// `Content-Type` (falling back to UTF-8 / BOM sniffing). Redirects are
+/// followed manually up to [`MAX_REDIRECTS`] so every hop is captured.
+pub fn send(req: &PreparedRequest) -> Result<HttpResponseData, HttpError> {
+    let mut method = reqwest::Method::from_bytes(req.method.as_str().as_bytes())
+        .map_err(|e| HttpError::RequestBuild(e.to_string()))?;
+    let mut headers = header_map(&req.headers)?;
+    let mut current_url = req.url.clone();
+    let mut body = req.body.clone();
+    let mut redirects: Vec<RedirectHop> = Vec::new();
     let started = Instant::now();
-    let response = builder.send().map_err(map_reqwest_error)?;
-    let status = response.status();
-    let status_text = status.canonical_reason().unwrap_or("").to_string();
-    let http_version = version_str(response.version());
-    let response_headers: Vec<(String, String)> = response
-        .headers()
-        .iter()
-        .map(|(k, v)| {
-            (
-                k.as_str().to_string(),
-                v.to_str().unwrap_or("<binary>").to_string(),
-            )
-        })
-        .collect();
-    let charset_label = response_headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-        .and_then(|(_, v)| parse_charset(v));
 
-    let bytes = response.bytes().map_err(map_body_error)?;
-    let elapsed_ms = started.elapsed().as_millis();
-    let (body_text, charset) = decode_body(&bytes, charset_label.as_deref());
+    loop {
+        let elapsed = started.elapsed();
+        if elapsed >= req.timeout {
+            return Err(HttpError::Timeout(format!(
+                "在 {} ms 内未完成请求",
+                req.timeout.as_millis()
+            )));
+        }
+        let remaining = req.timeout.saturating_sub(elapsed);
+        let mut builder = client()
+            .request(method.clone(), &current_url)
+            .headers(headers.clone())
+            .timeout(remaining);
+        if let Some(bytes) = &body {
+            builder = builder.body(bytes.clone());
+        }
 
-    Ok(HttpResponseData {
-        status: status.as_u16(),
-        status_text,
-        http_version,
-        elapsed_ms,
-        body_bytes_len: bytes.len(),
-        headers: response_headers,
-        body_text,
-        body_bytes: bytes.to_vec(),
-        charset,
-    })
+        let hop_start = Instant::now();
+        let response = builder.send().map_err(map_reqwest_error)?;
+        let status = response.status();
+        let status_code = status.as_u16();
+        let status_text = status.canonical_reason().unwrap_or("").to_string();
+        let http_version = version_str(response.version());
+        let response_headers: Vec<(String, String)> = response
+            .headers()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.as_str().to_string(),
+                    v.to_str().unwrap_or("<binary>").to_string(),
+                )
+            })
+            .collect();
+        let location = response_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+            .map(|(_, v)| v.clone());
+
+        if req.follow_redirects && is_redirect_status(status_code) {
+            if let Some(location) = location {
+                if redirects.len() >= MAX_REDIRECTS {
+                    return Err(HttpError::Redirect(format!(
+                        "超过最大重定向次数（{MAX_REDIRECTS}）"
+                    )));
+                }
+                let base = reqwest::Url::parse(&current_url).map_err(|e| {
+                    HttpError::Redirect(format!("当前 URL 无法解析：{e}"))
+                })?;
+                let target = base.join(&location).map_err(|e| {
+                    HttpError::Redirect(format!("无效的 Location `{location}`：{e}"))
+                })?;
+                let target_url = target.to_string();
+                let hop_ms = hop_start.elapsed().as_millis() as u64;
+                redirects.push(RedirectHop {
+                    status: status_code,
+                    status_text: status_text.clone(),
+                    location,
+                    url: current_url.clone(),
+                    target_url: target_url.clone(),
+                    elapsed_ms: hop_ms,
+                });
+
+                let next_method = redirect_method(&method, status_code);
+                let switched_to_bodyless =
+                    matches!(next_method, reqwest::Method::GET | reqwest::Method::HEAD)
+                        && !matches!(method, reqwest::Method::GET | reqwest::Method::HEAD);
+                if !same_origin(&base, &target) {
+                    // Never leak credentials to another origin on redirect.
+                    for name in ["authorization", "cookie", "proxy-authorization", "host"] {
+                        headers.remove(name);
+                    }
+                }
+                if switched_to_bodyless || next_method == reqwest::Method::GET && status_code == 303
+                {
+                    body = None;
+                    for name in ["content-length", "content-type", "content-encoding"] {
+                        headers.remove(name);
+                    }
+                }
+                method = next_method;
+                current_url = target_url;
+                continue;
+            }
+        }
+
+        let ttfb = hop_start.elapsed();
+        let charset_label = response_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .and_then(|(_, v)| parse_charset(v));
+        let bytes = response.bytes().map_err(map_body_error)?;
+        let hop_total = hop_start.elapsed();
+        let elapsed_ms = started.elapsed().as_millis();
+        let (body_text, charset) = decode_body(&bytes, charset_label.as_deref());
+        let headers_bytes_len =
+            header_size(&http_version, status_code, &status_text, &response_headers);
+        return Ok(HttpResponseData {
+            status: status_code,
+            status_text,
+            http_version,
+            elapsed_ms,
+            body_bytes_len: bytes.len(),
+            headers_bytes_len,
+            ttfb_ms: ttfb.as_millis() as u64,
+            download_ms: hop_total.saturating_sub(ttfb).as_millis() as u64,
+            redirects,
+            headers: response_headers,
+            body_text,
+            body_bytes: bytes.to_vec(),
+            charset,
+        });
+    }
 }
 
 fn version_str(v: http::Version) -> String {
@@ -370,6 +503,110 @@ mod tests {
         assert_eq!(targets, vec!["/start".to_string(), "/final".to_string()]);
         assert_eq!(res.status, 200);
         assert_eq!(res.body_text, "done");
+        assert_eq!(res.redirects.len(), 1);
+        let hop = &res.redirects[0];
+        assert_eq!(hop.status, 302);
+        assert_eq!(hop.status_text, "Found");
+        assert_eq!(hop.location, "/final");
+        assert!(hop.url.ends_with("/start"), "url={}", hop.url);
+        assert!(hop.target_url.ends_with("/final"), "target={}", hop.target_url);
+        assert!(res.headers_bytes_len > 0);
+        assert!(res.ttfb_ms + res.download_ms <= res.elapsed_ms as u64 + 1);
+    }
+
+    #[test]
+    fn redirect_302_post_becomes_get_without_body_or_entity_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let mut captured = Vec::new();
+            for response in [
+                raw_response("HTTP/1.1 302 Found", &[("Location", "/next")], b""),
+                raw_response(
+                    "HTTP/1.1 200 OK",
+                    &[("Content-Type", "text/plain")],
+                    b"ok",
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                captured.push(read_request(&mut stream));
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+            captured
+        });
+        let mut req = base_request(Method::Post, format!("http://{addr}/start"));
+        req.headers
+            .push(("Content-Type".into(), "application/json".into()));
+        req.body = Some(b"{\"a\":1}".to_vec());
+        let res = send(&req).unwrap();
+        let captured = handle.join().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].method, "POST");
+        assert_eq!(captured[0].body, b"{\"a\":1}");
+        assert_eq!(captured[1].method, "GET");
+        assert_eq!(captured[1].target, "/next");
+        assert!(captured[1].body.is_empty());
+        assert_eq!(captured[1].header("content-type"), None);
+        assert_eq!(res.status, 200);
+        assert_eq!(res.redirects.len(), 1);
+        assert_eq!(res.redirects[0].status, 302);
+        assert_eq!(res.redirects[0].target_url, format!("http://{addr}/next"));
+    }
+
+    #[test]
+    fn redirect_307_preserves_post_method_body_and_cross_origin_strips_auth() {
+        // First origin answers 307 to the second origin.
+        let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let handle_a = thread::spawn(move || {
+            let (mut stream, _) = listener_a.accept().unwrap();
+            let captured = read_request(&mut stream);
+            let response = raw_response(
+                "HTTP/1.1 307 Temporary Redirect",
+                &[("Location", &format!("http://{addr_b}/keep"))],
+                b"",
+            );
+            let _ = stream.write_all(&response);
+            let _ = stream.flush();
+            captured
+        });
+        let handle_b = thread::spawn(move || {
+            let (mut stream, _) = listener_b.accept().unwrap();
+            let captured = read_request(&mut stream);
+            let response = raw_response(
+                "HTTP/1.1 200 OK",
+                &[("Content-Type", "text/plain")],
+                b"kept",
+            );
+            let _ = stream.write_all(&response);
+            let _ = stream.flush();
+            captured
+        });
+        let mut req = base_request(Method::Post, format!("http://{addr_a}/start"));
+        req.headers
+            .push(("Content-Type".into(), "application/json".into()));
+        req.headers
+            .push(("Authorization".into(), "Bearer secret".into()));
+        req.headers.push(("Cookie".into(), "sid=1".into()));
+        req.body = Some(b"{\"keep\":true}".to_vec());
+        let res = send(&req).unwrap();
+        let captured_a = handle_a.join().unwrap();
+        let captured_b = handle_b.join().unwrap();
+        assert_eq!(captured_a.method, "POST");
+        assert_eq!(captured_a.header("authorization"), Some("Bearer secret"));
+        assert_eq!(captured_b.method, "POST");
+        assert_eq!(captured_b.target, "/keep");
+        assert_eq!(captured_b.body, b"{\"keep\":true}");
+        assert_eq!(captured_b.header("content-type"), Some("application/json"));
+        assert_eq!(captured_b.header("authorization"), None);
+        assert_eq!(captured_b.header("cookie"), None);
+        assert_eq!(res.status, 200);
+        assert_eq!(res.body_text, "kept");
+        assert_eq!(res.redirects.len(), 1);
+        assert_eq!(res.redirects[0].status, 307);
     }
 
     #[test]

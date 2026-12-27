@@ -83,6 +83,8 @@ pub enum BodyMode {
     Pretty,
     Raw,
     Preview,
+    /// Offset / hex / ASCII dump for binary or text responses (RES-12).
+    Hex,
 }
 
 pub const DEFAULT_HEADERS_TEXT: &str = "Accept: application/json\nX-Tenant-Id: {{tenant_id}}";
@@ -5859,6 +5861,22 @@ impl ApilogueApp {
         .detach();
     }
 
+    /// Copy the raw response headers (status line + headers) to the clipboard.
+    pub fn copy_response_headers(&mut self, cx: &mut Context<Self>) {
+        let text = match &self.response {
+            ResponseState::Success(data) => format_raw_headers(
+                &data.http_version,
+                data.status,
+                &data.status_text,
+                &data.headers,
+            ),
+            _ => return,
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied = true;
+        cx.notify();
+    }
+
     /// Copy the current response body to the system clipboard.
     pub fn copy_response(&mut self, cx: &mut Context<Self>) {
         let text = match &self.response {
@@ -7544,6 +7562,49 @@ pub fn search_workspace(
     hits
 }
 
+/// Format bytes as a classic `offset  hex bytes  |ascii|` dump, showing at
+/// most `max_bytes` bytes and appending a truncation note when clipped (RES-12).
+pub fn hex_dump(bytes: &[u8], max_bytes: usize) -> String {
+    let shown = bytes.len().min(max_bytes);
+    let mut out = String::new();
+    let mut offset = 0usize;
+    while offset < shown {
+        let end = (offset + 16).min(shown);
+        let chunk = &bytes[offset..end];
+        let mut hex = String::new();
+        for i in 0..16 {
+            if i < chunk.len() {
+                hex.push_str(&format!("{:02x}", chunk[i]));
+            } else {
+                hex.push_str("  ");
+            }
+            hex.push(' ');
+            if i == 7 {
+                hex.push(' ');
+            }
+        }
+        let ascii: String = chunk
+            .iter()
+            .map(|&b| {
+                if (0x20..=0x7e).contains(&b) {
+                    b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        out.push_str(&format!("{offset:08x}  {hex} |{ascii}|\n"));
+        offset += 16;
+    }
+    if bytes.len() > shown {
+        out.push_str(&format!(
+            "… 已截断：仅显示前 {shown} / {} 字节\n",
+            bytes.len()
+        ));
+    }
+    out
+}
+
 /// Folder ancestry for `folder_id` from outermost to innermost (cycle-safe:
 /// stops after 32 levels or when a parent is missing).
 fn folder_chain_for<'a>(
@@ -7954,7 +8015,7 @@ mod tests {
         build_runner_junit_report, build_runner_report, collection_to_postman, compose_script,
         curl_name_from_url, default_collections, default_open_tabs, describe_auth,
         describe_bundle_summary, effective_request_auth, ensure_import_folder, folder_path_names,
-        format_raw_headers, header_exists, history_matches, history_request_name,
+        format_raw_headers, header_exists, hex_dump, history_matches, history_request_name,
         html_preview_text, inherited_scripts_for_request, merge_dotenv_vars, merge_variable_scopes,
         next_tab_index, parse_headers_text, parse_runner_delay, postman_auth_to_auth_data,
         postman_collection_file_name, postman_environment_file_name, request_in, search_workspace,
@@ -9121,6 +9182,30 @@ mod tests {
             AuthData::default()
         );
         assert_eq!(postman_auth_to_auth_data(None), AuthData::default());
+    }
+
+    #[test]
+    fn hex_dump_formats_offsets_ascii_and_truncation() {
+        let bytes = b"ABC\x00\xff";
+        let dump = hex_dump(bytes, 1024);
+        assert!(dump.starts_with("00000000  41 42 43 00 ff"), "{dump}");
+        assert!(dump.contains("|ABC..|"), "{dump}");
+        assert_eq!(dump.lines().count(), 1);
+        assert!(!dump.contains("已截断"), "{dump}");
+
+        let many: Vec<u8> = (0u8..40).collect();
+        let full = hex_dump(&many, 1024);
+        let lines: Vec<&str> = full.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("00000000  00 01 02 03 04 05 06 07  08 09 0a 0b 0c 0d 0e 0f"));
+        assert!(lines[1].starts_with("00000010  10 11 12 13 14 15 16 17"), "{}", lines[1]);
+        assert!(lines[2].starts_with("00000020  20 21 22 23 24 25 26 27"), "{}", lines[2]);
+        assert!(lines[0].ends_with("|................|"), "{}", lines[0]);
+
+        let clipped = hex_dump(&many, 20);
+        assert!(clipped.contains("00000010  10 11 12 13"), "{clipped}");
+        assert!(clipped.contains("… 已截断：仅显示前 20 / 40 字节"), "{clipped}");
+        assert_eq!(hex_dump(&[], 16), "");
     }
 }
 
