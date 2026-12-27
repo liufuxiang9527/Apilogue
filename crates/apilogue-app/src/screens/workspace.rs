@@ -924,6 +924,7 @@ fn collection_group(
 
     let drop_cid = cid.clone();
     let menu_cid = cid.clone();
+    let over_t = *t;
     let mut head = row()
         .id(SharedString::from(format!("col-drop-{}", cid)))
         .h(px(30.))
@@ -938,6 +939,13 @@ fn collection_group(
                 this.move_request_to(&item.id, &drop_cid, None, None, cx);
             }
         }))
+        .drag_over::<DragItem>(move |style, _item, _, _| {
+            style
+                .bg(over_t.accent_soft)
+                .rounded(px(7.))
+                .border_1()
+                .border_color(over_t.accent)
+        })
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
@@ -1082,7 +1090,9 @@ fn folder_node(
         || !folder.test_script.trim().is_empty();
     let drop_cid = cid.clone();
     let drop_fid = fid.clone();
+    let over_fid = fid.clone();
     let menu_fid = fid.clone();
+    let over_t = *t;
     let mut head = row()
         .id(SharedString::from(format!("folder-drop-{}", fid)))
         .h(px(29.))
@@ -1097,6 +1107,17 @@ fn folder_node(
                 this.move_request_to(&item.id, &drop_cid, Some(&drop_fid), None, cx);
             }
         }))
+        .drag_over::<DragItem>(move |style, item, _, _| {
+            if item.is_folder && item.id == over_fid {
+                style
+            } else {
+                style
+                    .bg(over_t.accent_soft)
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(over_t.accent)
+            }
+        })
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
@@ -1249,7 +1270,9 @@ fn request_leaf(
     let drop_cid = target_cid.clone();
     let drop_folder = target_folder.clone();
     let target_rid = req.id.clone();
+    let over_rid = req.id.clone();
     let menu_rid = req.id.clone();
+    let over_t = *t;
 
     let mut outer = row()
         .id(SharedString::from(format!(
@@ -1275,6 +1298,17 @@ fn request_leaf(
                 );
             }
         }))
+        .drag_over::<DragItem>(move |style, item, _, _| {
+            if item.id == over_rid {
+                style
+            } else {
+                style
+                    .bg(over_t.accent_soft)
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(over_t.accent)
+            }
+        })
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
