@@ -1137,6 +1137,10 @@ pub struct ApilogueApp {
     pub toasts: Vec<ToastState>,
     /// Whether the tab overflow menu is open (COL-07, session only).
     pub show_tab_menu: bool,
+    /// Whether the top-bar environment quick switcher / variable viewer is open (ENV-09, session only).
+    pub show_env_menu: bool,
+    /// Whether Secret values are revealed inside the environment quick viewer (session only).
+    pub env_menu_reveal: bool,
     /// Inline rename state for the collection tree / environments.
     pub rename_target: Option<RenameTarget>,
     pub rename_input: Entity<InputState>,
@@ -2094,6 +2098,8 @@ impl ApilogueApp {
             confirm_dialog: None,
             toasts: Vec::new(),
             show_tab_menu: false,
+            show_env_menu: false,
+            env_menu_reveal: false,
             rename_target: None,
             rename_input,
             show_curl_import: false,
@@ -2542,6 +2548,7 @@ impl ApilogueApp {
         self.show_tab_menu = !self.show_tab_menu;
         if self.show_tab_menu {
             self.show_response_view = false;
+            self.show_env_menu = false;
             self.context_menu = None;
         }
         cx.notify();
@@ -2552,6 +2559,33 @@ impl ApilogueApp {
             self.show_tab_menu = false;
             cx.notify();
         }
+    }
+
+    /// Open / close the top-bar environment quick switcher and variable viewer (ENV-09).
+    pub fn toggle_env_menu(&mut self, cx: &mut Context<Self>) {
+        self.show_env_menu = !self.show_env_menu;
+        if self.show_env_menu {
+            // Re-open masked every time so secrets are not exposed accidentally.
+            self.env_menu_reveal = false;
+            self.show_tab_menu = false;
+            self.show_response_view = false;
+            self.context_menu = None;
+            self.response_field_menu = None;
+        }
+        cx.notify();
+    }
+
+    pub fn close_env_menu(&mut self, cx: &mut Context<Self>) {
+        if self.show_env_menu {
+            self.show_env_menu = false;
+            cx.notify();
+        }
+    }
+
+    /// Toggle Secret masking inside the environment quick viewer (ENV-09).
+    pub fn toggle_env_menu_reveal(&mut self, cx: &mut Context<Self>) {
+        self.env_menu_reveal = !self.env_menu_reveal;
+        cx.notify();
     }
 
     pub fn add_collection(&mut self, cx: &mut Context<Self>) {
@@ -5081,6 +5115,7 @@ impl ApilogueApp {
         self.context_menu = None;
         self.response_field_menu = None;
         self.show_response_view = false;
+        self.show_env_menu = false;
         self.show_cookies = false;
         self.show_snippets = false;
         self.confirm_dialog = None;
@@ -8102,6 +8137,7 @@ impl ApilogueApp {
         self.show_search = false;
         self.show_response_view = false;
         self.show_tab_menu = false;
+        self.show_env_menu = false;
         self.show_charset_menu = false;
         self.show_snapshots = false;
         self.show_compare = false;
@@ -8156,6 +8192,7 @@ impl ApilogueApp {
             || self.show_bundle_export
             || self.pending_bundle.is_some()
             || self.show_tab_menu
+            || self.show_env_menu
             || self.context_menu.is_some()
             || self.response_field_menu.is_some()
             || self.rename_target.is_some()
@@ -8845,6 +8882,8 @@ impl ApilogueApp {
 
     pub fn go(&mut self, view: View, cx: &mut Context<Self>) {
         self.view = view;
+        self.show_env_menu = false;
+        self.env_menu_reveal = false;
         cx.notify();
     }
 
@@ -9189,6 +9228,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let env_menu = if self.show_env_menu {
+            Some(screens::workspace::env_menu_overlay(self, &t, cx))
+        } else {
+            None
+        };
         let context_menu = if self.context_menu.is_some() {
             Some(screens::context_menu::context_menu_overlay(self, &t, cx))
         } else {
@@ -9342,6 +9386,9 @@ impl Render for ApilogueApp {
                         } else if this.response_field_menu.is_some() {
                             cx.stop_propagation();
                             this.close_response_field_menu(cx);
+                        } else if this.show_env_menu {
+                            cx.stop_propagation();
+                            this.close_env_menu(cx);
                         } else if this.show_tab_menu {
                             cx.stop_propagation();
                             this.close_tab_menu(cx);
@@ -9392,6 +9439,9 @@ impl Render for ApilogueApp {
             root = root.child(panel);
         }
         if let Some(menu) = tab_menu {
+            root = root.child(menu);
+        }
+        if let Some(menu) = env_menu {
             root = root.child(menu);
         }
         if let Some(menu) = context_menu {
@@ -11529,6 +11579,35 @@ fn merge_variable_scopes(
     globals
 }
 
+/// Enabled / total non-empty variable counts shown in the environment quick
+/// switcher (ENV-09).
+pub fn environment_variable_counts(env: &EnvironmentData) -> (usize, usize) {
+    let mut total = 0usize;
+    let mut enabled = 0usize;
+    for v in &env.variables {
+        if v.key.trim().is_empty() {
+            continue;
+        }
+        total += 1;
+        if v.enabled {
+            enabled += 1;
+        }
+    }
+    (enabled, total)
+}
+
+/// Display value for the environment quick variable viewer: Secret values are
+/// masked unless explicitly revealed; empty values get a readable placeholder.
+pub fn env_viewer_value(value: &str, secret: bool, reveal: bool) -> String {
+    if secret && !reveal {
+        "••••••••".to_string()
+    } else if value.is_empty() {
+        "（未填写）".to_string()
+    } else {
+        value.to_string()
+    }
+}
+
 /// Collection-level auth treating empty / inherited kinds as "no auth".
 fn concrete_auth(auth: &AuthData) -> AuthData {
     if auth.kind.is_empty() || auth.kind == "inherit" {
@@ -12388,6 +12467,7 @@ mod tests {
         collection_to_postman, compose_script, curl_name_from_url, default_collections,
         default_open_tabs, describe_auth, collection_matches_filter, describe_bundle_summary,
         diff_response_bodies, effective_request_auth, ensure_import_folder,
+        env_viewer_value, environment_variable_counts,
         execute_runner_request, favorite_first_order,
         find_replace_matches, find_replace_matches_checked, apply_find_replace,
         apply_find_replace_checked, FindCategory,
@@ -14968,6 +15048,46 @@ mod tests {
             .iter()
             .any(|cookie| cookie.name == "theme" && cookie.value == "light"));
         assert!(output.set_cookies.is_empty());
+    }
+
+    #[test]
+    fn environment_quick_viewer_counts_and_masks_secret_values() {
+        let env = EnvironmentData {
+            id: "env-dev".into(),
+            name: "开发环境".into(),
+            variables: vec![
+                VariableData {
+                    key: "base_url".into(),
+                    value: "https://api.example.com".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                VariableData {
+                    key: "token".into(),
+                    value: "s3cret".into(),
+                    secret: true,
+                    enabled: true,
+                    ..Default::default()
+                },
+                VariableData {
+                    key: "old".into(),
+                    value: "x".into(),
+                    enabled: false,
+                    ..Default::default()
+                },
+                VariableData {
+                    key: "  ".into(),
+                    value: "ignored".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            ],
+        };
+        assert_eq!(environment_variable_counts(&env), (2, 3));
+        assert_eq!(env_viewer_value("s3cret", true, false), "••••••••");
+        assert_eq!(env_viewer_value("s3cret", true, true), "s3cret");
+        assert_eq!(env_viewer_value("", false, false), "（未填写）");
+        assert_eq!(env_viewer_value("v1", false, false), "v1");
     }
 
     #[test]

@@ -1,14 +1,14 @@
 //! 01 · 请求工作区（深色主界面）
 
 use crate::app::{
-    charset_key_label, collection_matches_filter, describe_auth, favorite_first_order,
-    folder_matches_filter, format_raw_headers, hex_dump, history_matches, html_preview_text,
-    json_path_child, locate_response_match, request_matches_filter, response_search_analysis,
-    ApilogueApp, AuthKind, AuthLocation, BodyMode, CollectionModalTab, ContextMenuTarget,
-    DragItem, MainScreen, RESPONSE_CHARSET_OPTIONS, PendingAction, RenameTarget,
-    RequestBodyKind, RequestTab, ResponseFieldCopy, ResponseState, ResponseTab,
-    SNAPSHOT_MAX_BODY_CHARS, ScriptTarget, SettingsTab, SidebarTab, SyncStatus, UnsavedChoice,
-    View,
+    charset_key_label, collection_matches_filter, describe_auth, env_viewer_value,
+    environment_variable_counts, favorite_first_order, folder_matches_filter,
+    format_raw_headers, hex_dump, history_matches, html_preview_text, json_path_child,
+    locate_response_match, request_matches_filter, response_search_analysis, ApilogueApp,
+    AuthKind, AuthLocation, BodyMode, CollectionModalTab, ContextMenuTarget, DragItem,
+    MainScreen, RESPONSE_CHARSET_OPTIONS, PendingAction, RenameTarget, RequestBodyKind,
+    RequestTab, ResponseFieldCopy, ResponseState, ResponseTab, SNAPSHOT_MAX_BODY_CHARS,
+    ScriptTarget, SettingsTab, SidebarTab, SyncStatus, UnsavedChoice, View,
 };
 use apilogue_storage::{
     CollectionData, FolderData, HistoryEntry, RequestData, ResponseLayout, ResponseViewData,
@@ -227,17 +227,23 @@ fn tabstrip(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> Any
                     .gap(px(7.))
                     .rounded(px(7.))
                     .border_1()
-                    .border_color(t.line)
-                    .bg(t.panel)
+                    .border_color(if app.show_env_menu { t.accent_line } else { t.line })
+                    .bg(if app.show_env_menu { t.accent_soft } else { t.panel })
                     .cursor_pointer()
                     .hover(move |s| s.bg(t.panel_2))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.go(View::Main(MainScreen::Environment), cx)
-                    }))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_env_menu(cx)))
                     .child(dot(7., t.accent))
                     .child(normal("环境", 12., t.text_muted))
-                    .child(semibold(env_name, 12., t.text))
-                    .child(icon(Ic::ChevDown, t.text_muted, 10.)),
+                    .child(semibold(
+                        env_name,
+                        12.,
+                        if app.show_env_menu { t.accent_text } else { t.text },
+                    ))
+                    .child(icon(
+                        Ic::ChevDown,
+                        if app.show_env_menu { t.accent_text } else { t.text_muted },
+                        10.,
+                    )),
             ),
         )
         .into_any_element()
@@ -7928,6 +7934,323 @@ fn collection_description_pane(app: &ApilogueApp, t: &Tokens) -> AnyElement {
                     ),
                 ),
         )
+        .into_any_element()
+}
+
+/// Top-bar environment quick switcher + current variable value viewer
+/// (ENV-09). Anchored under the environment selector in the tab strip.
+pub fn env_menu_overlay(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let env_name = app.active_env_name();
+    let reveal = app.env_menu_reveal;
+
+    let mut env_list = col().w_full().gap(px(2.));
+    for (idx, env) in app.environments.iter().enumerate() {
+        let active = env.id == app.active_environment;
+        let (enabled, total) = environment_variable_counts(env);
+        let env_id = env.id.clone();
+        let mut item = row()
+            .id(SharedString::from(format!("env-menu-item-{idx}")))
+            .h(px(36.))
+            .px(px(8.))
+            .gap(px(8.))
+            .items_center()
+            .rounded(px(7.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.panel_2))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.switch_environment(env_id.clone(), window, cx);
+            }))
+            .child(icon(
+                if active { Ic::Check } else { Ic::Globe },
+                if active { t.accent_text } else { t.text_muted },
+                12.,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .child(
+                        if active {
+                            semibold(env.name.clone(), 12., t.accent_text)
+                        } else {
+                            normal(env.name.clone(), 12., t.text_2)
+                        }
+                        .truncate(),
+                    ),
+            )
+            .child(normal(
+                format!("{enabled} 启用 · {total} 个"),
+                10.5,
+                if active { t.accent_text } else { t.text_faint },
+            ));
+        if active {
+            item = item.bg(t.accent_soft);
+        }
+        env_list = env_list.child(item);
+    }
+
+    let active_env = app
+        .environments
+        .iter()
+        .find(|e| e.id == app.active_environment);
+    let variables = active_env
+        .map(|e| e.variables.as_slice())
+        .unwrap_or(&[]);
+    let non_empty = variables
+        .iter()
+        .filter(|v| !v.key.trim().is_empty())
+        .count();
+    let enabled_count = variables
+        .iter()
+        .filter(|v| v.enabled && !v.key.trim().is_empty())
+        .count();
+
+    let mut var_list = col().w_full().gap(px(1.));
+    let mut shown_vars = 0usize;
+    for (idx, v) in variables.iter().enumerate() {
+        let key = v.key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        shown_vars += 1;
+        let value_text = env_viewer_value(&v.value, v.secret, reveal);
+        let key_color = if v.enabled { t.text } else { t.text_faint };
+        let value_color = if !v.enabled {
+            t.text_faint
+        } else if v.secret && !reveal {
+            t.text_muted
+        } else {
+            t.text_2
+        };
+        let mut item = row()
+            .id(SharedString::from(format!("env-menu-var-{idx}")))
+            .h(px(30.))
+            .px(px(8.))
+            .gap(px(8.))
+            .items_center()
+            .rounded(px(6.))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(112.))
+                    .overflow_hidden()
+                    .child(mono(key.to_string(), 11., key_color, FontWeight::SEMIBOLD).truncate()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .child(mono(value_text, 11., value_color, FontWeight::NORMAL).truncate()),
+            );
+        if v.secret {
+            item = item.child(tag(&t, t.warn_text, t.warn_soft, "Secret"));
+        }
+        if !v.enabled {
+            item = item.child(tag(&t, t.text_faint, t.input, "已禁用"));
+        }
+        var_list = var_list.child(item);
+    }
+    if shown_vars == 0 {
+        var_list = var_list.child(
+            row()
+                .px(px(8.))
+                .py(px(14.))
+                .justify_center()
+                .child(normal("当前环境暂无变量，可前往环境页添加", 11., t.text_faint)),
+        );
+    }
+
+    let reveal_button = if reveal {
+        row()
+            .h(px(24.))
+            .px(px(7.))
+            .gap(px(4.))
+            .items_center()
+            .rounded(px(6.))
+            .bg(t.warn_soft)
+            .border_1()
+            .border_color(t.line)
+            .child(icon(Ic::EyeOff, t.warn_text, 11.))
+            .child(semibold("隐藏 Secret", 10., t.warn_text))
+    } else {
+        row()
+            .h(px(24.))
+            .px(px(7.))
+            .gap(px(4.))
+            .items_center()
+            .rounded(px(6.))
+            .bg(t.input)
+            .border_1()
+            .border_color(t.line)
+            .child(icon(Ic::Eye, t.text_muted, 11.))
+            .child(normal("显示 Secret", 10., t.text_muted))
+    };
+
+    let panel = col()
+        .id("env-menu-panel")
+        .absolute()
+        .top(px(86.))
+        .right(px(18.))
+        .w(px(420.))
+        .rounded(px(12.))
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.line)
+        .overflow_hidden()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .child(
+            row()
+                .justify_between()
+                .items_center()
+                .px(px(12.))
+                .pt(px(11.))
+                .pb(px(8.))
+                .gap(px(8.))
+                .child(
+                    row()
+                        .gap(px(9.))
+                        .items_center()
+                        .child(icon_box(Ic::Globe, t.accent_text, 14., 28., 8., t.accent_soft))
+                        .child(
+                            col()
+                                .gap(px(1.))
+                                .child(semibold("快速切换环境", 12.5, t.text))
+                                .child(normal(format!("当前：{env_name}"), 10.5, t.text_muted)),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(px(4.))
+                        .items_center()
+                        .child(
+                            div()
+                                .id("env-menu-manage")
+                                .h(px(26.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(t.panel_2))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_env_menu = false;
+                                    this.go(View::Main(MainScreen::Environment), cx);
+                                }))
+                                .child(normal("管理环境", 10.5, t.accent_text)),
+                        )
+                        .child(
+                            div()
+                                .id("env-menu-close")
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.close_env_menu(cx)),
+                                )
+                                .child(icon_btn(Ic::Close, t.text_muted, 11., 24., t.panel_2)),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .justify_between()
+                .items_center()
+                .px(px(14.))
+                .pt(px(2.))
+                .pb(px(5.))
+                .child(section_label(
+                    &format!("环境 · {}", app.environments.len()),
+                    t.text_faint,
+                ))
+                .child(normal("点击切换", 10., t.text_faint)),
+        )
+        .child(
+            div()
+                .id("env-menu-env-scroll")
+                .max_h(px(168.))
+                .overflow_y_scroll()
+                .px(px(6.))
+                .pb(px(4.))
+                .child(env_list),
+        )
+        .child(hline(&t))
+        .child(
+            row()
+                .justify_between()
+                .items_center()
+                .px(px(12.))
+                .pt(px(9.))
+                .pb(px(6.))
+                .gap(px(8.))
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(icon(Ic::Braces, t.text_muted, 12.))
+                        .child(semibold("当前变量值", 11.5, t.text_2))
+                        .child(tag(
+                            &t,
+                            t.text_muted,
+                            t.input,
+                            format!("{enabled_count}/{non_empty} 启用"),
+                        )),
+                )
+                .child(
+                    div()
+                        .id("env-menu-reveal")
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_env_menu_reveal(cx)))
+                        .child(reveal_button),
+                ),
+        )
+        .child(
+            div()
+                .id("env-menu-var-scroll")
+                .max_h(px(282.))
+                .overflow_y_scroll()
+                .px(px(6.))
+                .pb(px(4.))
+                .child(var_list),
+        )
+        .child(hline(&t))
+        .child(
+            row()
+                .justify_between()
+                .items_center()
+                .px(px(12.))
+                .pt(px(7.))
+                .pb(px(9.))
+                .child(normal("生效顺序：全局 < 集合 < 当前环境", 10., t.text_faint))
+                .child(normal("Esc 关闭", 10., t.text_faint)),
+        );
+
+    div()
+        .id("env-menu-backdrop")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.close_env_menu(cx)),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| this.close_env_menu(cx)),
+        )
+        .child(panel)
         .into_any_element()
 }
 
