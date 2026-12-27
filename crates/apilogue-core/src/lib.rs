@@ -17,6 +17,7 @@ mod postman;
 mod postman_env;
 mod query;
 mod runner_data;
+mod snippets;
 mod template;
 
 pub use cookie::{
@@ -39,6 +40,7 @@ pub use postman_env::{
 };
 pub use runner_data::{parse_runner_data, RunnerData};
 pub use query::{build_url_with_query, parse_query, split_url};
+pub use snippets::{generate_snippet, SnippetBody, SnippetLanguage, SnippetRequest};
 pub use template::{dynamic_value, resolve_template, TemplateResult};
 
 /* ----------------------------- prepared request ----------------------------- */

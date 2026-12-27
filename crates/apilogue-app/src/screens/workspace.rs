@@ -1800,6 +1800,22 @@ fn request_panel(
                         )),
                 )
                 .child(
+                    row()
+                        .id("req-code-snippets")
+                        .h(px(24.))
+                        .px(px(8.))
+                        .gap(px(5.))
+                        .rounded(px(6.))
+                        .bg(t.panel)
+                        .border_1()
+                        .border_color(t.line)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.panel_2))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_snippets(cx)))
+                        .child(icon(Ic::Code, t.text_muted, 12.))
+                        .child(normal("生成代码", 11., t.text_muted)),
+                )
+                .child(
                     div()
                         .id("req-save")
                         .cursor_pointer()

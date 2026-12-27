@@ -8,7 +8,7 @@ use apilogue_core::{
     build_url_with_query, export_postman_collection, export_postman_environment,
     parse_postman_environment, parse_query, Body, FormField, KeyValue, Method, PostmanAuth,
     PostmanBody, PostmanCollection, PostmanEnvValue, PostmanEnvironment, PostmanFormField,
-    PostmanRequest, PostmanVariable, RequestSpec,
+    PostmanRequest, PostmanVariable, RequestSpec, SnippetBody, SnippetLanguage, SnippetRequest,
 };
 use apilogue_storage::{
     apply_bundle, bundle_from_state, bundle_to_json, parse_bundle_json, AppStateData, AuthData,
@@ -1136,6 +1136,12 @@ pub struct ApilogueApp {
     pub curl_error: Option<String>,
     /// Whether "复制为 cURL" was just used (toolbar hint).
     pub curl_copied: bool,
+    /// Code snippet modal state (REQ-20, session only).
+    pub show_snippets: bool,
+    pub snippet_language: SnippetLanguage,
+    pub snippet_code: String,
+    pub snippet_warnings: Vec<String>,
+    pub snippet_copied: bool,
     _subscriptions: Vec<Subscription>,
     _env_subscriptions: Vec<Subscription>,
     _param_subscriptions: Vec<Subscription>,
@@ -2058,6 +2064,11 @@ impl ApilogueApp {
             curl_input,
             curl_error: None,
             curl_copied: false,
+            show_snippets: false,
+            snippet_language: SnippetLanguage::RustReqwest,
+            snippet_code: String::new(),
+            snippet_warnings: Vec::new(),
+            snippet_copied: false,
             _subscriptions: subscriptions,
             _env_subscriptions: Vec::new(),
             _param_subscriptions: Vec::new(),
@@ -2663,6 +2674,7 @@ impl ApilogueApp {
             .update(cx, |s, cx| s.set_value(test, window, cx));
         self.script_target = Some(target);
         self.show_collection_scripts = true;
+        self.show_snippets = false;
         cx.notify();
     }
 
@@ -3505,6 +3517,7 @@ impl ApilogueApp {
         self.show_trash = true;
         self.trash_feedback = None;
         self.show_cookies = false;
+        self.show_snippets = false;
         self.show_response_view = false;
         self.show_tab_menu = false;
         self.context_menu = None;
@@ -3617,6 +3630,7 @@ impl ApilogueApp {
         self.show_snapshots = false;
         self.show_compare = false;
         self.show_trash = false;
+        self.show_snippets = false;
         self.show_search = false;
         self.show_find_replace = false;
         self.show_curl_import = false;
@@ -4109,9 +4123,92 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    /* --------------------------- code snippets (REQ-20) --------------------------- */
+
+    /// Generate code for the current editor request in the current environment.
+    fn generate_snippet_for_editor(&self, cx: &App) -> (String, Vec<String>) {
+        let active_cid = self.active_collection().map(|c| c.id.clone());
+        let mut vars = self.variable_map_for(active_cid.as_deref(), cx);
+        if let Ok(base) = std::env::var("APILOGUE_BASE_URL") {
+            let base = base.trim();
+            if !base.is_empty() {
+                vars.insert("base_url".to_string(), base.to_string());
+            }
+        }
+        let mut warnings = Vec::new();
+        let request = self.editor_request_snapshot(cx);
+        let auth = self.effective_editor_auth(cx);
+        let snippet = build_snippet_request(&request, &auth, &vars, &mut warnings);
+        let code = apilogue_core::generate_snippet(&snippet, self.snippet_language);
+        let mut unique: Vec<String> = Vec::new();
+        for warning in warnings {
+            if !unique.contains(&warning) {
+                unique.push(warning);
+            }
+        }
+        (code, unique)
+    }
+
+    fn refresh_snippet_code(&mut self, cx: &App) {
+        let (code, warnings) = self.generate_snippet_for_editor(cx);
+        self.snippet_code = code;
+        self.snippet_warnings = warnings;
+    }
+
+    /// Open the code snippets modal (REQ-20).
+    pub fn open_snippets(&mut self, cx: &mut Context<Self>) {
+        self.show_snippets = true;
+        self.snippet_copied = false;
+        self.refresh_snippet_code(cx);
+        self.show_response_view = false;
+        self.show_tab_menu = false;
+        self.show_charset_menu = false;
+        self.show_snapshots = false;
+        self.show_compare = false;
+        self.show_trash = false;
+        self.show_cookies = false;
+        self.show_search = false;
+        self.show_find_replace = false;
+        self.show_curl_import = false;
+        self.show_collection_scripts = false;
+        self.show_bundle_export = false;
+        self.context_menu = None;
+        self.response_field_menu = None;
+        cx.notify();
+    }
+
+    pub fn close_snippets(&mut self, cx: &mut Context<Self>) {
+        if self.show_snippets {
+            self.show_snippets = false;
+            self.snippet_copied = false;
+            cx.notify();
+        }
+    }
+
+    pub fn set_snippet_language(&mut self, language: SnippetLanguage, cx: &mut Context<Self>) {
+        if self.snippet_language != language {
+            self.snippet_language = language;
+            self.snippet_copied = false;
+            self.refresh_snippet_code(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn copy_snippet(&mut self, cx: &mut Context<Self>) {
+        if self.snippet_code.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(self.snippet_code.clone()));
+        self.snippet_copied = true;
+        let label = self.snippet_language.label();
+        self.push_toast(ToastTone::Success, format!("已复制 {label} 代码片段"), cx);
+        cx.notify();
+    }
+
     pub fn open_curl_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_curl_import = true;
         self.show_cookies = false;
+        self.show_snippets = false;
         self.curl_error = None;
         self.curl_input.update(cx, |state, cx| {
             state.set_value(String::new(), window, cx);
@@ -4660,6 +4757,7 @@ impl ApilogueApp {
 
     pub fn open_bundle_export(&mut self, cx: &mut Context<Self>) {
         self.show_cookies = false;
+        self.show_snippets = false;
         self.bundle_export_include_history = false;
         self.bundle_export_include_credentials = false;
         self.show_bundle_export = true;
@@ -4892,6 +4990,7 @@ impl ApilogueApp {
         self.response_field_menu = None;
         self.show_response_view = false;
         self.show_cookies = false;
+        self.show_snippets = false;
         self.confirm_dialog = None;
         self.show_search = true;
         self.search_selected = 0;
@@ -7573,6 +7672,7 @@ impl ApilogueApp {
     pub fn open_snapshots(&mut self, cx: &mut Context<Self>) {
         self.show_snapshots = true;
         self.show_cookies = false;
+        self.show_snippets = false;
         self.show_compare = false;
         self.compare_picking = None;
         self.show_response_view = false;
@@ -7684,6 +7784,7 @@ impl ApilogueApp {
     pub fn open_compare(&mut self, cx: &mut Context<Self>) {
         self.show_compare = true;
         self.show_cookies = false;
+        self.show_snippets = false;
         self.show_snapshots = false;
         self.show_charset_menu = false;
         self.show_response_view = false;
@@ -7816,6 +7917,7 @@ impl ApilogueApp {
         self.show_find_replace = true;
         self.find_feedback = None;
         self.show_cookies = false;
+        self.show_snippets = false;
         self.show_search = false;
         self.show_response_view = false;
         self.show_tab_menu = false;
@@ -7869,6 +7971,7 @@ impl ApilogueApp {
             || self.show_compare
             || self.show_trash
             || self.show_cookies
+            || self.show_snippets
             || self.show_bundle_export
             || self.pending_bundle.is_some()
             || self.show_tab_menu
@@ -8926,6 +9029,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let snippets_modal = if self.show_snippets {
+            Some(screens::snippets::snippet_modal(self, &t, cx))
+        } else {
+            None
+        };
         let compare_modal = if self.show_compare {
             Some(screens::compare::compare_modal(self, &t, cx))
         } else {
@@ -9012,6 +9120,9 @@ impl Render for ApilogueApp {
                         } else if this.show_cookies {
                             cx.stop_propagation();
                             this.close_cookies(cx);
+                        } else if this.show_snippets {
+                            cx.stop_propagation();
+                            this.close_snippets(cx);
                         } else if this.show_search {
                             cx.stop_propagation();
                             this.close_search(cx);
@@ -9099,6 +9210,9 @@ impl Render for ApilogueApp {
             root = root.child(modal);
         }
         if let Some(modal) = cookies_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = snippets_modal {
             root = root.child(modal);
         }
         if let Some(modal) = charset_modal {
@@ -11460,6 +11574,150 @@ fn normalize_cookie_path_input(raw: &str) -> Option<String> {
     Some(path.to_string())
 }
 
+/// Resolve `{{variables}}` for snippet generation while collecting readable
+/// warnings for undefined variables (REQ-20).
+fn resolve_snippet_template(
+    text: &str,
+    vars: &BTreeMap<String, String>,
+    label: &str,
+    warnings: &mut Vec<String>,
+) -> String {
+    let result = apilogue_core::resolve_template(text, vars);
+    if !result.missing.is_empty() {
+        warnings.push(format!(
+            "{label} 中变量未定义：{}",
+            result.missing.join("、")
+        ));
+    }
+    result.text
+}
+
+fn snippet_form_fields(
+    fields: &[FormFieldData],
+    vars: &BTreeMap<String, String>,
+    form_data: bool,
+    warnings: &mut Vec<String>,
+) -> Vec<FormField> {
+    let mut out = Vec::new();
+    for field in fields {
+        if !field.enabled || field.key.trim().is_empty() {
+            continue;
+        }
+        let name = resolve_snippet_template(&field.key, vars, "Body", warnings);
+        let value = resolve_snippet_template(&field.value, vars, "Body", warnings);
+        if form_data && field.is_file && value.trim().is_empty() {
+            warnings.push(format!("表单文件字段 `{name}` 未选择文件，已跳过"));
+            continue;
+        }
+        out.push(FormField {
+            name,
+            value,
+            is_file: form_data && field.is_file,
+            enabled: true,
+        });
+    }
+    out
+}
+
+/// Build the resolved snippet input from a request snapshot + effective auth
+/// (REQ-20): URL templates, path variables, header templates, auth injection
+/// and body fields are all resolved using the active variable scope.
+fn build_snippet_request(
+    req: &RequestData,
+    auth: &AuthData,
+    vars: &BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
+) -> SnippetRequest {
+    let with_paths = substitute_request_path_vars(&req.url, &req.path_vars, vars, warnings);
+    let url = resolve_snippet_template(&with_paths, vars, "URL", warnings);
+    let (parsed_headers, header_notes) = parse_headers_text(&req.headers_text);
+    warnings.extend(header_notes);
+    let mut spec = RequestSpec::new(
+        Method::from_name(&req.method).unwrap_or(Method::Get),
+        url,
+    );
+    spec.headers = parsed_headers;
+    for header in &mut spec.headers {
+        if header.enabled {
+            header.name = resolve_snippet_template(&header.name, vars, "Headers", warnings);
+            header.value = resolve_snippet_template(&header.value, vars, "Headers", warnings);
+        }
+    }
+    apply_auth(
+        &mut spec,
+        AuthKind::from_id(&auth.kind),
+        AuthLocation::from_id(&auth.api_key_in),
+        &auth.token,
+        &auth.username,
+        &auth.password,
+        &auth.api_key_name,
+        &auth.api_key_value,
+        vars,
+        warnings,
+    );
+    let headers: Vec<(String, String)> = spec
+        .headers
+        .iter()
+        .filter(|header| header.enabled && !header.name.trim().is_empty())
+        .map(|header| (header.name.clone(), header.value.clone()))
+        .collect();
+
+    let mut body = SnippetBody::None;
+    match resolve_body_kind(&req.body_mode, &req.body_text) {
+        RequestBodyKind::None => {}
+        RequestBodyKind::Raw => {
+            if !req.body_text.trim().is_empty() {
+                let content = resolve_snippet_template(&req.body_text, vars, "Body", warnings);
+                let content_type =
+                    if serde_json::from_str::<serde_json::Value>(&content).is_ok() {
+                        "application/json".to_string()
+                    } else {
+                        "text/plain; charset=utf-8".to_string()
+                    };
+                body = SnippetBody::Raw {
+                    content_type,
+                    content,
+                };
+            }
+        }
+        RequestBodyKind::FormData => {
+            let fields = snippet_form_fields(&req.form_fields, vars, true, warnings);
+            if !fields.is_empty() {
+                body = SnippetBody::FormData { fields };
+            }
+        }
+        RequestBodyKind::UrlEncoded => {
+            let fields = snippet_form_fields(&req.form_fields, vars, false, warnings);
+            if !fields.is_empty() {
+                body = SnippetBody::UrlEncoded { fields };
+            }
+        }
+        RequestBodyKind::Binary => {
+            let raw_path = resolve_snippet_template(&req.binary_path, vars, "Body", warnings);
+            let path = raw_path.trim().to_string();
+            if path.is_empty() {
+                warnings.push("二进制请求体未选择文件，代码中不包含 body".to_string());
+            } else {
+                let content_type = apilogue_core::guess_content_type(&path).to_string();
+                body = SnippetBody::Binary { path, content_type };
+            }
+        }
+    }
+
+    SnippetRequest {
+        method: req.method.trim().to_ascii_uppercase(),
+        url: spec.url,
+        headers,
+        body,
+        timeout_ms: if req.timeout_ms > 0 {
+            Some(req.timeout_ms)
+        } else {
+            None
+        },
+        follow_redirects: req.follow_redirects,
+    }
+}
+
 /// Join collection/folder/request script layers in execution order (SCR-02),
 /// skipping layers that are empty or whitespace only.
 fn compose_script(parts: &[&str]) -> String {
@@ -11824,7 +12082,8 @@ mod tests {
         postman_auth_to_auth_data, postman_collection_file_name, postman_environment_file_name,
         request_in, request_matches_filter, response_match_ranges, response_search_analysis,
         restore_draft, restore_trashed_entry_into, search_workspace,
-        substitute_request_path_vars, absorb_set_cookie_records, apply_cookie_jar_to_headers,
+        build_snippet_request, substitute_request_path_vars, absorb_set_cookie_records,
+        apply_cookie_jar_to_headers,
         normalize_cookie_domain_input, normalize_cookie_path_input,
         toast_lifetime_ms, workspace_shortcut, ToastTone,
         WorkspaceShortcut, AuthKind, AuthLocation,
@@ -11834,7 +12093,7 @@ mod tests {
     use apilogue_storage::{BundleApplySummary, EnvironmentData, FolderData};
     use apilogue_core::{
         parse_postman_collection, parse_query, KeyValue, Method, PostmanAuth, PostmanBody,
-        PostmanFormField, RequestSpec,
+        PostmanFormField, RequestSpec, SnippetBody, SnippetLanguage,
     };
     use apilogue_storage::{
         AuthData, CollectionData, CookieData, FormFieldData, PathVarData, RequestData,
@@ -13873,6 +14132,77 @@ mod tests {
         assert!(warnings
             .iter()
             .any(|w| w.contains("路径变量 `:empty` 未填写")));
+    }
+
+    #[test]
+    fn snippet_request_resolves_variables_path_vars_auth_and_body() {
+        let vars = BTreeMap::from([
+            ("base_url".to_string(), "https://api.example.com".to_string()),
+            ("token".to_string(), "secret-token".to_string()),
+            ("user_id".to_string(), "usr 1".to_string()),
+        ]);
+        let request = RequestData {
+            id: "req-snippet".into(),
+            name: "生成代码".into(),
+            method: "PATCH".into(),
+            url: "{{base_url}}/v1/users/:id?expand=true".into(),
+            path_vars: vec![PathVarData::new("id", "{{user_id}}")],
+            headers_text: "Accept: application/json\nX-Trace: trace-{{token}}\nAuthorization: Bearer {{token}}\n# comment\nbad-line".into(),
+            body_text: "{\"name\": \"{{user_id}}\"}".into(),
+            body_mode: "raw".into(),
+            timeout_ms: 12_000,
+            follow_redirects: false,
+            ..RequestData::default()
+        };
+        let auth = AuthData {
+            kind: "api_key".into(),
+            api_key_name: "X-Api-Key".into(),
+            api_key_value: "{{token}}".into(),
+            api_key_in: "header".into(),
+            ..AuthData::default()
+        };
+        let mut warnings = Vec::new();
+        let snippet = build_snippet_request(&request, &auth, &vars, &mut warnings);
+        assert_eq!(snippet.method, "PATCH");
+        assert_eq!(
+            snippet.url,
+            "https://api.example.com/v1/users/usr%201?expand=true"
+        );
+        assert!(snippet
+            .headers
+            .iter()
+            .any(|(name, value)| name == "Accept" && value == "application/json"));
+        assert!(snippet
+            .headers
+            .iter()
+            .any(|(name, value)| name == "X-Trace" && value == "trace-secret-token"));
+        assert!(snippet
+            .headers
+            .iter()
+            .any(|(name, value)| name == "Authorization" && value == "Bearer secret-token"));
+        assert!(snippet
+            .headers
+            .iter()
+            .any(|(name, value)| name == "X-Api-Key" && value == "secret-token"));
+        assert!(warnings
+            .iter()
+            .any(|warning| warning.contains("Headers 第 5 行缺少冒号")));
+        assert_eq!(snippet.timeout_ms, Some(12_000));
+        assert!(!snippet.follow_redirects);
+        match &snippet.body {
+            SnippetBody::Raw {
+                content_type,
+                content,
+            } => {
+                assert_eq!(content_type, "application/json");
+                assert_eq!(content, "{\"name\": \"usr 1\"}");
+            }
+            other => panic!("unexpected snippet body: {other:?}"),
+        }
+        let code = apilogue_core::generate_snippet(&snippet, SnippetLanguage::PythonRequests);
+        assert!(code.contains("https://api.example.com/v1/users/usr%201?expand=true"));
+        assert!(code.contains("\"X-Api-Key\": \"secret-token\""));
+        assert!(code.contains("timeout=12"));
     }
 
     #[test]
