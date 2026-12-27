@@ -639,6 +639,8 @@ fn variables_card(
     total: usize,
 ) -> AnyElement {
     let t = *t;
+    let unused_keys = app.unused_scope_variable_keys(cx);
+    let unused_count = unused_keys.len();
 
     let header = row()
         .flex_none()
@@ -785,13 +787,28 @@ fn variables_card(
                 ),
         );
 
-        // description
-        row_el = row_el.child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .child(var_input(&row_data.desc, &t, false, t.text_muted)),
-        );
+        // description (+ unused marker, ENV-14)
+        let row_key = row_data.key.read(cx).value().trim().to_string();
+        let is_unused = !row_key.is_empty() && unused_keys.iter().any(|k| k == &row_key);
+        let mut desc_cell = row()
+            .flex_1()
+            .min_w(px(0.))
+            .gap(px(6.))
+            .items_center()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(var_input(&row_data.desc, &t, false, t.text_muted)),
+            );
+        if is_unused {
+            desc_cell = desc_cell.child(
+                div()
+                    .flex_none()
+                    .child(tag(&t, t.warn_text, t.warn_soft, "未使用")),
+            );
+        }
+        row_el = row_el.child(desc_cell);
 
         // delete
         row_el = row_el.child(
@@ -826,7 +843,7 @@ fn variables_card(
         .child(icon(Ic::Plus, t.text_muted, 13.))
         .child(normal("添加变量", 12., t.text_muted));
 
-    let foot = row()
+    let mut foot = row()
         .flex_none()
         .border_t_1()
         .border_color(t.line)
@@ -839,8 +856,22 @@ fn variables_card(
             11.5,
             t.text_faint,
         ))
-        .child(div().flex_1())
-        .child(button(&t, BtnKind::Ghost, Some(Ic::Pencil), "批量编辑", 28., true));
+        .child(div().flex_1());
+    if unused_count > 0 {
+        foot = foot.child(
+            button(
+                &t,
+                BtnKind::Ghost,
+                Some(Ic::Trash),
+                &format!("清理未使用 ({unused_count})"),
+                28.,
+                true,
+            )
+            .id("env-clean-unused")
+            .on_click(cx.listener(|this, _, _, cx| this.request_clean_unused_variables(cx))),
+        );
+    }
+    foot = foot.child(button(&t, BtnKind::Ghost, Some(Ic::Pencil), "批量编辑", 28., true));
 
     let head = row()
         .flex_none()
@@ -1118,7 +1149,7 @@ fn refs_card(
                         .w(px(46.))
                         .child(txt(
                             if count == 0 {
-                                "未使用".to_string()
+                                "当前未用".to_string()
                             } else {
                                 format!("{count} 处")
                             },

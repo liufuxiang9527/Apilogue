@@ -389,6 +389,7 @@ pub enum ConfirmAction {
     ClearSnapshots,
     ClearHistory,
     ClearCookies,
+    CleanUnusedVariables,
     PermanentlyDeleteTrash(String),
     EmptyTrash,
 }
@@ -6767,6 +6768,48 @@ impl ApilogueApp {
         self.variable_map_for(cid.as_deref(), cx)
     }
 
+    /// Keys of the currently viewed variable scope (active environment or
+    /// globals) that are not referenced by any request, collection/folder script
+    /// or active auth field, following references through enabled variable values
+    /// (ENV-14). Empty keys / duplicate rows are ignored; order follows the table.
+    pub fn unused_scope_variable_keys(&self, cx: &App) -> Vec<String> {
+        let mut seeds: BTreeSet<String> = BTreeSet::new();
+        for collection in &self.collections {
+            seeds.extend(collection_variable_references(collection));
+        }
+        let mut definitions: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for collection in &self.collections {
+            for variable in &collection.variables {
+                let key = variable.key.trim();
+                if variable.enabled && !key.is_empty() {
+                    definitions
+                        .entry(key.to_string())
+                        .or_default()
+                        .push(variable.value.clone());
+                }
+            }
+        }
+        // `variable_scopes` reflects the live edited rows for the viewed scope
+        // plus the effective globals / active environment, collection excluded.
+        let (globals, _collection, environment) = self.variable_scopes(None, cx);
+        for (key, value) in globals.into_iter().chain(environment.into_iter()) {
+            definitions.entry(key).or_default().push(value);
+        }
+        let used = expand_variable_references(&seeds, &definitions);
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut unused: Vec<String> = Vec::new();
+        for row in &self.env_rows {
+            let key = row.key.read(cx).value().trim().to_string();
+            if key.is_empty() || !seen.insert(key.clone()) {
+                continue;
+            }
+            if !used.contains(&key) {
+                unused.push(key);
+            }
+        }
+        unused
+    }
+
     pub fn enable_count(&self, env: &EnvironmentData) -> usize {
         if env.id == self.active_environment && !self.viewing_global {
             self.env_rows.iter().filter(|r| r.enabled).count()
@@ -7164,6 +7207,73 @@ impl ApilogueApp {
         }
         self.rebuild_env_rows(window, cx);
         self.persist(cx);
+    }
+
+    /// Ask before removing every unused variable in the currently viewed scope
+    /// (ENV-14). Shows the count and first few names in the confirm dialog.
+    pub fn request_clean_unused_variables(&mut self, cx: &mut Context<Self>) {
+        let keys = self.unused_scope_variable_keys(cx);
+        if keys.is_empty() {
+            self.push_toast(ToastTone::Info, "当前作用域没有未使用的变量", cx);
+            cx.notify();
+            return;
+        }
+        let scope = if self.viewing_global {
+            "全局变量"
+        } else {
+            "当前环境"
+        };
+        let preview = if keys.len() <= 6 {
+            keys.join("、")
+        } else {
+            format!("{} 等 {} 个", keys[..6].join("、"), keys.len())
+        };
+        let count = keys.len();
+        self.open_confirm(
+            ConfirmAction::CleanUnusedVariables,
+            "清理未使用变量？",
+            format!(
+                "将删除{scope}中 {count} 个未被任何请求引用的变量：{preview}。删除后无法恢复，是否继续？"
+            ),
+            &format!("清理 {count} 个变量"),
+            cx,
+        );
+    }
+
+    fn clean_unused_variables_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let unused: BTreeSet<String> = self
+            .unused_scope_variable_keys(cx)
+            .into_iter()
+            .collect();
+        if unused.is_empty() {
+            return;
+        }
+        let vars = self.current_env_variables(cx);
+        let before = vars.len();
+        let kept: Vec<VariableData> = vars
+            .into_iter()
+            .filter(|v| {
+                let key = v.key.trim();
+                key.is_empty() || !unused.contains(key)
+            })
+            .collect();
+        let removed = before.saturating_sub(kept.len());
+        if removed == 0 {
+            return;
+        }
+        if self.viewing_global {
+            self.globals = kept;
+        } else if let Some(env) = self
+            .environments
+            .iter_mut()
+            .find(|e| e.id == self.active_environment)
+        {
+            env.variables = kept;
+        }
+        self.env_feedback = Some((true, format!("已清理 {removed} 个未使用变量")));
+        self.rebuild_env_rows(window, cx);
+        self.persist(cx);
+        cx.notify();
     }
 
     /// Create a new empty environment and switch to it.
@@ -8294,6 +8404,7 @@ impl ApilogueApp {
             ConfirmAction::ClearSnapshots => "已清空全部快照",
             ConfirmAction::ClearHistory => "已清空请求历史",
             ConfirmAction::ClearCookies => "已清空 Cookie Jar",
+            ConfirmAction::CleanUnusedVariables => "已清理未使用变量",
             ConfirmAction::PermanentlyDeleteTrash(_) => "已永久删除回收站条目",
             ConfirmAction::EmptyTrash => "已清空回收站",
         };
@@ -8310,6 +8421,9 @@ impl ApilogueApp {
             ConfirmAction::ClearSnapshots => self.clear_snapshots_now(cx),
             ConfirmAction::ClearHistory => self.clear_history_now(cx),
             ConfirmAction::ClearCookies => self.clear_cookies_now(cx),
+            ConfirmAction::CleanUnusedVariables => {
+                self.clean_unused_variables_now(window, cx)
+            }
             ConfirmAction::PermanentlyDeleteTrash(id) => {
                 self.permanently_delete_trash_entry_now(&id, cx)
             }
@@ -11608,6 +11722,122 @@ pub fn env_viewer_value(value: &str, secret: bool, reveal: bool) -> String {
     }
 }
 
+/// Extract unique template variable names from `{{name}}` placeholders in first-
+/// appearance order. Dynamic variables (`{{$guid}}` etc.) are ignored because
+/// they are not stored environment / global variables (ENV-14).
+pub fn template_variable_names(text: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find("}}") else {
+            break;
+        };
+        let raw = &after_open[..end];
+        let name = raw.trim();
+        if !name.is_empty() && !name.starts_with('$') && !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+        rest = &after_open[end + 2..];
+    }
+    names
+}
+
+/// Auth fields that actually participate in a request for the given kind.
+/// Inactive fields keep default `{{token}}` text and must not count as references.
+fn auth_reference_texts(auth: &AuthData) -> Vec<&str> {
+    match AuthKind::from_id(&auth.kind) {
+        AuthKind::Bearer => vec![auth.token.as_str()],
+        AuthKind::Basic => vec![auth.username.as_str(), auth.password.as_str()],
+        AuthKind::ApiKey => vec![auth.api_key_name.as_str(), auth.api_key_value.as_str()],
+        AuthKind::None | AuthKind::Inherit => Vec::new(),
+    }
+}
+
+fn collect_reference_texts<'a>(texts: &[&'a str], out: &mut BTreeSet<String>) {
+    for text in texts {
+        out.extend(template_variable_names(text));
+    }
+}
+
+/// Collect every template variable referenced by a collection's requests,
+/// folder / collection scripts and active auth fields (ENV-14). Inactive body
+/// modes, disabled form fields, comments and inactive auth fields are skipped.
+pub fn collection_variable_references(collection: &CollectionData) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    collect_reference_texts(
+        &[
+            collection.pre_request_script.as_str(),
+            collection.test_script.as_str(),
+        ],
+        &mut out,
+    );
+    collect_reference_texts(&auth_reference_texts(&collection.auth), &mut out);
+    for folder in &collection.folders {
+        collect_reference_texts(
+            &[
+                folder.pre_request_script.as_str(),
+                folder.test_script.as_str(),
+            ],
+            &mut out,
+        );
+    }
+    for req in &collection.requests {
+        collect_reference_texts(
+            &[
+                req.url.as_str(),
+                req.pre_request_script.as_str(),
+                req.test_script.as_str(),
+            ],
+            &mut out,
+        );
+        for pv in &req.path_vars {
+            out.extend(template_variable_names(&pv.value));
+        }
+        let (headers, _) = parse_headers_text(&req.headers_text);
+        for header in headers.iter().filter(|h| h.enabled) {
+            out.extend(template_variable_names(&header.name));
+            out.extend(template_variable_names(&header.value));
+        }
+        match resolve_body_kind(&req.body_mode, &req.body_text) {
+            RequestBodyKind::None => {}
+            RequestBodyKind::Raw => out.extend(template_variable_names(&req.body_text)),
+            RequestBodyKind::FormData | RequestBodyKind::UrlEncoded => {
+                for field in req.form_fields.iter().filter(|f| f.enabled) {
+                    out.extend(template_variable_names(&field.key));
+                    out.extend(template_variable_names(&field.value));
+                }
+            }
+            RequestBodyKind::Binary => out.extend(template_variable_names(&req.binary_path)),
+        }
+        collect_reference_texts(&auth_reference_texts(&req.auth), &mut out);
+    }
+    out
+}
+
+/// Expand referenced variable names through enabled variable value definitions
+/// (so `base_url={{base}}/{{version}}` keeps `base` / `version` used when
+/// `base_url` is referenced). Cycles terminate because `used` is checked first.
+pub fn expand_variable_references(
+    seeds: &BTreeSet<String>,
+    definitions: &BTreeMap<String, Vec<String>>,
+) -> BTreeSet<String> {
+    let mut used = seeds.clone();
+    let mut stack: Vec<String> = seeds.iter().cloned().collect();
+    while let Some(name) = stack.pop() {
+        if let Some(values) = definitions.get(&name) {
+            for value in values {
+                for dep in template_variable_names(value) {
+                    if used.insert(dep.clone()) {
+                        stack.push(dep);
+                    }
+                }
+            }
+        }
+    }
+    used
+}
+
 /// Collection-level auth treating empty / inherited kinds as "no auth".
 fn concrete_auth(auth: &AuthData) -> AuthData {
     if auth.kind.is_empty() || auth.kind == "inherit" {
@@ -12466,9 +12696,10 @@ mod tests {
         build_runner_html_report, build_runner_junit_report, build_runner_report,
         collection_to_postman, compose_script, curl_name_from_url, default_collections,
         default_open_tabs, describe_auth, collection_matches_filter, describe_bundle_summary,
-        diff_response_bodies, effective_request_auth, ensure_import_folder,
-        env_viewer_value, environment_variable_counts,
-        execute_runner_request, favorite_first_order,
+        collection_variable_references, diff_response_bodies, effective_request_auth,
+        ensure_import_folder, env_viewer_value, environment_variable_counts,
+        execute_runner_request, expand_variable_references, favorite_first_order,
+        template_variable_names,
         find_replace_matches, find_replace_matches_checked, apply_find_replace,
         apply_find_replace_checked, FindCategory,
         folder_matches_filter, folder_path_names, format_raw_headers, header_exists, hex_dump,
@@ -12498,7 +12729,7 @@ mod tests {
         AuthData, CollectionData, CookieData, FormFieldData, PathVarData, RequestData,
         RequestDraftData, ResponseLayout, ResponseViewData, TrashEntry, TrashKind,
     };
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
 
     fn vars() -> BTreeMap<String, String> {
         BTreeMap::from([
@@ -15088,6 +15319,130 @@ mod tests {
         assert_eq!(env_viewer_value("s3cret", true, true), "s3cret");
         assert_eq!(env_viewer_value("", false, false), "（未填写）");
         assert_eq!(env_viewer_value("v1", false, false), "v1");
+    }
+
+    #[test]
+    fn unused_variable_scan_covers_active_fields_and_dependencies() {
+        assert_eq!(
+            template_variable_names("{{base}}/{{ api_version }}/{{$guid}}/{{base}}/{{missing}}"),
+            vec![
+                "base".to_string(),
+                "api_version".to_string(),
+                "missing".to_string()
+            ]
+        );
+        let collection = CollectionData {
+            id: "col".into(),
+            name: "测试集合".into(),
+            pre_request_script: "pm.environment.set('x', '{{coll_script}}')".into(),
+            test_script: String::new(),
+            auth: AuthData {
+                kind: "bearer".into(),
+                token: "{{coll_token}}".into(),
+                username: "{{inactive_user}}".into(),
+                ..Default::default()
+            },
+            folders: vec![FolderData {
+                id: "folder".into(),
+                name: "文件夹".into(),
+                test_script: "pm.test('{{folder_var}}', () => {});".into(),
+                ..Default::default()
+            }],
+            requests: vec![
+                RequestData {
+                    id: "r-raw".into(),
+                    name: "raw".into(),
+                    url: "https://example.com/{{url_var}}".into(),
+                    path_vars: vec![PathVarData::new("id", "{{path_var}}")],
+                    headers_text: "# {{comment_var}}\nX-Test: {{header_var}}\nBadLine {{bad_header}}"
+                        .into(),
+                    body_mode: "raw".into(),
+                    body_text: "{\"k\":\"{{body_var}}\"}".into(),
+                    form_fields: vec![FormFieldData::new(
+                        "ignored",
+                        "{{inactive_form}}",
+                        false,
+                        true,
+                    )],
+                    pre_request_script: "{{req_pre}}".into(),
+                    test_script: "{{req_test}}".into(),
+                    auth: AuthData {
+                        kind: "none".into(),
+                        token: "{{inactive_token}}".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                RequestData {
+                    id: "r-form".into(),
+                    name: "form".into(),
+                    url: "https://example.com/form".into(),
+                    body_mode: "form_data".into(),
+                    body_text: "{{stale_body}}".into(),
+                    form_fields: vec![
+                        FormFieldData::new("{{form_key}}", "{{form_value}}", false, true),
+                        FormFieldData::new("disabled", "{{disabled_form}}", false, false),
+                    ],
+                    auth: AuthData {
+                        kind: "basic".into(),
+                        username: "{{basic_user}}".into(),
+                        password: "{{basic_pass}}".into(),
+                        token: "{{unused_bearer}}".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let refs = collection_variable_references(&collection);
+        for name in [
+            "coll_script",
+            "coll_token",
+            "folder_var",
+            "url_var",
+            "path_var",
+            "header_var",
+            "body_var",
+            "req_pre",
+            "req_test",
+            "form_key",
+            "form_value",
+            "basic_user",
+            "basic_pass",
+        ] {
+            assert!(refs.contains(name), "missing ref {name}: {refs:?}");
+        }
+        for name in [
+            "inactive_user",
+            "comment_var",
+            "bad_header",
+            "inactive_form",
+            "inactive_token",
+            "stale_body",
+            "disabled_form",
+            "unused_bearer",
+        ] {
+            assert!(!refs.contains(name), "unexpected ref {name}: {refs:?}");
+        }
+
+        let seeds = BTreeSet::from(["base_url".to_string(), "orphan_ref".to_string()]);
+        let defs = BTreeMap::from([
+            (
+                "base_url".to_string(),
+                vec!["{{proto}}://{{host}}/{{missing_dep}}".to_string()],
+            ),
+            ("proto".to_string(), vec!["https".to_string()]),
+            ("host".to_string(), vec!["{{domain}}".to_string()]),
+            ("domain".to_string(), vec!["api.example.com".to_string()]),
+            ("orphan".to_string(), vec!["{{lonely}}".to_string()]),
+        ]);
+        let used = expand_variable_references(&seeds, &defs);
+        for name in ["base_url", "proto", "host", "domain", "missing_dep", "orphan_ref"] {
+            assert!(used.contains(name), "missing used {name}: {used:?}");
+        }
+        assert!(!used.contains("orphan"));
+        assert!(!used.contains("lonely"));
     }
 
     #[test]
