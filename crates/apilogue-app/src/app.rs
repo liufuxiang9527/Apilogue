@@ -333,6 +333,7 @@ pub enum SearchAction {
     ToggleTheme,
     OpenCurlImport,
     NewCollection,
+    FindReplace,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -917,6 +918,14 @@ pub struct ApilogueApp {
     pub search_selected: usize,
     /// Scroll handle for keyboard navigation in the search results (COL-09).
     pub search_scroll_handle: ScrollHandle,
+    /// Whether the cross-collection find & replace modal is open (COL-14).
+    pub show_find_replace: bool,
+    pub find_query_input: Entity<InputState>,
+    pub find_replace_input: Entity<InputState>,
+    /// Case-sensitive find & replace toggle (COL-14).
+    pub find_case_sensitive: bool,
+    /// Feedback banner inside the find & replace modal (COL-14).
+    pub find_feedback: Option<(bool, String)>,
     /// Right-click context menu in the collection tree (COL-05).
     pub context_menu: Option<ContextMenuState>,
     /// Path the response body was last saved to (shown in the response strip).
@@ -1453,6 +1462,41 @@ impl ApilogueApp {
                 _ => {}
             },
         );
+        let find_query_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("查找内容（名称 / URL / Headers / Body / 脚本 / 变量）")
+        });
+        let find_query_sub = cx.subscribe_in(
+            &find_query_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.find_feedback = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { secondary, shift } if !*secondary && !*shift => {
+                    this.apply_find_replace(window, cx)
+                }
+                _ => {}
+            },
+        );
+        let find_replace_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("替换为（留空则删除匹配内容）")
+        });
+        let find_replace_sub = cx.subscribe_in(
+            &find_replace_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.find_feedback = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { secondary, shift } if !*secondary && !*shift => {
+                    this.apply_find_replace(window, cx)
+                }
+                _ => {}
+            },
+        );
 
         let url_sub = cx.subscribe_in(
             &url_input,
@@ -1654,6 +1698,8 @@ impl ApilogueApp {
             history_search_sub,
             response_search_sub,
             search_sub,
+            find_query_sub,
+            find_replace_sub,
             tree_filter_sub,
         ];
         subscriptions.extend(script_subs);
@@ -1761,6 +1807,11 @@ impl ApilogueApp {
             search_input,
             search_selected: 0,
             search_scroll_handle: ScrollHandle::new(),
+            show_find_replace: false,
+            find_query_input,
+            find_replace_input,
+            find_case_sensitive: false,
+            find_feedback: None,
             context_menu: None,
             response_saved: None,
             environments,
@@ -4325,6 +4376,10 @@ impl ApilogueApp {
             SearchAction::NewCollection => {
                 self.go(View::Main(MainScreen::Workspace), cx);
                 self.add_collection(cx);
+            }
+            SearchAction::FindReplace => {
+                self.go(View::Main(MainScreen::Workspace), cx);
+                self.open_find_replace(window, cx);
             }
         }
         cx.notify();
@@ -6953,6 +7008,75 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    /// Open the cross-collection find & replace modal (COL-14).
+    pub fn open_find_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_find_replace = true;
+        self.find_feedback = None;
+        self.show_search = false;
+        self.show_response_view = false;
+        self.show_tab_menu = false;
+        self.show_charset_menu = false;
+        self.show_snapshots = false;
+        self.show_compare = false;
+        self.show_trash = false;
+        self.show_curl_import = false;
+        self.show_collection_scripts = false;
+        self.context_menu = None;
+        self.response_field_menu = None;
+        self.find_query_input
+            .update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn close_find_replace(&mut self, cx: &mut Context<Self>) {
+        if self.show_find_replace {
+            self.show_find_replace = false;
+            self.find_feedback = None;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_find_case_sensitive(&mut self, cx: &mut Context<Self>) {
+        self.find_case_sensitive = !self.find_case_sensitive;
+        self.find_feedback = None;
+        cx.notify();
+    }
+
+    /// Apply the current find & replace query to collections, scripts,
+    /// variables and environment definitions, then persist and refresh the
+    /// active request editor / environment rows (COL-14).
+    pub fn apply_find_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.find_query_input.read(cx).value().to_string();
+        if query.is_empty() {
+            self.find_feedback = Some((false, "请输入查找内容".to_string()));
+            cx.notify();
+            return;
+        }
+        let replacement = self.find_replace_input.read(cx).value().to_string();
+        let count = crate::app::apply_find_replace(
+            &mut self.collections,
+            &mut self.environments,
+            &mut self.globals,
+            &query,
+            &replacement,
+            self.find_case_sensitive,
+        );
+        if count == 0 {
+            self.find_feedback = Some((false, "没有可替换的匹配项".to_string()));
+            cx.notify();
+            return;
+        }
+        if let Some(active_id) = self.active_request.clone() {
+            if let Some(req) = request_in(&self.collections, &active_id).cloned() {
+                self.load_request_into_editor(&req, window, cx);
+            }
+        }
+        self.rebuild_env_rows(window, cx);
+        self.persist(cx);
+        self.find_feedback = Some((true, format!("已替换 {count} 处匹配并保存到本地配置")));
+        cx.notify();
+    }
+
     /// Copy the raw response headers (status line + headers) to the clipboard.
     pub fn copy_response_headers(&mut self, cx: &mut Context<Self>) {
         let text = match &self.response {
@@ -7776,6 +7900,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let find_replace_modal = if self.show_find_replace {
+            Some(screens::find_replace::find_replace_modal(self, &t, cx))
+        } else {
+            None
+        };
 
         let mut root = div()
             .id("app-root")
@@ -7790,7 +7919,15 @@ impl Render for ApilogueApp {
             .on_key_down(cx.listener(
                 |this, event: &gpui_kit::KeyDownEvent, window, cx| {
                     let key = event.keystroke.key.to_ascii_lowercase();
-                    if event.keystroke.modifiers.control && key.eq_ignore_ascii_case("k") {
+                    if event.keystroke.modifiers.control
+                        && event.keystroke.modifiers.shift
+                        && key == "f"
+                    {
+                        cx.stop_propagation();
+                        this.open_find_replace(window, cx);
+                    } else if event.keystroke.modifiers.control
+                        && key.eq_ignore_ascii_case("k")
+                    {
                         cx.stop_propagation();
                         this.open_search(window, cx);
                     } else if this.show_search
@@ -7807,6 +7944,9 @@ impl Render for ApilogueApp {
                         if this.show_unsaved_prompt {
                             cx.stop_propagation();
                             this.cancel_unsaved(cx);
+                        } else if this.show_find_replace {
+                            cx.stop_propagation();
+                            this.close_find_replace(cx);
                         } else if this.show_trash {
                             cx.stop_propagation();
                             this.close_trash(cx);
@@ -7903,6 +8043,9 @@ impl Render for ApilogueApp {
             root = root.child(modal);
         }
         if let Some(modal) = compare_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = find_replace_modal {
             root = root.child(modal);
         }
         root
@@ -8877,6 +9020,304 @@ pub fn diff_response_bodies(left_body: &str, right_body: &str) -> ResponseDiff {
     diff
 }
 
+/// Category of a global find & replace match (COL-14).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindCategory {
+    Name,
+    Url,
+    Headers,
+    Body,
+    Script,
+    Variable,
+}
+
+impl FindCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            FindCategory::Name => "名称",
+            FindCategory::Url => "URL",
+            FindCategory::Headers => "Headers",
+            FindCategory::Body => "Body",
+            FindCategory::Script => "脚本",
+            FindCategory::Variable => "变量",
+        }
+    }
+}
+
+/// One preview match for global find & replace (COL-14).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FindMatch {
+    pub category: FindCategory,
+    pub field_label: String,
+    pub location: String,
+    pub snippet_before: String,
+    pub matched_text: String,
+    pub snippet_after: String,
+}
+
+fn find_replace_regex(query: &str, case_sensitive: bool) -> Option<regex::Regex> {
+    if query.is_empty() {
+        return None;
+    }
+    regex::RegexBuilder::new(&regex::escape(query))
+        .case_insensitive(!case_sensitive)
+        .build()
+        .ok()
+}
+
+fn find_snippet_around(text: &str, start: usize, end: usize) -> (String, String) {
+    let before_all = &text[..start];
+    let after_all = &text[end..];
+    let mut before: String = before_all
+        .chars()
+        .rev()
+        .take(28)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    before = before.replace('\n', " ").replace('\r', " ").replace('\t', " ");
+    if before_all.chars().count() > 28 {
+        before.insert(0, '…');
+    }
+    let after_total = after_all.chars().count();
+    let mut after: String = after_all.chars().take(48).collect();
+    after = after.replace('\n', " ").replace('\r', " ").replace('\t', " ");
+    if after_total > 48 {
+        after.push('…');
+    }
+    (before, after)
+}
+
+fn push_find_matches(
+    out: &mut Vec<FindMatch>,
+    re: &regex::Regex,
+    text: &str,
+    category: FindCategory,
+    field_label: &str,
+    location: &str,
+) {
+    for m in re.find_iter(text) {
+        if m.as_str().is_empty() {
+            continue;
+        }
+        let (before, after) = find_snippet_around(text, m.start(), m.end());
+        out.push(FindMatch {
+            category,
+            field_label: field_label.to_string(),
+            location: location.to_string(),
+            snippet_before: before,
+            matched_text: m.as_str().to_string(),
+            snippet_after: after,
+        });
+    }
+}
+
+/// Preview all matches for a cross-collection find & replace query (COL-14):
+/// collection / folder / request names, URL, Headers, Body, scripts, collection
+/// variables, environment variables and globals.
+pub fn find_replace_matches(
+    collections: &[CollectionData],
+    environments: &[EnvironmentData],
+    globals: &[VariableData],
+    query: &str,
+    case_sensitive: bool,
+) -> Vec<FindMatch> {
+    let Some(re) = find_replace_regex(query, case_sensitive) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for col in collections {
+        push_find_matches(
+            &mut out,
+            &re,
+            &col.name,
+            FindCategory::Name,
+            "集合名称",
+            &col.name,
+        );
+        for folder in &col.folders {
+            let names = folder_path_names(&col.folders, Some(&folder.id));
+            let location = if names.is_empty() {
+                col.name.clone()
+            } else {
+                format!("{} / {}", col.name, names.join(" / "))
+            };
+            push_find_matches(
+                &mut out,
+                &re,
+                &folder.name,
+                FindCategory::Name,
+                "文件夹名称",
+                &location,
+            );
+        }
+        for req in &col.requests {
+            let fnames = folder_path_names(&col.folders, req.folder_id.as_deref());
+            let location = if fnames.is_empty() {
+                format!("{} / {}", col.name, req.name)
+            } else {
+                format!("{} / {} / {}", col.name, fnames.join(" / "), req.name)
+            };
+            for (text, category, label) in [
+                (req.name.as_str(), FindCategory::Name, "请求名称"),
+                (req.url.as_str(), FindCategory::Url, "URL"),
+                (req.headers_text.as_str(), FindCategory::Headers, "Headers"),
+                (req.body_text.as_str(), FindCategory::Body, "请求体"),
+                (
+                    req.pre_request_script.as_str(),
+                    FindCategory::Script,
+                    "Pre-request 脚本",
+                ),
+                (
+                    req.test_script.as_str(),
+                    FindCategory::Script,
+                    "Tests 脚本",
+                ),
+            ] {
+                push_find_matches(&mut out, &re, text, category, label, &location);
+            }
+        }
+        for var in &col.variables {
+            let location = format!("{} / 集合变量 {}", col.name, var.key);
+            push_find_matches(
+                &mut out,
+                &re,
+                &var.key,
+                FindCategory::Variable,
+                "集合变量名",
+                &location,
+            );
+            if !var.secret {
+                push_find_matches(
+                    &mut out,
+                    &re,
+                    &var.value,
+                    FindCategory::Variable,
+                    "集合变量值",
+                    &location,
+                );
+            }
+        }
+    }
+    for env in environments {
+        for var in &env.variables {
+            let location = format!("环境 {} / {}", env.name, var.key);
+            push_find_matches(
+                &mut out,
+                &re,
+                &var.key,
+                FindCategory::Variable,
+                "环境变量名",
+                &location,
+            );
+            if !var.secret {
+                push_find_matches(
+                    &mut out,
+                    &re,
+                    &var.value,
+                    FindCategory::Variable,
+                    "环境变量值",
+                    &location,
+                );
+            }
+        }
+    }
+    for var in globals {
+        let location = format!("全局变量 / {}", var.key);
+        push_find_matches(
+            &mut out,
+            &re,
+            &var.key,
+            FindCategory::Variable,
+            "全局变量名",
+            &location,
+        );
+        if !var.secret {
+            push_find_matches(
+                &mut out,
+                &re,
+                &var.value,
+                FindCategory::Variable,
+                "全局变量值",
+                &location,
+            );
+        }
+    }
+    out
+}
+
+fn replace_all_literal(text: &mut String, re: &regex::Regex, replacement: &str) -> usize {
+    let ranges: Vec<(usize, usize)> = re.find_iter(text).map(|m| (m.start(), m.end())).collect();
+    if ranges.is_empty() {
+        return 0;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    for (start, end) in &ranges {
+        if *start < last {
+            continue;
+        }
+        out.push_str(&text[last..*start]);
+        out.push_str(replacement);
+        last = *end;
+    }
+    out.push_str(&text[last..]);
+    *text = out;
+    ranges.len()
+}
+
+/// Apply a cross-collection find & replace across all covered fields (COL-14).
+/// Replacement text is inserted literally (`$` / `\\` are not expanded).
+pub fn apply_find_replace(
+    collections: &mut [CollectionData],
+    environments: &mut [EnvironmentData],
+    globals: &mut [VariableData],
+    query: &str,
+    replacement: &str,
+    case_sensitive: bool,
+) -> usize {
+    let Some(re) = find_replace_regex(query, case_sensitive) else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for col in collections.iter_mut() {
+        total += replace_all_literal(&mut col.name, &re, replacement);
+        for folder in &mut col.folders {
+            total += replace_all_literal(&mut folder.name, &re, replacement);
+        }
+        for req in &mut col.requests {
+            total += replace_all_literal(&mut req.name, &re, replacement);
+            total += replace_all_literal(&mut req.url, &re, replacement);
+            total += replace_all_literal(&mut req.headers_text, &re, replacement);
+            total += replace_all_literal(&mut req.body_text, &re, replacement);
+            total += replace_all_literal(&mut req.pre_request_script, &re, replacement);
+            total += replace_all_literal(&mut req.test_script, &re, replacement);
+        }
+        for var in &mut col.variables {
+            total += replace_all_literal(&mut var.key, &re, replacement);
+            if !var.secret {
+                total += replace_all_literal(&mut var.value, &re, replacement);
+            }
+        }
+    }
+    for env in environments.iter_mut() {
+        for var in &mut env.variables {
+            total += replace_all_literal(&mut var.key, &re, replacement);
+            if !var.secret {
+                total += replace_all_literal(&mut var.value, &re, replacement);
+            }
+        }
+    }
+    for var in globals.iter_mut() {
+        total += replace_all_literal(&mut var.key, &re, replacement);
+        if !var.secret {
+            total += replace_all_literal(&mut var.value, &re, replacement);
+        }
+    }
+    total
+}
+
 /// Manual response decoding choices (RES-18). `"auto"` follows Content-Type.
 pub const RESPONSE_CHARSET_OPTIONS: [(&str, &str); 7] = [
     ("auto", "自动（Content-Type / BOM / UTF-8）"),
@@ -8924,7 +9365,7 @@ pub fn search_workspace(
     let all_terms = |hay: &str| terms.iter().all(|t| hay.contains(t));
     let mut hits: Vec<SearchHit> = Vec::new();
 
-    let commands: [(&str, &str, SearchAction); 9] = [
+    let commands: [(&str, &str, SearchAction); 10] = [
         (
             "新建集合",
             "new collection add 集合 新建",
@@ -8964,6 +9405,11 @@ pub fn search_workspace(
             "切换深色 / 浅色主题",
             "theme dark light 主题 深色 浅色 外观",
             SearchAction::ToggleTheme,
+        ),
+        (
+            "跨集合查找与替换",
+            "find replace 查找 替换 跨集合 全局 搜索",
+            SearchAction::FindReplace,
         ),
         (
             "打开导入历史",
@@ -9980,6 +10426,7 @@ mod tests {
         collection_to_postman, compose_script, curl_name_from_url, default_collections,
         default_open_tabs, describe_auth, collection_matches_filter, describe_bundle_summary,
         diff_response_bodies, effective_request_auth, ensure_import_folder, favorite_first_order,
+        find_replace_matches, apply_find_replace, FindCategory,
         folder_matches_filter, folder_path_names, format_raw_headers, header_exists, hex_dump,
         history_matches, history_request_name, html_preview_text, inherited_scripts_for_request,
         json_path_child, locate_response_match, make_response_snapshot, merge_dotenv_vars,
@@ -10841,7 +11288,7 @@ mod tests {
 
         // Empty query shows every built-in command.
         let commands = search_workspace(&collections, &environments, &globals, "   ");
-        assert_eq!(commands.len(), 9);
+        assert_eq!(commands.len(), 10);
         assert!(commands.iter().all(|h| h.kind == SearchKind::Command));
 
         // Multi-term query matches request name + folder path, ranked first.
@@ -11630,6 +12077,237 @@ mod tests {
         assert_eq!(json_path_child("$", "with space"), "$[\"with space\"]");
         assert_eq!(json_path_child("$", ""), "$[\"\"]");
         assert_eq!(json_path_child("$.items[0]", "id"), "$.items[0].id");
+    }
+
+    #[test]
+    fn find_replace_previews_every_field_and_respects_case() {
+        let mut collection = CollectionData {
+            id: "col-find".into(),
+            name: "Demo API".into(),
+            ..Default::default()
+        };
+        collection.folders.push(FolderData {
+            id: "fld-users".into(),
+            name: "Users".into(),
+            ..Default::default()
+        });
+        collection.requests.push(RequestData {
+            id: "req-user".into(),
+            name: "Get user".into(),
+            folder_id: Some("fld-users".into()),
+            url: "https://api.example.com/users/alice".into(),
+            headers_text: "X-User: alice".into(),
+            body_text: "{\"user\":\"alice\"}".into(),
+            pre_request_script: "const user = 'alice';".into(),
+            test_script: "pm.expect(user).to.eql('alice');".into(),
+            ..Default::default()
+        });
+        collection.variables.push(VariableData {
+            key: "user_key".into(),
+            value: "alice".into(),
+            description: String::new(),
+            secret: false,
+            enabled: true,
+        });
+        collection.variables.push(VariableData {
+            key: "vault_entry".into(),
+            value: "alice".into(),
+            description: String::new(),
+            secret: true,
+            enabled: true,
+        });
+        let environments = vec![EnvironmentData {
+            id: "env-dev".into(),
+            name: "开发".into(),
+            variables: vec![VariableData {
+                key: "user_env".into(),
+                value: "alice".into(),
+                description: String::new(),
+                secret: false,
+                enabled: true,
+            }],
+        }];
+        let globals = vec![VariableData {
+            key: "user_global".into(),
+            value: "alice".into(),
+            description: String::new(),
+            secret: false,
+            enabled: true,
+        }];
+
+        let matches = find_replace_matches(
+            &[collection.clone()],
+            &environments,
+            &globals,
+            "user",
+            false,
+        );
+        assert!(!matches
+            .iter()
+            .any(|m| m.category == FindCategory::Name && m.field_label == "集合名称"));
+        assert!(matches
+            .iter()
+            .any(|m| m.category == FindCategory::Name && m.field_label == "文件夹名称"));
+        assert!(matches
+            .iter()
+            .any(|m| m.category == FindCategory::Name && m.field_label == "请求名称"));
+        assert!(matches.iter().any(|m| m.category == FindCategory::Url));
+        assert!(matches.iter().any(|m| m.category == FindCategory::Headers));
+        assert!(matches.iter().any(|m| m.category == FindCategory::Body));
+        assert!(matches
+            .iter()
+            .any(|m| m.category == FindCategory::Script && m.field_label == "Pre-request 脚本"));
+        assert!(matches
+            .iter()
+            .any(|m| m.category == FindCategory::Script && m.field_label == "Tests 脚本"));
+        assert_eq!(
+            matches
+                .iter()
+                .filter(|m| m.category == FindCategory::Variable)
+                .count(),
+            3
+        );
+        assert!(find_replace_matches(&[collection.clone()], &environments, &globals, "", false)
+            .is_empty());
+        assert!(find_replace_matches(&[collection.clone()], &environments, &globals, "ALICE", true)
+            .is_empty());
+        assert!(!find_replace_matches(&[collection.clone()], &environments, &globals, "ALICE", false)
+            .is_empty());
+        // Secret variable values never participate in search previews (keys still do).
+        let alice = find_replace_matches(
+            &[collection.clone()],
+            &environments,
+            &globals,
+            "alice",
+            false,
+        );
+        assert_eq!(
+            alice
+                .iter()
+                .filter(|m| m.category == FindCategory::Variable)
+                .count(),
+            3
+        );
+        assert!(alice
+            .iter()
+            .all(|m| m.matched_text != "alice" || m.category != FindCategory::Variable
+                || !m.location.contains("vault_entry")));
+    }
+
+    #[test]
+    fn apply_find_replace_is_literal_and_updates_all_scopes() {
+        let mut collection = CollectionData {
+            id: "col-replace".into(),
+            name: "User Collection".into(),
+            ..Default::default()
+        };
+        collection.folders.push(FolderData {
+            id: "fld-user".into(),
+            name: "User Folder".into(),
+            ..Default::default()
+        });
+        collection.requests.push(RequestData {
+            id: "req-user".into(),
+            name: "User Request".into(),
+            folder_id: Some("fld-user".into()),
+            url: "https://api.example.com/user".into(),
+            headers_text: "X-User: user".into(),
+            body_text: "{\"user\":\"user\"}".into(),
+            pre_request_script: "const user = 1;".into(),
+            test_script: "pm.test('User', () => {});".into(),
+            ..Default::default()
+        });
+        collection.variables.push(VariableData {
+            key: "user_key".into(),
+            value: "user".into(),
+            description: String::new(),
+            secret: false,
+            enabled: true,
+        });
+        collection.variables.push(VariableData {
+            key: "vault_entry".into(),
+            value: "user".into(),
+            description: String::new(),
+            secret: true,
+            enabled: true,
+        });
+        let mut collections = vec![collection];
+        let mut environments = vec![EnvironmentData {
+            id: "env-replace".into(),
+            name: "开发".into(),
+            variables: vec![VariableData {
+                key: "user_env".into(),
+                value: "user".into(),
+                description: String::new(),
+                secret: false,
+                enabled: true,
+            }],
+        }];
+        let mut globals = vec![VariableData {
+            key: "user_global".into(),
+            value: "user".into(),
+            description: String::new(),
+            secret: false,
+            enabled: true,
+        }];
+
+        // Case-sensitive lookup only touches upper-case occurrences (names, header, test name).
+        let mut case_collections = collections.clone();
+        let mut case_environments = environments.clone();
+        let mut case_globals = globals.clone();
+        assert_eq!(
+            apply_find_replace(
+                &mut case_collections,
+                &mut case_environments,
+                &mut case_globals,
+                "User",
+                "x",
+                true
+            ),
+            5
+        );
+        assert_eq!(case_collections[0].name, "x Collection");
+        assert_eq!(case_collections[0].requests[0].headers_text, "X-x: user");
+
+        // `$1` and `\\` must be inserted literally (no regex/capture expansion).
+        let replacement = "$1\\$path";
+        let count = apply_find_replace(
+            &mut collections,
+            &mut environments,
+            &mut globals,
+            "user",
+            replacement,
+            false,
+        );
+        assert_eq!(count, 16);
+        assert_eq!(collections[0].name, "$1\\$path Collection");
+        assert_eq!(collections[0].folders[0].name, "$1\\$path Folder");
+        let req = &collections[0].requests[0];
+        assert_eq!(req.name, "$1\\$path Request");
+        assert_eq!(req.url, "https://api.example.com/$1\\$path");
+        assert_eq!(req.headers_text, "X-$1\\$path: $1\\$path");
+        assert_eq!(req.body_text, "{\"$1\\$path\":\"$1\\$path\"}");
+        assert_eq!(req.pre_request_script, "const $1\\$path = 1;");
+        assert!(req.test_script.contains("'$1\\$path'"));
+        assert_eq!(collections[0].variables[0].key, "$1\\$path_key");
+        assert_eq!(collections[0].variables[0].value, "$1\\$path");
+        assert_eq!(collections[0].variables[1].value, "user");
+        assert_eq!(environments[0].variables[0].key, "$1\\$path_env");
+        assert_eq!(environments[0].variables[0].value, "$1\\$path");
+        assert_eq!(globals[0].key, "$1\\$path_global");
+        assert_eq!(globals[0].value, "$1\\$path");
+
+        assert_eq!(
+            apply_find_replace(
+                &mut collections,
+                &mut environments,
+                &mut globals,
+                "",
+                "x",
+                false
+            ),
+            0
+        );
     }
 }
 
