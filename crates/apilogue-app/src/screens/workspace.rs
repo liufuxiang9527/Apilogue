@@ -4260,9 +4260,12 @@ struct CodeLine {
     toks: Vec<CodeTok>,
     /// JSONPath / copy metadata when this line comes from Pretty JSON (RES-21).
     json: Option<JsonLineMeta>,
-    /// For the opening line of a non-empty JSON object / array: index of the
-    /// matching closing line, enabling collapsible Pretty JSON (RES-02).
+    /// For the opening line of a foldable block: index of the matching closing
+    /// line, enabling collapsible Pretty JSON / XML / HTML (RES-02).
     fold_end: Option<usize>,
+    /// Stable key identifying this foldable block in `response_collapsed_folds`
+    /// (JSONPath for JSON, element path for XML / HTML).
+    fold_path: Option<String>,
 }
 
 fn json_quote(s: &str) -> String {
@@ -4325,6 +4328,7 @@ fn json_lines(
                 toks,
                 json: Some(meta.clone()),
                 fold_end: None,
+                fold_path: Some(path.to_string()),
             });
             let len = map.len();
             for (i, (k, v)) in map.iter().enumerate() {
@@ -4347,6 +4351,7 @@ fn json_lines(
                 toks: end,
                 json: Some(meta),
                 fold_end: None,
+                fold_path: None,
             });
             out[open_idx].fold_end = Some(close_idx);
         }
@@ -4373,6 +4378,7 @@ fn json_lines(
                 toks,
                 json: Some(meta.clone()),
                 fold_end: None,
+                fold_path: Some(path.to_string()),
             });
             let len = arr.len();
             for (i, v) in arr.iter().enumerate() {
@@ -4395,6 +4401,7 @@ fn json_lines(
                 toks: end,
                 json: Some(meta),
                 fold_end: None,
+                fold_path: None,
             });
             out[open_idx].fold_end = Some(close_idx);
         }
@@ -4437,9 +4444,505 @@ fn json_lines(
                 toks,
                 json: Some(meta),
                 fold_end: None,
+                fold_path: None,
             });
         }
     }
+}
+
+fn normalize_xml_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn find_tag_close(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let mut i = start + 1;
+    let mut quote = 0u8;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = c;
+        } else if c == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_html_void(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn push_xml_attr_tokens(rest: &str, t: &Tokens, toks: &mut Vec<CodeTok>) {
+    let mut s = rest.trim();
+    while !s.is_empty() {
+        let name_end = s
+            .find(|c: char| c.is_whitespace() || c == '=')
+            .unwrap_or(s.len());
+        if name_end == 0 {
+            let Some(ch) = s.chars().next() else {
+                break;
+            };
+            toks.push(CodeTok {
+                text: ch.to_string(),
+                color: t.text_muted,
+            });
+            s = &s[ch.len_utf8()..];
+            continue;
+        }
+        let name = &s[..name_end];
+        toks.push(CodeTok {
+            text: " ".to_string(),
+            color: t.syn_punc,
+        });
+        toks.push(CodeTok {
+            text: name.to_string(),
+            color: t.syn_num,
+        });
+        s = s[name_end..].trim_start();
+        if let Some(after_eq) = s.strip_prefix('=') {
+            toks.push(CodeTok {
+                text: "=".to_string(),
+                color: t.syn_punc,
+            });
+            s = after_eq.trim_start();
+            if let Some(q) = s.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                let q_len = q.len_utf8();
+                let after_open = &s[q_len..];
+                if let Some(end_rel) = after_open.find(q) {
+                    let value_end = q_len + end_rel + q_len;
+                    toks.push(CodeTok {
+                        text: s[..value_end].to_string(),
+                        color: t.syn_str,
+                    });
+                    s = &s[value_end..];
+                } else {
+                    toks.push(CodeTok {
+                        text: s.to_string(),
+                        color: t.syn_str,
+                    });
+                    s = "";
+                }
+            } else {
+                let val_end = s.find(char::is_whitespace).unwrap_or(s.len());
+                if val_end == 0 {
+                    break;
+                }
+                toks.push(CodeTok {
+                    text: s[..val_end].to_string(),
+                    color: t.syn_str,
+                });
+                s = &s[val_end..];
+            }
+        }
+        s = s.trim_start();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum XmlTagKind {
+    Open,
+    Close,
+    SelfClose,
+}
+
+#[derive(Clone)]
+enum XmlItem {
+    Tag {
+        kind: XmlTagKind,
+        name: String,
+        toks: Vec<CodeTok>,
+    },
+    Line(Vec<CodeTok>),
+}
+
+fn parse_xml_tag(tag: &str, t: &Tokens) -> Option<XmlItem> {
+    if !tag.starts_with('<') || !tag.ends_with('>') || tag.len() < 3 {
+        return None;
+    }
+    let mut inner = tag[1..tag.len() - 1].trim();
+    if inner.is_empty() {
+        return None;
+    }
+    if let Some(rest) = inner.strip_prefix('/') {
+        let name = rest.split_whitespace().next().unwrap_or("");
+        if name.is_empty() {
+            return None;
+        }
+        let toks = vec![
+            CodeTok {
+                text: "<".into(),
+                color: t.syn_punc,
+            },
+            CodeTok {
+                text: "/".into(),
+                color: t.syn_punc,
+            },
+            CodeTok {
+                text: name.to_string(),
+                color: t.syn_key,
+            },
+            CodeTok {
+                text: ">".into(),
+                color: t.syn_punc,
+            },
+        ];
+        return Some(XmlItem::Tag {
+            kind: XmlTagKind::Close,
+            name: name.to_string(),
+            toks,
+        });
+    }
+    let mut self_close = false;
+    if inner.ends_with('/') {
+        self_close = true;
+        inner = inner[..inner.len() - 1].trim_end();
+    }
+    let name_end = inner.find(char::is_whitespace).unwrap_or(inner.len());
+    let name = &inner[..name_end];
+    if name.is_empty() {
+        return None;
+    }
+    let rest = &inner[name_end..];
+    let mut toks = vec![
+        CodeTok {
+            text: "<".into(),
+            color: t.syn_punc,
+        },
+        CodeTok {
+            text: name.to_string(),
+            color: t.syn_key,
+        },
+    ];
+    push_xml_attr_tokens(rest, t, &mut toks);
+    toks.push(CodeTok {
+        text: if self_close { "/>" } else { ">" }.into(),
+        color: t.syn_punc,
+    });
+    Some(XmlItem::Tag {
+        kind: if self_close {
+            XmlTagKind::SelfClose
+        } else {
+            XmlTagKind::Open
+        },
+        name: name.to_string(),
+        toks,
+    })
+}
+
+fn parse_xml_pi(raw: &str, t: &Tokens) -> Vec<CodeTok> {
+    let inner = raw
+        .strip_prefix("<?")
+        .and_then(|s| s.strip_suffix("?>"))
+        .unwrap_or("")
+        .trim();
+    let name_end = inner.find(char::is_whitespace).unwrap_or(inner.len());
+    let name = &inner[..name_end];
+    let rest = &inner[name_end..];
+    let mut toks = vec![CodeTok {
+        text: "<?".into(),
+        color: t.syn_punc,
+    }];
+    if !name.is_empty() {
+        toks.push(CodeTok {
+            text: name.to_string(),
+            color: t.syn_key,
+        });
+    }
+    push_xml_attr_tokens(rest, t, &mut toks);
+    toks.push(CodeTok {
+        text: "?>".into(),
+        color: t.syn_punc,
+    });
+    toks
+}
+
+fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let hay = haystack.as_bytes();
+    let ndl = needle.as_bytes();
+    if ndl.is_empty() {
+        return Some(0);
+    }
+    if ndl.len() > hay.len() {
+        return None;
+    }
+    (0..=hay.len() - ndl.len()).find(|&i| {
+        hay[i..i + ndl.len()]
+            .iter()
+            .zip(ndl.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    })
+}
+
+fn tokenize_xml(input: &str, t: &Tokens) -> Vec<XmlItem> {
+    let mut items = Vec::new();
+    let len = input.len();
+    let mut i = 0usize;
+    let mut raw_tag: Option<String> = None;
+    while i < len {
+        if let Some(tag) = raw_tag.take() {
+            let closing = format!("</{tag}");
+            let rest = &input[i..];
+            if let Some(rel_end) = find_ascii_ci(rest, &closing) {
+                let raw = normalize_xml_ws(&rest[..rel_end]);
+                if !raw.is_empty() {
+                    items.push(XmlItem::Line(vec![CodeTok {
+                        text: raw,
+                        color: t.code_fg,
+                    }]));
+                }
+                i += rel_end;
+            } else {
+                let raw = normalize_xml_ws(rest);
+                if !raw.is_empty() {
+                    items.push(XmlItem::Line(vec![CodeTok {
+                        text: raw,
+                        color: t.code_fg,
+                    }]));
+                }
+                i = len;
+            }
+            continue;
+        }
+        if input.as_bytes()[i] == b'<' {
+            let rest = &input[i..];
+            if let Some(rel) = rest.strip_prefix("<!--") {
+                if let Some(end_rel) = rel.find("-->") {
+                    let end = i + 4 + end_rel + 3;
+                    items.push(XmlItem::Line(vec![CodeTok {
+                        text: normalize_xml_ws(&input[i..end]),
+                        color: t.text_muted,
+                    }]));
+                    i = end;
+                } else {
+                    items.push(XmlItem::Line(vec![CodeTok {
+                        text: normalize_xml_ws(rest),
+                        color: t.text_muted,
+                    }]));
+                    i = len;
+                }
+                continue;
+            }
+            if let Some(rel) = rest.strip_prefix("<![CDATA[") {
+                if let Some(end_rel) = rel.find("]]>") {
+                    let end = i + 9 + end_rel + 3;
+                    items.push(XmlItem::Line(vec![CodeTok {
+                        text: normalize_xml_ws(&input[i..end]),
+                        color: t.syn_str,
+                    }]));
+                    i = end;
+                } else {
+                    items.push(XmlItem::Line(vec![CodeTok {
+                        text: normalize_xml_ws(rest),
+                        color: t.syn_str,
+                    }]));
+                    i = len;
+                }
+                continue;
+            }
+            if rest.starts_with("<?") {
+                if let Some(end_rel) = rest[2..].find("?>") {
+                    let end = i + 2 + end_rel + 2;
+                    items.push(XmlItem::Line(parse_xml_pi(&input[i..end], t)));
+                    i = end;
+                } else {
+                    items.push(XmlItem::Line(vec![CodeTok {
+                        text: normalize_xml_ws(rest),
+                        color: t.text_muted,
+                    }]));
+                    i = len;
+                }
+                continue;
+            }
+            if rest.starts_with("<!") {
+                if let Some(end_idx) = find_tag_close(input, i) {
+                    let end = end_idx + 1;
+                    items.push(XmlItem::Line(vec![CodeTok {
+                        text: normalize_xml_ws(&input[i..end]),
+                        color: t.text_muted,
+                    }]));
+                    i = end;
+                } else {
+                    items.push(XmlItem::Line(vec![CodeTok {
+                        text: normalize_xml_ws(rest),
+                        color: t.text_muted,
+                    }]));
+                    i = len;
+                }
+                continue;
+            }
+            if let Some(end_idx) = find_tag_close(input, i) {
+                if let Some(tag) = parse_xml_tag(&input[i..=end_idx], t) {
+                    if let XmlItem::Tag {
+                        kind: XmlTagKind::Open,
+                        name,
+                        ..
+                    } = &tag
+                    {
+                        let lower = name.to_ascii_lowercase();
+                        if lower == "script" || lower == "style" {
+                            raw_tag = Some(lower);
+                        }
+                    }
+                    items.push(tag);
+                    i = end_idx + 1;
+                    continue;
+                }
+            }
+            let next_lt = input[i + 1..]
+                .find('<')
+                .map(|p| i + 1 + p)
+                .unwrap_or(len);
+            let raw = normalize_xml_ws(&input[i..next_lt]);
+            if !raw.is_empty() {
+                items.push(XmlItem::Line(vec![CodeTok {
+                    text: raw,
+                    color: t.code_fg,
+                }]));
+            }
+            i = next_lt;
+        } else {
+            let next_lt = input[i..].find('<').map(|p| i + p).unwrap_or(len);
+            let raw = normalize_xml_ws(&input[i..next_lt]);
+            if !raw.is_empty() {
+                items.push(XmlItem::Line(vec![CodeTok {
+                    text: raw,
+                    color: t.code_fg,
+                }]));
+            }
+            i = next_lt;
+        }
+    }
+    items
+}
+
+/// Auto-format and syntax-highlight XML / HTML text into code lines with
+/// foldable element ranges (RES-02). Returns `None` when the input does not
+/// contain any markup tags (caller falls back to raw text lines).
+fn format_xml_lines(input: &str, t: &Tokens) -> Option<Vec<CodeLine>> {
+    let items = tokenize_xml(input, t);
+    if !items
+        .iter()
+        .any(|item| matches!(item, XmlItem::Tag { .. }))
+    {
+        return None;
+    }
+    let head: String = input.chars().take(2048).collect::<String>().to_ascii_lowercase();
+    let html_mode = head.contains("<!doctype html") || head.contains("<html");
+
+    struct Frame {
+        name: String,
+        open_idx: usize,
+        indent: usize,
+    }
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut out: Vec<CodeLine> = Vec::new();
+    for item in items {
+        match item {
+            XmlItem::Tag {
+                kind: XmlTagKind::Open,
+                name,
+                toks,
+            } => {
+                let indent = frames.len();
+                let is_void = html_mode && is_html_void(&name);
+                let open_idx = out.len();
+                let fold_path = if is_void {
+                    None
+                } else {
+                    Some(format!("/{name}[{open_idx}]"))
+                };
+                out.push(CodeLine {
+                    indent,
+                    toks,
+                    json: None,
+                    fold_end: None,
+                    fold_path,
+                });
+                if !is_void {
+                    frames.push(Frame {
+                        name,
+                        open_idx,
+                        indent,
+                    });
+                }
+            }
+            XmlItem::Tag {
+                kind: XmlTagKind::SelfClose,
+                name: _,
+                toks,
+            } => {
+                out.push(CodeLine {
+                    indent: frames.len(),
+                    toks,
+                    json: None,
+                    fold_end: None,
+                    fold_path: None,
+                });
+            }
+            XmlItem::Tag {
+                kind: XmlTagKind::Close,
+                name,
+                toks,
+            } => {
+                let matching = frames
+                    .iter()
+                    .rposition(|frame| frame.name.eq_ignore_ascii_case(&name));
+                let (indent, open_idx) = match matching {
+                    Some(pos) => {
+                        let frame = frames.remove(pos);
+                        frames.truncate(pos);
+                        (frame.indent, Some(frame.open_idx))
+                    }
+                    None => (frames.len().saturating_sub(1), None),
+                };
+                let close_idx = out.len();
+                out.push(CodeLine {
+                    indent,
+                    toks,
+                    json: None,
+                    fold_end: None,
+                    fold_path: None,
+                });
+                if let Some(open_idx) = open_idx {
+                    if close_idx > open_idx + 1 {
+                        out[open_idx].fold_end = Some(close_idx);
+                    }
+                }
+            }
+            XmlItem::Line(toks) => {
+                out.push(CodeLine {
+                    indent: frames.len(),
+                    toks,
+                    json: None,
+                    fold_end: None,
+                    fold_path: None,
+                });
+            }
+        }
+    }
+    Some(out)
 }
 
 fn body_to_lines(
@@ -4470,6 +4973,8 @@ fn body_to_lines(
             let mut ls = Vec::new();
             json_lines(&value, 0, None, false, t, "$", &mut ls);
             ls
+        } else if text.trim_start().starts_with('<') {
+            format_xml_lines(&text, t).unwrap_or_else(|| raw_lines(&text, t))
         } else {
             raw_lines(&text, t)
         }
@@ -4499,7 +5004,7 @@ fn fold_hidden_lines(lines: &[CodeLine], collapsed: &BTreeSet<String>) -> Vec<bo
         let Some(end) = line.fold_end else {
             continue;
         };
-        let Some(path) = line.json.as_ref().map(|meta| meta.path.as_str()) else {
+        let Some(path) = line.fold_path.as_deref() else {
             continue;
         };
         if !collapsed.contains(path) {
@@ -4531,6 +5036,7 @@ fn raw_lines(text: &str, t: &Tokens) -> Vec<CodeLine> {
             }],
             json: None,
             fold_end: None,
+            fold_path: None,
         })
         .collect()
 }
@@ -4590,6 +5096,7 @@ fn wrap_code_lines(
                                 toks: std::mem::take(&mut cur_toks),
                                 json: None,
                                 fold_end: None,
+                                fold_path: None,
                             },
                             continuation,
                             visual_start,
@@ -4618,6 +5125,7 @@ fn wrap_code_lines(
                     toks: cur_toks,
                     json: None,
                     fold_end: None,
+                    fold_path: None,
                 },
                 continuation,
                 visual_start,
@@ -4789,8 +5297,9 @@ fn code_scroll(
             }
             let source = lines.get(visual.source_line)?;
             let end = source.fold_end?;
-            let meta = source.json.as_ref()?;
-            Some((meta.path.clone(), set.contains(&meta.path), end))
+            let path = source.fold_path.clone()?;
+            let folded = set.contains(&path);
+            Some((path, folded, end))
         });
         let visible_ranges: Vec<(usize, usize, bool)> = marks
             .and_then(|all| all.get(visual.source_line))
@@ -7816,7 +8325,7 @@ pub fn response_field_menu_overlay(
 #[cfg(test)]
 mod tests {
     // Keep imports explicit: `use super::*` would pull gpui's `test` macro in.
-    use super::{body_to_lines, fold_hidden_lines};
+    use super::{body_to_lines, code_line_text, fold_hidden_lines};
     use crate::theme::{tokens, ThemeMode};
     use std::collections::BTreeSet;
 
@@ -7867,5 +8376,110 @@ mod tests {
         // Raw text / non-JSON views never get fold metadata.
         let (raw_lines, _) = body_to_lines(raw, &t, raw.len(), false);
         assert!(raw_lines.iter().all(|l| l.fold_end.is_none()));
+    }
+
+    #[test]
+    fn pretty_xml_formats_indents_highlights_and_folds_elements() {
+        let t = tokens(ThemeMode::Dark);
+        let xml = r#"<?xml version="1.0"?><root><user id="7"><name>A &amp; B</name><tags><tag>x</tag><tag>y</tag></tags></user><empty></empty><img src="a.png"/></root>"#;
+        let (lines, note) = body_to_lines(xml, &t, xml.len(), true);
+        assert!(note.is_none());
+        let find = |needle: &str| {
+            lines
+                .iter()
+                .position(|l| code_line_text(l) == needle)
+                .unwrap_or_else(|| panic!("missing line {needle}"))
+        };
+        let pi = find(r#"<?xml version="1.0"?>"#);
+        let root = find("<root>");
+        let user = find(r#"<user id="7">"#);
+        let name = find("<name>");
+        let content = find("A &amp; B");
+        let tags = find("<tags>");
+        let close_tags = find("</tags>");
+        let close_user = find("</user>");
+        let empty = find("<empty>");
+        let img = find(r#"<img src="a.png"/>"#);
+        assert_eq!(pi, 0);
+        assert_eq!(lines[pi].indent, 0);
+        assert_eq!(lines[root].indent, 0);
+        assert_eq!(lines[user].indent, 1);
+        assert_eq!(lines[name].indent, 2);
+        assert_eq!(lines[content].indent, 3);
+        assert_eq!(lines[tags].indent, 2);
+        assert_eq!(lines[close_tags].indent, 2);
+        assert_eq!(lines[close_user].indent, 1);
+        assert_eq!(lines[img].indent, 1);
+        assert_eq!(lines[root].fold_end, Some(find("</root>")));
+        assert_eq!(lines[user].fold_end, Some(close_user));
+        assert_eq!(lines[tags].fold_end, Some(close_tags));
+        assert_eq!(lines[empty].fold_end, None);
+        assert!(lines[img].fold_end.is_none());
+        assert!(lines[img].fold_path.is_none());
+
+        let user_path = lines[user].fold_path.clone().unwrap();
+        let tags_path = lines[tags].fold_path.clone().unwrap();
+        assert_ne!(user_path, tags_path);
+        let mut collapsed = BTreeSet::new();
+        collapsed.insert(user_path);
+        let hidden = fold_hidden_lines(&lines, &collapsed);
+        let visible: Vec<usize> = hidden
+            .iter()
+            .enumerate()
+            .filter(|(_, hidden)| !**hidden)
+            .map(|(idx, _)| idx)
+            .collect();
+        assert!(visible.contains(&user));
+        assert!(visible.contains(&close_user));
+        assert!(!visible.contains(&tags));
+        assert!(!visible.contains(&close_tags));
+        assert!(!visible.contains(&content));
+
+        assert!(lines[user]
+            .toks
+            .iter()
+            .any(|tok| tok.text == "user" && tok.color == t.syn_key));
+        assert!(lines[user]
+            .toks
+            .iter()
+            .any(|tok| tok.text == "\"7\"" && tok.color == t.syn_str));
+
+        // HTML void tags are self-closing without `/>`.
+        let html =
+            r#"<!DOCTYPE html><html><body><p>Hi</p><br><img src="x.png"></body></html>"#;
+        let (hlines, _) = body_to_lines(html, &t, html.len(), true);
+        let htext: Vec<String> = hlines.iter().map(code_line_text).collect();
+        let pos = |needle: &str| htext.iter().position(|s| s == needle).unwrap();
+        let body = pos("<body>");
+        let br = pos("<br>");
+        let img = pos(r#"<img src="x.png">"#);
+        let p = pos("<p>");
+        let close_body = pos("</body>");
+        assert_eq!(hlines[body].indent, 1);
+        assert_eq!(hlines[br].indent, 2);
+        assert_eq!(hlines[img].indent, 2);
+        assert_eq!(hlines[p].indent, 2);
+        assert_eq!(hlines[close_body].indent, 1);
+        assert!(hlines[br].fold_end.is_none());
+        assert!(hlines[img].fold_end.is_none());
+        assert_eq!(hlines[p].fold_end, Some(pos("</p>")));
+
+        // Script / style raw text containing `<` is kept intact as one content line.
+        let scripted = r#"<!DOCTYPE html><html><head><script>if (a < b) { run(); }</script></head><body><p>x</p></body></html>"#;
+        let (slines, _) = body_to_lines(scripted, &t, scripted.len(), true);
+        let stext: Vec<String> = slines.iter().map(code_line_text).collect();
+        let script_tag = stext.iter().position(|s| s == "<script>").unwrap();
+        let script_body = stext
+            .iter()
+            .position(|s| s == "if (a < b) { run(); }")
+            .unwrap();
+        assert_eq!(slines[script_body].indent, slines[script_tag].indent + 1);
+        assert_eq!(stext[stext.len() - 1], "</html>");
+
+        // Text that looks like `<` but has no real tags falls back to raw lines.
+        let (plain, _) = body_to_lines("<< not markup", &t, 13, true);
+        assert!(plain
+            .iter()
+            .all(|l| l.fold_end.is_none() && l.fold_path.is_none()));
     }
 }
