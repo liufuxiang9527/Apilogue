@@ -13,8 +13,8 @@ use apilogue_core::{
 use apilogue_storage::{
     apply_bundle, bundle_from_state, bundle_to_json, parse_bundle_json, AppStateData, AuthData,
     BundleApplySummary, BundleData, BundleExportOptions, BundleImportMode, CollectionData,
-    EnvironmentData, FolderData, FormFieldData, HistoryEntry, RequestData, ResponseViewData,
-    RunnerConfigData, VariableData, WebDavData, MAX_HISTORY,
+    EnvironmentData, FolderData, FormFieldData, HistoryEntry, RequestData, RequestDraftData,
+    ResponseViewData, RunnerConfigData, VariableData, WebDavData, MAX_HISTORY,
 };
 use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -345,6 +345,22 @@ pub struct DragItem {
     pub is_folder: bool,
     pub id: String,
     pub name: String,
+}
+
+/// Navigation / close action deferred by the unsaved-changes prompt (COL-08).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingAction {
+    OpenRequest(String),
+    CloseTab(String),
+    RestoreHistory(usize),
+}
+
+/// Choice made in the unsaved-changes prompt (COL-08).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsavedChoice {
+    Save,
+    Discard,
+    Cancel,
 }
 
 /// One entry in the global search / command palette (COL-09).
@@ -899,6 +915,13 @@ pub struct ApilogueApp {
     pub collapsed_folders: Vec<String>,
     /// Whether the editor has edits not yet written to the active request / disk.
     pub dirty: bool,
+    /// Last saved copy of the active request, used by "不保存" (COL-08).
+    pub clean_request_snapshot: Option<RequestData>,
+    /// Deferred action waiting for the unsaved-changes prompt (COL-08).
+    pub pending_action: Option<PendingAction>,
+    pub show_unsaved_prompt: bool,
+    /// Whether the tab overflow menu is open (COL-07, session only).
+    pub show_tab_menu: bool,
     /// Inline rename state for the collection tree / environments.
     pub rename_target: Option<RenameTarget>,
     pub rename_input: Entity<InputState>,
@@ -986,10 +1009,30 @@ impl ApilogueApp {
         } else if active_request.is_none() && !open_tabs.is_empty() {
             active_request = open_tabs.first().cloned();
         }
+        // COL-08: restore an auto-saved draft (draft.json) for the active request.
+        let saved_active_before_draft = active_request
+            .as_deref()
+            .and_then(|id| request_in(&collections, id))
+            .cloned();
+        let mut restored_draft = false;
+        if let Some(draft) = apilogue_storage::load_draft(&data_dir) {
+            if Some(draft.request_id.as_str()) == active_request.as_deref()
+                && restore_draft(&mut collections, &draft)
+            {
+                restored_draft = true;
+            } else {
+                apilogue_storage::clear_draft(&data_dir);
+            }
+        }
         let initial_request = active_request
             .as_deref()
             .and_then(|id| request_in(&collections, id))
             .cloned();
+        let clean_request_snapshot = if restored_draft {
+            saved_active_before_draft
+        } else {
+            initial_request.clone()
+        };
 
         let theme = match std::env::var("APILOGUE_THEME") {
             Ok(v) if v == "light" => ThemeMode::Light,
@@ -1088,7 +1131,6 @@ impl ApilogueApp {
                     this.mark_dirty(cx);
                     cx.notify();
                 }
-                InputEvent::Blur => this.persist(cx),
                 _ => {}
             },
         );
@@ -1171,7 +1213,6 @@ impl ApilogueApp {
                         this.mark_dirty(cx);
                         cx.notify();
                     }
-                    InputEvent::Blur => this.persist(cx),
                     _ => {}
                 },
             ));
@@ -1297,7 +1338,6 @@ impl ApilogueApp {
                     this.mark_dirty(cx);
                     this.on_url_changed(window, cx);
                 }
-                InputEvent::Blur => this.persist(cx),
                 _ => {}
             },
         );
@@ -1309,7 +1349,6 @@ impl ApilogueApp {
                     this.mark_dirty(cx);
                     cx.notify();
                 }
-                InputEvent::Blur => this.persist(cx),
                 _ => {}
             },
         );
@@ -1321,7 +1360,6 @@ impl ApilogueApp {
                     this.mark_dirty(cx);
                     cx.notify();
                 }
-                InputEvent::Blur => this.persist(cx),
                 _ => {}
             },
         );
@@ -1417,7 +1455,6 @@ impl ApilogueApp {
                         this.mark_dirty(cx);
                         cx.notify();
                     }
-                    InputEvent::Blur => this.persist(cx),
                     _ => {}
                 },
             ));
@@ -1602,7 +1639,11 @@ impl ApilogueApp {
             active_request,
             collapsed_collections: Vec::new(),
             collapsed_folders: Vec::new(),
-            dirty: false,
+            dirty: restored_draft,
+            clean_request_snapshot,
+            pending_action: None,
+            show_unsaved_prompt: false,
+            show_tab_menu: false,
             rename_target: None,
             rename_input,
             show_curl_import: false,
@@ -1625,19 +1666,19 @@ impl ApilogueApp {
 
     pub fn set_auth_kind(&mut self, kind: AuthKind, cx: &mut Context<Self>) {
         self.auth_kind = kind;
-        self.persist(cx);
+        self.mark_dirty(cx);
         cx.notify();
     }
 
     pub fn set_auth_location(&mut self, location: AuthLocation, cx: &mut Context<Self>) {
         self.auth_location = location;
-        self.persist(cx);
+        self.mark_dirty(cx);
         cx.notify();
     }
 
     pub fn toggle_follow_redirects(&mut self, cx: &mut Context<Self>) {
         self.follow_redirects = !self.follow_redirects;
-        self.persist(cx);
+        self.mark_dirty(cx);
         cx.notify();
     }
 
@@ -1705,10 +1746,29 @@ impl ApilogueApp {
     }
 
     /// Mark the editor dirty and mirror its fields into the active saved request.
+    /// Also writes an auto-saved draft (`draft.json`) so unsaved edits survive
+    /// an unexpected exit (COL-08).
     pub fn mark_dirty(&mut self, cx: &App) {
         self.dirty = true;
         self.curl_copied = false;
         self.sync_active_request_from_editor(cx);
+        self.save_active_draft();
+    }
+
+    fn save_active_draft(&self) {
+        let Some(id) = self.active_request.as_deref() else {
+            return;
+        };
+        let Some(req) = request_in(&self.collections, id).cloned() else {
+            return;
+        };
+        let draft = RequestDraftData {
+            request_id: id.to_string(),
+            request: req,
+        };
+        if let Err(err) = apilogue_storage::save_draft(&self.data_dir, &draft) {
+            eprintln!("apilogue: failed to save draft: {err}");
+        }
     }
 
     /// Copy the current editor fields into the active saved request (in memory).
@@ -1790,15 +1850,98 @@ impl ApilogueApp {
         self.warnings.clear();
         self.dirty = false;
         self.curl_copied = false;
+        self.clean_request_snapshot = Some(req.clone());
+    }
+
+    /// Ask the unsaved-changes prompt before performing `action` (COL-08).
+    fn request_unsaved(&mut self, action: PendingAction, cx: &mut Context<Self>) {
+        self.pending_action = Some(action);
+        self.show_unsaved_prompt = true;
+        self.show_tab_menu = false;
+        self.show_response_view = false;
+        self.context_menu = None;
+        cx.notify();
+    }
+
+    /// Dismiss the unsaved prompt without doing anything.
+    pub fn cancel_unsaved(&mut self, cx: &mut Context<Self>) {
+        self.pending_action = None;
+        self.show_unsaved_prompt = false;
+        cx.notify();
+    }
+
+    /// Revert the active request's unsaved editor edits to the last saved copy.
+    fn discard_active_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.active_request.clone() {
+            if let Some(snapshot) = self.clean_request_snapshot.clone() {
+                if let Some(req) = request_in_mut(&mut self.collections, &id) {
+                    *req = snapshot.clone();
+                }
+                self.load_request_into_editor(&snapshot, window, cx);
+            }
+        }
+        self.dirty = false;
+        self.curl_copied = false;
+        apilogue_storage::clear_draft(&self.data_dir);
+    }
+
+    /// Apply the user's choice in the unsaved-changes prompt and run the
+    /// deferred navigation / close action (COL-08).
+    pub fn resolve_unsaved(
+        &mut self,
+        choice: UnsavedChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if choice == UnsavedChoice::Cancel {
+            self.cancel_unsaved(cx);
+            return;
+        }
+        let action = self.pending_action.take();
+        self.show_unsaved_prompt = false;
+        if choice == UnsavedChoice::Save {
+            self.persist(cx);
+        } else {
+            self.discard_active_changes(window, cx);
+        }
+        if let Some(action) = action {
+            match action {
+                PendingAction::OpenRequest(id) => self.perform_open_request(id, window, cx),
+                PendingAction::CloseTab(id) => self.perform_close_tab(&id, window, cx),
+                PendingAction::RestoreHistory(index) => {
+                    self.perform_restore_history(index, window, cx)
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// Open a saved request in a tab (adding the tab when needed) and load it.
+    /// When the active request has unsaved edits, prompts first (COL-08).
     pub fn open_request(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if request_in(&self.collections, &id).is_none() {
+            return;
+        }
+        if self.active_request.as_deref() == Some(id.as_str()) {
+            if !self.open_tabs.contains(&id) {
+                self.open_tabs.push(id);
+                self.persist(cx);
+                cx.notify();
+            }
+            return;
+        }
+        if self.dirty {
+            self.request_unsaved(PendingAction::OpenRequest(id), cx);
+            return;
+        }
+        self.perform_open_request(id, window, cx);
+    }
+
+    fn perform_open_request(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(req) = request_in(&self.collections, &id).cloned() else {
             return;
         };
         if self.active_request.as_deref() != Some(id.as_str()) {
-            // Auto-save the outgoing request before switching.
             self.persist(cx);
             self.load_request_into_editor(&req, window, cx);
             self.active_request = Some(id.clone());
@@ -1811,8 +1954,21 @@ impl ApilogueApp {
         cx.notify();
     }
 
-    /// Close a tab; the request stays in its collection. Auto-saves first.
+    /// Close a tab; the request stays in its collection. If the active tab has
+    /// unsaved edits, prompts first (COL-08).
     pub fn close_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open_tabs.iter().any(|t| t == id) {
+            return;
+        }
+        let was_active = self.active_request.as_deref() == Some(id);
+        if was_active && self.dirty {
+            self.request_unsaved(PendingAction::CloseTab(id.to_string()), cx);
+            return;
+        }
+        self.perform_close_tab(id, window, cx);
+    }
+
+    fn perform_close_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pos) = self.open_tabs.iter().position(|t| t == id) else {
             return;
         };
@@ -1839,11 +1995,32 @@ impl ApilogueApp {
                     // No tabs left: keep the editor content as an unsaved draft.
                     self.active_request = None;
                     self.dirty = false;
+                    self.clean_request_snapshot = None;
                 }
             }
+            self.persist(cx);
+        } else if !self.dirty {
+            // Closing an inactive tab must not autosave an unrelated dirty editor.
+            self.persist(cx);
         }
-        self.persist(cx);
         cx.notify();
+    }
+
+    /// Open / close the tab overflow menu (COL-07).
+    pub fn toggle_tab_menu(&mut self, cx: &mut Context<Self>) {
+        self.show_tab_menu = !self.show_tab_menu;
+        if self.show_tab_menu {
+            self.show_response_view = false;
+            self.context_menu = None;
+        }
+        cx.notify();
+    }
+
+    pub fn close_tab_menu(&mut self, cx: &mut Context<Self>) {
+        if self.show_tab_menu {
+            self.show_tab_menu = false;
+            cx.notify();
+        }
     }
 
     pub fn add_collection(&mut self, cx: &mut Context<Self>) {
@@ -3456,6 +3633,7 @@ impl ApilogueApp {
 
     /// Export all local configuration as a `.apilogue` JSON bundle (IO-10).
     pub fn export_bundle_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.persist(cx);
         let state = self.current_state_data(cx);
         let include_history = self.bundle_export_include_history;
         let include_credentials = self.bundle_export_include_credentials;
@@ -4681,7 +4859,6 @@ impl ApilogueApp {
                     this.mark_dirty(cx);
                     cx.notify();
                 }
-                InputEvent::Blur => this.persist(cx),
                 _ => {}
             },
         );
@@ -4747,7 +4924,7 @@ impl ApilogueApp {
             row.enabled = !row.enabled;
         }
         self.sync_url_from_params(window, cx);
-        self.persist(cx);
+        self.mark_dirty(cx);
         cx.notify();
     }
 
@@ -4756,7 +4933,7 @@ impl ApilogueApp {
             self.param_rows.remove(index);
         }
         self.sync_url_from_params(window, cx);
-        self.persist(cx);
+        self.mark_dirty(cx);
         cx.notify();
     }
 
@@ -4800,7 +4977,6 @@ impl ApilogueApp {
                     this.mark_dirty(cx);
                     cx.notify();
                 }
-                InputEvent::Blur => this.persist(cx),
                 _ => {}
             },
         );
@@ -4849,7 +5025,6 @@ impl ApilogueApp {
         }
         self.request_body_kind = kind;
         self.mark_dirty(cx);
-        self.persist(cx);
         cx.notify();
     }
 
@@ -4858,7 +5033,6 @@ impl ApilogueApp {
         fields.push(FormFieldData::new("", "", is_file, true));
         self.rebuild_form_rows(&fields, window, cx);
         self.mark_dirty(cx);
-        self.persist(cx);
     }
 
     pub fn delete_form_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -4868,7 +5042,6 @@ impl ApilogueApp {
         }
         self.rebuild_form_rows(&fields, window, cx);
         self.mark_dirty(cx);
-        self.persist(cx);
     }
 
     pub fn toggle_form_row_enabled(
@@ -4883,7 +5056,6 @@ impl ApilogueApp {
         }
         self.rebuild_form_rows(&fields, window, cx);
         self.mark_dirty(cx);
-        self.persist(cx);
     }
 
     pub fn toggle_form_row_file(
@@ -4898,7 +5070,6 @@ impl ApilogueApp {
         }
         self.rebuild_form_rows(&fields, window, cx);
         self.mark_dirty(cx);
-        self.persist(cx);
     }
 
     pub fn pick_binary_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4918,7 +5089,6 @@ impl ApilogueApp {
                     this.binary_path_input
                         .update(cx, |state, cx| state.set_value(text, window, cx));
                     this.mark_dirty(cx);
-                    this.persist(cx);
                     cx.notify();
                 });
             }
@@ -4945,7 +5115,6 @@ impl ApilogueApp {
                         value.update(cx, |state, cx| state.set_value(text, window, cx));
                     }
                     this.mark_dirty(cx);
-                    this.persist(cx);
                     cx.notify();
                 });
             }
@@ -5676,6 +5845,13 @@ impl ApilogueApp {
         if let Err(err) = apilogue_storage::save_state(&self.data_dir, &state) {
             eprintln!("apilogue: failed to save local state: {err}");
         }
+        if let Some(id) = self.active_request.as_deref() {
+            if let Some(req) = request_in(&self.collections, id) {
+                self.clean_request_snapshot = Some(req.clone());
+            }
+        }
+        // Explicit save makes any auto-saved draft obsolete (COL-08).
+        apilogue_storage::clear_draft(&self.data_dir);
     }
 
     /// Snapshot of the current editor as a `RequestData` (used for history and
@@ -5744,6 +5920,19 @@ impl ApilogueApp {
     /// Restore a history entry into the request editor (full snapshot when
     /// available, otherwise method + URL as in older state files).
     pub fn restore_history(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dirty && self.active_request.is_some() {
+            self.request_unsaved(PendingAction::RestoreHistory(index), cx);
+            return;
+        }
+        self.perform_restore_history(index, window, cx);
+    }
+
+    fn perform_restore_history(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(entry) = self.history.get(index).cloned() else {
             return;
         };
@@ -6678,6 +6867,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let tab_menu = if self.show_tab_menu {
+            Some(screens::workspace::tab_menu_overlay(self, &t, cx))
+        } else {
+            None
+        };
         let context_menu = if self.context_menu.is_some() {
             Some(screens::context_menu::context_menu_overlay(self, &t, cx))
         } else {
@@ -6685,6 +6879,11 @@ impl Render for ApilogueApp {
         };
         let search_overlay = if self.show_search {
             Some(screens::search::search_modal(self, &t, cx))
+        } else {
+            None
+        };
+        let unsaved_modal = if self.show_unsaved_prompt {
+            Some(screens::workspace::unsaved_prompt_modal(self, &t, cx))
         } else {
             None
         };
@@ -6706,6 +6905,19 @@ impl Render for ApilogueApp {
                     {
                         cx.stop_propagation();
                         this.open_search(window, cx);
+                    } else if event.keystroke.key.eq_ignore_ascii_case("escape")
+                        || event.keystroke.key.eq_ignore_ascii_case("esc")
+                    {
+                        if this.show_unsaved_prompt {
+                            cx.stop_propagation();
+                            this.cancel_unsaved(cx);
+                        } else if this.show_tab_menu {
+                            cx.stop_propagation();
+                            this.close_tab_menu(cx);
+                        } else if this.show_response_view {
+                            cx.stop_propagation();
+                            this.close_response_view_panel(cx);
+                        }
                     }
                 },
             ))
@@ -6731,11 +6943,17 @@ impl Render for ApilogueApp {
         if let Some(panel) = response_view_overlay {
             root = root.child(panel);
         }
+        if let Some(menu) = tab_menu {
+            root = root.child(menu);
+        }
         if let Some(menu) = context_menu {
             root = root.child(menu);
         }
         if let Some(overlay) = search_overlay {
             root = root.child(overlay);
+        }
+        if let Some(modal) = unsaved_modal {
+            root = root.child(modal);
         }
         root
     }
@@ -7617,6 +7835,30 @@ pub fn search_workspace(
     hits
 }
 
+/// Apply an auto-saved draft to its request in `collections` (COL-08).
+/// Keeps the saved request's id/name/folder (structural fields) and returns
+/// whether the draft actually differs from the saved request.
+fn restore_draft(collections: &mut [CollectionData], draft: &RequestDraftData) -> bool {
+    for col in collections.iter_mut() {
+        if let Some(req) = col
+            .requests
+            .iter_mut()
+            .find(|r| r.id == draft.request_id)
+        {
+            let mut next = draft.request.clone();
+            next.id = req.id.clone();
+            next.name = req.name.clone();
+            next.folder_id = req.folder_id.clone();
+            if *req != next {
+                *req = next;
+                return true;
+            }
+            return false;
+        }
+    }
+    false
+}
+
 /// Clamp persisted response viewer settings to supported values (RES-17).
 fn normalized_response_view(mut view: ResponseViewData) -> ResponseViewData {
     if !(10..=18).contains(&view.font_size) {
@@ -8083,15 +8325,17 @@ mod tests {
         html_preview_text, inherited_scripts_for_request, merge_dotenv_vars, merge_variable_scopes,
         next_tab_index, normalized_response_view, parse_headers_text, parse_runner_delay,
         postman_auth_to_auth_data, postman_collection_file_name, postman_environment_file_name,
-        request_in, search_workspace, AuthKind, AuthLocation, HistoryEntry, RunResult,
-        SearchAction, SearchKind, VariableData,
+        request_in, restore_draft, search_workspace, AuthKind, AuthLocation, HistoryEntry,
+        RunResult, SearchAction, SearchKind, VariableData,
     };
     use apilogue_storage::{BundleApplySummary, EnvironmentData, FolderData};
     use apilogue_core::{
         parse_postman_collection, parse_query, KeyValue, Method, PostmanAuth, PostmanBody,
         PostmanFormField, RequestSpec,
     };
-    use apilogue_storage::{AuthData, CollectionData, FormFieldData, RequestData, ResponseViewData};
+    use apilogue_storage::{
+        AuthData, CollectionData, FormFieldData, RequestData, RequestDraftData, ResponseViewData,
+    };
     use std::collections::{BTreeMap, HashSet};
 
     fn vars() -> BTreeMap<String, String> {
@@ -9296,6 +9540,41 @@ mod tests {
         assert_eq!(low.font_size, 12);
         assert_eq!(low.indent_width, 2);
         assert!(!low.wrap_lines);
+    }
+
+    #[test]
+    fn restore_draft_replaces_editor_fields_but_keeps_structure() {
+        let mut collections = default_collections();
+        let draft = RequestDraftData {
+            request_id: "req-users-create".into(),
+            request: RequestData {
+                id: "stale-id".into(),
+                name: "草稿名称不影响".into(),
+                folder_id: Some("ignored-folder".into()),
+                method: "PUT".into(),
+                url: "https://draft.example.com/users".into(),
+                headers_text: "X-Draft: 1".into(),
+                body_text: "{\"draft\":true}".into(),
+                body_mode: "raw".into(),
+                ..RequestData::default()
+            },
+        };
+        assert!(restore_draft(&mut collections, &draft));
+        let req = request_in(&collections, "req-users-create").unwrap();
+        assert_eq!(req.id, "req-users-create");
+        assert_eq!(req.name, "创建用户");
+        assert_eq!(req.folder_id, None);
+        assert_eq!(req.method, "PUT");
+        assert_eq!(req.url, "https://draft.example.com/users");
+        assert_eq!(req.headers_text, "X-Draft: 1");
+
+        // Applying the same draft again is a no-op; unknown requests are ignored.
+        assert!(!restore_draft(&mut collections, &draft));
+        let missing = RequestDraftData {
+            request_id: "req-missing".into(),
+            request: RequestData::default(),
+        };
+        assert!(!restore_draft(&mut collections, &missing));
     }
 }
 

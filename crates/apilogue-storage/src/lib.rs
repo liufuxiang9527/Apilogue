@@ -20,6 +20,7 @@ pub use bundle::{
 };
 
 pub const STATE_FILE: &str = "state.json";
+pub const DRAFT_FILE: &str = "draft.json";
 pub const STATE_SCHEMA_VERSION: u32 = 1;
 pub const MAX_HISTORY: usize = 50;
 
@@ -398,6 +399,45 @@ pub fn save_state(dir: &Path, state: &AppStateData) -> io::Result<()> {
     secrets::protect_state(&mut data, dir).map_err(io::Error::other)?;
     let bytes = serde_json::to_vec_pretty(&data).map_err(io::Error::other)?;
     atomic_write(&state_path(dir), &bytes)
+}
+
+/// Auto-saved draft of a dirty request editor (COL-08).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RequestDraftData {
+    pub request_id: String,
+    pub request: RequestData,
+}
+
+/// Load the auto-saved request draft (`draft.json`), if present and valid.
+/// Auth literals are decrypted transparently; corrupt drafts are ignored.
+pub fn load_draft(dir: &Path) -> Option<RequestDraftData> {
+    let path = dir.join(DRAFT_FILE);
+    let text = fs::read_to_string(&path).ok()?;
+    match serde_json::from_str::<RequestDraftData>(&text) {
+        Ok(mut draft) => {
+            secrets::unprotect_request_auth(&mut draft.request.auth, dir);
+            Some(draft)
+        }
+        Err(err) => {
+            eprintln!("apilogue: ignoring corrupted draft file {}: {err}", path.display());
+            None
+        }
+    }
+}
+
+/// Atomically write the auto-saved request draft with encrypted auth fields.
+pub fn save_draft(dir: &Path, draft: &RequestDraftData) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let mut data = draft.clone();
+    secrets::protect_request_auth(&mut data.request.auth, dir).map_err(io::Error::other)?;
+    let bytes = serde_json::to_vec_pretty(&data).map_err(io::Error::other)?;
+    atomic_write(&dir.join(DRAFT_FILE), &bytes)
+}
+
+/// Remove the auto-saved draft (after explicit save, discard or cancel).
+pub fn clear_draft(dir: &Path) {
+    let _ = fs::remove_file(dir.join(DRAFT_FILE));
 }
 
 /// Atomically replace `path` with `bytes` (DATA-09).
@@ -865,6 +905,39 @@ mod tests {
         let mut expected = state.clone();
         expected.schema_version = STATE_SCHEMA_VERSION;
         assert_eq!(loaded, expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn request_draft_roundtrip_encrypts_auth_and_clears() {
+        let dir = temp_dir("draft");
+        let draft = RequestDraftData {
+            request_id: "req-draft".into(),
+            request: RequestData {
+                id: "req-draft".into(),
+                name: "草稿请求".into(),
+                url: "https://example.com/draft".into(),
+                body_text: "{\"a\":1}".into(),
+                auth: AuthData {
+                    kind: "bearer".into(),
+                    token: "draft-secret-token".into(),
+                    ..AuthData::default()
+                },
+                ..RequestData::default()
+            },
+        };
+        save_draft(&dir, &draft).unwrap();
+        let raw = fs::read_to_string(dir.join(DRAFT_FILE)).unwrap();
+        assert!(!raw.contains("draft-secret-token"), "draft auth should be encrypted");
+        assert!(raw.contains("enc:v1:"));
+        assert!(raw.contains("https://example.com/draft"));
+        assert_eq!(load_draft(&dir), Some(draft));
+
+        clear_draft(&dir);
+        assert!(load_draft(&dir).is_none());
+
+        fs::write(dir.join(DRAFT_FILE), "{broken").unwrap();
+        assert!(load_draft(&dir).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 

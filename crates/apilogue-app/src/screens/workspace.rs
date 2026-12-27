@@ -3,8 +3,8 @@
 use crate::app::{
     describe_auth, format_raw_headers, hex_dump, history_matches, html_preview_text, ApilogueApp,
     AuthKind, AuthLocation, BodyMode, CollectionModalTab, ContextMenuTarget, DragItem, MainScreen,
-    RenameTarget, RequestBodyKind, RequestTab, ResponseState, ResponseTab, ScriptTarget,
-    SettingsTab, SidebarTab, SyncStatus, View,
+    PendingAction, RenameTarget, RequestBodyKind, RequestTab, ResponseState, ResponseTab,
+    ScriptTarget, SettingsTab, SidebarTab, SyncStatus, UnsavedChoice, View,
 };
 use apilogue_storage::{CollectionData, FolderData, HistoryEntry, RequestData, ResponseViewData};
 use crate::icons::{icon, Ic};
@@ -106,7 +106,7 @@ fn tabstrip(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> Any
     for id in &app.open_tabs {
         if let Some(req) = app.find_request(id) {
             let active = app.active_request.as_deref() == Some(id.as_str());
-            tabs = tabs.child(tab(&t, cx, req, active));
+            tabs = tabs.child(tab(&t, cx, req, active, active && app.dirty));
         }
     }
     tabs = tabs.child(
@@ -134,6 +134,33 @@ fn tabstrip(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> Any
         .border_color(t.line)
         .pl(px(10.))
         .child(tabs)
+        .child(
+            div()
+                .id("tab-overflow-btn")
+                .flex_none()
+                .h_full()
+                .w(px(34.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(3.))
+                .border_l_1()
+                .border_color(t.line)
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.panel_2))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_tab_menu(cx)))
+                .child(mono(
+                    app.open_tabs.len().to_string(),
+                    10.5,
+                    if app.show_tab_menu { t.accent_text } else { t.text_muted },
+                    FontWeight::SEMIBOLD,
+                ))
+                .child(icon(
+                    Ic::ChevDown,
+                    if app.show_tab_menu { t.accent_text } else { t.text_muted },
+                    10.,
+                )),
+        )
         .child(
             div().pr(px(12.)).child(
                 row()
@@ -164,6 +191,7 @@ fn tab(
     cx: &mut Context<ApilogueApp>,
     entry: &RequestData,
     active: bool,
+    dirty: bool,
 ) -> AnyElement {
     let core = CoreMethod::from_name(&entry.method).unwrap_or(CoreMethod::Get);
     let m = ui_method(core);
@@ -177,26 +205,32 @@ fn tab(
     } else {
         normal(entry.name.clone(), 12.5, t.text_muted)
     };
+    let mut main = row()
+        .id(open_key)
+        .h_full()
+        .pl(px(14.))
+        .pr(px(7.))
+        .gap(px(8.))
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.open_request(open_id.clone(), window, cx);
+        }))
+        .child(method_tag(t, m, 17., 34., 9.))
+        .child(label);
+    if dirty {
+        main = main.child(
+            div()
+                .id(SharedString::from(format!("tab-dirty-{}", entry.id)))
+                .child(dot(6., t.warn)),
+        );
+    }
     let mut el = row()
         .relative()
         .flex_none()
         .h_full()
         .border_r_1()
         .border_color(t.line)
-        .child(
-            row()
-                .id(open_key)
-                .h_full()
-                .pl(px(14.))
-                .pr(px(7.))
-                .gap(px(8.))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_request(open_id.clone(), window, cx);
-                }))
-                .child(method_tag(t, m, 17., 34., 9.))
-                .child(label),
-        )
+        .child(main)
         .child(
             div()
                 .id(close_key)
@@ -5459,6 +5493,219 @@ pub fn response_view_overlay(
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(|this, _, _, cx| this.close_response_view_panel(cx)),
+        )
+        .child(panel)
+        .into_any_element()
+}
+
+/// Dropdown list of every open tab, reachable from the tab strip overflow
+/// button (COL-07). Shows the active tab and an unsaved dot for dirty tabs.
+pub fn tab_menu_overlay(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let mut list = col().w_full();
+    for (idx, id) in app.open_tabs.iter().enumerate() {
+        let Some(req) = app.find_request(id) else {
+            continue;
+        };
+        let active = app.active_request.as_deref() == Some(id.as_str());
+        let dirty = active && app.dirty;
+        let core = CoreMethod::from_name(&req.method).unwrap_or(CoreMethod::Get);
+        let m = ui_method(core);
+        let open_id = id.clone();
+        let item = row()
+            .id(SharedString::from(format!("tab-menu-item-{idx}")))
+            .h(px(32.))
+            .px(px(8.))
+            .gap(px(8.))
+            .rounded(px(7.))
+            .items_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.panel_2))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.show_tab_menu = false;
+                this.open_request(open_id.clone(), window, cx);
+            }))
+            .child(method_tag(&t, m, 16., 32., 8.5))
+            .child(
+                div().flex_1().min_w(px(0.)).overflow_hidden().child(
+                    if active {
+                        semibold(req.name.clone(), 12., t.text)
+                    } else {
+                        normal(req.name.clone(), 12., t.text_2)
+                    }
+                    .truncate(),
+                ),
+            );
+        let item = if dirty {
+            item.child(dot(6., t.warn))
+        } else if active {
+            item.child(icon(Ic::Check, t.accent_text, 11.))
+        } else {
+            item
+        };
+        let item = if active { item.bg(t.sel) } else { item };
+        list = list.child(item);
+    }
+    let panel = col()
+        .absolute()
+        .top(px(86.))
+        .right(px(186.))
+        .w(px(300.))
+        .p(px(6.))
+        .gap(px(2.))
+        .rounded(px(10.))
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.line)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .child(
+            row()
+                .px(px(8.))
+                .py(px(6.))
+                .justify_between()
+                .child(semibold("已打开的标签", 11.5, t.text_2))
+                .child(normal(format!("{} 个", app.open_tabs.len()), 10.5, t.text_faint)),
+        )
+        .child(
+            div()
+                .id("tab-menu-scroll")
+                .max_h(px(400.))
+                .overflow_y_scroll()
+                .child(list),
+        );
+    div()
+        .id("tab-menu-backdrop")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.close_tab_menu(cx)),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| this.close_tab_menu(cx)),
+        )
+        .child(panel)
+        .into_any_element()
+}
+
+/// Confirmation modal shown before switching / closing a dirty tab (COL-08).
+pub fn unsaved_prompt_modal(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let request_name = app
+        .active_request_names()
+        .map(|(_, name)| name)
+        .unwrap_or_else(|| "当前请求".to_string());
+    let action_text = match &app.pending_action {
+        Some(PendingAction::CloseTab(_)) => "关闭标签",
+        Some(PendingAction::RestoreHistory(_)) => "从历史恢复内容",
+        _ => "切换请求",
+    };
+    let detail = format!("请求「{request_name}」有未保存的更改。{action_text}前要先保存吗？");
+    let panel = col()
+        .w(px(460.))
+        .rounded(px(14.))
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.line)
+        .overflow_hidden()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .child(
+            row()
+                .items_start()
+                .gap(px(10.))
+                .px(px(16.))
+                .pt(px(16.))
+                .pb(px(10.))
+                .child(icon_box(Ic::Alert, t.warn_text, 16., 32., 9., t.warn_soft))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(4.))
+                        .child(bold("未保存的更改", 14., t.text))
+                        .child(paragraph(detail, 11.5, t.text_muted)),
+                ),
+        )
+        .child(
+            row()
+                .mx(px(16.))
+                .mb(px(10.))
+                .items_start()
+                .gap(px(6.))
+                .child(icon(Ic::Info, t.text_faint, 11.))
+                .child(
+                    div().flex_1().min_w(px(0.)).child(paragraph(
+                        "保存会把当前编辑写入本地并继续；不保存会恢复上次保存的内容；取消则留在当前请求。",
+                        10.5,
+                        t.text_faint,
+                    )),
+                ),
+        )
+        .child(
+            row()
+                .justify_end()
+                .gap(px(8.))
+                .px(px(16.))
+                .pt(px(4.))
+                .pb(px(14.))
+                .child(
+                    button(&t, BtnKind::Secondary, None, "取消", 32., false)
+                        .id("unsaved-cancel")
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_unsaved(cx))),
+                )
+                .child(
+                    button(&t, BtnKind::Secondary, None, "不保存", 32., false)
+                        .id("unsaved-discard")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.resolve_unsaved(UnsavedChoice::Discard, window, cx)
+                        })),
+                )
+                .child(
+                    button(&t, BtnKind::Primary, Some(Ic::Check), "保存并继续", 32., false)
+                        .id("unsaved-save")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.resolve_unsaved(UnsavedChoice::Save, window, cx)
+                        })),
+                ),
+        );
+    div()
+        .id("unsaved-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x040912a6))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.cancel_unsaved(cx)),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| this.cancel_unsaved(cx)),
         )
         .child(panel)
         .into_any_element()

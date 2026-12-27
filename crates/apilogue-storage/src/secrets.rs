@@ -255,6 +255,20 @@ fn unprotect_auth(auth: &mut crate::AuthData, vault: &platform::Vault) {
     }
 }
 
+/// Encrypt the auth block of an unsaved request draft (COL-08).
+pub(crate) fn protect_request_auth(auth: &mut crate::AuthData, dir: &Path) -> Result<(), String> {
+    let vault = platform::Vault::load_or_create(dir)?;
+    protect_auth(auth, &vault)
+}
+
+/// Decrypt the auth block of an unsaved request draft (COL-08).
+pub(crate) fn unprotect_request_auth(auth: &mut crate::AuthData, dir: &Path) {
+    match platform::Vault::load_or_create(dir) {
+        Ok(vault) => unprotect_auth(auth, &vault),
+        Err(err) => eprintln!("apilogue: 无法初始化凭据解密：{err}"),
+    }
+}
+
 /// Encrypt all literal credentials in `state` before writing it to disk.
 pub(crate) fn protect_state(state: &mut AppStateData, dir: &Path) -> Result<(), String> {
     let vault = platform::Vault::load_or_create(dir)?;
