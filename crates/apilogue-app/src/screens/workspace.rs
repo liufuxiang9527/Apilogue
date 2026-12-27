@@ -3,11 +3,12 @@
 use crate::app::{
     charset_key_label, collection_matches_filter, describe_auth, favorite_first_order,
     folder_matches_filter, format_raw_headers, hex_dump, history_matches, html_preview_text,
-    locate_response_match, request_matches_filter, response_search_analysis, ApilogueApp,
-    AuthKind, AuthLocation, BodyMode, CollectionModalTab, ContextMenuTarget,
-    DragItem, MainScreen, RESPONSE_CHARSET_OPTIONS, PendingAction, RenameTarget, RequestBodyKind,
-    RequestTab, ResponseState, ResponseTab, SNAPSHOT_MAX_BODY_CHARS, ScriptTarget,
-    SettingsTab, SidebarTab, SyncStatus, UnsavedChoice, View,
+    json_path_child, locate_response_match, request_matches_filter, response_search_analysis,
+    ApilogueApp, AuthKind, AuthLocation, BodyMode, CollectionModalTab, ContextMenuTarget,
+    DragItem, MainScreen, RESPONSE_CHARSET_OPTIONS, PendingAction, RenameTarget,
+    RequestBodyKind, RequestTab, ResponseFieldCopy, ResponseState, ResponseTab,
+    SNAPSHOT_MAX_BODY_CHARS, ScriptTarget, SettingsTab, SidebarTab, SyncStatus, UnsavedChoice,
+    View,
 };
 use apilogue_storage::{
     CollectionData, FolderData, HistoryEntry, RequestData, ResponseLayout, ResponseViewData,
@@ -3676,6 +3677,7 @@ fn hex_body_panel(
     bytes: &[u8],
     view: &ResponseViewData,
     sidebar_width: f32,
+    cx: &mut Context<ApilogueApp>,
 ) -> AnyElement {
     let t = *t;
     let dump = hex_dump(bytes, MAX_HEX_BYTES);
@@ -3689,7 +3691,7 @@ fn hex_body_panel(
         None
     };
     let (lines, _) = body_to_lines(&dump, &t, dump.len(), false);
-    code_scroll(&t, &lines, note.as_deref(), view, None, None, sidebar_width)
+    code_scroll(&t, &lines, note.as_deref(), view, None, None, sidebar_width, cx)
 }
 
 fn headers_panel(
@@ -3983,6 +3985,7 @@ fn preview_panel(
     app: &ApilogueApp,
     t: &Tokens,
     data: &HttpResponseData,
+    cx: &mut Context<ApilogueApp>,
 ) -> AnyElement {
     let t = *t;
     let content_type = data
@@ -4125,6 +4128,7 @@ fn preview_panel(
             None,
             None,
             app.sidebar_width as f32,
+            cx,
         );
     }
     code_placeholder(
@@ -4213,10 +4217,35 @@ struct CodeTok {
     color: Rgba,
 }
 
+/// Copy metadata for one Pretty JSON line (RES-21).
+#[derive(Clone)]
+struct JsonLineMeta {
+    path: String,
+    value: String,
+    fragment: String,
+}
+
+impl JsonLineMeta {
+    fn from_value(path: &str, value: &serde_json::Value) -> Self {
+        let fragment = serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".into());
+        let value_text = match value {
+            serde_json::Value::String(s) => s.clone(),
+            _ => fragment.clone(),
+        };
+        Self {
+            path: path.to_string(),
+            value: value_text,
+            fragment,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct CodeLine {
     indent: usize,
     toks: Vec<CodeTok>,
+    /// JSONPath / copy metadata when this line comes from Pretty JSON (RES-21).
+    json: Option<JsonLineMeta>,
 }
 
 fn json_quote(s: &str) -> String {
@@ -4245,16 +4274,19 @@ fn primitive_tok(value: &serde_json::Value, t: &Tokens) -> Option<CodeTok> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn json_lines(
     value: &serde_json::Value,
     indent: usize,
     key: Option<&str>,
     comma: bool,
     t: &Tokens,
+    path: &str,
     out: &mut Vec<CodeLine>,
 ) {
     match value {
         serde_json::Value::Object(map) if !map.is_empty() => {
+            let meta = JsonLineMeta::from_value(path, value);
             let mut toks = Vec::new();
             if let Some(k) = key {
                 toks.push(CodeTok {
@@ -4270,10 +4302,15 @@ fn json_lines(
                 text: "{".into(),
                 color: t.syn_punc,
             });
-            out.push(CodeLine { indent, toks });
+            out.push(CodeLine {
+                indent,
+                toks,
+                json: Some(meta.clone()),
+            });
             let len = map.len();
             for (i, (k, v)) in map.iter().enumerate() {
-                json_lines(v, indent + 1, Some(k), i + 1 < len, t, out);
+                let child = json_path_child(path, k);
+                json_lines(v, indent + 1, Some(k), i + 1 < len, t, &child, out);
             }
             let mut end = vec![CodeTok {
                 text: "}".into(),
@@ -4285,9 +4322,14 @@ fn json_lines(
                     color: t.syn_punc,
                 });
             }
-            out.push(CodeLine { indent, toks: end });
+            out.push(CodeLine {
+                indent,
+                toks: end,
+                json: Some(meta),
+            });
         }
         serde_json::Value::Array(arr) if !arr.is_empty() => {
+            let meta = JsonLineMeta::from_value(path, value);
             let mut toks = Vec::new();
             if let Some(k) = key {
                 toks.push(CodeTok {
@@ -4303,10 +4345,15 @@ fn json_lines(
                 text: "[".into(),
                 color: t.syn_punc,
             });
-            out.push(CodeLine { indent, toks });
+            out.push(CodeLine {
+                indent,
+                toks,
+                json: Some(meta.clone()),
+            });
             let len = arr.len();
             for (i, v) in arr.iter().enumerate() {
-                json_lines(v, indent + 1, None, i + 1 < len, t, out);
+                let child = format!("{path}[{i}]");
+                json_lines(v, indent + 1, None, i + 1 < len, t, &child, out);
             }
             let mut end = vec![CodeTok {
                 text: "]".into(),
@@ -4318,9 +4365,14 @@ fn json_lines(
                     color: t.syn_punc,
                 });
             }
-            out.push(CodeLine { indent, toks: end });
+            out.push(CodeLine {
+                indent,
+                toks: end,
+                json: Some(meta),
+            });
         }
         other => {
+            let meta = JsonLineMeta::from_value(path, other);
             let mut toks = Vec::new();
             if let Some(k) = key {
                 toks.push(CodeTok {
@@ -4353,7 +4405,11 @@ fn json_lines(
                     color: t.syn_punc,
                 });
             }
-            out.push(CodeLine { indent, toks });
+            out.push(CodeLine {
+                indent,
+                toks,
+                json: Some(meta),
+            });
         }
     }
 }
@@ -4384,7 +4440,7 @@ fn body_to_lines(
     } else if pretty {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
             let mut ls = Vec::new();
-            json_lines(&value, 0, None, false, t, &mut ls);
+            json_lines(&value, 0, None, false, t, "$", &mut ls);
             ls
         } else {
             raw_lines(&text, t)
@@ -4419,6 +4475,7 @@ fn raw_lines(text: &str, t: &Tokens) -> Vec<CodeLine> {
                 text: line.replace('\t', "    ").chars().take(800).collect(),
                 color: t.code_fg,
             }],
+            json: None,
         })
         .collect()
 }
@@ -4476,6 +4533,7 @@ fn wrap_code_lines(
                             CodeLine {
                                 indent: cur_indent,
                                 toks: std::mem::take(&mut cur_toks),
+                                json: None,
                             },
                             continuation,
                             visual_start,
@@ -4502,6 +4560,7 @@ fn wrap_code_lines(
                 CodeLine {
                     indent: cur_indent,
                     toks: cur_toks,
+                    json: None,
                 },
                 continuation,
                 visual_start,
@@ -4621,6 +4680,7 @@ fn code_scroll(
     marks: Option<&[Vec<(usize, usize, bool)>]>,
     scroll: Option<&ScrollHandle>,
     sidebar_width: f32,
+    cx: &mut Context<ApilogueApp>,
 ) -> AnyElement {
     let t = *t;
     let font_size = view.font_size.clamp(10, 18) as f32;
@@ -4645,7 +4705,7 @@ fn code_scroll(
         );
     }
     let visual_lines = visual_lines_for(lines, view, sidebar_width);
-    for visual in &visual_lines {
+    for (vis_idx, visual) in visual_lines.iter().enumerate() {
         let line = &visual.line;
         let visible_ranges: Vec<(usize, usize, bool)> = marks
             .and_then(|all| all.get(visual.source_line))
@@ -4770,10 +4830,32 @@ fn code_scroll(
                 .map(|n| n.to_string())
                 .unwrap_or_default()
         };
+        let mut line_row = row()
+            .id(SharedString::from(format!("response-line-{vis_idx}")))
+            .h(px(line_h))
+            .items_center();
+        if let Some(meta) = lines
+            .get(visual.source_line)
+            .and_then(|source| source.json.as_ref())
+        {
+            let meta = meta.clone();
+            line_row = line_row.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    this.open_response_field_menu(
+                        meta.path.clone(),
+                        meta.value.clone(),
+                        meta.fragment.clone(),
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        cx,
+                    );
+                }),
+            );
+        }
         list = list.child(
-            row()
-                .h(px(line_h))
-                .items_center()
+            line_row
                 .child(
                     div()
                         .flex_none()
@@ -4968,13 +5050,14 @@ fn success_panel(
         ResponseTab::Tests => tests_panel(app, &t),
         ResponseTab::Body => {
             if app.body_mode == BodyMode::Preview {
-                preview_panel(app, &t, &data)
+                preview_panel(app, &t, &data, cx)
             } else if app.body_mode == BodyMode::Hex {
                 hex_body_panel(
                     &t,
                     &data.body_bytes,
                     &app.response_view,
                     app.sidebar_width as f32,
+                    cx,
                 )
             } else {
                 let pretty = app.body_mode == BodyMode::Pretty;
@@ -5017,6 +5100,7 @@ fn success_panel(
                     },
                     Some(&app.response_scroll_handle),
                     app.sidebar_width as f32,
+                    cx,
                 )
             }
         }
@@ -5037,6 +5121,11 @@ fn success_panel(
             .gap(px(5.))
             .child(icon(Ic::Check, t.ok, 13.))
             .child(txt("已复制到剪贴板", 11., t.ok_text, FontWeight::SEMIBOLD))
+    } else if let Some(notice) = &app.response_field_notice {
+        row()
+            .gap(px(5.))
+            .child(icon(Ic::Check, t.ok, 13.))
+            .child(txt(notice.clone(), 11., t.ok_text, FontWeight::SEMIBOLD))
     } else if let Some(path) = &app.response_saved {
         let name = std::path::Path::new(path)
             .file_name()
@@ -5226,6 +5315,7 @@ fn sample_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
                     SAMPLE_RESPONSE_RAW.as_bytes(),
                     &app.response_view,
                     app.sidebar_width as f32,
+                    cx,
                 )
             } else if app.body_mode == BodyMode::Raw {
                 let (lines, note) =
@@ -5238,6 +5328,7 @@ fn sample_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
                     None,
                     None,
                     app.sidebar_width as f32,
+                    cx,
                 )
             } else {
                 // response JSON (static design sample)
@@ -7437,6 +7528,146 @@ pub fn snapshots_modal(
             cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
                 this.close_snapshots(cx);
+            }),
+        )
+        .child(panel)
+        .into_any_element()
+}
+
+fn response_field_menu_item(
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    id: &'static str,
+    ic: Ic,
+    label: &'static str,
+    hint: &'static str,
+    kind: ResponseFieldCopy,
+) -> AnyElement {
+    let t = *t;
+    row()
+        .id(id)
+        .h(px(34.))
+        .mx(px(4.))
+        .px(px(10.))
+        .gap(px(8.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(t.panel_2))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.copy_response_field(kind, cx);
+            }),
+        )
+        .child(icon(ic, t.text_muted, 12.))
+        .child(normal(label, 11.5, t.text_2))
+        .child(div().flex_1())
+        .child(normal(hint, 9.5, t.text_faint))
+        .into_any_element()
+}
+
+/// Right-click JSON field extraction menu in the response body (RES-21).
+pub fn response_field_menu_overlay(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let Some(menu) = &app.response_field_menu else {
+        return div().into_any_element();
+    };
+    let panel = col()
+        .id("response-field-menu-panel")
+        .absolute()
+        .left(px(menu.x))
+        .top(px(menu.y))
+        .w(px(224.))
+        .rounded(px(10.))
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.line)
+        .overflow_hidden()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .child(
+            row()
+                .px(px(10.))
+                .pt(px(8.))
+                .pb(px(6.))
+                .gap(px(6.))
+                .child(icon(Ic::Braces, t.accent_text, 12.))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(1.))
+                        .child(normal("JSON 字段提取", 9.5, t.text_faint))
+                        .child(
+                            div().min_w(px(0.)).overflow_hidden().child(
+                                mono(
+                                    menu.path.clone(),
+                                    11.,
+                                    t.syn_key,
+                                    FontWeight::SEMIBOLD,
+                                )
+                                .truncate(),
+                            ),
+                        ),
+                ),
+        )
+        .child(div().h(px(1.)).mx(px(8.)).bg(t.line))
+        .child(response_field_menu_item(
+            &t,
+            cx,
+            "resp-ctx-copy-path",
+            Ic::Link,
+            "复制 JSONPath",
+            "路径",
+            ResponseFieldCopy::Path,
+        ))
+        .child(response_field_menu_item(
+            &t,
+            cx,
+            "resp-ctx-copy-value",
+            Ic::Copy,
+            "复制字段值",
+            "值",
+            ResponseFieldCopy::Value,
+        ))
+        .child(response_field_menu_item(
+            &t,
+            cx,
+            "resp-ctx-copy-fragment",
+            Ic::Braces,
+            "复制格式化片段",
+            "Pretty",
+            ResponseFieldCopy::Fragment,
+        ))
+        .child(div().h(px(5.)));
+
+    div()
+        .id("response-field-menu-backdrop")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.close_response_field_menu(cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.close_response_field_menu(cx);
             }),
         )
         .child(panel)

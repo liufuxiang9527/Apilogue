@@ -904,6 +904,10 @@ pub struct ApilogueApp {
     pub response_charset_override: Option<String>,
     /// Whether the manual charset selector overlay is open (RES-18, session).
     pub show_charset_menu: bool,
+    /// Right-click JSON field extraction menu on the response body (RES-21).
+    pub response_field_menu: Option<ResponseFieldMenu>,
+    /// Short notice shown in the response strip after copying a JSON field (RES-21).
+    pub response_field_notice: Option<String>,
     /// Temp file holding the latest image response body for preview (RES-04).
     pub response_preview_image: Option<PathBuf>,
     /// Global search / command palette overlay (COL-09).
@@ -1750,6 +1754,8 @@ impl ApilogueApp {
             response_headers_raw: false,
             response_charset_override: None,
             show_charset_menu: false,
+            response_field_menu: None,
+            response_field_notice: None,
             response_preview_image: None,
             show_search: false,
             search_input,
@@ -2842,6 +2848,7 @@ impl ApilogueApp {
         cx: &mut Context<Self>,
     ) {
         self.show_response_view = false;
+        self.response_field_menu = None;
         self.context_menu = Some(ContextMenuState { target, x, y });
         cx.notify();
     }
@@ -4222,6 +4229,7 @@ impl ApilogueApp {
 
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.response_field_menu = None;
         self.show_response_view = false;
         self.show_search = true;
         self.search_selected = 0;
@@ -6489,6 +6497,7 @@ impl ApilogueApp {
                     match std::fs::write(&path, body.as_bytes()) {
                         Ok(_) => {
                             this.response_saved = Some(path.to_string_lossy().to_string());
+                        this.response_field_notice = None;
                         }
                         Err(err) => {
                             this.warnings = vec![format!("保存响应失败：{err}")];
@@ -6728,6 +6737,7 @@ impl ApilogueApp {
         }
         self.selected_snapshot = self.snapshots.first().map(|s| s.id.clone());
         self.snapshot_saved = true;
+        self.response_field_notice = None;
         self.persist(cx);
         cx.notify();
     }
@@ -6897,6 +6907,52 @@ impl ApilogueApp {
         }
     }
 
+    /// Open the right-click extraction menu for a Pretty JSON line (RES-21).
+    pub fn open_response_field_menu(
+        &mut self,
+        path: String,
+        value: String,
+        fragment: String,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.show_tab_menu = false;
+        self.show_response_view = false;
+        let x = x.clamp(8.0, 1584.0 - 236.0);
+        let y = y.clamp(8.0, 968.0 - 196.0);
+        self.response_field_menu = Some(ResponseFieldMenu {
+            x,
+            y,
+            path,
+            value,
+            fragment,
+        });
+        cx.notify();
+    }
+
+    pub fn close_response_field_menu(&mut self, cx: &mut Context<Self>) {
+        if self.response_field_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Copy JSONPath / field value / pretty fragment of the response field (RES-21).
+    pub fn copy_response_field(&mut self, copy: ResponseFieldCopy, cx: &mut Context<Self>) {
+        let Some(menu) = self.response_field_menu.take() else {
+            return;
+        };
+        let (text, notice) = match copy {
+            ResponseFieldCopy::Path => (menu.path, "已复制 JSONPath"),
+            ResponseFieldCopy::Value => (menu.value, "已复制字段值"),
+            ResponseFieldCopy::Fragment => (menu.fragment, "已复制格式化片段"),
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.response_field_notice = Some(notice.to_string());
+        cx.notify();
+    }
+
     /// Copy the raw response headers (status line + headers) to the clipboard.
     pub fn copy_response_headers(&mut self, cx: &mut Context<Self>) {
         let text = match &self.response {
@@ -6910,6 +6966,7 @@ impl ApilogueApp {
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.copied = true;
+        self.response_field_notice = None;
         cx.notify();
     }
 
@@ -6922,6 +6979,7 @@ impl ApilogueApp {
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.copied = true;
+        self.response_field_notice = None;
         cx.notify();
     }
 
@@ -7064,6 +7122,8 @@ impl ApilogueApp {
         self.response_search_current = 0;
         self.response_charset_override = None;
         self.show_charset_menu = false;
+        self.response_field_menu = None;
+        self.response_field_notice = None;
         self.snapshot_saved = false;
         self.test_results.clear();
         self.script_logs.clear();
@@ -7681,6 +7741,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let response_field_menu = if self.response_field_menu.is_some() {
+            Some(screens::workspace::response_field_menu_overlay(self, &t, cx))
+        } else {
+            None
+        };
         let search_overlay = if self.show_search {
             Some(screens::search::search_modal(self, &t, cx))
         } else {
@@ -7761,6 +7826,9 @@ impl Render for ApilogueApp {
                             } else {
                                 this.close_compare(cx);
                             }
+                        } else if this.response_field_menu.is_some() {
+                            cx.stop_propagation();
+                            this.close_response_field_menu(cx);
                         } else if this.show_tab_menu {
                             cx.stop_propagation();
                             this.close_tab_menu(cx);
@@ -7814,6 +7882,9 @@ impl Render for ApilogueApp {
             root = root.child(menu);
         }
         if let Some(menu) = context_menu {
+            root = root.child(menu);
+        }
+        if let Some(menu) = response_field_menu {
             root = root.child(menu);
         }
         if let Some(overlay) = search_overlay {
@@ -8540,6 +8611,24 @@ pub fn make_response_snapshot(
     }
 }
 
+/// Right-click field extraction menu for a Pretty JSON response line (RES-21).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResponseFieldMenu {
+    pub x: f32,
+    pub y: f32,
+    pub path: String,
+    pub value: String,
+    pub fragment: String,
+}
+
+/// Which piece of a JSON field to copy from the extraction menu (RES-21).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResponseFieldCopy {
+    Path,
+    Value,
+    Fragment,
+}
+
 /// Which side of the response comparison is being picked (RES-20).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CompareSide {
@@ -8604,7 +8693,7 @@ fn format_diff_value(value: &serde_json::Value) -> String {
     truncate_diff_text(&text)
 }
 
-fn json_path_child(base: &str, key: &str) -> String {
+pub fn json_path_child(base: &str, key: &str) -> String {
     let simple = !key.is_empty()
         && key
             .chars()
@@ -9893,7 +9982,8 @@ mod tests {
         diff_response_bodies, effective_request_auth, ensure_import_folder, favorite_first_order,
         folder_matches_filter, folder_path_names, format_raw_headers, header_exists, hex_dump,
         history_matches, history_request_name, html_preview_text, inherited_scripts_for_request,
-        locate_response_match, make_response_snapshot, merge_dotenv_vars, merge_variable_scopes,
+        json_path_child, locate_response_match, make_response_snapshot, merge_dotenv_vars,
+        merge_variable_scopes,
         move_selection_index, next_response_match, next_tab_index, normalized_response_view,
         normalized_sidebar_width, parse_headers_text, parse_runner_delay,
         postman_auth_to_auth_data, postman_collection_file_name, postman_environment_file_name,
@@ -11530,6 +11620,16 @@ mod tests {
             .entries
             .iter()
             .any(|e| e.kind == DiffKind::Added && e.right.as_deref() == Some("gamma")));
+    }
+
+    #[test]
+    fn json_path_child_quotes_non_identifier_keys() {
+        assert_eq!(json_path_child("$", "user"), "$.user");
+        assert_eq!(json_path_child("$.user", "name"), "$.user.name");
+        assert_eq!(json_path_child("$", "a.b"), "$[\"a.b\"]");
+        assert_eq!(json_path_child("$", "with space"), "$[\"with space\"]");
+        assert_eq!(json_path_child("$", ""), "$[\"\"]");
+        assert_eq!(json_path_child("$.items[0]", "id"), "$.items[0].id");
     }
 }
 
