@@ -13,10 +13,10 @@ use apilogue_core::{
 use apilogue_storage::{
     apply_bundle, bundle_from_state, bundle_to_json, parse_bundle_json, AppStateData, AuthData,
     BundleApplySummary, BundleData, BundleExportOptions, BundleImportMode, CollectionData,
-    EnvironmentData, FolderData, FormFieldData, HistoryEntry, PathVarData, RequestData,
-    RequestDraftData, ResponseLayout, ResponseSnapshotData, ResponseViewData, RunnerConfigData,
-    SnapshotResponseData, TrashEntry, TrashKind, VariableData, WebDavData, WorkspaceLayoutData,
-    MAX_HISTORY,
+    CookieData, EnvironmentData, FolderData, FormFieldData, HistoryEntry, PathVarData,
+    RequestData, RequestDraftData, ResponseLayout, ResponseSnapshotData, ResponseViewData,
+    RunnerConfigData, SnapshotResponseData, TrashEntry, TrashKind, VariableData, WebDavData,
+    WorkspaceLayoutData, MAX_COOKIES, MAX_HISTORY,
 };
 use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -293,6 +293,8 @@ impl RunResult {
 struct RunnerJobOutput {
     result: RunResult,
     mutations: Vec<apilogue_script::VariableMutation>,
+    /// `(response_url, Set-Cookie)` records captured during the request (REQ-15).
+    set_cookies: Vec<(String, String)>,
 }
 
 /// Parsed runner data-file summary shown in the runner header.
@@ -382,6 +384,7 @@ pub enum ConfirmAction {
     DeleteSnapshot(String),
     ClearSnapshots,
     ClearHistory,
+    ClearCookies,
     PermanentlyDeleteTrash(String),
     EmptyTrash,
 }
@@ -1081,6 +1084,25 @@ pub struct ApilogueApp {
     pub show_trash: bool,
     /// Feedback banner inside the recycle bin modal (success, message).
     pub trash_feedback: Option<(bool, String)>,
+    /// Local Cookie Jar: session cookies (expires_at None) live in memory only,
+    /// persistent cookies are written to `state.json` (REQ-15).
+    pub cookies: Vec<CookieData>,
+    /// Whether the automatic Cookie Jar captures Set-Cookie / sends Cookie.
+    pub cookie_jar_enabled: bool,
+    /// Whether the Cookie Manager modal is open (session only).
+    pub show_cookies: bool,
+    /// Filter text / add-edit form inputs for the Cookie Manager.
+    pub cookie_filter_input: Entity<InputState>,
+    pub cookie_name_input: Entity<InputState>,
+    pub cookie_value_input: Entity<InputState>,
+    pub cookie_domain_input: Entity<InputState>,
+    pub cookie_path_input: Entity<InputState>,
+    /// Index of the cookie currently being edited in the form (session only).
+    pub cookie_edit_index: Option<usize>,
+    /// Whether cookie values are shown instead of masked in the manager.
+    pub cookie_reveal_values: bool,
+    /// Feedback banner inside the Cookie Manager (success, message).
+    pub cookie_feedback: Option<(bool, String)>,
     /// Quick filter text for the collection tree (COL-09, session only).
     pub tree_filter_input: Entity<InputState>,
     /// Request ids of the open tabs, in tab order.
@@ -1118,6 +1140,7 @@ pub struct ApilogueApp {
     _env_subscriptions: Vec<Subscription>,
     _param_subscriptions: Vec<Subscription>,
     _path_subscriptions: Vec<Subscription>,
+    _cookie_subscriptions: Vec<Subscription>,
     _form_subscriptions: Vec<Subscription>,
     _collection_var_subscriptions: Vec<Subscription>,
 }
@@ -1761,6 +1784,46 @@ impl ApilogueApp {
                 }
             },
         );
+        let cookie_filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("按名称 / 域名 / 路径筛选 Cookie")
+        });
+        let cookie_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("名称，如 sid")
+        });
+        let cookie_value_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Cookie 值"));
+        let cookie_domain_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("域名，如 .example.com")
+        });
+        let cookie_path_input = cx.new(|cx| InputState::new(window, cx).placeholder("路径 /"));
+        let mut cookie_subs = Vec::new();
+        cookie_subs.push(cx.subscribe_in(
+            &cookie_filter_input,
+            window,
+            |_this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
+        for input in [
+            &cookie_name_input,
+            &cookie_value_input,
+            &cookie_domain_input,
+            &cookie_path_input,
+        ] {
+            cookie_subs.push(cx.subscribe_in(
+                input,
+                window,
+                |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                    InputEvent::Change => {
+                        this.cookie_feedback = None;
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            ));
+        }
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("名称"));
         let rename_sub = cx.subscribe_in(
             &rename_input,
@@ -1958,6 +2021,25 @@ impl ApilogueApp {
             compare_right: None,
             show_trash: false,
             trash_feedback: None,
+            cookies: {
+                let now = now_unix();
+                let mut cookies = saved.cookies;
+                cookies.retain(|cookie| cookie.expires_at.is_none_or(|ts| ts > now));
+                if cookies.len() > MAX_COOKIES {
+                    cookies.truncate(MAX_COOKIES);
+                }
+                cookies
+            },
+            cookie_jar_enabled: saved.cookie_jar_enabled,
+            show_cookies: false,
+            cookie_filter_input,
+            cookie_name_input,
+            cookie_value_input,
+            cookie_domain_input,
+            cookie_path_input,
+            cookie_edit_index: None,
+            cookie_reveal_values: false,
+            cookie_feedback: None,
             tree_filter_input,
             open_tabs,
             active_request,
@@ -1980,6 +2062,7 @@ impl ApilogueApp {
             _env_subscriptions: Vec::new(),
             _param_subscriptions: Vec::new(),
             _path_subscriptions: Vec::new(),
+            _cookie_subscriptions: cookie_subs,
             _form_subscriptions: Vec::new(),
             _collection_var_subscriptions: Vec::new(),
         };
@@ -3421,6 +3504,7 @@ impl ApilogueApp {
     pub fn open_trash(&mut self, cx: &mut Context<Self>) {
         self.show_trash = true;
         self.trash_feedback = None;
+        self.show_cookies = false;
         self.show_response_view = false;
         self.show_tab_menu = false;
         self.context_menu = None;
@@ -3513,6 +3597,303 @@ impl ApilogueApp {
         let count = self.trash.len();
         self.trash.clear();
         self.trash_feedback = Some((true, format!("已清空回收站（{count} 项）")));
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /* ----------------------------- cookie jar (REQ-15) ----------------------------- */
+
+    /// Open the Cookie Manager modal.
+    pub fn open_cookies(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_cookies = true;
+        self.cookie_feedback = None;
+        self.cookie_edit_index = None;
+        self.cookie_filter_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.clear_cookie_form_inputs(window, cx);
+        self.show_response_view = false;
+        self.show_tab_menu = false;
+        self.show_charset_menu = false;
+        self.show_snapshots = false;
+        self.show_compare = false;
+        self.show_trash = false;
+        self.show_search = false;
+        self.show_find_replace = false;
+        self.show_curl_import = false;
+        self.show_collection_scripts = false;
+        self.show_bundle_export = false;
+        self.context_menu = None;
+        self.response_field_menu = None;
+        cx.notify();
+    }
+
+    pub fn close_cookies(&mut self, cx: &mut Context<Self>) {
+        if self.show_cookies {
+            self.show_cookies = false;
+            self.cookie_feedback = None;
+            self.cookie_edit_index = None;
+            cx.notify();
+        }
+    }
+
+    /// Toggle automatic capture / sending of cookies (persisted).
+    pub fn toggle_cookie_jar(&mut self, cx: &mut Context<Self>) {
+        self.cookie_jar_enabled = !self.cookie_jar_enabled;
+        self.cookie_feedback = Some((
+            true,
+            if self.cookie_jar_enabled {
+                "已启用自动 Cookie Jar：响应的 Set-Cookie 会自动保存，匹配域名 / 路径 / Secure 的请求会自动携带 Cookie".to_string()
+            } else {
+                "已停用自动 Cookie Jar：不再自动保存或发送 Cookie，已有 Cookie 仍保留在管理器中".to_string()
+            },
+        ));
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_cookie_reveal(&mut self, cx: &mut Context<Self>) {
+        self.cookie_reveal_values = !self.cookie_reveal_values;
+        cx.notify();
+    }
+
+    /// Clear the add / edit form inputs.
+    fn clear_cookie_form_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for input in [
+            &self.cookie_name_input,
+            &self.cookie_value_input,
+            &self.cookie_domain_input,
+            &self.cookie_path_input,
+        ] {
+            input.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+    }
+
+    /// Load a stored cookie into the form for editing.
+    pub fn edit_cookie(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(cookie) = self.cookies.get(index).cloned() else {
+            return;
+        };
+        let domain = if cookie.host_only {
+            cookie.domain.clone()
+        } else {
+            format!(".{}", cookie.domain)
+        };
+        self.cookie_name_input.update(cx, |state, cx| {
+            state.set_value(cookie.name.clone(), window, cx)
+        });
+        self.cookie_value_input.update(cx, |state, cx| {
+            state.set_value(cookie.value.clone(), window, cx)
+        });
+        self.cookie_domain_input.update(cx, |state, cx| {
+            state.set_value(domain.clone(), window, cx)
+        });
+        self.cookie_path_input.update(cx, |state, cx| {
+            state.set_value(cookie.path.clone(), window, cx)
+        });
+        self.cookie_edit_index = Some(index);
+        self.cookie_feedback = None;
+        cx.notify();
+    }
+
+    pub fn cancel_cookie_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cookie_edit_index = None;
+        self.cookie_feedback = None;
+        self.clear_cookie_form_inputs(window, cx);
+        cx.notify();
+    }
+
+    /// Add a session cookie from the form, or save changes when editing.
+    pub fn save_cookie_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.cookie_name_input.read(cx).value().trim().to_string();
+        let value = self.cookie_value_input.read(cx).value().to_string();
+        let raw_domain = self.cookie_domain_input.read(cx).value().to_string();
+        let raw_path = self.cookie_path_input.read(cx).value().to_string();
+
+        if name.is_empty() {
+            self.cookie_feedback = Some((false, "请输入 Cookie 名称".to_string()));
+            cx.notify();
+            return;
+        }
+        if !apilogue_core::is_valid_cookie_name(&name) {
+            self.cookie_feedback = Some((
+                false,
+                "Cookie 名称只能包含可见 ASCII 字符，且不能含空格、分号、逗号、等号等分隔符"
+                    .to_string(),
+            ));
+            cx.notify();
+            return;
+        }
+        if value.chars().any(|c| c.is_control()) {
+            self.cookie_feedback = Some((
+                false,
+                "Cookie 值不能包含换行或其他控制字符".to_string(),
+            ));
+            cx.notify();
+            return;
+        }
+        let Some((domain, host_only)) = normalize_cookie_domain_input(&raw_domain) else {
+            self.cookie_feedback = Some((
+                false,
+                "请输入有效域名（如 api.example.com；前导点 .example.com 表示匹配子域名）"
+                    .to_string(),
+            ));
+            cx.notify();
+            return;
+        };
+        let Some(path) = normalize_cookie_path_input(&raw_path) else {
+            self.cookie_feedback = Some((
+                false,
+                "Cookie 路径必须以 / 开头，且不能包含空白字符".to_string(),
+            ));
+            cx.notify();
+            return;
+        };
+
+        if let Some(index) = self.cookie_edit_index {
+            if index >= self.cookies.len() {
+                self.cookie_edit_index = None;
+                self.cookie_feedback = Some((false, "所选 Cookie 已不存在".to_string()));
+                cx.notify();
+                return;
+            }
+            let duplicate_key = self.cookies.iter().enumerate().any(|(i, c)| {
+                i != index && c.name == name && c.domain == domain && c.path == path
+            });
+            if duplicate_key {
+                self.cookie_feedback = Some((
+                    false,
+                    "已存在同名、同域名、同路径的 Cookie，请直接编辑它或更换路径".to_string(),
+                ));
+                cx.notify();
+                return;
+            }
+            let cookie = &mut self.cookies[index];
+            cookie.name = name.clone();
+            cookie.value = value;
+            cookie.domain = domain;
+            cookie.host_only = host_only;
+            cookie.path = path;
+            self.cookie_feedback = Some((true, format!("已更新 Cookie「{name}」")));
+            self.cookie_edit_index = None;
+        } else {
+            let existing = self
+                .cookies
+                .iter()
+                .position(|c| c.name == name && c.domain == domain && c.path == path);
+            if let Some(index) = existing {
+                let cookie = &mut self.cookies[index];
+                cookie.value = value;
+                cookie.host_only = host_only;
+                self.cookie_feedback = Some((
+                    true,
+                    format!("已覆盖现有 Cookie「{name}」（保留其过期时间与属性）"),
+                ));
+            } else {
+                self.cookies.push(CookieData {
+                    name: name.clone(),
+                    value,
+                    domain,
+                    host_only,
+                    path,
+                    expires_at: None,
+                    secure: false,
+                    http_only: false,
+                    same_site: None,
+                    created_at: now_unix(),
+                });
+                while self.cookies.len() > MAX_COOKIES {
+                    if let Some((oldest, _)) = self
+                        .cookies
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, cookie)| cookie.created_at)
+                    {
+                        self.cookies.remove(oldest);
+                    } else {
+                        break;
+                    }
+                }
+                self.cookie_feedback = Some((
+                    true,
+                    format!(
+                        "已添加会话 Cookie「{name}」（关闭应用后失效；带 Expires / Max-Age 的响应 Cookie 会自动持久保存）"
+                    ),
+                ));
+            }
+        }
+        self.clear_cookie_form_inputs(window, cx);
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn delete_cookie(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.cookies.len() {
+            return;
+        }
+        let removed = self.cookies.remove(index);
+        if self.cookie_edit_index.is_some() {
+            self.cookie_edit_index = None;
+            self.clear_cookie_form_inputs(window, cx);
+        }
+        self.cookie_feedback = Some((true, format!("已删除 Cookie「{}」", removed.name)));
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Remove session cookies (in-memory only); persistent cookies stay.
+    pub fn clear_session_cookies(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.cookies.len();
+        self.cookies.retain(|cookie| cookie.expires_at.is_some());
+        let removed = before - self.cookies.len();
+        if removed == 0 {
+            self.cookie_feedback = Some((false, "没有会话 Cookie 可清除".to_string()));
+            cx.notify();
+            return;
+        }
+        if self.cookie_edit_index.is_some() {
+            self.cookie_edit_index = None;
+            self.clear_cookie_form_inputs(window, cx);
+        }
+        self.cookie_feedback = Some((true, format!("已清除 {removed} 个会话 Cookie")));
+        self.push_toast(
+            ToastTone::Success,
+            format!("已清除 {removed} 个会话 Cookie"),
+            cx,
+        );
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Ask before clearing every cookie in the jar (UX-11).
+    pub fn request_clear_cookies(&mut self, cx: &mut Context<Self>) {
+        let count = self.cookies.len();
+        if count == 0 {
+            self.cookie_feedback = Some((false, "Cookie Jar 已是空的".to_string()));
+            cx.notify();
+            return;
+        }
+        self.open_confirm(
+            ConfirmAction::ClearCookies,
+            "清空全部 Cookie？",
+            format!("将清空 Cookie Jar 中的 {count} 个 Cookie（含持久 Cookie 与会话 Cookie），此操作无法撤销。"),
+            "清空 Cookie",
+            cx,
+        );
+    }
+
+    fn clear_cookies_now(&mut self, cx: &mut Context<Self>) {
+        if self.cookies.is_empty() {
+            return;
+        }
+        let count = self.cookies.len();
+        self.cookies.clear();
+        self.cookie_edit_index = None;
+        self.cookie_feedback = Some((true, format!("已清空 {count} 个 Cookie")));
         self.persist(cx);
         cx.notify();
     }
@@ -3730,6 +4111,7 @@ impl ApilogueApp {
 
     pub fn open_curl_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_curl_import = true;
+        self.show_cookies = false;
         self.curl_error = None;
         self.curl_input.update(cx, |state, cx| {
             state.set_value(String::new(), window, cx);
@@ -4277,6 +4659,7 @@ impl ApilogueApp {
     /* ----------------------------- config bundle (.apilogue) ----------------------------- */
 
     pub fn open_bundle_export(&mut self, cx: &mut Context<Self>) {
+        self.show_cookies = false;
         self.bundle_export_include_history = false;
         self.bundle_export_include_credentials = false;
         self.show_bundle_export = true;
@@ -4508,6 +4891,7 @@ impl ApilogueApp {
         self.context_menu = None;
         self.response_field_menu = None;
         self.show_response_view = false;
+        self.show_cookies = false;
         self.confirm_dialog = None;
         self.show_search = true;
         self.search_selected = 0;
@@ -5038,6 +5422,8 @@ impl ApilogueApp {
         cx.notify();
         let (collection_pre_script, collection_test_script) =
             inherited_scripts_for_request(&collection, &request);
+        let jar_cookies = self.cookies.clone();
+        let cookie_jar_enabled = self.cookie_jar_enabled;
         let task = cx.background_spawn(async move {
             execute_runner_request(
                 request,
@@ -5046,6 +5432,8 @@ impl ApilogueApp {
                 iteration,
                 vars,
                 script_vars,
+                jar_cookies,
+                cookie_jar_enabled,
             )
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -5066,6 +5454,9 @@ impl ApilogueApp {
                         window,
                         cx,
                     );
+                }
+                if this.cookie_jar_enabled && !output.set_cookies.is_empty() {
+                    absorb_set_cookie_records(&mut this.cookies, &output.set_cookies, now_unix());
                 }
                 this.runner_done += 1;
                 let result = output.result;
@@ -6648,6 +7039,8 @@ impl ApilogueApp {
             response_view: normalized_response_view(self.response_view.clone()),
             trash: self.trash.clone(),
             snapshots: self.snapshots.clone(),
+            cookies: self.cookies.clone(),
+            cookie_jar_enabled: self.cookie_jar_enabled,
         }
     }
 
@@ -7179,6 +7572,7 @@ impl ApilogueApp {
     /// Open the saved snapshots modal (RES-16).
     pub fn open_snapshots(&mut self, cx: &mut Context<Self>) {
         self.show_snapshots = true;
+        self.show_cookies = false;
         self.show_compare = false;
         self.compare_picking = None;
         self.show_response_view = false;
@@ -7289,6 +7683,7 @@ impl ApilogueApp {
     /// Open the response comparison modal (RES-20).
     pub fn open_compare(&mut self, cx: &mut Context<Self>) {
         self.show_compare = true;
+        self.show_cookies = false;
         self.show_snapshots = false;
         self.show_charset_menu = false;
         self.show_response_view = false;
@@ -7420,6 +7815,7 @@ impl ApilogueApp {
     pub fn open_find_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_find_replace = true;
         self.find_feedback = None;
+        self.show_cookies = false;
         self.show_search = false;
         self.show_response_view = false;
         self.show_tab_menu = false;
@@ -7472,6 +7868,7 @@ impl ApilogueApp {
             || self.show_snapshots
             || self.show_compare
             || self.show_trash
+            || self.show_cookies
             || self.show_bundle_export
             || self.pending_bundle.is_some()
             || self.show_tab_menu
@@ -7575,6 +7972,7 @@ impl ApilogueApp {
             ConfirmAction::DeleteSnapshot(_) => "已删除快照",
             ConfirmAction::ClearSnapshots => "已清空全部快照",
             ConfirmAction::ClearHistory => "已清空请求历史",
+            ConfirmAction::ClearCookies => "已清空 Cookie Jar",
             ConfirmAction::PermanentlyDeleteTrash(_) => "已永久删除回收站条目",
             ConfirmAction::EmptyTrash => "已清空回收站",
         };
@@ -7590,6 +7988,7 @@ impl ApilogueApp {
             ConfirmAction::DeleteSnapshot(id) => self.delete_snapshot_now(&id, cx),
             ConfirmAction::ClearSnapshots => self.clear_snapshots_now(cx),
             ConfirmAction::ClearHistory => self.clear_history_now(cx),
+            ConfirmAction::ClearCookies => self.clear_cookies_now(cx),
             ConfirmAction::PermanentlyDeleteTrash(id) => {
                 self.permanently_delete_trash_entry_now(&id, cx)
             }
@@ -7980,9 +8379,17 @@ impl ApilogueApp {
         );
 
         match apilogue_core::prepare(&spec, &vars) {
-            Ok((prepared, mut warnings)) => {
+            Ok((mut prepared, mut warnings)) => {
                 warnings.extend(pre_warnings);
                 self.warnings = warnings;
+                if self.cookie_jar_enabled {
+                    apply_cookie_jar_to_headers(
+                        &mut prepared.headers,
+                        &self.cookies,
+                        &prepared.url,
+                        now_unix(),
+                    );
+                }
                 self.response = ResponseState::Loading;
                 self.persist(cx);
                 cx.notify();
@@ -8007,6 +8414,18 @@ impl ApilogueApp {
                     let result = background.await;
                     let _ = this.update_in(cx, |this, window, cx| {
                         if let Ok(data) = &result {
+                            if this.cookie_jar_enabled && !data.set_cookies.is_empty() {
+                                let records: Vec<(String, String)> = data
+                                    .set_cookies
+                                    .iter()
+                                    .map(|record| (record.url.clone(), record.value.clone()))
+                                    .collect();
+                                absorb_set_cookie_records(
+                                    &mut this.cookies,
+                                    &records,
+                                    now_unix(),
+                                );
+                            }
                             if !test_script.trim().is_empty() {
                                 let script_resp = apilogue_script::ScriptResponse {
                                     code: data.status,
@@ -8502,6 +8921,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let cookies_modal = if self.show_cookies {
+            Some(screens::cookies::cookies_modal(self, &t, cx))
+        } else {
+            None
+        };
         let compare_modal = if self.show_compare {
             Some(screens::compare::compare_modal(self, &t, cx))
         } else {
@@ -8585,6 +9009,9 @@ impl Render for ApilogueApp {
                         } else if this.show_trash {
                             cx.stop_propagation();
                             this.close_trash(cx);
+                        } else if this.show_cookies {
+                            cx.stop_propagation();
+                            this.close_cookies(cx);
                         } else if this.show_search {
                             cx.stop_propagation();
                             this.close_search(cx);
@@ -8669,6 +9096,9 @@ impl Render for ApilogueApp {
             root = root.child(modal);
         }
         if let Some(modal) = trash_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = cookies_modal {
             root = root.child(modal);
         }
         if let Some(modal) = charset_modal {
@@ -10868,6 +11298,168 @@ fn substitute_request_path_vars(
     out
 }
 
+fn cookie_from_data(data: &CookieData) -> apilogue_core::Cookie {
+    apilogue_core::Cookie {
+        name: data.name.clone(),
+        value: data.value.clone(),
+        domain: data.domain.clone(),
+        host_only: data.host_only,
+        path: data.path.clone(),
+        expires_at: data.expires_at,
+        secure: data.secure,
+        http_only: data.http_only,
+        same_site: data.same_site.clone(),
+        created_at: data.created_at,
+    }
+}
+
+fn cookie_to_data(cookie: &apilogue_core::Cookie) -> CookieData {
+    CookieData {
+        name: cookie.name.clone(),
+        value: cookie.value.clone(),
+        domain: cookie.domain.clone(),
+        host_only: cookie.host_only,
+        path: cookie.path.clone(),
+        expires_at: cookie.expires_at,
+        secure: cookie.secure,
+        http_only: cookie.http_only,
+        same_site: cookie.same_site.clone(),
+        created_at: cookie.created_at,
+    }
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Append cookies from the local Cookie Jar that match `url` to the prepared
+/// request headers (REQ-15). A manual `Cookie` header wins for duplicate names;
+/// unmatched jar cookies are appended in path/creation order. Returns how many
+/// cookie pairs were added.
+fn apply_cookie_jar_to_headers(
+    headers: &mut Vec<(String, String)>,
+    jar: &[CookieData],
+    url: &str,
+    now: i64,
+) -> usize {
+    let core_jar: Vec<apilogue_core::Cookie> = jar.iter().map(cookie_from_data).collect();
+    let matched = apilogue_core::cookies_for_url(&core_jar, url, now);
+    if matched.is_empty() {
+        return 0;
+    }
+    let mut existing_names: Vec<String> = Vec::new();
+    for value in headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+        .map(|(_, value)| value)
+    {
+        for pair in value.split(';') {
+            if let Some((cookie_name, _)) = pair.split_once('=') {
+                let cookie_name = cookie_name.trim();
+                if !cookie_name.is_empty() && !existing_names.iter().any(|n| n == cookie_name) {
+                    existing_names.push(cookie_name.to_string());
+                }
+            }
+        }
+    }
+    let extras: Vec<String> = matched
+        .iter()
+        .filter(|cookie| !existing_names.iter().any(|name| name == &cookie.name))
+        .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+        .collect();
+    if extras.is_empty() {
+        return 0;
+    }
+    let joined = extras.join("; ");
+    if let Some((_, value)) = headers
+        .iter_mut()
+        .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+    {
+        if value.trim().is_empty() {
+            *value = joined;
+        } else {
+            value.push_str("; ");
+            value.push_str(&joined);
+        }
+    } else {
+        headers.push(("Cookie".to_string(), joined));
+    }
+    extras.len()
+}
+
+/// Apply `(response_url, Set-Cookie value)` records captured from an HTTP
+/// response (including redirect hops) to the Cookie Jar (REQ-15). Returns how
+/// many store / delete / prune operations changed the jar.
+fn absorb_set_cookie_records(
+    jar: &mut Vec<CookieData>,
+    records: &[(String, String)],
+    now: i64,
+) -> usize {
+    let mut core_jar: Vec<apilogue_core::Cookie> = jar.iter().map(cookie_from_data).collect();
+    let mut changed = 0usize;
+    for (url, header) in records {
+        if let Some(cookie) = apilogue_core::parse_set_cookie(header, url, now) {
+            if apilogue_core::store_cookie(&mut core_jar, cookie, now) {
+                changed += 1;
+            }
+        }
+    }
+    if apilogue_core::prune_expired_cookies(&mut core_jar, now) > 0 {
+        changed += 1;
+    }
+    if changed > 0 {
+        core_jar.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        if core_jar.len() > MAX_COOKIES {
+            let drop_count = core_jar.len() - MAX_COOKIES;
+            core_jar.drain(0..drop_count);
+        }
+        *jar = core_jar.iter().map(cookie_to_data).collect();
+    }
+    changed
+}
+
+/// Normalise a manually entered cookie domain. A leading dot marks a domain
+/// cookie that also matches subdomains; otherwise the cookie is host-only.
+fn normalize_cookie_domain_input(raw: &str) -> Option<(String, bool)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let host_only = !trimmed.starts_with('.');
+    let domain = trimmed
+        .trim_start_matches('.')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if domain.is_empty()
+        || domain.len() > 253
+        || domain.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '/' | '\\' | '?' | '#' | '@')
+        })
+    {
+        return None;
+    }
+    // Ports are not part of a cookie domain; bracketed IPv6 literals are valid.
+    if domain.contains(':') && !(domain.starts_with('[') && domain.ends_with(']')) {
+        return None;
+    }
+    Some((domain, host_only))
+}
+
+/// Manual Cookie Jar entries default to `/` and must start with `/`.
+fn normalize_cookie_path_input(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let path = if trimmed.is_empty() { "/" } else { trimmed };
+    if !path.starts_with('/') || path.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    Some(path.to_string())
+}
+
 /// Join collection/folder/request script layers in execution order (SCR-02),
 /// skipping layers that are empty or whitespace only.
 fn compose_script(parts: &[&str]) -> String {
@@ -10886,6 +11478,8 @@ fn execute_runner_request(
     iteration: usize,
     mut vars: BTreeMap<String, String>,
     mut script_vars: apilogue_script::ScriptVariables,
+    jar_cookies: Vec<CookieData>,
+    cookie_jar_enabled: bool,
 ) -> RunnerJobOutput {
     let mut mutations: Vec<apilogue_script::VariableMutation> = Vec::new();
     let mut logs: Vec<apilogue_script::ConsoleEntry> = Vec::new();
@@ -10941,6 +11535,7 @@ fn execute_runner_request(
                     logs,
                 },
                 mutations,
+                set_cookies: Vec::new(),
             };
         }
     }
@@ -10972,7 +11567,17 @@ fn execute_runner_request(
         &mut warnings,
     );
     let prepared = match apilogue_core::prepare(&spec, &vars) {
-        Ok((prepared, _)) => prepared,
+        Ok((mut prepared, _)) => {
+            if cookie_jar_enabled {
+                apply_cookie_jar_to_headers(
+                    &mut prepared.headers,
+                    &jar_cookies,
+                    &prepared.url,
+                    now_unix(),
+                );
+            }
+            prepared
+        }
         Err(err) => {
             return RunnerJobOutput {
                 result: RunResult {
@@ -10990,6 +11595,7 @@ fn execute_runner_request(
                     logs,
                 },
                 mutations,
+                set_cookies: Vec::new(),
             }
         }
     };
@@ -11020,6 +11626,7 @@ fn execute_runner_request(
                 logs,
             },
             mutations,
+            set_cookies: Vec::new(),
         },
         Ok(data) => {
             let mut result = RunResult {
@@ -11071,9 +11678,15 @@ fn execute_runner_request(
             }
             result.tests = tests;
             result.logs = logs;
+            let set_cookies: Vec<(String, String)> = data
+                .set_cookies
+                .iter()
+                .map(|record| (record.url.clone(), record.value.clone()))
+                .collect();
             RunnerJobOutput {
                 result,
                 mutations,
+                set_cookies,
             }
         }
     }
@@ -11198,7 +11811,8 @@ mod tests {
         build_runner_html_report, build_runner_junit_report, build_runner_report,
         collection_to_postman, compose_script, curl_name_from_url, default_collections,
         default_open_tabs, describe_auth, collection_matches_filter, describe_bundle_summary,
-        diff_response_bodies, effective_request_auth, ensure_import_folder, favorite_first_order,
+        diff_response_bodies, effective_request_auth, ensure_import_folder,
+        execute_runner_request, favorite_first_order,
         find_replace_matches, find_replace_matches_checked, apply_find_replace,
         apply_find_replace_checked, FindCategory,
         folder_matches_filter, folder_path_names, format_raw_headers, header_exists, hex_dump,
@@ -11210,7 +11824,9 @@ mod tests {
         postman_auth_to_auth_data, postman_collection_file_name, postman_environment_file_name,
         request_in, request_matches_filter, response_match_ranges, response_search_analysis,
         restore_draft, restore_trashed_entry_into, search_workspace,
-        substitute_request_path_vars, toast_lifetime_ms, workspace_shortcut, ToastTone,
+        substitute_request_path_vars, absorb_set_cookie_records, apply_cookie_jar_to_headers,
+        normalize_cookie_domain_input, normalize_cookie_path_input,
+        toast_lifetime_ms, workspace_shortcut, ToastTone,
         WorkspaceShortcut, AuthKind, AuthLocation,
         DiffKind, HistoryEntry, RunResult, SNAPSHOT_MAX_BODY_CHARS, SearchAction, SearchKind,
         SidebarTab, VariableData,
@@ -11221,8 +11837,8 @@ mod tests {
         PostmanFormField, RequestSpec,
     };
     use apilogue_storage::{
-        AuthData, CollectionData, FormFieldData, PathVarData, RequestData, RequestDraftData,
-        ResponseLayout, ResponseViewData, TrashEntry, TrashKind,
+        AuthData, CollectionData, CookieData, FormFieldData, PathVarData, RequestData,
+        RequestDraftData, ResponseLayout, ResponseViewData, TrashEntry, TrashKind,
     };
     use std::collections::{BTreeMap, HashSet};
 
@@ -12766,6 +13382,7 @@ mod tests {
             ttfb_ms: 20,
             download_ms: 8,
             redirects: Vec::new(),
+            set_cookies: Vec::new(),
             headers: vec![("content-type".into(), "application/json".into())],
             body_text: "ok".into(),
             body_bytes: b"ok".to_vec(),
@@ -13256,6 +13873,222 @@ mod tests {
         assert!(warnings
             .iter()
             .any(|w| w.contains("路径变量 `:empty` 未填写")));
+    }
+
+    #[test]
+    fn cookie_jar_matches_merges_manual_header_and_respects_secure_expiry() {
+        let now = 1_000;
+        let jar = vec![
+            CookieData {
+                name: "sid".into(),
+                value: "abc".into(),
+                domain: "api.example.com".into(),
+                host_only: false,
+                path: "/".into(),
+                expires_at: None,
+                secure: true,
+                created_at: 1,
+                ..CookieData::default()
+            },
+            CookieData {
+                name: "pref".into(),
+                value: "dark".into(),
+                domain: "api.example.com".into(),
+                host_only: true,
+                path: "/app".into(),
+                expires_at: Some(2_000),
+                created_at: 2,
+                ..CookieData::default()
+            },
+        ];
+        let mut headers = vec![("Accept".to_string(), "application/json".to_string())];
+        assert_eq!(
+            apply_cookie_jar_to_headers(
+                &mut headers,
+                &jar,
+                "https://api.example.com/app/page",
+                now
+            ),
+            2
+        );
+        assert_eq!(
+            headers
+                .iter()
+                .find(|(name, _)| name == "Cookie")
+                .map(|(_, value)| value.as_str()),
+            Some("pref=dark; sid=abc")
+        );
+
+        // Manual cookie names win; missing jar cookies are still appended.
+        let mut manual = vec![("Cookie".to_string(), "sid=manual; other=1".to_string())];
+        assert_eq!(
+            apply_cookie_jar_to_headers(
+                &mut manual,
+                &jar,
+                "https://api.example.com/app/page",
+                now
+            ),
+            1
+        );
+        assert_eq!(manual[0].1, "sid=manual; other=1; pref=dark");
+
+        // Plain HTTP drops Secure cookies; expired cookies are skipped.
+        let mut http = Vec::new();
+        assert_eq!(
+            apply_cookie_jar_to_headers(
+                &mut http,
+                &jar,
+                "http://api.example.com/app/page",
+                1_500
+            ),
+            1
+        );
+        assert_eq!(
+            http,
+            vec![("Cookie".to_string(), "pref=dark".to_string())]
+        );
+        let mut expired = Vec::new();
+        assert_eq!(
+            apply_cookie_jar_to_headers(
+                &mut expired,
+                &jar,
+                "https://api.example.com/app/page",
+                2_000
+            ),
+            1
+        );
+        assert_eq!(expired[0].1, "sid=abc");
+    }
+
+    #[test]
+    fn set_cookie_records_update_jar_delete_and_validate_manual_form() {
+        let mut jar = Vec::new();
+        let records = vec![
+            (
+                "https://api.example.com/app/login".to_string(),
+                "sid=abc; Path=/; HttpOnly".to_string(),
+            ),
+            (
+                "https://api.example.com/app/login".to_string(),
+                "pref=dark; Path=/; Max-Age=3600; Secure".to_string(),
+            ),
+            (
+                "https://api.example.com/app/login".to_string(),
+                "bad=1; Domain=evil.com".to_string(),
+            ),
+        ];
+        assert_eq!(absorb_set_cookie_records(&mut jar, &records, 1_000), 2);
+        assert_eq!(jar.len(), 2);
+        let pref = jar.iter().find(|c| c.name == "pref").expect("pref cookie");
+        assert_eq!(pref.expires_at, Some(4_600));
+        assert!(pref.secure);
+        let sid = jar.iter().find(|c| c.name == "sid").expect("sid cookie");
+        assert!(sid.is_session());
+        assert!(sid.http_only);
+        assert!(jar.iter().all(|c| c.name != "bad"));
+
+        // Max-Age=0 deletes the existing cookie.
+        let delete = vec![(
+            "https://api.example.com/app/login".to_string(),
+            "sid=; Max-Age=0; Path=/".to_string(),
+        )];
+        assert_eq!(absorb_set_cookie_records(&mut jar, &delete, 1_010), 1);
+        assert_eq!(jar.len(), 1);
+        assert_eq!(jar[0].name, "pref");
+
+        // Manual form validation helpers.
+        assert_eq!(
+            normalize_cookie_domain_input(".Example.COM"),
+            Some(("example.com".to_string(), false))
+        );
+        assert_eq!(
+            normalize_cookie_domain_input("api.example.com"),
+            Some(("api.example.com".to_string(), true))
+        );
+        assert!(normalize_cookie_domain_input("api.example.com:8080").is_none());
+        assert!(normalize_cookie_domain_input("   ").is_none());
+        assert_eq!(normalize_cookie_path_input(""), Some("/".to_string()));
+        assert_eq!(
+            normalize_cookie_path_input("/app"),
+            Some("/app".to_string())
+        );
+        assert!(normalize_cookie_path_input("app").is_none());
+    }
+
+    #[test]
+    fn runner_requests_use_cookie_jar_and_return_set_cookies() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .ok();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = b"ok";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: sid=abc; Path=/; HttpOnly\r\nSet-Cookie: pref=dark; Path=/app; Max-Age=3600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).ok();
+            stream.write_all(body).ok();
+            stream.flush().ok();
+            request
+        });
+        let request = RequestData {
+            id: "req-cookie".into(),
+            name: "登录".into(),
+            method: "GET".into(),
+            url: format!("http://{addr}/app/login"),
+            headers_text: "Cookie: manual=1".into(),
+            ..RequestData::default()
+        };
+        let jar = vec![CookieData {
+            name: "sid".into(),
+            value: "preloaded".into(),
+            domain: "127.0.0.1".into(),
+            host_only: true,
+            path: "/".into(),
+            expires_at: None,
+            created_at: 1,
+            ..CookieData::default()
+        }];
+        let script_vars = apilogue_script::ScriptVariables {
+            environment: BTreeMap::new(),
+            globals: BTreeMap::new(),
+            collection: BTreeMap::new(),
+            iteration_data: BTreeMap::new(),
+            local: BTreeMap::new(),
+        };
+        let output = execute_runner_request(
+            request,
+            String::new(),
+            String::new(),
+            1,
+            BTreeMap::new(),
+            script_vars,
+            jar,
+            true,
+        );
+        let captured = server.join().expect("mock thread");
+        assert!(output.result.ok, "error={:?}", output.result.error);
+        let lower = captured.to_ascii_lowercase();
+        assert!(
+            lower.contains("cookie: manual=1; sid=preloaded"),
+            "captured={captured}"
+        );
+        assert_eq!(output.set_cookies.len(), 2);
+        assert_eq!(output.set_cookies[0].1, "sid=abc; Path=/; HttpOnly");
+        assert_eq!(
+            output.set_cookies[1].1,
+            "pref=dark; Path=/app; Max-Age=3600"
+        );
+        assert!(output.set_cookies[0].0.ends_with("/app/login"));
     }
 
     #[test]

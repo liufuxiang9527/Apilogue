@@ -2,6 +2,7 @@ pub mod appearance;
 pub mod compare;
 pub mod confirm;
 pub mod context_menu;
+pub mod cookies;
 pub mod environment;
 pub mod find_replace;
 pub mod import;

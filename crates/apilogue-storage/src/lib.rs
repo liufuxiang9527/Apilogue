@@ -30,6 +30,8 @@ pub const MAX_HISTORY: usize = 50;
 pub const MAX_TRASH: usize = 50;
 /// Maximum number of saved request / response snapshots (RES-16).
 pub const MAX_SNAPSHOTS: usize = 20;
+/// Maximum number of persistent cookies kept in the Cookie Jar (REQ-15).
+pub const MAX_COOKIES: usize = 300;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HistoryEntry {
@@ -105,6 +107,51 @@ impl PathVarData {
             name: name.into(),
             value: value.into(),
         }
+    }
+}
+
+/// One cookie stored in the local Cookie Jar (REQ-15). Session cookies
+/// (`expires_at: None`) are kept in memory only and are never written to
+/// `state.json`; persistent cookies (`expires_at: Some`) survive restarts.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CookieData {
+    pub name: String,
+    pub value: String,
+    /// Lowercase domain without a leading dot.
+    pub domain: String,
+    /// True when the cookie was set without a `Domain` attribute and must only
+    /// match this exact host.
+    pub host_only: bool,
+    pub path: String,
+    /// Unix seconds; `None` = session cookie (cleared when the app exits).
+    pub expires_at: Option<i64>,
+    pub secure: bool,
+    pub http_only: bool,
+    pub same_site: Option<String>,
+    pub created_at: i64,
+}
+
+impl Default for CookieData {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            value: String::new(),
+            domain: String::new(),
+            host_only: true,
+            path: "/".to_string(),
+            expires_at: None,
+            secure: false,
+            http_only: false,
+            same_site: None,
+            created_at: 0,
+        }
+    }
+}
+
+impl CookieData {
+    pub fn is_session(&self) -> bool {
+        self.expires_at.is_none()
     }
 }
 
@@ -445,6 +492,11 @@ pub struct AppStateData {
     pub trash: Vec<TrashEntry>,
     /// Saved request / response snapshots (RES-16, newest first).
     pub snapshots: Vec<ResponseSnapshotData>,
+    /// Persistent cookies in the local Cookie Jar (REQ-15, newest last).
+    /// Session cookies stay in memory and are filtered out by `save_state`.
+    pub cookies: Vec<CookieData>,
+    /// Whether the automatic Cookie Jar captures / sends cookies (REQ-15).
+    pub cookie_jar_enabled: bool,
 }
 
 impl Default for AppStateData {
@@ -476,6 +528,8 @@ impl Default for AppStateData {
             response_view: ResponseViewData::default(),
             trash: Vec::new(),
             snapshots: Vec::new(),
+            cookies: Vec::new(),
+            cookie_jar_enabled: true,
         }
     }
 }
@@ -523,6 +577,9 @@ pub fn load_state(dir: &Path) -> Option<AppStateData> {
             if state.snapshots.len() > MAX_SNAPSHOTS {
                 state.snapshots.truncate(MAX_SNAPSHOTS);
             }
+            if state.cookies.len() > MAX_COOKIES {
+                state.cookies.truncate(MAX_COOKIES);
+            }
             secrets::unprotect_state(&mut state, dir);
             Some(state)
         }
@@ -546,6 +603,11 @@ pub fn save_state(dir: &Path, state: &AppStateData) -> io::Result<()> {
     }
     if data.snapshots.len() > MAX_SNAPSHOTS {
         data.snapshots.truncate(MAX_SNAPSHOTS);
+    }
+    // REQ-15: session cookies live in memory only; never write them to disk.
+    data.cookies.retain(|cookie| cookie.expires_at.is_some());
+    if data.cookies.len() > MAX_COOKIES {
+        data.cookies.truncate(MAX_COOKIES);
     }
     // SEC-01 / DAV-03: never write literal credentials in plaintext.
     secrets::protect_state(&mut data, dir).map_err(io::Error::other)?;
@@ -1413,5 +1475,75 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn cookies_persist_only_non_session_and_encrypt_values() {
+        let dir = temp_dir("cookies");
+        let mut state = sample_state();
+        state.cookies = vec![
+            CookieData {
+                name: "sid".into(),
+                value: "cookie-secret".into(),
+                domain: "api.example.com".into(),
+                host_only: true,
+                path: "/".into(),
+                expires_at: Some(4_000_000_000),
+                secure: true,
+                http_only: true,
+                same_site: Some("Lax".into()),
+                created_at: 10,
+            },
+            CookieData {
+                name: "tmp".into(),
+                value: "session-secret".into(),
+                domain: "api.example.com".into(),
+                host_only: false,
+                path: "/app".into(),
+                expires_at: None,
+                ..CookieData::default()
+            },
+        ];
+        save_state(&dir, &state).unwrap();
+        let raw = fs::read_to_string(state_path(&dir)).unwrap();
+        assert!(
+            !raw.contains("cookie-secret"),
+            "persistent cookie values should be encrypted at rest"
+        );
+        assert!(
+            !raw.contains("session-secret"),
+            "session cookies must not be written to state.json"
+        );
+        assert!(raw.contains("enc:v1:"));
+        let loaded = load_state(&dir).unwrap();
+        assert_eq!(loaded.cookies.len(), 1);
+        assert_eq!(loaded.cookies[0].name, "sid");
+        assert_eq!(loaded.cookies[0].value, "cookie-secret");
+        assert!(loaded.cookies[0].secure);
+        assert!(loaded.cookies[0].http_only);
+        assert!(loaded.cookie_jar_enabled);
+
+        // Older state files without cookie fields default to an empty, enabled jar.
+        let legacy = serde_json::json!({ "theme": "midnight", "schema_version": 1 });
+        let parsed: AppStateData = serde_json::from_value(legacy).unwrap();
+        assert!(parsed.cookies.is_empty());
+        assert!(parsed.cookie_jar_enabled);
+
+        // The persistent jar is capped at MAX_COOKIES.
+        let mut crowded = sample_state();
+        for i in 0..(MAX_COOKIES + 5) {
+            crowded.cookies.push(CookieData {
+                name: format!("c{i}"),
+                value: "v".into(),
+                domain: "a.test".into(),
+                expires_at: Some(4_000_000_000),
+                created_at: i as i64,
+                ..CookieData::default()
+            });
+        }
+        save_state(&dir, &crowded).unwrap();
+        let loaded = load_state(&dir).unwrap();
+        assert_eq!(loaded.cookies.len(), MAX_COOKIES);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

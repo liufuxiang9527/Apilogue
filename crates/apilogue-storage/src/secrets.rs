@@ -335,6 +335,10 @@ pub(crate) fn protect_state(state: &mut AppStateData, dir: &Path) -> Result<(), 
     for snapshot in &mut state.snapshots {
         protect_auth(&mut snapshot.request.auth, &vault)?;
     }
+    // REQ-15: cookie values can be bearer-like session tokens; encrypt them too.
+    for cookie in &mut state.cookies {
+        protect_value(&mut cookie.value, &vault)?;
+    }
     Ok(())
 }
 
@@ -379,5 +383,8 @@ pub(crate) fn unprotect_state(state: &mut AppStateData, dir: &Path) {
     }
     for snapshot in &mut state.snapshots {
         unprotect_auth(&mut snapshot.request.auth, &vault);
+    }
+    for cookie in &mut state.cookies {
+        unprotect_value(&mut cookie.value, &vault);
     }
 }

@@ -597,6 +597,32 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
                             .child(icon_btn(Ic::Terminal, t.text_muted, 13., 24., t.panel_2)),
                     )
                     .child({
+                        let has_cookies = !app.cookies.is_empty();
+                        let mut open = div()
+                            .id("cookies-open")
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_cookies(window, cx)
+                            }))
+                            .child(icon_btn(
+                                Ic::Cookie,
+                                if has_cookies {
+                                    t.accent_text
+                                } else {
+                                    t.text_muted
+                                },
+                                13.,
+                                24.,
+                                t.panel_2,
+                            ));
+                        if has_cookies {
+                            open = open.child(count_badge(&t, &app.cookies.len().to_string()));
+                        }
+                        open
+                    })
+                    .child({
                         let trash_empty = app.trash.is_empty();
                         let mut open = div()
                             .id("trash-open")
@@ -4306,7 +4332,12 @@ fn preview_panel(
     )
 }
 
-fn cookies_panel(t: &Tokens, headers: &[(String, String)]) -> AnyElement {
+fn cookies_panel(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    headers: &[(String, String)],
+) -> AnyElement {
     let t = *t;
     let cookies: Vec<(String, String)> = headers
         .iter()
@@ -4316,6 +4347,8 @@ fn cookies_panel(t: &Tokens, headers: &[(String, String)]) -> AnyElement {
             None => (v.trim().to_string(), String::new()),
         })
         .collect();
+    let cookie_count = cookies.len();
+    let jar_count = app.cookies.len();
 
     let mut list = col().py(px(6.));
     if cookies.is_empty() {
@@ -4347,20 +4380,55 @@ fn cookies_panel(t: &Tokens, headers: &[(String, String)]) -> AnyElement {
                 .child(normal(attrs, 10.5, t.text_faint)),
         );
     }
+    let manage_label = format!("Cookie 管理器（{jar_count}）");
+    let header = row()
+        .flex_none()
+        .h(px(38.))
+        .px(px(12.))
+        .gap(px(8.))
+        .bg(t.bg_2)
+        .border_b_1()
+        .border_color(t.line)
+        .child(icon(Ic::Cookie, t.accent_text, 13.))
+        .child(semibold("响应 Set-Cookie", 11.5, t.text_2))
+        .child(tag(
+            &t,
+            t.accent_text,
+            t.accent_soft,
+            format!("{cookie_count} 个"),
+        ))
+        .child(div().flex_1())
+        .child(
+            button(
+                &t,
+                BtnKind::Secondary,
+                Some(Ic::Cookie),
+                &manage_label,
+                28.,
+                true,
+            )
+            .id("cookie-manager-open")
+            .on_click(cx.listener(|this, _, window, cx| this.open_cookies(window, cx))),
+        );
     div()
         .id("response-cookies")
         .flex_1()
         .min_h(px(0.))
         .w_full()
+        .flex()
+        .flex_col()
         .bg(t.code_bg)
         .border_1()
         .border_color(t.line)
         .rounded(px(10.))
         .overflow_hidden()
+        .child(header)
         .child(
             div()
                 .id("response-cookies-scroll")
-                .size_full()
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
                 .overflow_y_scroll()
                 .child(list),
         )
@@ -6026,7 +6094,7 @@ fn success_panel(
     );
     let editor: AnyElement = match app.response_tab {
         ResponseTab::Headers => headers_panel(app, &t, cx, &data, &raw_headers),
-        ResponseTab::Cookies => cookies_panel(&t, &data.headers),
+        ResponseTab::Cookies => cookies_panel(app, &t, cx, &data.headers),
         ResponseTab::Tests => tests_panel(app, &t),
         ResponseTab::Body => {
             if app.body_mode == BodyMode::Preview {

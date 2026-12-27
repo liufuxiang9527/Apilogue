@@ -33,6 +33,15 @@ pub struct RedirectHop {
     pub elapsed_ms: u64,
 }
 
+/// One `Set-Cookie` header and the URL of the response that set it, captured
+/// for both redirect hops and the final response so the local Cookie Jar can
+/// store them under the right origin (REQ-15).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetCookieRecord {
+    pub url: String,
+    pub value: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct HttpResponseData {
     pub status: u16,
@@ -61,6 +70,9 @@ pub struct HttpResponseData {
     pub download_ms: u64,
     /// Every redirect hop that was followed (empty when disabled or none).
     pub redirects: Vec<RedirectHop>,
+    /// Every `Set-Cookie` observed on redirect hops and the final response,
+    /// tagged with the response URL that produced it (REQ-15).
+    pub set_cookies: Vec<SetCookieRecord>,
     pub headers: Vec<(String, String)>,
     pub body_text: String,
     /// Raw (decompressed) response body bytes, kept for binary previews (RES-04).
@@ -209,6 +221,7 @@ pub fn send_with_limit(
     let mut current_url = req.url.clone();
     let mut body = req.body.clone();
     let mut redirects: Vec<RedirectHop> = Vec::new();
+    let mut set_cookies: Vec<SetCookieRecord> = Vec::new();
     let started = Instant::now();
 
     loop {
@@ -244,6 +257,14 @@ pub fn send_with_limit(
                 )
             })
             .collect();
+        for (name, value) in &response_headers {
+            if name.eq_ignore_ascii_case("set-cookie") {
+                set_cookies.push(SetCookieRecord {
+                    url: current_url.clone(),
+                    value: value.clone(),
+                });
+            }
+        }
         let location = response_headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("location"))
@@ -380,6 +401,7 @@ pub fn send_with_limit(
             ttfb_ms: ttfb.as_millis() as u64,
             download_ms: hop_total.saturating_sub(ttfb).as_millis() as u64,
             redirects,
+            set_cookies,
             headers: response_headers,
             body_text,
             body_bytes: bytes,
@@ -735,8 +757,55 @@ mod tests {
         assert_eq!(hop.location, "/final");
         assert!(hop.url.ends_with("/start"), "url={}", hop.url);
         assert!(hop.target_url.ends_with("/final"), "target={}", hop.target_url);
+        assert!(res.set_cookies.is_empty());
         assert!(res.headers_bytes_len > 0);
         assert!(res.ttfb_ms + res.download_ms <= res.elapsed_ms as u64 + 1);
+    }
+
+    #[test]
+    fn redirect_and_final_set_cookie_headers_keep_their_response_urls() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            for response in [
+                raw_response(
+                    "HTTP/1.1 302 Found",
+                    &[("Location", "/final"), ("Set-Cookie", "sid=abc; Path=/")],
+                    b"",
+                ),
+                raw_response(
+                    "HTTP/1.1 200 OK",
+                    &[
+                        ("Content-Type", "text/plain"),
+                        ("Set-Cookie", "pref=dark; Path=/app; Max-Age=60"),
+                        ("Set-Cookie", "theme=light"),
+                    ],
+                    b"ok",
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = read_request(&mut stream);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+        });
+
+        let res = send(&base_request(Method::Get, format!("http://{addr}/start"))).unwrap();
+        handle.join().unwrap();
+        assert_eq!(res.set_cookies.len(), 3);
+        assert!(res.set_cookies[0].url.ends_with("/start"));
+        assert_eq!(res.set_cookies[0].value, "sid=abc; Path=/");
+        assert!(res.set_cookies[1].url.ends_with("/final"));
+        assert_eq!(res.set_cookies[1].value, "pref=dark; Path=/app; Max-Age=60");
+        assert_eq!(res.set_cookies[2].value, "theme=light");
+        // The final response headers still list both final cookies.
+        assert_eq!(
+            res.headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+                .count(),
+            2
+        );
     }
 
     #[test]

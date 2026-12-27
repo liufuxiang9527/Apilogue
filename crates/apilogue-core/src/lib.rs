@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
+mod cookie;
 mod curl;
 mod dotenv;
 mod model;
@@ -18,6 +19,10 @@ mod query;
 mod runner_data;
 mod template;
 
+pub use cookie::{
+    build_cookie_header, cookies_for_url, default_cookie_path, is_valid_cookie_name,
+    parse_set_cookie, prune_expired_cookies, store_cookie, Cookie,
+};
 pub use curl::{export_curl, parse_curl, CurlFormField, CurlRequest};
 pub use dotenv::{format_dotenv, parse_dotenv, DotEnvFile};
 pub use model::{guess_content_type, human_size, Body, FormField, KeyValue, Method, RequestSpec};
