@@ -5,7 +5,7 @@ use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
 use crate::ui::*;
 use apilogue_core::resolve_template;
-use gpui_kit::component::input::Input;
+use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::*;
 
 pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
@@ -871,7 +871,11 @@ fn variables_card(
             .on_click(cx.listener(|this, _, _, cx| this.request_clean_unused_variables(cx))),
         );
     }
-    foot = foot.child(button(&t, BtnKind::Ghost, Some(Ic::Pencil), "批量编辑", 28., true));
+    foot = foot.child(
+        button(&t, BtnKind::Ghost, Some(Ic::Pencil), "批量编辑", 28., true)
+            .id("env-batch-open")
+            .on_click(cx.listener(|this, _, window, cx| this.open_env_batch_editor(window, cx))),
+    );
 
     let head = row()
         .flex_none()
@@ -1177,6 +1181,189 @@ fn refs_card(
                 .child(normal("当前请求", 11., t.text_faint)),
         )
         .child(list)
+        .into_any_element()
+}
+
+/// Text-mode batch variable editor modal (ENV-03): one `KEY=VALUE` per line.
+pub fn env_batch_modal(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let scope = if app.viewing_global {
+        "全局变量"
+    } else {
+        "当前环境"
+    };
+    let count = app
+        .env_rows
+        .iter()
+        .filter(|r| !r.key.read(cx).value().trim().is_empty())
+        .count();
+    let header = row()
+        .justify_between()
+        .px(px(16.))
+        .pt(px(14.))
+        .pb(px(10.))
+        .child(
+            row()
+                .gap(px(10.))
+                .child(icon_box(Ic::Pencil, t.accent_text, 16., 32., 9., t.accent_soft))
+                .child(
+                    col()
+                        .gap(px(2.))
+                        .child(bold("批量编辑变量", 14., t.text))
+                        .child(normal(
+                            format!(
+                                "{scope} · 当前 {count} 个变量；应用后将直接替换当前作用域"
+                            ),
+                            11.,
+                            t.text_muted,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .id("env-batch-close-x")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.close_env_batch_editor(cx)))
+                .child(icon_btn(Ic::Close, t.text_muted, 12., 24., t.panel_2)),
+        );
+
+    let editor = div()
+        .mx(px(16.))
+        .mt(px(10.))
+        .h(px(300.))
+        .rounded(px(9.))
+        .bg(t.code_bg)
+        .border_1()
+        .border_color(if app.env_batch_error.is_some() {
+            t.danger_text
+        } else {
+            t.line
+        })
+        .overflow_hidden()
+        .child(
+            div().size_full().px(px(12.)).py(px(10.)).child(
+                Textarea::new(&app.env_batch_input)
+                    .appearance(false)
+                    .bordered(false)
+                    .h(px(278.))
+                    .w_full()
+                    .text_size(px(12.))
+                    .font_family(MONO_FONT)
+                    .text_color(t.text),
+            ),
+        );
+
+    let mut hints = col()
+        .mx(px(16.))
+        .mt(px(10.))
+        .gap(px(4.))
+        .child(paragraph(
+            "每行一个 KEY=VALUE；以 # 开头的行会被忽略，值首尾空白会被去掉。新增行会创建启用的普通变量；删除行会移除对应变量；已有变量的说明 / Secret / 启用状态会保留。",
+            10.5,
+            t.text_faint,
+        ));
+    if !app.reveal_secrets {
+        hints = hints.child(paragraph(
+            "Secret 值以 •••••••• 掩码显示；保持掩码不变会保留原值，输入新值即可覆盖。",
+            10.,
+            t.warn_text,
+        ));
+    }
+
+    let error_bar: AnyElement = match &app.env_batch_error {
+        Some(err) => row()
+            .mx(px(16.))
+            .mt(px(10.))
+            .px(px(10.))
+            .py(px(8.))
+            .gap(px(7.))
+            .rounded(px(8.))
+            .bg(t.danger_soft)
+            .border_1()
+            .border_color(alpha_hex(0xf87171, 0.28))
+            .child(icon(Ic::Alert, t.danger_text, 13.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(paragraph(err.clone(), 11., t.danger_text)),
+            )
+            .into_any_element(),
+        None => div().into_any_element(),
+    };
+
+    let footer = row()
+        .justify_between()
+        .items_center()
+        .px(px(16.))
+        .pt(px(12.))
+        .pb(px(14.))
+        .gap(px(8.))
+        .child(normal(
+            "应用后写入本地 state.json；Esc 取消。",
+            10.5,
+            t.text_faint,
+        ))
+        .child(
+            row()
+                .gap(px(8.))
+                .child(
+                    button(&t, BtnKind::Secondary, None, "取消", 32., false)
+                        .id("env-batch-cancel")
+                        .on_click(cx.listener(|this, _, _, cx| this.close_env_batch_editor(cx))),
+                )
+                .child(
+                    button(&t, BtnKind::Primary, Some(Ic::Check), "应用更改", 32., false)
+                        .id("env-batch-apply")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.apply_env_batch_edit(window, cx)),
+                        ),
+                ),
+        );
+
+    let panel = col()
+        .id("env-batch-panel")
+        .w(px(680.))
+        .rounded(px(14.))
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.line)
+        .overflow_hidden()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .child(header)
+        .child(editor)
+        .child(hints)
+        .child(error_bar)
+        .child(footer);
+
+    div()
+        .id("env-batch-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x040912a6))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.close_env_batch_editor(cx)),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| this.close_env_batch_editor(cx)),
+        )
+        .child(panel)
         .into_any_element()
 }
 

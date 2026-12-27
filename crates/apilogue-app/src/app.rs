@@ -1061,6 +1061,10 @@ pub struct ApilogueApp {
     pub viewing_global: bool,
     /// Feedback banner for `.env` import / export on the environment page.
     pub env_feedback: Option<(bool, String)>,
+    /// Text-mode batch variable editor modal state (ENV-03, session only).
+    pub show_env_batch: bool,
+    pub env_batch_input: Entity<TextareaState>,
+    pub env_batch_error: Option<String>,
     /// Editable Path Variables rows (derived from `:name` in the URL path, REQ-04).
     pub path_rows: Vec<PathRow>,
     /// Editable Query Params rows (two-way synced with `url_input`).
@@ -1914,6 +1918,22 @@ impl ApilogueApp {
             },
         );
         form_subs.push(curl_sub);
+        let env_batch_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(14)
+                .placeholder("每行一个变量：KEY=VALUE\n以 # 开头的行会被忽略")
+        });
+        let env_batch_sub = cx.subscribe_in(
+            &env_batch_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.env_batch_error = None;
+                    cx.notify();
+                }
+            },
+        );
+        form_subs.push(env_batch_sub);
         let mut subscriptions = vec![
             url_sub,
             headers_sub,
@@ -2054,6 +2074,9 @@ impl ApilogueApp {
             reveal_secrets: false,
             viewing_global: false,
             env_feedback: None,
+            show_env_batch: false,
+            env_batch_input,
+            env_batch_error: None,
             path_rows: Vec::new(),
             param_rows: Vec::new(),
             auth_kind,
@@ -5165,6 +5188,7 @@ impl ApilogueApp {
         self.response_field_menu = None;
         self.show_response_view = false;
         self.show_env_menu = false;
+        self.show_env_batch = false;
         self.show_cookies = false;
         self.show_snippets = false;
         self.confirm_dialog = None;
@@ -7422,6 +7446,61 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    /// Open the text-mode batch editor for the currently viewed environment /
+    /// globals scope (ENV-03).
+    pub fn open_env_batch_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let vars = self.current_env_variables(cx);
+        let text = format_env_batch_text(&vars, !self.reveal_secrets);
+        self.env_batch_input.update(cx, |state, cx| {
+            state.set_value(text, window, cx);
+            state.focus(window, cx);
+        });
+        self.env_batch_error = None;
+        self.show_env_batch = true;
+        self.show_env_menu = false;
+        cx.notify();
+    }
+
+    pub fn close_env_batch_editor(&mut self, cx: &mut Context<Self>) {
+        if self.show_env_batch {
+            self.show_env_batch = false;
+            self.env_batch_error = None;
+            cx.notify();
+        }
+    }
+
+    /// Parse and apply the batch editor content to the viewed scope (ENV-03).
+    pub fn apply_env_batch_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.env_batch_input.read(cx).value().to_string();
+        let existing = self.current_env_variables(cx);
+        let mask_secrets = !self.reveal_secrets;
+        match apply_env_batch_text(&existing, &text, mask_secrets) {
+            Ok((vars, added, updated, removed)) => {
+                if self.viewing_global {
+                    self.globals = vars;
+                } else if let Some(env) = self
+                    .environments
+                    .iter_mut()
+                    .find(|e| e.id == self.active_environment)
+                {
+                    env.variables = vars;
+                }
+                let msg = format!("批量编辑已应用：新增 {added}、更新 {updated}、删除 {removed}");
+                self.env_feedback = Some((true, msg.clone()));
+                self.show_env_batch = false;
+                self.env_batch_error = None;
+                self.rebuild_env_rows(window, cx);
+                self.persist(cx);
+                self.push_toast(ToastTone::Success, msg, cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.env_batch_error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
     /// Create a new empty environment and switch to it.
     pub fn add_environment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_viewed_scope(cx);
@@ -8394,6 +8473,7 @@ impl ApilogueApp {
         self.show_response_view = false;
         self.show_tab_menu = false;
         self.show_env_menu = false;
+        self.show_env_batch = false;
         self.show_charset_menu = false;
         self.show_snapshots = false;
         self.show_compare = false;
@@ -8449,6 +8529,7 @@ impl ApilogueApp {
             || self.pending_bundle.is_some()
             || self.show_tab_menu
             || self.show_env_menu
+            || self.show_env_batch
             || self.context_menu.is_some()
             || self.response_field_menu.is_some()
             || self.rename_target.is_some()
@@ -9145,6 +9226,8 @@ impl ApilogueApp {
         self.show_env_menu = false;
         self.env_menu_reveal = false;
         self.env_menu_show_globals = false;
+        self.show_env_batch = false;
+        self.env_batch_error = None;
         cx.notify();
     }
 
@@ -9534,6 +9617,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let env_batch_modal = if self.show_env_batch {
+            Some(screens::environment::env_batch_modal(self, &t, cx))
+        } else {
+            None
+        };
         let snippets_modal = if self.show_snippets {
             Some(screens::snippets::snippet_modal(self, &t, cx))
         } else {
@@ -9625,6 +9713,9 @@ impl Render for ApilogueApp {
                         } else if this.show_cookies {
                             cx.stop_propagation();
                             this.close_cookies(cx);
+                        } else if this.show_env_batch {
+                            cx.stop_propagation();
+                            this.close_env_batch_editor(cx);
                         } else if this.show_snippets {
                             cx.stop_propagation();
                             this.close_snippets(cx);
@@ -9721,6 +9812,9 @@ impl Render for ApilogueApp {
             root = root.child(modal);
         }
         if let Some(modal) = cookies_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = env_batch_modal {
             root = root.child(modal);
         }
         if let Some(modal) = snippets_modal {
@@ -11875,6 +11969,117 @@ pub fn env_viewer_value(value: &str, secret: bool, reveal: bool) -> String {
     }
 }
 
+/// Mask used for Secret values inside the text-mode batch variable editor.
+pub const ENV_BATCH_SECRET_MASK: &str = "••••••••";
+
+/// Serialize the current scope variables into the text-mode batch editor format
+/// (`KEY=VALUE` per line, comments for instructions). Empty-key rows are skipped;
+/// non-empty Secret values are masked when `mask_secrets` is true (ENV-03).
+pub fn format_env_batch_text(variables: &[VariableData], mask_secrets: bool) -> String {
+    let mut out = String::from(
+        "# 每行一个变量：KEY=VALUE；以 # 开头的行会被忽略\n# 新增行会创建启用的普通变量，删除行会移除对应变量；说明 / Secret / 启用状态会保留\n",
+    );
+    for v in variables {
+        let key = v.key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let value = if mask_secrets && v.secret && !v.value.is_empty() {
+            ENV_BATCH_SECRET_MASK
+        } else {
+            v.value.as_str()
+        };
+        out.push_str(key);
+        out.push('=');
+        out.push_str(value);
+        out.push('\n');
+    }
+    out
+}
+
+/// Parse text-mode batch variables: one `KEY=VALUE` per line; blank lines and
+/// `#` comment lines are ignored; duplicate keys keep the last value; value
+/// surrounding whitespace is trimmed. Errors include the 1-based line number.
+pub fn parse_env_batch_text(text: &str) -> Result<Vec<(String, String)>, String> {
+    let mut parsed: Vec<(String, String)> = Vec::new();
+    for (idx, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(format!("第 {} 行缺少等号 `=`：{line}", idx + 1));
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(format!("第 {} 行变量名为空", idx + 1));
+        }
+        let value = value.trim().to_string();
+        if let Some(existing) = parsed.iter_mut().find(|(k, _)| k == key) {
+            existing.1 = value;
+        } else {
+            parsed.push((key.to_string(), value));
+        }
+    }
+    Ok(parsed)
+}
+
+/// Apply parsed batch text to `existing`: preserve description / Secret /
+/// enabled metadata for existing keys, preserve a Secret's real value when the
+/// editor still shows the mask placeholder (`mask_secrets`), create new keys as
+/// enabled non-Secret variables and remove lines no longer present. Returns
+/// `(variables, added, updated, removed)`.
+pub fn apply_env_batch_text(
+    existing: &[VariableData],
+    text: &str,
+    mask_secrets: bool,
+) -> Result<(Vec<VariableData>, usize, usize, usize), String> {
+    let parsed = parse_env_batch_text(text)?;
+    let mut used = vec![false; existing.len()];
+    let mut out: Vec<VariableData> = Vec::new();
+    let mut added = 0usize;
+    let mut updated = 0usize;
+    for (key, parsed_value) in parsed {
+        if let Some((idx, old)) = existing
+            .iter()
+            .enumerate()
+            .find(|(_, v)| v.key.trim() == key)
+        {
+            used[idx] = true;
+            let value = if mask_secrets && old.secret && parsed_value == ENV_BATCH_SECRET_MASK {
+                old.value.clone()
+            } else {
+                parsed_value
+            };
+            if value != old.value {
+                updated += 1;
+            }
+            out.push(VariableData {
+                key: old.key.clone(),
+                value,
+                description: old.description.clone(),
+                secret: old.secret,
+                enabled: old.enabled,
+            });
+        } else {
+            added += 1;
+            out.push(VariableData {
+                key,
+                value: parsed_value,
+                description: "批量编辑添加".to_string(),
+                secret: false,
+                enabled: true,
+            });
+        }
+    }
+    let removed = existing
+        .iter()
+        .enumerate()
+        .filter(|(idx, v)| !used[*idx] && !v.key.trim().is_empty())
+        .count();
+    Ok((out, added, updated, removed))
+}
+
 /// Extract unique template variable names from `{{name}}` placeholders in first-
 /// appearance order. Dynamic variables (`{{$guid}}` etc.) are ignored because
 /// they are not stored environment / global variables (ENV-14).
@@ -12881,8 +13086,9 @@ mod tests {
         request_in, request_matches_filter, response_match_ranges, response_search_analysis,
         restore_draft, restore_trashed_entry_into, search_workspace,
         build_snippet_request, substitute_request_path_vars, absorb_set_cookie_records,
-        apply_cookie_jar_to_headers, absorb_core_set_cookies, jar_from_script,
-        script_options_for_jar, script_options_for_core_jar,
+        apply_env_batch_text, apply_cookie_jar_to_headers, absorb_core_set_cookies, jar_from_script,
+        format_env_batch_text, parse_env_batch_text, script_options_for_jar,
+        script_options_for_core_jar, ENV_BATCH_SECRET_MASK,
         normalize_cookie_domain_input, normalize_cookie_path_input,
         toast_lifetime_ms, workspace_shortcut, ToastTone,
         WorkspaceShortcut, AuthKind, AuthLocation,
@@ -15629,6 +15835,94 @@ mod tests {
                 "coll_token".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn env_batch_text_roundtrips_preserves_metadata_and_masks_secrets() {
+        let vars = vec![
+            VariableData {
+                key: "base_url".into(),
+                value: "https://api.example.com".into(),
+                description: "基础地址".into(),
+                secret: false,
+                enabled: true,
+            },
+            VariableData {
+                key: "token".into(),
+                value: "s3cret".into(),
+                description: "访问令牌".into(),
+                secret: true,
+                enabled: true,
+            },
+            VariableData {
+                key: "old".into(),
+                value: "legacy".into(),
+                description: "旧变量".into(),
+                secret: false,
+                enabled: false,
+            },
+            VariableData {
+                key: "   ".into(),
+                value: "ignored".into(),
+                description: String::new(),
+                secret: false,
+                enabled: true,
+            },
+        ];
+        let masked = format_env_batch_text(&vars, true);
+        assert!(masked.contains(&format!("token={ENV_BATCH_SECRET_MASK}")));
+        assert!(!masked.contains("s3cret"));
+        assert!(masked.contains("base_url=https://api.example.com"));
+        assert!(masked.contains("old=legacy"));
+        assert!(!masked.contains("ignored="));
+        let plain = format_env_batch_text(&vars, false);
+        assert!(plain.contains("token=s3cret"));
+
+        assert_eq!(
+            parse_env_batch_text("# comment\n\n a = 1 \nab=2=3\na = last\n")
+                .unwrap(),
+            vec![
+                ("a".to_string(), "last".to_string()),
+                ("ab".to_string(), "2=3".to_string())
+            ]
+        );
+        let err = parse_env_batch_text("ok=1\nmissing equals\n").unwrap_err();
+        assert!(err.contains("第 2 行") && err.contains("缺少等号"), "{err}");
+        assert!(parse_env_batch_text("=value").unwrap_err().contains("变量名为空"));
+
+        let (applied, added, updated, removed) = apply_env_batch_text(
+            &vars,
+            "# edited\nbase_url=https://new.example.com\ntoken=••••••••\nnew_var=42\n",
+            true,
+        )
+        .unwrap();
+        assert_eq!((added, updated, removed), (1, 1, 1));
+        assert_eq!(
+            applied.iter().map(|v| v.key.as_str()).collect::<Vec<_>>(),
+            vec!["base_url", "token", "new_var"]
+        );
+        assert_eq!(applied[0].value, "https://new.example.com");
+        assert_eq!(applied[0].description, "基础地址");
+        assert!(applied[0].enabled);
+        // Unchanged mask placeholder keeps the original Secret value and metadata.
+        assert_eq!(applied[1].value, "s3cret");
+        assert!(applied[1].secret);
+        assert_eq!(applied[1].description, "访问令牌");
+        assert_eq!(applied[2].value, "42");
+        assert!(!applied[2].secret);
+        assert!(applied[2].enabled);
+        assert_eq!(applied[2].description, "批量编辑添加");
+
+        // Revealed mode allows overwriting a Secret and keeps the Secret flag.
+        let (rotated, _a, u, _r) =
+            apply_env_batch_text(&vars, "token=rotated\ntoken2=plain\n", false).unwrap();
+        assert_eq!(u, 1);
+        let token = rotated.iter().find(|v| v.key == "token").unwrap();
+        assert_eq!(token.value, "rotated");
+        assert!(token.secret);
+        let token2 = rotated.iter().find(|v| v.key == "token2").unwrap();
+        assert_eq!(token2.value, "plain");
+        assert!(!token2.secret);
     }
 
     #[test]
