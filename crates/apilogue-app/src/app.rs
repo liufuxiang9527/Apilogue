@@ -344,6 +344,33 @@ pub enum SearchKind {
     Command,
 }
 
+/// Workspace-level keyboard shortcuts (UX-05).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceShortcut {
+    Send,
+    Save,
+    NewRequest,
+}
+
+/// Map a root key-down event to a workspace shortcut. `key` is expected to be
+/// the lowercased GPUI key name already (e.g. `"enter"`, `"s"`, `"n"`).
+pub fn workspace_shortcut(
+    key: &str,
+    control: bool,
+    shift: bool,
+    alt: bool,
+) -> Option<WorkspaceShortcut> {
+    if !control || shift || alt {
+        return None;
+    }
+    match key {
+        "enter" | "return" => Some(WorkspaceShortcut::Send),
+        "s" => Some(WorkspaceShortcut::Save),
+        "n" => Some(WorkspaceShortcut::NewRequest),
+        _ => None,
+    }
+}
+
 /// What a right-click context menu was opened for (COL-05).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContextMenuTarget {
@@ -7042,6 +7069,40 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    /// Whether a modal / popover is open that should swallow workspace-wide
+    /// keyboard shortcuts (Ctrl+Enter / Ctrl+S / Ctrl+N, UX-05).
+    fn workspace_shortcuts_blocked(&self) -> bool {
+        self.show_update
+            || self.show_unsaved_prompt
+            || self.show_collection_scripts
+            || self.show_curl_import
+            || self.show_search
+            || self.show_find_replace
+            || self.show_response_view
+            || self.show_charset_menu
+            || self.show_snapshots
+            || self.show_compare
+            || self.show_trash
+            || self.show_bundle_export
+            || self.pending_bundle.is_some()
+            || self.show_tab_menu
+            || self.context_menu.is_some()
+            || self.response_field_menu.is_some()
+            || self.rename_target.is_some()
+    }
+
+    fn workspace_shortcuts_available(&self) -> bool {
+        matches!(self.view, View::Main(MainScreen::Workspace))
+            && !self.workspace_shortcuts_blocked()
+    }
+
+    /// Save the active request + workspace state (`Ctrl+S`, UX-05). Clears the
+    /// unsaved marker and marks the current auto draft obsolete.
+    pub fn save_active_request(&mut self, cx: &mut Context<Self>) {
+        self.persist(cx);
+        cx.notify();
+    }
+
     /// Apply the current find & replace query to collections, scripts,
     /// variables and environment definitions, then persist and refresh the
     /// active request editor / environment rows (COL-14).
@@ -7722,6 +7783,17 @@ impl ApilogueApp {
                     .child(icon(Ic::Play, muted, 11.))
                     .child(normal(format!("集合运行器{prefix} · {text}"), 11., muted));
             }
+            View::Main(MainScreen::Workspace) => {
+                left = left
+                    .child(icon(Ic::Shield, faint, 11.))
+                    .child(normal("离线优先 · 数据仅存本地", 11., faint))
+                    .child(dot(3., t.line_3))
+                    .child(normal(
+                        "Ctrl+Enter 发送 · Ctrl+S 保存 · Ctrl+N 新建请求",
+                        10.5,
+                        muted,
+                    ));
+            }
             View::Main(MainScreen::Import) => {
                 left = left
                     .child(icon(Ic::Shield, faint, 11.))
@@ -7919,17 +7991,32 @@ impl Render for ApilogueApp {
             .on_key_down(cx.listener(
                 |this, event: &gpui_kit::KeyDownEvent, window, cx| {
                     let key = event.keystroke.key.to_ascii_lowercase();
-                    if event.keystroke.modifiers.control
+                    let primary = event.keystroke.modifiers.secondary(cx);
+                    if primary
                         && event.keystroke.modifiers.shift
                         && key == "f"
                     {
                         cx.stop_propagation();
                         this.open_find_replace(window, cx);
-                    } else if event.keystroke.modifiers.control
-                        && key.eq_ignore_ascii_case("k")
-                    {
+                    } else if primary && key.eq_ignore_ascii_case("k") {
                         cx.stop_propagation();
                         this.open_search(window, cx);
+                    } else if let Some(shortcut) = workspace_shortcut(
+                        &key,
+                        primary,
+                        event.keystroke.modifiers.shift,
+                        event.keystroke.modifiers.alt,
+                    ) {
+                        if this.workspace_shortcuts_available() {
+                            cx.stop_propagation();
+                            match shortcut {
+                                WorkspaceShortcut::Send => this.send_request(window, cx),
+                                WorkspaceShortcut::Save => this.save_active_request(cx),
+                                WorkspaceShortcut::NewRequest => {
+                                    this.add_request_in_active_collection(window, cx)
+                                }
+                            }
+                        }
                     } else if this.show_search
                         && matches!(key.as_str(), "up" | "arrowup" | "arrow_up")
                     {
@@ -10435,7 +10522,8 @@ mod tests {
         normalized_sidebar_width, parse_headers_text, parse_runner_delay,
         postman_auth_to_auth_data, postman_collection_file_name, postman_environment_file_name,
         request_in, request_matches_filter, response_match_ranges, response_search_analysis,
-        restore_draft, restore_trashed_entry_into, search_workspace, AuthKind, AuthLocation,
+        restore_draft, restore_trashed_entry_into, search_workspace, workspace_shortcut,
+        WorkspaceShortcut, AuthKind, AuthLocation,
         DiffKind, HistoryEntry, RunResult, SNAPSHOT_MAX_BODY_CHARS, SearchAction, SearchKind,
         SidebarTab, VariableData,
     };
@@ -12308,6 +12396,32 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn workspace_shortcuts_require_plain_control_and_expected_key() {
+        assert_eq!(
+            workspace_shortcut("enter", true, false, false),
+            Some(WorkspaceShortcut::Send)
+        );
+        assert_eq!(
+            workspace_shortcut("return", true, false, false),
+            Some(WorkspaceShortcut::Send)
+        );
+        assert_eq!(
+            workspace_shortcut("s", true, false, false),
+            Some(WorkspaceShortcut::Save)
+        );
+        assert_eq!(
+            workspace_shortcut("n", true, false, false),
+            Some(WorkspaceShortcut::NewRequest)
+        );
+        // Missing / extra modifiers or unrelated keys never trigger shortcuts.
+        assert_eq!(workspace_shortcut("s", false, false, false), None);
+        assert_eq!(workspace_shortcut("s", true, true, false), None);
+        assert_eq!(workspace_shortcut("n", true, false, true), None);
+        assert_eq!(workspace_shortcut("enter", true, true, false), None);
+        assert_eq!(workspace_shortcut("k", true, false, false), None);
     }
 }
 
