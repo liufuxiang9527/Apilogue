@@ -21,6 +21,9 @@ pub use bundle::{
 
 pub const STATE_FILE: &str = "state.json";
 pub const DRAFT_FILE: &str = "draft.json";
+/// Workspace layout state kept separately so toggling collapsed nodes never
+/// saves or discards unsaved request edits (COL-11).
+pub const LAYOUT_FILE: &str = "layout.json";
 pub const STATE_SCHEMA_VERSION: u32 = 1;
 pub const MAX_HISTORY: usize = 50;
 /// Maximum number of soft-deleted items kept in the recycle bin (COL-12).
@@ -519,6 +522,53 @@ pub fn save_draft(dir: &Path, draft: &RequestDraftData) -> io::Result<()> {
 /// Remove the auto-saved draft (after explicit save, discard or cancel).
 pub fn clear_draft(dir: &Path) {
     let _ = fs::remove_file(dir.join(DRAFT_FILE));
+}
+
+/// Workspace layout state persisted to `layout.json` (COL-11): collapsed
+/// collection / folder ids, sidebar width and the selected sidebar tab.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct WorkspaceLayoutData {
+    pub collapsed_collections: Vec<String>,
+    pub collapsed_folders: Vec<String>,
+    /// Sidebar width in pixels (260–420 when restored).
+    pub sidebar_width: u32,
+    /// Selected sidebar tab id (`collections` / `history`).
+    pub sidebar_tab: String,
+}
+
+impl Default for WorkspaceLayoutData {
+    fn default() -> Self {
+        Self {
+            collapsed_collections: Vec::new(),
+            collapsed_folders: Vec::new(),
+            sidebar_width: 286,
+            sidebar_tab: "collections".into(),
+        }
+    }
+}
+
+/// Load `layout.json`; missing or corrupted layout files fall back to defaults.
+pub fn load_layout(dir: &Path) -> Option<WorkspaceLayoutData> {
+    let path = dir.join(LAYOUT_FILE);
+    let text = fs::read_to_string(&path).ok()?;
+    match serde_json::from_str(&text) {
+        Ok(layout) => Some(layout),
+        Err(err) => {
+            eprintln!(
+                "apilogue: ignoring corrupted layout file {}: {err}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+/// Atomically write `layout.json` (COL-11).
+pub fn save_layout(dir: &Path, layout: &WorkspaceLayoutData) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let bytes = serde_json::to_vec_pretty(layout).map_err(io::Error::other)?;
+    atomic_write(&dir.join(LAYOUT_FILE), &bytes)
 }
 
 /// Atomically replace `path` with `bytes` (DATA-09).
@@ -1196,5 +1246,31 @@ mod tests {
         assert_eq!(loaded.trash[0].id, "t0");
         assert_eq!(loaded.trash[MAX_TRASH - 1].id, format!("t{}", MAX_TRASH - 1));
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn workspace_layout_roundtrip_and_corrupt_fallback() {
+        let dir = temp_dir("layout");
+        assert!(load_layout(&dir).is_none());
+        let defaults = WorkspaceLayoutData::default();
+        assert_eq!(defaults.sidebar_width, 286);
+        assert_eq!(defaults.sidebar_tab, "collections");
+        assert!(defaults.collapsed_collections.is_empty());
+        assert!(defaults.collapsed_folders.is_empty());
+
+        let layout = WorkspaceLayoutData {
+            collapsed_collections: vec!["col-users".into()],
+            collapsed_folders: vec!["fld-1".into(), "fld-2".into()],
+            sidebar_width: 360,
+            sidebar_tab: "history".into(),
+        };
+        save_layout(&dir, &layout).unwrap();
+        assert!(dir.join(LAYOUT_FILE).exists());
+        assert_eq!(load_layout(&dir).unwrap(), layout);
+
+        // Corrupted layout files are ignored rather than breaking startup.
+        fs::write(dir.join(LAYOUT_FILE), b"{not json").unwrap();
+        assert!(load_layout(&dir).is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -89,8 +89,51 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 .w_full()
                 .flex()
                 .flex_row()
-                .child(sidebar(app, &t, cx))
+                .child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .h_full()
+                        .w(px(app.sidebar_width as f32))
+                        .child(sidebar(app, &t, cx))
+                        .child(sidebar_resize_handle(app, &t, cx)),
+                )
                 .child(main_panels(app, &t, cx)),
+        )
+        .into_any_element()
+}
+
+/// Drag handle on the right edge of the sidebar (COL-11).
+fn sidebar_resize_handle(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let dragging = app.dragging_sidebar;
+    div()
+        .id("sidebar-resize-handle")
+        .absolute()
+        .top(px(0.))
+        .bottom(px(0.))
+        .right(px(0.))
+        .w(px(6.))
+        .flex()
+        .justify_end()
+        .cursor_col_resize()
+        .hover(move |s| s.bg(t.panel_2))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, event: &MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                this.begin_sidebar_drag(f32::from(event.position.x), cx);
+            }),
+        )
+        .child(
+            div()
+                .w(px(2.))
+                .h_full()
+                .bg(if dragging { t.accent } else { t.line }),
         )
         .into_any_element()
 }
@@ -308,8 +351,7 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
             seg_btn(Ic::Layers, "集合", collections_active)
                 .id("seg-collections")
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.sidebar_tab = SidebarTab::Collections;
-                    cx.notify();
+                    this.set_sidebar_tab(SidebarTab::Collections, cx);
                 })),
         )
         .child(
@@ -323,8 +365,7 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
             seg_btn(Ic::History, "历史", history_active)
                 .id("seg-history")
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.sidebar_tab = SidebarTab::History;
-                    cx.notify();
+                    this.set_sidebar_tab(SidebarTab::History, cx);
                 })),
         );
 
@@ -770,7 +811,8 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
 
     col()
         .flex_none()
-        .w(px(286.))
+        .w_full()
+        .h_full()
         .min_h(px(0.))
         .bg(t.sidebar)
         .border_r_1()
@@ -3551,7 +3593,12 @@ fn headers_view_btn(
     .into_any_element()
 }
 
-fn hex_body_panel(t: &Tokens, bytes: &[u8], view: &ResponseViewData) -> AnyElement {
+fn hex_body_panel(
+    t: &Tokens,
+    bytes: &[u8],
+    view: &ResponseViewData,
+    sidebar_width: f32,
+) -> AnyElement {
     let t = *t;
     let dump = hex_dump(bytes, MAX_HEX_BYTES);
     let note = if bytes.len() > MAX_HEX_BYTES {
@@ -3564,7 +3611,7 @@ fn hex_body_panel(t: &Tokens, bytes: &[u8], view: &ResponseViewData) -> AnyEleme
         None
     };
     let (lines, _) = body_to_lines(&dump, &t, dump.len(), false);
-    code_scroll(&t, &lines, note.as_deref(), view, None, None)
+    code_scroll(&t, &lines, note.as_deref(), view, None, None, sidebar_width)
 }
 
 fn headers_panel(
@@ -3983,7 +4030,15 @@ fn preview_panel(
             ));
         }
         let note = parts.join("；");
-        return code_scroll(&t, &lines, Some(note.as_str()), &app.response_view, None, None);
+        return code_scroll(
+            &t,
+            &lines,
+            Some(note.as_str()),
+            &app.response_view,
+            None,
+            None,
+            app.sidebar_width as f32,
+        );
     }
     code_placeholder(
         &t,
@@ -4382,26 +4437,30 @@ fn wrap_code_lines(
     out
 }
 
-/// Display columns available for response code soft wrapping (RES-17 / UX-02).
-fn wrap_columns(view: &ResponseViewData) -> usize {
+/// Display columns available for response code soft wrapping (RES-17 / COL-11).
+fn wrap_columns(view: &ResponseViewData, sidebar_width: f32) -> usize {
     let font_size = view.font_size.clamp(10, 18) as f32;
     let char_w = (font_size * 0.62).max(6.0);
-    // Window is a fixed 1568px: subtract sidebar (286), response padding
+    // Window is a fixed 1568px: subtract the sidebar width, response padding
     // (40), gutter (40) and inner breathing room (28). Horizontal layout
     // also takes away the request pane and the split divider (8).
     let avail = if view.layout == ResponseLayout::Horizontal {
-        (1568.0_f32 - 286.0 - 8.0 - view.horizontal_split as f32 - 40.0 - 40.0 - 28.0)
+        (1568.0_f32 - sidebar_width - 8.0 - view.horizontal_split as f32 - 40.0 - 40.0 - 28.0)
             .max(260.0)
     } else {
-        (1568.0_f32 - 286.0 - 40.0 - 40.0 - 28.0).max(420.0)
+        (1568.0_f32 - sidebar_width - 40.0 - 40.0 - 28.0).max(420.0)
     };
     ((avail / char_w).floor() as usize).max(24)
 }
 
-fn visual_lines_for(lines: &[CodeLine], view: &ResponseViewData) -> Vec<VisualCodeLine> {
+fn visual_lines_for(
+    lines: &[CodeLine],
+    view: &ResponseViewData,
+    sidebar_width: f32,
+) -> Vec<VisualCodeLine> {
     let indent_width = if view.indent_width >= 4 { 4 } else { 2 };
     if view.wrap_lines {
-        wrap_code_lines(lines, wrap_columns(view), indent_width as usize)
+        wrap_code_lines(lines, wrap_columns(view, sidebar_width), indent_width as usize)
     } else {
         lines
             .iter()
@@ -4444,7 +4503,8 @@ pub(crate) fn scroll_response_to_match(app: &ApilogueApp, source_line: usize, by
     let target = if app.response_view.wrap_lines {
         response_search_lines(app)
             .map(|lines| {
-                let visual = visual_lines_for(&lines, &app.response_view);
+                let visual =
+                    visual_lines_for(&lines, &app.response_view, app.sidebar_width as f32);
                 visual
                     .iter()
                     .position(|v| {
@@ -4473,6 +4533,7 @@ fn code_scroll(
     view: &ResponseViewData,
     marks: Option<&[Vec<(usize, usize, bool)>]>,
     scroll: Option<&ScrollHandle>,
+    sidebar_width: f32,
 ) -> AnyElement {
     let t = *t;
     let font_size = view.font_size.clamp(10, 18) as f32;
@@ -4496,7 +4557,7 @@ fn code_scroll(
                 .child(normal("（响应体为空）", 12., t.text_faint)),
         );
     }
-    let visual_lines = visual_lines_for(lines, view);
+    let visual_lines = visual_lines_for(lines, view, sidebar_width);
     for visual in &visual_lines {
         let line = &visual.line;
         let visible_ranges: Vec<(usize, usize, bool)> = marks
@@ -4822,7 +4883,12 @@ fn success_panel(
             if app.body_mode == BodyMode::Preview {
                 preview_panel(app, &t, &data)
             } else if app.body_mode == BodyMode::Hex {
-                hex_body_panel(&t, &data.body_bytes, &app.response_view)
+                hex_body_panel(
+                    &t,
+                    &data.body_bytes,
+                    &app.response_view,
+                    app.sidebar_width as f32,
+                )
             } else {
                 let pretty = app.body_mode == BodyMode::Pretty;
                 let (lines, mut note) =
@@ -4854,6 +4920,7 @@ fn success_panel(
                         Some(search_marks.as_slice())
                     },
                     Some(&app.response_scroll_handle),
+                    app.sidebar_width as f32,
                 )
             }
         }
@@ -4992,11 +5059,24 @@ fn sample_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
             if app.body_mode == BodyMode::Preview {
                 code_placeholder(&t, "发送请求后可在此预览 HTML / 图片响应")
             } else if app.body_mode == BodyMode::Hex {
-                hex_body_panel(&t, SAMPLE_RESPONSE_RAW.as_bytes(), &app.response_view)
+                hex_body_panel(
+                    &t,
+                    SAMPLE_RESPONSE_RAW.as_bytes(),
+                    &app.response_view,
+                    app.sidebar_width as f32,
+                )
             } else if app.body_mode == BodyMode::Raw {
                 let (lines, note) =
                     body_to_lines(SAMPLE_RESPONSE_RAW, &t, SAMPLE_RESPONSE_RAW.len(), false);
-                code_scroll(&t, &lines, note.as_deref(), &app.response_view, None, None)
+                code_scroll(
+                    &t,
+                    &lines,
+                    note.as_deref(),
+                    &app.response_view,
+                    None,
+                    None,
+                    app.sidebar_width as f32,
+                )
             } else {
                 // response JSON (static design sample)
                 let mut code = col().flex_1().min_w(px(0.)).pt(px(12.));

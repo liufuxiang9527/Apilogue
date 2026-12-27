@@ -15,7 +15,7 @@ use apilogue_storage::{
     BundleApplySummary, BundleData, BundleExportOptions, BundleImportMode, CollectionData,
     EnvironmentData, FolderData, FormFieldData, HistoryEntry, RequestData, RequestDraftData,
     ResponseLayout, ResponseViewData, RunnerConfigData, TrashEntry, TrashKind, VariableData,
-    WebDavData, MAX_HISTORY,
+    WebDavData, WorkspaceLayoutData, MAX_HISTORY,
 };
 use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -59,6 +59,24 @@ pub enum ResponseState {
 pub enum SidebarTab {
     Collections,
     History,
+}
+
+impl SidebarTab {
+    /// Stable id persisted in `layout.json` (COL-11).
+    pub fn id(self) -> &'static str {
+        match self {
+            SidebarTab::Collections => "collections",
+            SidebarTab::History => "history",
+        }
+    }
+
+    /// Restore a sidebar tab from its persisted id (unknown → Collections).
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "history" => SidebarTab::History,
+            _ => SidebarTab::Collections,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -849,6 +867,12 @@ pub struct ApilogueApp {
     pub show_response_view: bool,
     /// Whether the request/response split divider is being dragged (UX-02).
     pub dragging_split: bool,
+    /// Sidebar width in pixels (COL-11; 260–420, persisted in `layout.json`).
+    pub sidebar_width: u32,
+    /// Whether the sidebar resize handle is being dragged (COL-11).
+    pub dragging_sidebar: bool,
+    /// Cursor offset inside the 6px sidebar handle at drag start (COL-11).
+    pub sidebar_drag_grab: f32,
     pub sidebar_tab: SidebarTab,
     pub response: ResponseState,
     /// Test results / console output from the latest Pre-request + Tests run.
@@ -932,9 +956,9 @@ pub struct ApilogueApp {
     pub open_tabs: Vec<String>,
     /// Request id currently loaded in the editor (`None` = unsaved draft).
     pub active_request: Option<String>,
-    /// Collapsed collection ids in the sidebar tree.
+    /// Collapsed collection ids in the sidebar tree (persisted in `layout.json`, COL-11).
     pub collapsed_collections: Vec<String>,
-    /// Collapsed folder ids in the sidebar tree (session only).
+    /// Collapsed folder ids in the sidebar tree (persisted, COL-11).
     pub collapsed_folders: Vec<String>,
     /// Whether the editor has edits not yet written to the active request / disk.
     pub dirty: bool,
@@ -976,6 +1000,7 @@ impl ApilogueApp {
         };
         let data_dir = apilogue_storage::default_data_dir();
         let saved = apilogue_storage::load_state(&data_dir).unwrap_or_default();
+        let saved_layout = apilogue_storage::load_layout(&data_dir);
 
         // Collections: seed examples on first launch (or when upgrading a state file
         // from before collections existed) and migrate the legacy workspace editor
@@ -1056,6 +1081,46 @@ impl ApilogueApp {
         } else {
             initial_request.clone()
         };
+
+        // COL-11: restore workspace layout (collapsed nodes, sidebar width/tab).
+        let sidebar_width = normalized_sidebar_width(
+            saved_layout
+                .as_ref()
+                .map(|layout| layout.sidebar_width)
+                .unwrap_or(286),
+        );
+        let collapsed_collections: Vec<String> = saved_layout
+            .as_ref()
+            .map(|layout| {
+                layout
+                    .collapsed_collections
+                    .iter()
+                    .filter(|id| collections.iter().any(|c| &c.id == *id))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let collapsed_folders: Vec<String> = saved_layout
+            .as_ref()
+            .map(|layout| {
+                layout
+                    .collapsed_folders
+                    .iter()
+                    .filter(|id| {
+                        collections
+                            .iter()
+                            .any(|c| c.folders.iter().any(|f| &f.id == *id))
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let sidebar_tab = SidebarTab::from_id(
+            saved_layout
+                .as_ref()
+                .map(|layout| layout.sidebar_tab.as_str())
+                .unwrap_or("collections"),
+        );
 
         let theme = match std::env::var("APILOGUE_THEME") {
             Ok(v) if v == "light" => ThemeMode::Light,
@@ -1635,7 +1700,10 @@ impl ApilogueApp {
             response_view: normalized_response_view(saved.response_view),
             show_response_view: false,
             dragging_split: false,
-            sidebar_tab: SidebarTab::Collections,
+            sidebar_width,
+            dragging_sidebar: false,
+            sidebar_drag_grab: 0.0,
+            sidebar_tab,
             response: ResponseState::Sample,
             test_results: Vec::new(),
             script_logs: Vec::new(),
@@ -1688,8 +1756,8 @@ impl ApilogueApp {
             tree_filter_input,
             open_tabs,
             active_request,
-            collapsed_collections: Vec::new(),
-            collapsed_folders: Vec::new(),
+            collapsed_collections,
+            collapsed_folders,
             dirty: restored_draft,
             clean_request_snapshot,
             pending_action: None,
@@ -2230,6 +2298,7 @@ impl ApilogueApp {
         } else {
             self.collapsed_collections.push(id.to_string());
         }
+        self.persist_layout();
         cx.notify();
     }
 
@@ -2238,6 +2307,16 @@ impl ApilogueApp {
             self.collapsed_folders.remove(pos);
         } else {
             self.collapsed_folders.push(id.to_string());
+        }
+        self.persist_layout();
+        cx.notify();
+    }
+
+    /// Switch the workspace sidebar tab and persist the layout (COL-11).
+    pub fn set_sidebar_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
+        if self.sidebar_tab != tab {
+            self.sidebar_tab = tab;
+            self.persist_layout();
         }
         cx.notify();
     }
@@ -6107,11 +6186,29 @@ impl ApilogueApp {
         }
     }
 
+    /// Snapshot of layout-only state saved to `layout.json` (COL-11).
+    fn layout_data(&self) -> WorkspaceLayoutData {
+        WorkspaceLayoutData {
+            collapsed_collections: self.collapsed_collections.clone(),
+            collapsed_folders: self.collapsed_folders.clone(),
+            sidebar_width: self.sidebar_width,
+            sidebar_tab: self.sidebar_tab.id().to_string(),
+        }
+    }
+
+    /// Persist layout-only state without touching unsaved request edits (COL-11).
+    pub fn persist_layout(&self) {
+        if let Err(err) = apilogue_storage::save_layout(&self.data_dir, &self.layout_data()) {
+            eprintln!("apilogue: failed to save workspace layout: {err}");
+        }
+    }
+
     pub fn persist(&mut self, cx: &App) {
         let state = self.current_state_data(cx);
         if let Err(err) = apilogue_storage::save_state(&self.data_dir, &state) {
             eprintln!("apilogue: failed to save local state: {err}");
         }
+        self.persist_layout();
         if let Some(id) = self.active_request.as_deref() {
             if let Some(req) = request_in(&self.collections, id) {
                 self.clean_request_snapshot = Some(req.clone());
@@ -6404,7 +6501,8 @@ impl ApilogueApp {
                 }
             }
             ResponseLayout::Horizontal => {
-                let width = ((x - 286.0).round() as i32).clamp(360, 600) as u32;
+                let width =
+                    ((x - self.sidebar_width as f32).round() as i32).clamp(360, 600) as u32;
                 if width != self.response_view.horizontal_split {
                     self.response_view.horizontal_split = width;
                     cx.notify();
@@ -6418,6 +6516,38 @@ impl ApilogueApp {
         if self.dragging_split {
             self.dragging_split = false;
             self.persist(cx);
+            cx.notify();
+        }
+    }
+
+    /// Start dragging the sidebar resize handle (COL-11).
+    pub fn begin_sidebar_drag(&mut self, cursor_x: f32, cx: &mut Context<Self>) {
+        self.dragging_sidebar = true;
+        self.dragging_split = false;
+        self.sidebar_drag_grab = (self.sidebar_width as f32 - cursor_x).clamp(0.0, 6.0);
+        self.show_response_view = false;
+        self.context_menu = None;
+        cx.notify();
+    }
+
+    /// Update the sidebar width while dragging; `x` is window-local pixels.
+    pub fn update_sidebar_drag(&mut self, x: f32, cx: &mut Context<Self>) {
+        if !self.dragging_sidebar {
+            return;
+        }
+        let width = normalized_sidebar_width((x + self.sidebar_drag_grab).max(0.0).round() as u32);
+        if width != self.sidebar_width {
+            self.sidebar_width = width;
+            cx.notify();
+        }
+    }
+
+    /// Finish a sidebar drag, persist the width and release the handle (COL-11).
+    pub fn end_sidebar_drag(&mut self, cx: &mut Context<Self>) {
+        if self.dragging_sidebar {
+            self.dragging_sidebar = false;
+            self.sidebar_drag_grab = 0.0;
+            self.persist_layout();
             cx.notify();
         }
     }
@@ -7307,7 +7437,9 @@ impl Render for ApilogueApp {
             ))
             .on_mouse_move(cx.listener(
                 |this, event: &gpui_kit::MouseMoveEvent, _window, cx| {
-                    if this.dragging_split {
+                    if this.dragging_sidebar {
+                        this.update_sidebar_drag(f32::from(event.position.x), cx);
+                    } else if this.dragging_split {
                         this.update_split_drag(
                             f32::from(event.position.x),
                             f32::from(event.position.y),
@@ -7316,10 +7448,10 @@ impl Render for ApilogueApp {
                     }
                 },
             ))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.end_split_drag(cx)),
-            )
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.end_split_drag(cx);
+                this.end_sidebar_drag(cx);
+            }))
             .child(titlebar)
             .child(div().flex_1().min_h_0().w_full().flex().flex_col().child(content))
             .child(statusbar);
@@ -8542,6 +8674,11 @@ fn restore_trashed_entry_into(
     }
 }
 
+/// Clamp the sidebar width to the supported layout range (COL-11: 260–420 px).
+pub fn normalized_sidebar_width(width: u32) -> u32 {
+    width.clamp(260, 420)
+}
+
 /// Clamp persisted response viewer settings to supported values (RES-17 / UX-02).
 fn normalized_response_view(mut view: ResponseViewData) -> ResponseViewData {
     if !(10..=18).contains(&view.font_size) {
@@ -9087,11 +9224,12 @@ mod tests {
         folder_path_names, format_raw_headers, header_exists, hex_dump, history_matches,
         history_request_name, html_preview_text, inherited_scripts_for_request,
         locate_response_match, merge_dotenv_vars, merge_variable_scopes, next_response_match,
-        next_tab_index, normalized_response_view, parse_headers_text, parse_runner_delay,
-        postman_auth_to_auth_data, postman_collection_file_name, postman_environment_file_name,
-        request_in, request_matches_filter, response_match_ranges, response_search_analysis,
-        restore_draft, restore_trashed_entry_into, search_workspace, AuthKind, AuthLocation,
-        HistoryEntry, RunResult, SearchAction, SearchKind, VariableData,
+        next_tab_index, normalized_response_view, normalized_sidebar_width, parse_headers_text,
+        parse_runner_delay, postman_auth_to_auth_data, postman_collection_file_name,
+        postman_environment_file_name, request_in, request_matches_filter, response_match_ranges,
+        response_search_analysis, restore_draft, restore_trashed_entry_into, search_workspace,
+        AuthKind, AuthLocation, HistoryEntry, RunResult, SearchAction, SearchKind, SidebarTab,
+        VariableData,
     };
     use apilogue_storage::{BundleApplySummary, EnvironmentData, FolderData};
     use apilogue_core::{
@@ -10591,6 +10729,19 @@ mod tests {
         assert_ne!(new_id, "col-orders");
         assert!(done.message.contains("新 ID"), "{}", done.message);
         assert_eq!(collections.len(), before + 2);
+    }
+
+    #[test]
+    fn sidebar_width_clamps_and_sidebar_tab_ids_roundtrip() {
+        assert_eq!(normalized_sidebar_width(0), 260);
+        assert_eq!(normalized_sidebar_width(100), 260);
+        assert_eq!(normalized_sidebar_width(286), 286);
+        assert_eq!(normalized_sidebar_width(999), 420);
+        assert_eq!(SidebarTab::Collections.id(), "collections");
+        assert_eq!(SidebarTab::History.id(), "history");
+        assert_eq!(SidebarTab::from_id("history"), SidebarTab::History);
+        assert_eq!(SidebarTab::from_id("collections"), SidebarTab::Collections);
+        assert_eq!(SidebarTab::from_id("unknown"), SidebarTab::Collections);
     }
 }
 
