@@ -87,6 +87,7 @@ pub enum RequestTab {
     Headers,
     Body,
     Script,
+    Description,
     Settings,
 }
 
@@ -650,6 +651,7 @@ fn seed_request(
         id: id.into(),
         name: name.into(),
         folder_id: None,
+        description: String::new(),
         method: method.into(),
         url: url.into(),
         path_vars: Vec::new(),
@@ -898,6 +900,8 @@ pub struct ApilogueApp {
     /// Inline success / error feedback for raw request body formatting (REQ-27,
     /// session only; cleared when the body text changes or the request switches).
     pub body_format_feedback: Option<(bool, String)>,
+    /// Markdown documentation of the current request (REQ-17).
+    pub description_input: Entity<TextareaState>,
     /// Pre-request / Tests scripts of the current request.
     pub pre_script_input: Entity<TextareaState>,
     pub test_script_input: Entity<TextareaState>,
@@ -1366,6 +1370,10 @@ impl ApilogueApp {
             Some(req) => req.test_script.clone(),
             None => saved.test_script.clone(),
         };
+        let saved_description = match &initial_request {
+            Some(req) => req.description.clone(),
+            None => String::new(),
+        };
 
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1411,6 +1419,12 @@ impl ApilogueApp {
                 .rows(6)
                 .default_value(saved_test_script)
                 .placeholder("Tests / Post-response Script（JavaScript）")
+        });
+        let description_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(8)
+                .default_value(saved_description)
+                .placeholder("请求说明（Markdown）：用途、参数说明、示例等…")
         });
         let collection_pre_script_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -1483,6 +1497,17 @@ impl ApilogueApp {
                 },
             ));
         }
+        script_subs.push(cx.subscribe_in(
+            &description_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    this.mark_dirty(cx);
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
         let import_path_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Postman Collection JSON 或 OpenAPI / Swagger 文件路径（.yaml / .json）")
@@ -1912,6 +1937,7 @@ impl ApilogueApp {
             form_rows: Vec::new(),
             binary_path_input,
             body_format_feedback: None,
+            description_input,
             pre_script_input,
             test_script_input,
             show_collection_scripts: false,
@@ -2282,6 +2308,7 @@ impl ApilogueApp {
         let binary_path = self.binary_path_input.read(cx).value().to_string();
         let pre_request_script = self.pre_script_input.read(cx).value().to_string();
         let test_script = self.test_script_input.read(cx).value().to_string();
+        let description = self.description_input.read(cx).value().to_string();
         let timeout_ms = self.timeout_setting(cx).0;
         let follow_redirects = self.follow_redirects;
         let path_vars = self.current_path_values(cx);
@@ -2298,6 +2325,7 @@ impl ApilogueApp {
         req.binary_path = binary_path;
         req.pre_request_script = pre_request_script;
         req.test_script = test_script;
+        req.description = description;
         req.auth = auth;
         req.timeout_ms = timeout_ms;
         req.follow_redirects = follow_redirects;
@@ -2327,6 +2355,8 @@ impl ApilogueApp {
         });
         self.test_script_input
             .update(cx, |s, cx| s.set_value(req.test_script.clone(), window, cx));
+        self.description_input
+            .update(cx, |s, cx| s.set_value(req.description.clone(), window, cx));
         self.auth_kind = AuthKind::from_id(&req.auth.kind);
         self.auth_location = AuthLocation::from_id(&req.auth.api_key_in);
         self.auth_token_input
@@ -3351,6 +3381,7 @@ impl ApilogueApp {
             id: id.clone(),
             name: "新建请求".into(),
             folder_id: folder_id.clone(),
+            description: String::new(),
             method: "GET".into(),
             url: "{{base_url}}".into(),
             path_vars: Vec::new(),
@@ -4349,6 +4380,7 @@ impl ApilogueApp {
             id: id.clone(),
             name,
             folder_id: None,
+            description: String::new(),
             method: parsed.method.clone(),
             url: parsed.url.clone(),
             path_vars: Vec::new(),
@@ -4730,6 +4762,7 @@ impl ApilogueApp {
                 id,
                 name: display_name,
                 folder_id,
+                description: String::new(),
                 method,
                 url: r.url.clone(),
                 path_vars: Vec::new(),
@@ -5905,6 +5938,9 @@ impl ApilogueApp {
             .cloned();
         if let Some(req) = active_req {
             self.load_request_into_editor(&req, window, cx);
+        } else {
+            self.description_input
+                .update(cx, |s, cx| s.set_value(String::new(), window, cx));
         }
         self.rebuild_env_rows(window, cx);
         self.rebuild_param_rows_from_url(window, cx);
@@ -7348,6 +7384,7 @@ impl ApilogueApp {
             binary_path: self.binary_path_input.read(cx).value().to_string(),
             pre_request_script: self.pre_script_input.read(cx).value().to_string(),
             test_script: self.test_script_input.read(cx).value().to_string(),
+            description: self.description_input.read(cx).value().to_string(),
             auth: AuthData {
                 kind: self.auth_kind.id().to_string(),
                 token: self.auth_token_input.read(cx).value().to_string(),
@@ -7427,6 +7464,8 @@ impl ApilogueApp {
                 .update(cx, |state, cx| state.set_value(url, window, cx));
             self.rebuild_param_rows_from_url(window, cx);
             self.rebuild_path_rows_from_url(window, cx);
+            self.description_input
+                .update(cx, |state, cx| state.set_value(String::new(), window, cx));
         }
         self.warnings.clear();
         self.persist(cx);
@@ -7447,6 +7486,7 @@ impl ApilogueApp {
             id: String::new(),
             name: String::new(),
             folder_id: None,
+            description: String::new(),
             method: entry.method.clone(),
             url: entry.url.clone(),
             path_vars: Vec::new(),
@@ -12903,6 +12943,7 @@ mod tests {
                     id: "req-1".into(),
                     name: "创建用户".into(),
                     folder_id: None,
+                    description: String::new(),
                     method: "POST".into(),
                     url: "{{base_url}}/users?x=1".into(),
                     path_vars: Vec::new(),
@@ -12927,6 +12968,7 @@ mod tests {
                     id: "req-2".into(),
                     name: "上传表单".into(),
                     folder_id: Some("fld-upload".into()),
+                    description: String::new(),
                     method: "POST".into(),
                     url: "https://upload.example.com/form".into(),
                     path_vars: Vec::new(),
@@ -13647,6 +13689,7 @@ mod tests {
                 id: "stale-id".into(),
                 name: "草稿名称不影响".into(),
                 folder_id: Some("ignored-folder".into()),
+                description: "# 草稿说明\n\n- 保留草稿字段".into(),
                 method: "PUT".into(),
                 url: "https://draft.example.com/users".into(),
                 headers_text: "X-Draft: 1".into(),
@@ -13660,6 +13703,7 @@ mod tests {
         assert_eq!(req.id, "req-users-create");
         assert_eq!(req.name, "创建用户");
         assert_eq!(req.folder_id, None);
+        assert_eq!(req.description, "# 草稿说明\n\n- 保留草稿字段");
         assert_eq!(req.method, "PUT");
         assert_eq!(req.url, "https://draft.example.com/users");
         assert_eq!(req.headers_text, "X-Draft: 1");

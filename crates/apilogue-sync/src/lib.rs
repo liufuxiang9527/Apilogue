@@ -719,6 +719,7 @@ mod tests {
                     id: "req-create-user".into(),
                     name: "创建用户".into(),
                     folder_id: None,
+                    description: String::new(),
                     method: "POST".into(),
                     url: format!("{{{{base_url}}}}/v1/users?tag={tag}"),
                     path_vars: Vec::new(),

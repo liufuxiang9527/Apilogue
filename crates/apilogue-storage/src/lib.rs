@@ -163,6 +163,8 @@ pub struct RequestData {
     pub name: String,
     /// Owning folder inside the collection (`None` = collection root).
     pub folder_id: Option<String>,
+    /// Markdown documentation for this request (REQ-17).
+    pub description: String,
     pub method: String,
     pub url: String,
     /// Values for URL path variables (`:id` etc.), matched by `name`.
@@ -191,6 +193,7 @@ impl Default for RequestData {
             id: String::new(),
             name: String::new(),
             folder_id: None,
+            description: String::new(),
             method: "GET".into(),
             url: String::new(),
             path_vars: Vec::new(),
@@ -767,6 +770,7 @@ mod tests {
                     id: "hist-req".into(),
                     name: "历史请求".into(),
                     folder_id: None,
+                    description: String::new(),
                     method: "POST".into(),
                     url: "{{base_url}}/v1/users".into(),
                     path_vars: Vec::new(),
@@ -855,6 +859,7 @@ mod tests {
                     id: "req-create-user".into(),
                     name: "创建用户".into(),
                     folder_id: Some("fld-users".into()),
+                    description: String::new(),
                     method: "POST".into(),
                     url: "{{base_url}}/{{api_version}}/users".into(),
                     path_vars: Vec::new(),

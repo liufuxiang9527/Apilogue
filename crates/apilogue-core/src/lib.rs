@@ -11,6 +11,7 @@ mod cookie;
 mod curl;
 mod dotenv;
 mod format;
+mod markdown;
 mod model;
 mod openapi;
 mod path;
@@ -30,6 +31,7 @@ pub use dotenv::{format_dotenv, parse_dotenv, DotEnvFile};
 pub use format::{
     format_json, format_request_body, format_xml, minify_json, FormatError,
 };
+pub use markdown::{parse_inline, parse_markdown, InlineSpan, MarkdownBlock};
 pub use model::{guess_content_type, human_size, Body, FormField, KeyValue, Method, RequestSpec};
 pub use openapi::parse_openapi_document;
 pub use path::{

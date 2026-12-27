@@ -18,7 +18,7 @@ use crate::icons::{icon, Ic};
 use crate::script_snippets::{ScriptSnippetTarget, SCRIPT_SNIPPETS};
 use crate::theme::Tokens;
 use crate::ui::*;
-use apilogue_core::{human_size, Method as CoreMethod};
+use apilogue_core::{human_size, InlineSpan, MarkdownBlock, Method as CoreMethod};
 use apilogue_http::HttpResponseData;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::*;
@@ -1749,6 +1749,14 @@ fn request_panel(
             (false, false) => Some("2".to_string()),
         }
     };
+    let description_badge = {
+        let description = app.description_input.read(cx).value();
+        if description.trim().is_empty() {
+            None
+        } else {
+            Some("MD".to_string())
+        }
+    };
     let tabs = row()
         .h(px(34.))
         .border_b_1()
@@ -1759,6 +1767,14 @@ fn request_panel(
         .child(req_tab_btn(&t, cx, current_tab, RequestTab::Headers, "Headers", Some(headers_count.to_string())))
         .child(req_tab_btn(&t, cx, current_tab, RequestTab::Body, "Body", body_badge))
         .child(req_tab_btn(&t, cx, current_tab, RequestTab::Script, "脚本", script_badge))
+        .child(req_tab_btn(
+            &t,
+            cx,
+            current_tab,
+            RequestTab::Description,
+            "描述",
+            description_badge,
+        ))
         .child(req_tab_btn(&t, cx, current_tab, RequestTab::Settings, "设置", None))
         .child(div().flex_1())
         .child(
@@ -1855,6 +1871,7 @@ fn request_panel(
         RequestTab::Params => params_editor(app, &t, cx),
         RequestTab::Auth => auth_editor(app, &t, cx),
         RequestTab::Script => script_editor(app, &t, cx),
+        RequestTab::Description => description_editor(app, &t, cx),
         RequestTab::Settings => settings_editor(app, &t, cx),
     };
 
@@ -1882,6 +1899,7 @@ fn request_tab_id(tab: RequestTab) -> &'static str {
         RequestTab::Headers => "reqtab-headers",
         RequestTab::Body => "reqtab-body",
         RequestTab::Script => "reqtab-script",
+        RequestTab::Description => "reqtab-description",
         RequestTab::Settings => "reqtab-settings",
     }
 }
@@ -2570,6 +2588,337 @@ fn script_snippets_panel(
         panel = panel.child(notice);
     }
     panel.into_any_element()
+}
+
+/// Inline Markdown spans rendered as a single `StyledText` with byte-range
+/// highlights (bold / italic / inline code / link) and mono overrides.
+fn markdown_inline_text(
+    t: &Tokens,
+    spans: &[InlineSpan],
+    size: f32,
+    weight: FontWeight,
+    color: Rgba,
+) -> AnyElement {
+    let mut plain = String::new();
+    let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+    let mut mono_ranges: Vec<(std::ops::Range<usize>, SharedString)> = Vec::new();
+    for span in spans {
+        let start = plain.len();
+        match span {
+            InlineSpan::Text(text) => plain.push_str(text),
+            InlineSpan::Bold(text) => {
+                plain.push_str(text);
+                if plain.len() > start {
+                    highlights.push((
+                        start..plain.len(),
+                        HighlightStyle {
+                            font_weight: Some(FontWeight::BOLD),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+            InlineSpan::Italic(text) => {
+                plain.push_str(text);
+                if plain.len() > start {
+                    highlights.push((
+                        start..plain.len(),
+                        HighlightStyle {
+                            font_style: Some(FontStyle::Italic),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+            InlineSpan::Code(text) => {
+                plain.push_str(text);
+                if plain.len() > start {
+                    let range = start..plain.len();
+                    highlights.push((
+                        range.clone(),
+                        HighlightStyle {
+                            color: Some(t.accent_text.into()),
+                            background_color: Some(t.panel_2.into()),
+                            ..Default::default()
+                        },
+                    ));
+                    mono_ranges.push((range, SharedString::from(MONO_FONT)));
+                }
+            }
+            InlineSpan::Link { text, url } => {
+                plain.push_str(text);
+                if plain.len() > start {
+                    highlights.push((
+                        start..plain.len(),
+                        HighlightStyle {
+                            color: Some(t.accent_text.into()),
+                            ..Default::default()
+                        },
+                    ));
+                }
+                if !url.is_empty() && url != text {
+                    plain.push_str(&format!(" ({url})"));
+                }
+            }
+        }
+    }
+    let styled = StyledText::new(plain)
+        .with_highlights(highlights)
+        .with_font_family_overrides(mono_ranges);
+    div()
+        .w_full()
+        .text_size(px(size))
+        .line_height(relative(1.55))
+        .font_weight(weight)
+        .text_color(color)
+        .child(styled)
+        .into_any_element()
+}
+
+fn markdown_preview(t: &Tokens, blocks: &[MarkdownBlock]) -> AnyElement {
+    let mut body = col().w_full().gap(px(9.));
+    for block in blocks {
+        let el: AnyElement = match block {
+            MarkdownBlock::Heading { level, spans } => {
+                let (size, weight) = match level {
+                    1 => (19.0, FontWeight::BOLD),
+                    2 => (16.0, FontWeight::BOLD),
+                    3 => (14.5, FontWeight::SEMIBOLD),
+                    _ => (13.0, FontWeight::SEMIBOLD),
+                };
+                col().w_full().gap(px(2.)).child(markdown_inline_text(
+                    t,
+                    spans,
+                    size,
+                    weight,
+                    t.text,
+                ))
+                .into_any_element()
+            }
+            MarkdownBlock::Paragraph { spans } => {
+                markdown_inline_text(t, spans, 12.5, FontWeight::NORMAL, t.text_2)
+            }
+            MarkdownBlock::CodeBlock { language, code } => {
+                let mut code_col = col().w_full().gap(px(2.));
+                if let Some(language) = language {
+                    code_col = code_col.child(normal(language.clone(), 9.5, t.text_faint));
+                }
+                if code.is_empty() {
+                    code_col = code_col.child(normal(" ", 11.5, t.code_fg));
+                } else {
+                    let total_lines = code.lines().count();
+                    for line in code.lines().take(200) {
+                        code_col = code_col.child(mono(
+                            line.to_string(),
+                            11.5,
+                            t.code_fg,
+                            FontWeight::NORMAL,
+                        ));
+                    }
+                    if total_lines > 200 {
+                        code_col = code_col.child(normal(
+                            "… 代码块过长，仅预览前 200 行",
+                            10.,
+                            t.text_faint,
+                        ));
+                    }
+                }
+                div()
+                    .w_full()
+                    .p(px(10.))
+                    .rounded(px(8.))
+                    .bg(t.code_bg)
+                    .border_1()
+                    .border_color(t.line)
+                    .child(code_col)
+                    .into_any_element()
+            }
+            MarkdownBlock::Quote { spans } => row()
+                .relative()
+                .w_full()
+                .pl(px(11.))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(0.))
+                        .bottom(px(0.))
+                        .w(px(3.))
+                        .rounded(px(2.))
+                        .bg(t.accent_line),
+                )
+                .child(
+                    div().flex_1().min_w(px(0.)).child(markdown_inline_text(
+                        t,
+                        spans,
+                        12.5,
+                        FontWeight::NORMAL,
+                        t.text_muted,
+                    )),
+                )
+                .into_any_element(),
+            MarkdownBlock::ListItem {
+                ordered,
+                index,
+                indent,
+                spans,
+            } => {
+                let marker = if *ordered {
+                    format!("{}.", index.unwrap_or(1))
+                } else {
+                    "•".to_string()
+                };
+                row()
+                    .w_full()
+                    .pl(px((*indent as f32) * 16.0))
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .w(px(22.))
+                            .flex_none()
+                            .flex()
+                            .justify_end()
+                            .child(mono(marker, 11.5, t.accent_text, FontWeight::SEMIBOLD)),
+                    )
+                    .child(div().flex_1().min_w(px(0.)).child(markdown_inline_text(
+                        t,
+                        spans,
+                        12.5,
+                        FontWeight::NORMAL,
+                        t.text_2,
+                    )))
+                    .into_any_element()
+            }
+            MarkdownBlock::Rule => div().w_full().my(px(2.)).h(px(1.)).bg(t.line).into_any_element(),
+        };
+        body = body.child(el);
+    }
+    body.into_any_element()
+}
+
+/// Request description tab (REQ-17): Markdown source editor on the left and a
+/// live preview on the right.
+fn description_editor(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let source = app.description_input.read(cx).value().to_string();
+    let blocks = apilogue_core::parse_markdown(&source);
+    let char_count = source.chars().count();
+    let source_pane = col()
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .h_full()
+        .gap(px(6.))
+        .child(
+            row()
+                .flex_none()
+                .gap(px(6.))
+                .child(icon(Ic::File, t.text_muted, 12.))
+                .child(semibold("请求描述（Markdown）", 11.5, t.text_2))
+                .child(div().flex_1())
+                .child(normal(
+                    "标题 / 列表 / 代码块 / 引用 / 粗体 / 斜体 / 行内代码 / 链接",
+                    10.,
+                    t.text_faint,
+                )),
+        )
+        .child(
+            editor_shell(&t)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .child(
+                            Textarea::new(&app.description_input)
+                                .appearance(false)
+                                .bordered(false)
+                                .h_full()
+                                .w_full()
+                                .text_size(px(11.5))
+                                .font_family(MONO_FONT)
+                                .text_color(t.code_fg),
+                        ),
+                )
+                .into_any_element(),
+        );
+    let preview_body: AnyElement = if source.trim().is_empty() {
+        col()
+            .items_center()
+            .pt(px(44.))
+            .gap(px(6.))
+            .child(icon_box(
+                Ic::File,
+                t.text_faint,
+                20.,
+                40.,
+                11.,
+                t.panel_2,
+            ))
+            .child(semibold("暂无描述", 12., t.text_2))
+            .child(normal(
+                "在左侧输入 Markdown，右侧实时预览",
+                10.5,
+                t.text_faint,
+            ))
+            .into_any_element()
+    } else {
+        markdown_preview(&t, &blocks)
+    };
+    let preview_pane = col()
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .h_full()
+        .gap(px(6.))
+        .child(
+            row()
+                .flex_none()
+                .gap(px(6.))
+                .child(icon(Ic::Eye, t.text_muted, 12.))
+                .child(semibold("预览", 11.5, t.text_2))
+                .child(div().flex_1())
+                .child(normal(
+                    format!("{} 个块 · {} 字符", blocks.len(), char_count),
+                    10.,
+                    t.text_faint,
+                )),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .rounded(px(10.))
+                .bg(t.bg_2)
+                .border_1()
+                .border_color(t.line)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("description-preview-scroll")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .child(div().p(px(14.)).child(preview_body)),
+                )
+                .into_any_element(),
+        );
+    div()
+        .flex()
+        .flex_row()
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .gap(px(10.))
+        .child(source_pane)
+        .child(preview_pane)
+        .into_any_element()
 }
 
 fn path_variables_card(app: &ApilogueApp, t: &Tokens, _cx: &mut Context<ApilogueApp>) -> AnyElement {
