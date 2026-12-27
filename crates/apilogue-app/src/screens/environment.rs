@@ -970,12 +970,27 @@ fn preview_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
     let vars = app.active_variable_map(cx);
     let template = "{{base_url}}/{{api_version}}/users";
     let resolved = resolve_template(template, &vars);
-    let ok = resolved.missing.is_empty();
+    let missing_count = resolved.missing.len();
+    let cycle_count = resolved.cycles.len();
+    let cycle_chains: Vec<String> = resolved
+        .cycles
+        .iter()
+        .map(|cycle| cycle.join(" → "))
+        .collect();
+    let ok = missing_count == 0 && cycle_count == 0;
     let resolved_text = resolved.text;
     let resolved_color = t.text;
     let placeholders = template.matches("{{").count();
-    let resolved_count = placeholders - resolved.missing.len();
+    let resolved_count = placeholders.saturating_sub(missing_count);
     let _ = resolved_color;
+    let footer = if missing_count > 0 {
+        format!("存在 {missing_count} 个未定义变量，已保留 {{{{变量}}}} 原文")
+    } else if cycle_count > 0 {
+        format!("变量循环引用：{}（已保留占位符）", cycle_chains.join("；"))
+    } else {
+        format!("发送时按当前环境替换 {resolved_count} 个变量")
+    };
+    let footer_color = if ok { t.text_faint } else { t.warn_text };
 
     let resolved_row = if ok {
         row()
@@ -1035,11 +1050,7 @@ fn preview_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
                         .child(mono("/users", 11.5, t.text_2, FontWeight::NORMAL)),
                 )
                 .child(resolved_row)
-                .child(normal(
-                    format!("发送时按当前环境替换 {resolved_count} 个变量"),
-                    11.,
-                    t.text_faint,
-                )),
+                .child(paragraph(footer, 11., footer_color)),
         )
         .into_any_element()
 }

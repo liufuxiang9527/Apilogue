@@ -179,7 +179,7 @@
 
 - 侧栏切到「环境」：3 个环境（开发/预发布/生产）+ 全局变量入口；当前环境高亮。
 - 10 个变量中 4 个启用，2 个 Secret 掩码显示；顶部统计「已启用 4 / 10」与作用域解析卡片的 Environment 计数一致。
-- 右侧三张卡片：**作用域解析**（Local → Data → Environment → Collection → Global → Dynamic 的优先级可视化）、**实时预览**（`{{base_url}}/{{api_version}}/users` → 实际 URL）、**变量引用**（引用次数 + 未使用标记，对应 ENV-14），底部提示 Secret 保护（ENV-08 / IO-15）。
+- 右侧三张卡片：**作用域解析**（Local → Data → Environment → Collection → Global → Dynamic 的优先级可视化）、**实时预览**（`{{base_url}}/{{api_version}}/users` → 实际 URL；ENV-12 未定义变量保留占位符、变量循环引用检测时结果与底部说明切换为警告色，显示「变量循环引用：a → b → a（已保留占位符）」）、**变量引用**（引用次数 + 未使用标记，对应 ENV-14），底部提示 Secret 保护（ENV-08 / IO-15）。
 - 亮色主题验证：绿色主按钮改为 `#059669` + 白字，所有文本对比度 ≥ 4.5:1。
 
 ### 03 WebDAV 同步设置（深色）

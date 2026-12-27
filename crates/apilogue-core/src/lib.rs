@@ -103,8 +103,30 @@ impl std::error::Error for PrepareError {}
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
+/// Resolve a template and append readable warnings for undefined variables and
+/// cyclic variable references (ENV-12).
+fn resolve_and_warn(
+    input: &str,
+    vars: &BTreeMap<String, String>,
+    label: &str,
+    warnings: &mut Vec<String>,
+) -> TemplateResult {
+    let resolved = resolve_template(input, vars);
+    for v in &resolved.missing {
+        warnings.push(format!("{label} `{v}` 未定义"));
+    }
+    for cycle in &resolved.cycles {
+        let line = format!("{label}存在循环引用：{}", cycle.join(" → "));
+        if !warnings.contains(&line) {
+            warnings.push(line);
+        }
+    }
+    resolved
+}
+
 /// Resolve `{{variables}}` and validate a request, returning the concrete request
-/// plus warnings for undefined variables (which are kept verbatim, per ENV-12).
+/// plus warnings for undefined variables and cyclic references (which are kept
+/// verbatim, per ENV-12).
 pub fn prepare(
     request: &RequestSpec,
     vars: &BTreeMap<String, String>,
@@ -112,8 +134,7 @@ pub fn prepare(
     let mut warnings: Vec<String> = Vec::new();
 
     let url_tpl = request.url.trim();
-    let resolved = resolve_template(url_tpl, vars);
-    warnings.extend(resolved.missing.iter().map(|v| format!("URL 中的变量 `{v}` 未定义")));
+    let resolved = resolve_and_warn(url_tpl, vars, "URL 中的变量", &mut warnings);
     if resolved.text.trim().is_empty() {
         return Err(PrepareError::EmptyUrl);
     }
@@ -141,8 +162,12 @@ pub fn prepare(
         if !kv.enabled {
             continue;
         }
-        let name_res = resolve_template(kv.name.trim(), vars);
-        warnings.extend(name_res.missing.iter().map(|v| format!("Header 名中的变量 `{v}` 未定义")));
+        let name_res = resolve_and_warn(
+            kv.name.trim(),
+            vars,
+            "Header 名中的变量",
+            &mut warnings,
+        );
         let name = name_res.text.trim().to_string();
         if name.is_empty() {
             continue;
@@ -150,13 +175,8 @@ pub fn prepare(
         if !is_valid_header_name(&name) {
             return Err(PrepareError::InvalidHeader { name });
         }
-        let value_res = resolve_template(&kv.value, vars);
-        warnings.extend(
-            value_res
-                .missing
-                .iter()
-                .map(|v| format!("Header `{name}` 中的变量 `{v}` 未定义")),
-        );
+        let value_label = format!("Header `{name}` 中的变量");
+        let value_res = resolve_and_warn(&kv.value, vars, &value_label, &mut warnings);
         headers.push((name, value_res.text));
     }
 
@@ -172,13 +192,7 @@ pub fn prepare(
             content_type,
             content,
         }) => {
-            let resolved_body = resolve_template(content, vars);
-            warnings.extend(
-                resolved_body
-                    .missing
-                    .iter()
-                    .map(|v| format!("请求体中的变量 `{v}` 未定义")),
-            );
+            let resolved_body = resolve_and_warn(content, vars, "请求体中的变量", &mut warnings);
             if !has_content_type(&headers) {
                 headers.push(("Content-Type".to_string(), content_type.clone()));
             }
@@ -200,24 +214,18 @@ pub fn prepare(
                 if !field.enabled {
                     continue;
                 }
-                let name_res = resolve_template(field.name.trim(), vars);
-                warnings.extend(
-                    name_res
-                        .missing
-                        .iter()
-                        .map(|v| format!("表单字段名中的变量 `{v}` 未定义")),
+                let name_res = resolve_and_warn(
+                    field.name.trim(),
+                    vars,
+                    "表单字段名中的变量",
+                    &mut warnings,
                 );
                 let name = name_res.text.trim().to_string();
                 if name.is_empty() {
                     continue;
                 }
-                let value_res = resolve_template(&field.value, vars);
-                warnings.extend(
-                    value_res
-                        .missing
-                        .iter()
-                        .map(|v| format!("表单字段 `{name}` 中的变量 `{v}` 未定义")),
-                );
+                let value_label = format!("表单字段 `{name}` 中的变量");
+                let value_res = resolve_and_warn(&field.value, vars, &value_label, &mut warnings);
                 serializer.append_pair(&name, &value_res.text);
             }
             if !has_content_type(&headers) {
@@ -229,12 +237,11 @@ pub fn prepare(
             Some(serializer.finish().into_bytes())
         }
         Some(Body::Binary { path, content_type }) => {
-            let resolved_path = resolve_template(path.trim(), vars);
-            warnings.extend(
-                resolved_path
-                    .missing
-                    .iter()
-                    .map(|v| format!("文件路径中的变量 `{v}` 未定义")),
+            let resolved_path = resolve_and_warn(
+                path.trim(),
+                vars,
+                "文件路径中的变量",
+                &mut warnings,
             );
             let path_text = resolved_path.text.trim().to_string();
             if path_text.is_empty() {
@@ -295,29 +302,23 @@ fn build_multipart(
         if !field.enabled {
             continue;
         }
-        let name_res = resolve_template(field.name.trim(), vars);
-        warnings.extend(
-            name_res
-                .missing
-                .iter()
-                .map(|v| format!("表单字段名中的变量 `{v}` 未定义")),
+        let name_res = resolve_and_warn(
+            field.name.trim(),
+            vars,
+            "表单字段名中的变量",
+            warnings,
         );
         let name = name_res.text.trim().to_string();
         if name.is_empty() {
             continue;
         }
-        let value_res = resolve_template(&field.value, vars);
         let label = if field.is_file {
             "文件字段"
         } else {
             "表单字段"
         };
-        warnings.extend(
-            value_res
-                .missing
-                .iter()
-                .map(|v| format!("{label} `{name}` 中的变量 `{v}` 未定义")),
-        );
+        let value_label = format!("{label} `{name}` 中的变量");
+        let value_res = resolve_and_warn(&field.value, vars, &value_label, warnings);
         if field.is_file {
             let path = value_res.text.trim();
             if path.is_empty() {
@@ -589,6 +590,72 @@ mod tests {
         // Unresolved placeholders stay verbatim in the template but are percent-encoded by URL normalization.
         assert_eq!(prepared.url, "https://example.com/%7B%7Bapi_version%7D%7D");
         assert!(String::from_utf8(prepared.body.unwrap()).unwrap().contains("{{who}}"));
+    }
+
+    #[test]
+    fn prepare_expands_nested_variables_and_encodes_url_after_replacement() {
+        let vars = BTreeMap::from([
+            ("base".to_string(), "https://example.com".to_string()),
+            ("version".to_string(), "v1".to_string()),
+            ("base_url".to_string(), "{{base}}/{{version}}".to_string()),
+            ("segment".to_string(), "林知夏 x".to_string()),
+            ("escaped".to_string(), "a%2Fb%20c".to_string()),
+            ("query".to_string(), "hello world 中文".to_string()),
+            ("newline".to_string(), "line1\nline2".to_string()),
+        ]);
+        let mut req = RequestSpec::new(
+            Method::Post,
+            "{{base_url}}/users/{{segment}}/{{escaped}}?q={{query}}",
+        )
+        .with_header("X-Note", "{{newline}}");
+        req.body = Some(Body::Raw {
+            content_type: "text/plain".to_string(),
+            content: "{{newline}}".to_string(),
+        });
+        let (prepared, warnings) = prepare(&req, &vars).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        // Recursive expansion runs first, then URL parsing encodes spaces / non-ASCII once
+        // while existing %XX escapes stay untouched. Query separators are not re-escaped.
+        assert_eq!(
+            prepared.url,
+            "https://example.com/v1/users/%E6%9E%97%E7%9F%A5%E5%A4%8F%20x/a%2Fb%20c?q=hello%20world%20%E4%B8%AD%E6%96%87"
+        );
+        let note = prepared
+            .headers
+            .iter()
+            .find(|(k, _)| k == "X-Note")
+            .expect("X-Note header");
+        assert_eq!(note.1, "line1\nline2");
+        assert_eq!(
+            String::from_utf8(prepared.body.unwrap()).unwrap(),
+            "line1\nline2"
+        );
+    }
+
+    #[test]
+    fn prepare_warns_for_cyclic_variable_references() {
+        let vars = BTreeMap::from([
+            ("base".to_string(), "https://example.com".to_string()),
+            ("a".to_string(), "{{b}}".to_string()),
+            ("b".to_string(), "{{a}}".to_string()),
+        ]);
+        let req = RequestSpec::new(Method::Get, "{{base}}/{{a}}")
+            .with_header("X-Cycle", "{{a}}");
+        let (prepared, warnings) = prepare(&req, &vars).unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w == "URL 中的变量存在循环引用：a → b → a"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w == "Header `X-Cycle` 中的变量存在循环引用：a → b → a"),
+            "{warnings:?}"
+        );
+        assert_eq!(prepared.url, "https://example.com/%7B%7Ba%7D%7D");
+        assert_eq!(prepared.headers[0].1, "{{a}}");
     }
 
     #[test]

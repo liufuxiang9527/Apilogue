@@ -11603,6 +11603,19 @@ fn substitute_request_path_vars(
             ));
             continue;
         }
+        if !resolved.cycles.is_empty() {
+            let chains: Vec<String> = resolved
+                .cycles
+                .iter()
+                .map(|cycle| cycle.join(" → "))
+                .collect();
+            warnings.push(format!(
+                "路径变量 `{}` 中变量存在循环引用：{}",
+                item.name,
+                chains.join("；")
+            ));
+            continue;
+        }
         values.insert(item.name.clone(), resolved.text);
     }
     let (out, missing) = apilogue_core::substitute_path_variables(url, &values);
@@ -11787,6 +11800,12 @@ fn resolve_snippet_template(
         warnings.push(format!(
             "{label} 中变量未定义：{}",
             result.missing.join("、")
+        ));
+    }
+    for cycle in &result.cycles {
+        warnings.push(format!(
+            "{label} 中变量存在循环引用：{}",
+            cycle.join(" → ")
         ));
     }
     result.text
@@ -12543,6 +12562,29 @@ mod tests {
         );
         assert!(spec.headers.is_empty());
         assert!(warnings.iter().any(|w| w.contains("nope")));
+
+        let cyclic = BTreeMap::from([
+            ("a".to_string(), "{{b}}".to_string()),
+            ("b".to_string(), "{{a}}".to_string()),
+        ]);
+        let mut spec = base_spec();
+        let mut warnings = Vec::new();
+        apply_auth(
+            &mut spec,
+            AuthKind::Bearer,
+            AuthLocation::Header,
+            "{{a}}",
+            "",
+            "",
+            "",
+            "",
+            &cyclic,
+            &mut warnings,
+        );
+        assert!(spec.headers.is_empty());
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("循环引用：a → b → a")));
     }
 
     #[test]
@@ -14411,28 +14453,36 @@ mod tests {
 
     #[test]
     fn path_variables_resolve_templates_encode_and_warn() {
-        let vars = BTreeMap::from([("user_id".to_string(), "林 知/夏".to_string())]);
+        let vars = BTreeMap::from([
+            ("user_id".to_string(), "林 知/夏".to_string()),
+            ("loop_a".to_string(), "{{loop_b}}".to_string()),
+            ("loop_b".to_string(), "{{loop_a}}".to_string()),
+        ]);
         let path_vars = vec![
             PathVarData::new("id", "{{user_id}}"),
             PathVarData::new("post", "p 1?x"),
             PathVarData::new("missing_tpl", "{{nope}}"),
+            PathVarData::new("cyclic", "{{loop_a}}"),
             PathVarData::new("empty", ""),
             PathVarData::new("unused", "ignored"),
         ];
         let mut warnings = Vec::new();
         let out = substitute_request_path_vars(
-            "{{base_url}}/users/:id/posts/:post/:missing_tpl/:empty?x=:id#f",
+            "{{base_url}}/users/:id/posts/:post/:missing_tpl/:cyclic/:empty?x=:id#f",
             &path_vars,
             &vars,
             &mut warnings,
         );
         assert_eq!(
             out,
-            "{{base_url}}/users/%E6%9E%97%20%E7%9F%A5%2F%E5%A4%8F/posts/p%201%3Fx/:missing_tpl/:empty?x=:id#f"
+            "{{base_url}}/users/%E6%9E%97%20%E7%9F%A5%2F%E5%A4%8F/posts/p%201%3Fx/:missing_tpl/:cyclic/:empty?x=:id#f"
         );
         assert!(warnings
             .iter()
             .any(|w| w.contains("路径变量 `missing_tpl` 中变量未定义：nope")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("路径变量 `cyclic` 中变量存在循环引用：loop_a → loop_b → loop_a")));
         assert!(warnings
             .iter()
             .any(|w| w.contains("路径变量 `:empty` 未填写")));
@@ -15233,9 +15283,15 @@ fn resolve_field(
     warnings: &mut Vec<String>,
 ) -> (String, bool) {
     let resolved = apilogue_core::resolve_template(raw, vars);
-    let complete = resolved.missing.is_empty();
+    let complete = resolved.missing.is_empty() && resolved.cycles.is_empty();
     for missing in resolved.missing {
         warnings.push(format!("{label} 中的变量 `{missing}` 未定义"));
+    }
+    for cycle in resolved.cycles {
+        warnings.push(format!(
+            "{label} 中的变量存在循环引用：{}",
+            cycle.join(" → ")
+        ));
     }
     (resolved.text, complete)
 }
