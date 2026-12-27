@@ -14,7 +14,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PRELUDE_JS: &str = include_str!("prelude.js");
@@ -79,6 +79,17 @@ pub struct VariableMutation {
     pub value: Option<String>,
 }
 
+/// Runtime options for `pm.sendRequest` (SCR-19).
+#[derive(Clone, Debug, Default)]
+pub struct ScriptOptions {
+    /// Cookie Jar snapshot. When `Some`, `pm.sendRequest` merges matching
+    /// cookies into the request (manual `Cookie` names win) and stores each
+    /// response's `Set-Cookie` headers back into the jar.
+    pub cookie_jar: Option<Vec<apilogue_core::Cookie>>,
+    /// Per-request timeout for `pm.sendRequest` in milliseconds (`0` → 30 s).
+    pub send_request_timeout_ms: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScriptOutcome {
     pub tests: Vec<TestResult>,
@@ -86,6 +97,9 @@ pub struct ScriptOutcome {
     pub mutations: Vec<VariableMutation>,
     /// Uncaught script error / timeout message.
     pub error: Option<String>,
+    /// Resulting Cookie Jar when [`ScriptOptions::cookie_jar`] was provided
+    /// (SCR-19); includes cookies set / deleted by `pm.sendRequest`.
+    pub cookie_jar: Option<Vec<apilogue_core::Cookie>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -100,7 +114,8 @@ struct RawState {
     error: Option<String>,
 }
 
-/// Execute a pre-request or test script. Never panics; failures are reported in
+/// Execute a pre-request or test script with default options (no Cookie Jar,
+/// 30 s `pm.sendRequest` timeout). Never panics; failures are reported in
 /// [`ScriptOutcome::error`].
 pub fn run_script(
     script: &str,
@@ -110,12 +125,47 @@ pub fn run_script(
     vars: &ScriptVariables,
     timeout_ms: u64,
 ) -> ScriptOutcome {
-    let mut outcome = ScriptOutcome::default();
+    run_script_with_options(
+        script,
+        phase,
+        request,
+        response,
+        vars,
+        timeout_ms,
+        &ScriptOptions::default(),
+    )
+}
+
+/// Execute a script with SCR-19 options: `pm.sendRequest` reuses the Cookie
+/// Jar and respects the configured request timeout.
+pub fn run_script_with_options(
+    script: &str,
+    phase: ScriptPhase,
+    request: &ScriptRequest,
+    response: Option<&ScriptResponse>,
+    vars: &ScriptVariables,
+    timeout_ms: u64,
+    options: &ScriptOptions,
+) -> ScriptOutcome {
+    let mut outcome = ScriptOutcome {
+        cookie_jar: options.cookie_jar.clone(),
+        ..Default::default()
+    };
     if script.trim().is_empty() {
         return outcome;
     }
     let timeout_ms = timeout_ms.max(50);
     let timed_out = Arc::new(AtomicBool::new(false));
+    let jar = options
+        .cookie_jar
+        .as_ref()
+        .map(|cookies| Arc::new(Mutex::new(cookies.clone())));
+    let jar_for_native = jar.clone();
+    let send_timeout_ms = if options.send_request_timeout_ms == 0 {
+        30_000
+    } else {
+        options.send_request_timeout_ms.max(50)
+    };
 
     let runtime = match Runtime::new() {
         Ok(r) => r,
@@ -145,8 +195,18 @@ pub fn run_script(
     context.with(|ctx| {
         if let Ok(func) = Function::new(
             ctx.clone(),
-            |method: String, url: String, headers_json: String, body: Option<String>| -> String {
-                native_send_request(&method, &url, &headers_json, body.as_deref())
+            move |method: String, url: String, headers_json: String, body: Option<String>| -> String {
+                let mut jar_guard = jar_for_native.as_ref().map(|shared| {
+                    shared.lock().unwrap_or_else(|poison| poison.into_inner())
+                });
+                native_send_request(
+                    &method,
+                    &url,
+                    &headers_json,
+                    body.as_deref(),
+                    jar_guard.as_deref_mut(),
+                    send_timeout_ms,
+                )
             },
         ) {
             let _ = ctx.globals().set("__apilogueSendRequest", func);
@@ -270,6 +330,14 @@ pub fn run_script(
     if timed_out.load(Ordering::SeqCst) {
         outcome.error = Some(format!("脚本执行超时（超过 {timeout_ms} ms）"));
     }
+    if let Some(shared) = &jar {
+        outcome.cookie_jar = Some(
+            shared
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone(),
+        );
+    }
     outcome
 }
 
@@ -319,11 +387,99 @@ fn native_hash(algo: &str, text: &str, key: Option<&str>, base64_out: bool) -> S
     }
 }
 
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Merge matching Cookie Jar entries into `pm.sendRequest` headers (SCR-19).
+/// Manual `Cookie` names win; missing jar cookies are appended.
+fn apply_jar_to_send_headers(
+    headers: &mut Vec<(String, String)>,
+    jar: &[apilogue_core::Cookie],
+    url: &str,
+    now: i64,
+) {
+    let matched = apilogue_core::cookies_for_url(jar, url, now);
+    if matched.is_empty() {
+        return;
+    }
+    let mut existing_names: Vec<String> = Vec::new();
+    for (_, value) in headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+    {
+        for pair in value.split(';') {
+            if let Some((name, _)) = pair.split_once('=') {
+                let name = name.trim();
+                if !name.is_empty() && !existing_names.iter().any(|known| known == name) {
+                    existing_names.push(name.to_string());
+                }
+            }
+        }
+    }
+    let extras: Vec<apilogue_core::Cookie> = matched
+        .into_iter()
+        .filter(|cookie| !existing_names.iter().any(|name| name == &cookie.name))
+        .collect();
+    let Some(joined) = apilogue_core::build_cookie_header(&extras) else {
+        return;
+    };
+    if let Some((_, value)) = headers
+        .iter_mut()
+        .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+    {
+        if value.trim().is_empty() {
+            *value = joined;
+        } else {
+            value.push_str("; ");
+            value.push_str(&joined);
+        }
+    } else {
+        headers.push(("Cookie".to_string(), joined));
+    }
+}
+
+/// Store `Set-Cookie` headers from a `pm.sendRequest` response into the jar.
+fn absorb_response_set_cookies(
+    jar: &mut Vec<apilogue_core::Cookie>,
+    response_url: &str,
+    headers: &[(String, String)],
+    now: i64,
+) {
+    let mut changed = false;
+    for (name, value) in headers {
+        if !name.eq_ignore_ascii_case("set-cookie") {
+            continue;
+        }
+        if let Some(cookie) = apilogue_core::parse_set_cookie(value, response_url, now) {
+            if apilogue_core::store_cookie(jar, cookie, now) {
+                changed = true;
+            }
+        }
+    }
+    if apilogue_core::prune_expired_cookies(jar, now) > 0 {
+        changed = true;
+    }
+    if changed {
+        jar.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        const MAX_SCRIPT_COOKIES: usize = 300;
+        if jar.len() > MAX_SCRIPT_COOKIES {
+            let drop_count = jar.len() - MAX_SCRIPT_COOKIES;
+            jar.drain(0..drop_count);
+        }
+    }
+}
+
 fn native_send_request(
     method: &str,
     url: &str,
     headers_json: &str,
     body: Option<&str>,
+    mut jar: Option<&mut Vec<apilogue_core::Cookie>>,
+    timeout_ms: u64,
 ) -> String {
     let result: Result<serde_json::Value, String> = (|| {
         let url = url.trim();
@@ -333,37 +489,52 @@ fn native_send_request(
         let method_name = method.trim().to_ascii_uppercase();
         let method = reqwest::Method::from_bytes(method_name.as_bytes())
             .map_err(|e| format!("无效的请求方法 `{method_name}`：{e}"))?;
-        let client = reqwest::blocking::Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .timeout(Duration::from_secs(30))
-            .user_agent(concat!("Apilogue/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| e.to_string())?;
-        let mut builder = client.request(method, url);
+        let mut request_headers: Vec<(String, String)> = Vec::new();
         if let Ok(lines) = serde_json::from_str::<Vec<String>>(headers_json) {
             for line in lines {
                 if let Some((name, value)) = line.split_once(':') {
                     let name = name.trim();
                     if !name.is_empty() {
-                        builder = builder.header(name, value.trim());
+                        request_headers.push((name.to_string(), value.trim().to_string()));
                     }
                 }
             }
+        }
+        if let Some(jar) = jar.as_deref_mut() {
+            apply_jar_to_send_headers(&mut request_headers, jar, url, now_unix());
+        }
+        let client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .timeout(Duration::from_millis(timeout_ms.max(50)))
+            .user_agent(concat!("Apilogue/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut builder = client.request(method, url);
+        for (name, value) in &request_headers {
+            builder = builder.header(name.as_str(), value.as_str());
         }
         if let Some(body) = body {
             builder = builder.body(body.to_string());
         }
         let started = Instant::now();
         let resp = builder.send().map_err(|e| e.to_string())?;
+        let final_url = resp.url().as_str().to_string();
         let status = resp.status();
-        let headers: Vec<Vec<String>> = resp
+        let response_headers: Vec<(String, String)> = resp
             .headers()
             .iter()
             .filter_map(|(k, v)| {
                 v.to_str()
                     .ok()
-                    .map(|s| vec![k.as_str().to_string(), s.to_string()])
+                    .map(|s| (k.as_str().to_string(), s.to_string()))
             })
+            .collect();
+        if let Some(jar) = jar.as_deref_mut() {
+            absorb_response_set_cookies(jar, &final_url, &response_headers, now_unix());
+        }
+        let headers: Vec<Vec<String>> = response_headers
+            .into_iter()
+            .map(|(name, value)| vec![name, value])
             .collect();
         let bytes = resp.bytes().map_err(|e| e.to_string())?;
         let text = String::from_utf8_lossy(&bytes).to_string();
@@ -1112,5 +1283,173 @@ mod tests {
         let seen = handle.join().unwrap();
         assert!(seen.starts_with("GET /aux"), "unexpected request: {seen}");
         assert!(out.tests[0].passed, "{:?}", out.tests[0].error);
+    }
+
+    #[test]
+    fn pm_send_request_reuses_cookie_jar_and_returns_updated_jar() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let mut seen = Vec::new();
+            let responses = [
+                "HTTP/1.1 200 OK\r\nSet-Cookie: sid=abc; Path=/\r\nSet-Cookie: pref=dark; Max-Age=3600; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string(),
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "{\"ok\":true}".len(),
+                    "{\"ok\":true}"
+                ),
+            ];
+            for response in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                seen.push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+            seen
+        });
+        let theme = apilogue_core::Cookie {
+            name: "theme".into(),
+            value: "light".into(),
+            domain: "127.0.0.1".into(),
+            host_only: true,
+            path: "/".into(),
+            expires_at: None,
+            secure: false,
+            http_only: false,
+            same_site: None,
+            created_at: 1,
+        };
+        let options = ScriptOptions {
+            cookie_jar: Some(vec![theme]),
+            send_request_timeout_ms: 3_000,
+        };
+        let script = format!(
+            r#"
+            const first = await pm.sendRequest("http://{addr}/login");
+            const second = await pm.sendRequest({{
+                url: "http://{addr}/me",
+                headers: {{ Cookie: "manual=1; theme=manual" }},
+            }});
+            pm.test("sendRequest jar", () => {{
+                pm.expect(first.code).to.equal(200);
+                pm.expect(second.code).to.equal(200);
+                pm.expect(second.json().ok).to.be.true;
+            }});
+            "#,
+            addr = addr
+        );
+        let out = run_script_with_options(
+            &script,
+            ScriptPhase::PreRequest,
+            &req(),
+            None,
+            &vars(),
+            5_000,
+            &options,
+        );
+        let seen = handle.join().unwrap();
+        assert!(out.error.is_none(), "error={:?}", out.error);
+        assert!(out.tests.iter().all(|t| t.passed), "tests={:?}", out.tests);
+        let first = seen[0].to_lowercase();
+        assert!(first.contains("cookie: theme=light"), "first={}", seen[0]);
+        let second = seen[1].to_lowercase();
+        assert!(second.contains("manual=1"), "second={}", seen[1]);
+        assert!(second.contains("theme=manual"), "second={}", seen[1]);
+        assert!(second.contains("sid=abc"), "second={}", seen[1]);
+        assert!(second.contains("pref=dark"), "second={}", seen[1]);
+        assert!(!second.contains("theme=light"), "second={}", seen[1]);
+        let jar = out.cookie_jar.expect("jar returned");
+        assert_eq!(jar.len(), 3);
+        assert!(jar
+            .iter()
+            .any(|cookie| cookie.name == "sid" && cookie.value == "abc"));
+        let pref = jar
+            .iter()
+            .find(|cookie| cookie.name == "pref")
+            .expect("pref cookie");
+        assert!(pref.expires_at.is_some());
+        assert!(jar
+            .iter()
+            .any(|cookie| cookie.name == "theme" && cookie.value == "light"));
+    }
+
+    #[test]
+    fn pm_send_request_uses_configured_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            thread::sleep(Duration::from_millis(500));
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nlate",
+            );
+            let _ = stream.flush();
+        });
+        let script = format!(
+            r#"
+            let message = "";
+            try {{
+                await pm.sendRequest("http://{addr}/slow");
+            }} catch (e) {{
+                message = String(e && e.message ? e.message : e);
+            }}
+            pm.test("timeout reported", () => {{
+                pm.expect(message.length).to.be.above(0);
+            }});
+            "#,
+            addr = addr
+        );
+        let options = ScriptOptions {
+            cookie_jar: None,
+            send_request_timeout_ms: 100,
+        };
+        let out = run_script_with_options(
+            &script,
+            ScriptPhase::PreRequest,
+            &req(),
+            None,
+            &vars(),
+            3_000,
+            &options,
+        );
+        handle.join().unwrap();
+        assert!(out.error.is_none(), "error={:?}", out.error);
+        assert!(out.tests[0].passed, "{:?}", out.tests[0].error);
+    }
+
+    #[test]
+    fn pm_cookies_api_exposes_response_cookies() {
+        let mut response = resp();
+        response.headers.push((
+            "Set-Cookie".into(),
+            "sid=abc123; Path=/; HttpOnly".into(),
+        ));
+        response
+            .headers
+            .push(("Set-Cookie".into(), "theme=dark; Max-Age=60".into()));
+        let out = run_script(
+            r#"
+            pm.test("pm.cookies api", () => {
+                pm.expect(pm.cookies.has("sid")).to.be.true;
+                pm.expect(pm.cookies.has("nope")).to.be.false;
+                pm.expect(pm.cookies.get("sid")).to.equal("abc123");
+                pm.expect(pm.cookies.get("theme")).to.equal("dark");
+                pm.expect(pm.cookies.get("nope")).to.be.undefined;
+                pm.expect(pm.cookies.toObject()).to.eql({ sid: "abc123", theme: "dark" });
+            });
+            "#,
+            ScriptPhase::Tests,
+            &req(),
+            Some(&response),
+            &vars(),
+            5_000,
+        );
+        assert!(out.error.is_none(), "error={:?}", out.error);
+        assert!(out.tests.iter().all(|t| t.passed), "tests={:?}", out.tests);
+        assert!(out.cookie_jar.is_none());
     }
 }

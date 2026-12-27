@@ -295,6 +295,9 @@ struct RunnerJobOutput {
     mutations: Vec<apilogue_script::VariableMutation>,
     /// `(response_url, Set-Cookie)` records captured during the request (REQ-15).
     set_cookies: Vec<(String, String)>,
+    /// Cookie Jar after the pre-script, main response and tests script
+    /// (SCR-19); `None` when the automatic Cookie Jar is disabled.
+    cookie_jar: Option<Vec<apilogue_core::Cookie>>,
 }
 
 /// Parsed runner data-file summary shown in the runner header.
@@ -3912,6 +3915,18 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    /// Apply the Cookie Jar returned by a script run (`pm.sendRequest`,
+    /// SCR-19) back into app state. Ignored while the automatic jar is off.
+    fn apply_script_cookie_jar(&mut self, jar: &[apilogue_core::Cookie]) {
+        if !self.cookie_jar_enabled {
+            return;
+        }
+        let cookies = jar_from_script(jar, now_unix());
+        if cookies != self.cookies {
+            self.cookies = cookies;
+        }
+    }
+
     pub fn begin_rename(
         &mut self,
         target: RenameTarget,
@@ -5554,8 +5569,16 @@ impl ApilogueApp {
                         cx,
                     );
                 }
-                if this.cookie_jar_enabled && !output.set_cookies.is_empty() {
-                    absorb_set_cookie_records(&mut this.cookies, &output.set_cookies, now_unix());
+                if this.cookie_jar_enabled {
+                    if let Some(jar) = &output.cookie_jar {
+                        this.apply_script_cookie_jar(jar);
+                    } else if !output.set_cookies.is_empty() {
+                        absorb_set_cookie_records(
+                            &mut this.cookies,
+                            &output.set_cookies,
+                            now_unix(),
+                        );
+                    }
                 }
                 this.runner_done += 1;
                 let result = output.result;
@@ -8359,14 +8382,23 @@ impl ApilogueApp {
         if !pre_script.trim().is_empty() {
             let script_req = self.script_request_snapshot(cx);
             let script_vars = self.script_variables_for(active_cid.as_deref(), cx);
-            let outcome = apilogue_script::run_script(
+            let script_options = script_options_for_jar(
+                &self.cookies,
+                self.cookie_jar_enabled,
+                self.timeout_setting(cx).0,
+            );
+            let outcome = apilogue_script::run_script_with_options(
                 &pre_script,
                 apilogue_script::ScriptPhase::PreRequest,
                 &script_req,
                 None,
                 &script_vars,
                 5000,
+                &script_options,
             );
+            if let Some(jar) = &outcome.cookie_jar {
+                self.apply_script_cookie_jar(jar);
+            }
             self.script_logs.extend(outcome.logs);
             self.test_results.extend(outcome.tests);
             if !outcome.mutations.is_empty() {
@@ -8512,6 +8544,7 @@ impl ApilogueApp {
                 };
                 let history_snapshot = history_request;
                 let script_cid = active_cid.clone();
+                let script_send_timeout_ms = timeout_ms;
                 let background = cx.background_spawn(async move { apilogue_http::send(&prepared) });
                 cx.spawn_in(window, async move |this, cx| {
                     let result = background.await;
@@ -8539,14 +8572,23 @@ impl ApilogueApp {
                                     response_size: data.body_bytes_len,
                                 };
                                 let vars = this.script_variables_for(script_cid.as_deref(), cx);
-                                let outcome = apilogue_script::run_script(
+                                let script_options = script_options_for_jar(
+                                    &this.cookies,
+                                    this.cookie_jar_enabled,
+                                    script_send_timeout_ms,
+                                );
+                                let outcome = apilogue_script::run_script_with_options(
                                     &test_script,
                                     apilogue_script::ScriptPhase::Tests,
                                     &test_request,
                                     Some(&script_resp),
                                     &vars,
                                     5000,
+                                    &script_options,
                                 );
+                                if let Some(jar) = &outcome.cookie_jar {
+                                    this.apply_script_cookie_jar(jar);
+                                }
                                 this.script_logs.extend(outcome.logs);
                                 this.test_results.extend(outcome.tests);
                                 if !outcome.mutations.is_empty() {
@@ -11718,6 +11760,75 @@ fn build_snippet_request(
     }
 }
 
+/// Script runtime options with a Cookie Jar snapshot from app state (SCR-19).
+fn script_options_for_jar(
+    jar: &[CookieData],
+    enabled: bool,
+    send_request_timeout_ms: u64,
+) -> apilogue_script::ScriptOptions {
+    apilogue_script::ScriptOptions {
+        cookie_jar: if enabled {
+            Some(jar.iter().map(cookie_from_data).collect())
+        } else {
+            None
+        },
+        send_request_timeout_ms: send_request_timeout_ms.max(50),
+    }
+}
+
+/// Script runtime options with an already-core Cookie Jar (runner thread).
+fn script_options_for_core_jar(
+    jar: &[apilogue_core::Cookie],
+    enabled: bool,
+    send_request_timeout_ms: u64,
+) -> apilogue_script::ScriptOptions {
+    apilogue_script::ScriptOptions {
+        cookie_jar: if enabled {
+            Some(jar.to_vec())
+        } else {
+            None
+        },
+        send_request_timeout_ms: send_request_timeout_ms.max(50),
+    }
+}
+
+/// Normalise a Cookie Jar returned by a script: drop expired entries, keep
+/// chronological order and enforce `MAX_COOKIES`.
+fn jar_from_script(cookies: &[apilogue_core::Cookie], now: i64) -> Vec<CookieData> {
+    let mut data: Vec<CookieData> = cookies
+        .iter()
+        .filter(|cookie| cookie.expires_at.is_none_or(|ts| ts > now))
+        .map(cookie_to_data)
+        .collect();
+    data.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    if data.len() > MAX_COOKIES {
+        let drop_count = data.len() - MAX_COOKIES;
+        data.drain(0..drop_count);
+    }
+    data
+}
+
+/// Absorb HTTP `Set-Cookie` records into a core Cookie Jar (runner thread,
+/// SCR-19); used before running Tests scripts so `pm.sendRequest` sees cookies
+/// set by the main response.
+fn absorb_core_set_cookies(
+    jar: &mut Vec<apilogue_core::Cookie>,
+    records: &[apilogue_http::SetCookieRecord],
+    now: i64,
+) {
+    for record in records {
+        if let Some(cookie) = apilogue_core::parse_set_cookie(&record.value, &record.url, now) {
+            apilogue_core::store_cookie(jar, cookie, now);
+        }
+    }
+    apilogue_core::prune_expired_cookies(jar, now);
+    jar.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    if jar.len() > MAX_COOKIES {
+        let drop_count = jar.len() - MAX_COOKIES;
+        jar.drain(0..drop_count);
+    }
+}
+
 /// Join collection/folder/request script layers in execution order (SCR-02),
 /// skipping layers that are empty or whitespace only.
 fn compose_script(parts: &[&str]) -> String {
@@ -11742,6 +11853,12 @@ fn execute_runner_request(
     let mut mutations: Vec<apilogue_script::VariableMutation> = Vec::new();
     let mut logs: Vec<apilogue_script::ConsoleEntry> = Vec::new();
     let mut tests: Vec<apilogue_script::TestResult> = Vec::new();
+    let mut jar: Vec<apilogue_core::Cookie> = if cookie_jar_enabled {
+        jar_cookies.iter().map(cookie_from_data).collect()
+    } else {
+        Vec::new()
+    };
+    let send_request_timeout_ms = request.timeout_ms.max(50);
     let (headers, _) = parse_headers_text(&request.headers_text);
     let pre_script = compose_script(&[&collection_pre_script, &request.pre_request_script]);
 
@@ -11763,14 +11880,22 @@ fn execute_runner_request(
                 None
             },
         };
-        let outcome = apilogue_script::run_script(
+        let script_options =
+            script_options_for_core_jar(&jar, cookie_jar_enabled, send_request_timeout_ms);
+        let outcome = apilogue_script::run_script_with_options(
             &pre_script,
             apilogue_script::ScriptPhase::PreRequest,
             &pre_req,
             None,
             &script_vars,
             5000,
+            &script_options,
         );
+        if cookie_jar_enabled {
+            if let Some(updated) = &outcome.cookie_jar {
+                jar = updated.clone();
+            }
+        }
         logs.extend(outcome.logs);
         tests.extend(outcome.tests);
         mutations.extend(outcome.mutations.clone());
@@ -11794,6 +11919,7 @@ fn execute_runner_request(
                 },
                 mutations,
                 set_cookies: Vec::new(),
+                cookie_jar: if cookie_jar_enabled { Some(jar) } else { None },
             };
         }
     }
@@ -11827,9 +11953,10 @@ fn execute_runner_request(
     let prepared = match apilogue_core::prepare(&spec, &vars) {
         Ok((mut prepared, _)) => {
             if cookie_jar_enabled {
+                let effective_cookies: Vec<CookieData> = jar.iter().map(cookie_to_data).collect();
                 apply_cookie_jar_to_headers(
                     &mut prepared.headers,
-                    &jar_cookies,
+                    &effective_cookies,
                     &prepared.url,
                     now_unix(),
                 );
@@ -11854,6 +11981,7 @@ fn execute_runner_request(
                 },
                 mutations,
                 set_cookies: Vec::new(),
+                cookie_jar: if cookie_jar_enabled { Some(jar) } else { None },
             }
         }
     };
@@ -11885,8 +12013,12 @@ fn execute_runner_request(
             },
             mutations,
             set_cookies: Vec::new(),
+            cookie_jar: if cookie_jar_enabled { Some(jar) } else { None },
         },
         Ok(data) => {
+            if cookie_jar_enabled && !data.set_cookies.is_empty() {
+                absorb_core_set_cookies(&mut jar, &data.set_cookies, now_unix());
+            }
             let mut result = RunResult {
                 iteration,
                 request_id: request.id.clone(),
@@ -11911,14 +12043,22 @@ fn execute_runner_request(
                     response_time_ms: data.elapsed_ms as u64,
                     response_size: data.body_bytes_len,
                 };
-                let outcome = apilogue_script::run_script(
+                let script_options =
+                    script_options_for_core_jar(&jar, cookie_jar_enabled, send_request_timeout_ms);
+                let outcome = apilogue_script::run_script_with_options(
                     &test_script,
                     apilogue_script::ScriptPhase::Tests,
                     &test_request,
                     Some(&script_resp),
                     &script_vars,
                     5000,
+                    &script_options,
                 );
+                if cookie_jar_enabled {
+                    if let Some(updated) = &outcome.cookie_jar {
+                        jar = updated.clone();
+                    }
+                }
                 logs.extend(outcome.logs);
                 tests.extend(outcome.tests);
                 mutations.extend(outcome.mutations);
@@ -11945,6 +12085,7 @@ fn execute_runner_request(
                 result,
                 mutations,
                 set_cookies,
+                cookie_jar: if cookie_jar_enabled { Some(jar) } else { None },
             }
         }
     }
@@ -12083,7 +12224,8 @@ mod tests {
         request_in, request_matches_filter, response_match_ranges, response_search_analysis,
         restore_draft, restore_trashed_entry_into, search_workspace,
         build_snippet_request, substitute_request_path_vars, absorb_set_cookie_records,
-        apply_cookie_jar_to_headers,
+        apply_cookie_jar_to_headers, absorb_core_set_cookies, jar_from_script,
+        script_options_for_jar, script_options_for_core_jar,
         normalize_cookie_domain_input, normalize_cookie_path_input,
         toast_lifetime_ms, workspace_shortcut, ToastTone,
         WorkspaceShortcut, AuthKind, AuthLocation,
@@ -14419,6 +14561,201 @@ mod tests {
             "pref=dark; Path=/app; Max-Age=3600"
         );
         assert!(output.set_cookies[0].0.ends_with("/app/login"));
+    }
+
+    #[test]
+    fn script_options_share_cookie_jar_and_normalise_script_results() {
+        let jar = vec![
+            CookieData {
+                name: "persistent".into(),
+                value: "p".into(),
+                domain: "a.test".into(),
+                expires_at: Some(2_000),
+                created_at: 2,
+                ..CookieData::default()
+            },
+            CookieData {
+                name: "session".into(),
+                value: "s".into(),
+                domain: "a.test".into(),
+                expires_at: None,
+                created_at: 3,
+                ..CookieData::default()
+            },
+        ];
+        let enabled = script_options_for_jar(&jar, true, 12_000);
+        assert_eq!(enabled.cookie_jar.as_ref().map(|list| list.len()), Some(2));
+        assert_eq!(enabled.send_request_timeout_ms, 12_000);
+        let disabled = script_options_for_jar(&jar, false, 0);
+        assert!(disabled.cookie_jar.is_none());
+        assert_eq!(disabled.send_request_timeout_ms, 50);
+
+        let core = [
+            apilogue_core::Cookie {
+                name: "expired".into(),
+                value: "x".into(),
+                domain: "a.test".into(),
+                host_only: true,
+                path: "/".into(),
+                expires_at: Some(50),
+                secure: false,
+                http_only: false,
+                same_site: None,
+                created_at: 1,
+            },
+            apilogue_core::Cookie {
+                name: "persistent".into(),
+                value: "p".into(),
+                domain: "a.test".into(),
+                host_only: true,
+                path: "/".into(),
+                expires_at: Some(2_000),
+                secure: false,
+                http_only: false,
+                same_site: None,
+                created_at: 2,
+            },
+            apilogue_core::Cookie {
+                name: "session".into(),
+                value: "s".into(),
+                domain: "a.test".into(),
+                host_only: true,
+                path: "/".into(),
+                expires_at: None,
+                secure: false,
+                http_only: false,
+                same_site: None,
+                created_at: 3,
+            },
+        ];
+        let normalised = jar_from_script(&core, 100);
+        assert_eq!(
+            normalised
+                .iter()
+                .map(|cookie| cookie.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["persistent", "session"]
+        );
+        assert!(normalised[0].expires_at.is_some());
+        assert!(normalised[1].is_session());
+        let core_options = script_options_for_core_jar(&core, true, 9_000);
+        assert_eq!(core_options.cookie_jar.as_ref().map(|list| list.len()), Some(3));
+
+        let mut runner_jar = Vec::new();
+        absorb_core_set_cookies(
+            &mut runner_jar,
+            &[
+                apilogue_http::SetCookieRecord {
+                    url: "https://api.example.com/app/login".into(),
+                    value: "sid=abc; Path=/".into(),
+                },
+                apilogue_http::SetCookieRecord {
+                    url: "https://api.example.com/app/login".into(),
+                    value: "bad=1; Domain=evil.com".into(),
+                },
+            ],
+            100,
+        );
+        assert_eq!(runner_jar.len(), 1);
+        assert_eq!(runner_jar[0].name, "sid");
+        assert_eq!(runner_jar[0].path, "/");
+    }
+
+    #[test]
+    fn runner_pre_script_send_request_cookies_feed_main_request() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let responses = [
+                "HTTP/1.1 200 OK\r\nSet-Cookie: sid=runner; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string(),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}".to_string(),
+            ];
+            for response in responses {
+                let (mut stream, _) = listener.accept().expect("accept");
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                    .ok();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                seen.push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+            seen
+        });
+        let request = RequestData {
+            id: "req-pre-cookie".into(),
+            name: "预脚本 Cookie".into(),
+            method: "GET".into(),
+            url: format!("http://{addr}/main"),
+            headers_text: "Accept: application/json".into(),
+            pre_request_script: format!(
+                "const r = await pm.sendRequest(\"http://{addr}/auth\");\npm.test(\"pre cookie\", () => pm.expect(r.code).to.equal(200));"
+            ),
+            timeout_ms: 5_000,
+            ..RequestData::default()
+        };
+        let jar = vec![CookieData {
+            name: "theme".into(),
+            value: "light".into(),
+            domain: "127.0.0.1".into(),
+            host_only: true,
+            path: "/".into(),
+            expires_at: None,
+            created_at: 1,
+            ..CookieData::default()
+        }];
+        let script_vars = apilogue_script::ScriptVariables {
+            environment: BTreeMap::new(),
+            globals: BTreeMap::new(),
+            collection: BTreeMap::new(),
+            iteration_data: BTreeMap::new(),
+            local: BTreeMap::new(),
+        };
+        let output = execute_runner_request(
+            request,
+            String::new(),
+            String::new(),
+            1,
+            BTreeMap::new(),
+            script_vars,
+            jar,
+            true,
+        );
+        let seen = server.join().expect("mock server");
+        assert!(
+            output.result.ok,
+            "error={:?} tests={:?}",
+            output.result.error, output.result.tests
+        );
+        assert!(
+            output.result.tests.iter().all(|test| test.passed),
+            "tests={:?}",
+            output.result.tests
+        );
+        let auth_req = seen[0].to_ascii_lowercase();
+        let main_req = seen[1].to_ascii_lowercase();
+        assert!(auth_req.contains("get /auth"), "auth={}", seen[0]);
+        assert!(
+            auth_req.contains("cookie: theme=light"),
+            "auth={}",
+            seen[0]
+        );
+        assert!(main_req.contains("get /main"), "main={}", seen[1]);
+        assert!(main_req.contains("theme=light"), "main={}", seen[1]);
+        assert!(main_req.contains("sid=runner"), "main={}", seen[1]);
+        let jar = output.cookie_jar.expect("jar returned");
+        assert!(jar
+            .iter()
+            .any(|cookie| cookie.name == "sid" && cookie.value == "runner"));
+        assert!(jar
+            .iter()
+            .any(|cookie| cookie.name == "theme" && cookie.value == "light"));
+        assert!(output.set_cookies.is_empty());
     }
 
     #[test]

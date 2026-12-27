@@ -508,6 +508,28 @@ const __apilogue = (() => {
     body: reqData.body == null ? undefined : reqData.body,
   };
 
+  const responseCookies = (() => {
+    const map = {};
+    const headers = (input.response && input.response.headers) || [];
+    for (const pair of headers) {
+      if (!Array.isArray(pair) || pair.length < 2) continue;
+      if (String(pair[0]).toLowerCase() !== 'set-cookie') continue;
+      const first = String(pair[1]).split(';')[0];
+      const eq = first.indexOf('=');
+      if (eq <= 0) continue;
+      map[first.slice(0, eq).trim()] = first.slice(eq + 1).trim();
+    }
+    return map;
+  })();
+  const cookiesApi = {
+    get: (name) =>
+      Object.prototype.hasOwnProperty.call(responseCookies, String(name))
+        ? responseCookies[String(name)]
+        : undefined,
+    has: (name) => Object.prototype.hasOwnProperty.call(responseCookies, String(name)),
+    toObject: () => Object.assign({}, responseCookies),
+  };
+
   const pmApi = {
     environment: envApi,
     globals: globalsApi,
@@ -520,6 +542,7 @@ const __apilogue = (() => {
     },
     request: request,
     response: buildResponse(input.response),
+    cookies: cookiesApi,
     test: runTest,
     expect: expect,
     sendRequest: pmSendRequest,

@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+apilogue-core = { path = "../apilogue-core" }
 base64 = "0.22"
 hmac = "0.12"
 md-5 = "0.10"
