@@ -23,6 +23,8 @@ pub const STATE_FILE: &str = "state.json";
 pub const DRAFT_FILE: &str = "draft.json";
 pub const STATE_SCHEMA_VERSION: u32 = 1;
 pub const MAX_HISTORY: usize = 50;
+/// Maximum number of soft-deleted items kept in the recycle bin (COL-12).
+pub const MAX_TRASH: usize = 50;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HistoryEntry {
@@ -291,6 +293,49 @@ impl Default for RunnerConfigData {
     }
 }
 
+/// Kind of item kept in the recycle bin (COL-12).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TrashKind {
+    #[default]
+    Request,
+    Folder,
+    Collection,
+}
+
+impl TrashKind {
+    /// Short Chinese label shown in the recycle bin UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            TrashKind::Request => "请求",
+            TrashKind::Folder => "文件夹",
+            TrashKind::Collection => "集合",
+        }
+    }
+}
+
+/// A soft-deleted request / folder / collection kept for restore (COL-12).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TrashEntry {
+    pub id: String,
+    pub kind: TrashKind,
+    /// Display name of the deleted item.
+    pub name: String,
+    /// Original location path (`集合 / 文件夹`) for request / folder entries.
+    pub origin: String,
+    /// Timestamp string shown in the recycle bin.
+    pub deleted_at: String,
+    /// Id of the source collection (request / folder restores).
+    pub collection_id: String,
+    /// Full deleted collection snapshot (`kind == Collection`).
+    pub collection: Option<CollectionData>,
+    /// Deleted folder subtree snapshots, root first (`kind == Folder`).
+    pub folders: Vec<FolderData>,
+    /// Deleted request snapshots (`kind == Request` or `kind == Folder`).
+    pub requests: Vec<RequestData>,
+}
+
 /// Everything persisted between launches. All fields use `#[serde(default)]`
 /// so older files stay readable when new fields are added (DATA-02).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -334,6 +379,8 @@ pub struct AppStateData {
     pub runner: RunnerConfigData,
     /// Local response viewer preferences (RES-17).
     pub response_view: ResponseViewData,
+    /// Soft-deleted items waiting for restore (recycle bin, COL-12).
+    pub trash: Vec<TrashEntry>,
 }
 
 impl Default for AppStateData {
@@ -363,6 +410,7 @@ impl Default for AppStateData {
             active_request: None,
             runner: RunnerConfigData::default(),
             response_view: ResponseViewData::default(),
+            trash: Vec::new(),
         }
     }
 }
@@ -404,6 +452,9 @@ pub fn load_state(dir: &Path) -> Option<AppStateData> {
             if state.history.len() > MAX_HISTORY {
                 state.history.truncate(MAX_HISTORY);
             }
+            if state.trash.len() > MAX_TRASH {
+                state.trash.truncate(MAX_TRASH);
+            }
             secrets::unprotect_state(&mut state, dir);
             Some(state)
         }
@@ -421,6 +472,9 @@ pub fn save_state(dir: &Path, state: &AppStateData) -> io::Result<()> {
     data.schema_version = STATE_SCHEMA_VERSION;
     if data.history.len() > MAX_HISTORY {
         data.history.truncate(MAX_HISTORY);
+    }
+    if data.trash.len() > MAX_TRASH {
+        data.trash.truncate(MAX_TRASH);
     }
     // SEC-01 / DAV-03: never write literal credentials in plaintext.
     secrets::protect_state(&mut data, dir).map_err(io::Error::other)?;
@@ -1057,5 +1111,90 @@ mod tests {
         assert_eq!(loaded.auth.token, "Bearer {{token}}");
         assert_eq!(loaded.webdav.password, "");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trash_entries_roundtrip_encrypts_credentials_and_caps_length() {
+        let dir = temp_dir("trash");
+        let mut state = sample_state();
+        let mut trashed_request = state.collections[0].requests[0].clone();
+        trashed_request.auth = AuthData {
+            kind: "bearer".into(),
+            token: "trash-request-token".into(),
+            ..AuthData::default()
+        };
+        let mut trashed_collection = state.collections[0].clone();
+        trashed_collection.id = "col-trashed".into();
+        trashed_collection.auth = AuthData {
+            kind: "bearer".into(),
+            token: "trash-collection-token".into(),
+            ..AuthData::default()
+        };
+        trashed_collection.variables.push(VariableData {
+            key: "trash_col_secret".into(),
+            value: "trash-collection-secret".into(),
+            description: String::new(),
+            secret: true,
+            enabled: true,
+        });
+        state.trash.push(TrashEntry {
+            id: "trash-req".into(),
+            kind: TrashKind::Request,
+            name: trashed_request.name.clone(),
+            origin: "用户服务".into(),
+            deleted_at: "2026-12-27 10:00".into(),
+            collection_id: "col-users".into(),
+            collection: None,
+            folders: Vec::new(),
+            requests: vec![trashed_request],
+        });
+        state.trash.push(TrashEntry {
+            id: "trash-col".into(),
+            kind: TrashKind::Collection,
+            name: trashed_collection.name.clone(),
+            origin: String::new(),
+            deleted_at: "2026-12-27 10:01".into(),
+            collection_id: trashed_collection.id.clone(),
+            collection: Some(trashed_collection),
+            folders: Vec::new(),
+            requests: Vec::new(),
+        });
+
+        save_state(&dir, &state).unwrap();
+        let raw = fs::read_to_string(dir.join(STATE_FILE)).unwrap();
+        assert!(!raw.contains("trash-request-token"));
+        assert!(!raw.contains("trash-collection-token"));
+        assert!(!raw.contains("trash-collection-secret"));
+        assert!(raw.contains("\"trash_col_secret\""));
+        assert!(raw.contains(secrets::ENC_PREFIX));
+
+        let loaded = load_state(&dir).unwrap();
+        let mut expected = state.clone();
+        expected.schema_version = STATE_SCHEMA_VERSION;
+        assert_eq!(loaded, expected);
+        assert_eq!(loaded.trash.len(), 2);
+        assert_eq!(loaded.trash[0].kind, TrashKind::Request);
+        assert_eq!(loaded.trash[0].requests[0].auth.token, "trash-request-token");
+        assert_eq!(loaded.trash[1].kind, TrashKind::Collection);
+        let restored_col = loaded.trash[1].collection.as_ref().unwrap();
+        assert_eq!(restored_col.auth.token, "trash-collection-token");
+        assert_eq!(restored_col.id, "col-trashed");
+        let _ = fs::remove_dir_all(&dir);
+
+        // Saving trims oversized recycle bins to MAX_TRASH (newest kept at the front).
+        let dir2 = temp_dir("trash-cap");
+        let mut crowded = AppStateData::default();
+        for i in 0..(MAX_TRASH + 5) {
+            crowded.trash.push(TrashEntry {
+                id: format!("t{i}"),
+                ..TrashEntry::default()
+            });
+        }
+        save_state(&dir2, &crowded).unwrap();
+        let loaded = load_state(&dir2).unwrap();
+        assert_eq!(loaded.trash.len(), MAX_TRASH);
+        assert_eq!(loaded.trash[0].id, "t0");
+        assert_eq!(loaded.trash[MAX_TRASH - 1].id, format!("t{}", MAX_TRASH - 1));
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

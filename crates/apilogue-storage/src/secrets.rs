@@ -255,6 +255,34 @@ fn unprotect_auth(auth: &mut crate::AuthData, vault: &platform::Vault) {
     }
 }
 
+fn protect_collection(
+    collection: &mut crate::CollectionData,
+    vault: &platform::Vault,
+) -> Result<(), String> {
+    protect_auth(&mut collection.auth, vault)?;
+    for var in &mut collection.variables {
+        if var.secret {
+            protect_value(&mut var.value, vault)?;
+        }
+    }
+    for request in &mut collection.requests {
+        protect_auth(&mut request.auth, vault)?;
+    }
+    Ok(())
+}
+
+fn unprotect_collection(collection: &mut crate::CollectionData, vault: &platform::Vault) {
+    unprotect_auth(&mut collection.auth, vault);
+    for var in &mut collection.variables {
+        if var.secret {
+            unprotect_value(&mut var.value, vault);
+        }
+    }
+    for request in &mut collection.requests {
+        unprotect_auth(&mut request.auth, vault);
+    }
+}
+
 /// Encrypt the auth block of an unsaved request draft (COL-08).
 pub(crate) fn protect_request_auth(auth: &mut crate::AuthData, dir: &Path) -> Result<(), String> {
     let vault = platform::Vault::load_or_create(dir)?;
@@ -287,18 +315,19 @@ pub(crate) fn protect_state(state: &mut AppStateData, dir: &Path) -> Result<(), 
         }
     }
     for collection in &mut state.collections {
-        protect_auth(&mut collection.auth, &vault)?;
-        for var in &mut collection.variables {
-            if var.secret {
-                protect_value(&mut var.value, &vault)?;
-            }
-        }
-        for request in &mut collection.requests {
-            protect_auth(&mut request.auth, &vault)?;
-        }
+        protect_collection(collection, &vault)?;
     }
     for entry in &mut state.history {
         if let Some(request) = &mut entry.request {
+            protect_auth(&mut request.auth, &vault)?;
+        }
+    }
+    // COL-12: recycle-bin snapshots must not persist literal credentials.
+    for item in &mut state.trash {
+        if let Some(collection) = &mut item.collection {
+            protect_collection(collection, &vault)?;
+        }
+        for request in &mut item.requests {
             protect_auth(&mut request.auth, &vault)?;
         }
     }
@@ -329,18 +358,18 @@ pub(crate) fn unprotect_state(state: &mut AppStateData, dir: &Path) {
         }
     }
     for collection in &mut state.collections {
-        unprotect_auth(&mut collection.auth, &vault);
-        for var in &mut collection.variables {
-            if var.secret {
-                unprotect_value(&mut var.value, &vault);
-            }
-        }
-        for request in &mut collection.requests {
-            unprotect_auth(&mut request.auth, &vault);
-        }
+        unprotect_collection(collection, &vault);
     }
     for entry in &mut state.history {
         if let Some(request) = &mut entry.request {
+            unprotect_auth(&mut request.auth, &vault);
+        }
+    }
+    for item in &mut state.trash {
+        if let Some(collection) = &mut item.collection {
+            unprotect_collection(collection, &vault);
+        }
+        for request in &mut item.requests {
             unprotect_auth(&mut request.auth, &vault);
         }
     }

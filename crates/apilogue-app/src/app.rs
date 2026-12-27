@@ -14,7 +14,8 @@ use apilogue_storage::{
     apply_bundle, bundle_from_state, bundle_to_json, parse_bundle_json, AppStateData, AuthData,
     BundleApplySummary, BundleData, BundleExportOptions, BundleImportMode, CollectionData,
     EnvironmentData, FolderData, FormFieldData, HistoryEntry, RequestData, RequestDraftData,
-    ResponseLayout, ResponseViewData, RunnerConfigData, VariableData, WebDavData, MAX_HISTORY,
+    ResponseLayout, ResponseViewData, RunnerConfigData, TrashEntry, TrashKind, VariableData,
+    WebDavData, MAX_HISTORY,
 };
 use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -919,6 +920,12 @@ pub struct ApilogueApp {
     pub sync_logs: Vec<SyncLogEntry>,
     /// Collections + saved requests shown in the sidebar tree (source of truth).
     pub collections: Vec<CollectionData>,
+    /// Soft-deleted requests / folders / collections kept for restore (COL-12).
+    pub trash: Vec<TrashEntry>,
+    /// Whether the recycle bin modal is open (session only).
+    pub show_trash: bool,
+    /// Feedback banner inside the recycle bin modal (success, message).
+    pub trash_feedback: Option<(bool, String)>,
     /// Quick filter text for the collection tree (COL-09, session only).
     pub tree_filter_input: Entity<InputState>,
     /// Request ids of the open tabs, in tab order.
@@ -1675,6 +1682,9 @@ impl ApilogueApp {
             sync_status: SyncStatus::Idle,
             sync_logs: Vec::new(),
             collections,
+            trash: saved.trash,
+            show_trash: false,
+            trash_feedback: None,
             tree_filter_input,
             open_tabs,
             active_request,
@@ -2154,6 +2164,22 @@ impl ApilogueApp {
         if was_active {
             self.sync_active_request_from_editor(cx);
         }
+        // COL-12: soft-delete — keep the full collection snapshot in the recycle bin.
+        let trashed = {
+            let collection = self.collections[pos].clone();
+            TrashEntry {
+                id: new_id("trash"),
+                kind: TrashKind::Collection,
+                name: collection.name.clone(),
+                origin: String::new(),
+                deleted_at: now_display(),
+                collection_id: collection.id.clone(),
+                collection: Some(collection),
+                folders: Vec::new(),
+                requests: Vec::new(),
+            }
+        };
+        self.push_trash(trashed);
         let old_active_idx = self
             .open_tabs
             .iter()
@@ -2603,6 +2629,47 @@ impl ApilogueApp {
             .open_tabs
             .iter()
             .position(|t| Some(t) == self.active_request.as_ref());
+        // COL-12: soft-delete — keep the folder subtree + its requests for restore.
+        let trashed = {
+            let collection = &self.collections[ci];
+            let root = collection
+                .folders
+                .iter()
+                .find(|f| f.id == folder_id)
+                .cloned();
+            root.map(|root| {
+                let parent_path = folder_path_names(&collection.folders, root.parent_id.as_deref());
+                let origin = if parent_path.is_empty() {
+                    collection.name.clone()
+                } else {
+                    format!("{} / {}", collection.name, parent_path.join(" / "))
+                };
+                let folders: Vec<FolderData> = folder_ids
+                    .iter()
+                    .filter_map(|fid| collection.folders.iter().find(|f| &f.id == fid).cloned())
+                    .collect();
+                let requests: Vec<RequestData> = collection
+                    .requests
+                    .iter()
+                    .filter(|r| removed_requests.contains(&r.id))
+                    .cloned()
+                    .collect();
+                TrashEntry {
+                    id: new_id("trash"),
+                    kind: TrashKind::Folder,
+                    name: root.name.clone(),
+                    origin,
+                    deleted_at: now_display(),
+                    collection_id: collection.id.clone(),
+                    collection: None,
+                    folders,
+                    requests,
+                }
+            })
+        };
+        if let Some(entry) = trashed {
+            self.push_trash(entry);
+        }
         self.collections[ci]
             .folders
             .retain(|f| !folder_ids.contains(&f.id));
@@ -2925,6 +2992,29 @@ impl ApilogueApp {
             .iter()
             .position(|r| r.id == id)
             .unwrap_or(0);
+        // COL-12: soft-delete — keep a request snapshot in the recycle bin.
+        let trashed = {
+            let collection = &self.collections[ci];
+            let req = collection.requests[ri].clone();
+            let folder_path = folder_path_names(&collection.folders, req.folder_id.as_deref());
+            let origin = if folder_path.is_empty() {
+                collection.name.clone()
+            } else {
+                format!("{} / {}", collection.name, folder_path.join(" / "))
+            };
+            TrashEntry {
+                id: new_id("trash"),
+                kind: TrashKind::Request,
+                name: req.name.clone(),
+                origin,
+                deleted_at: now_display(),
+                collection_id: collection.id.clone(),
+                collection: None,
+                folders: Vec::new(),
+                requests: vec![req],
+            }
+        };
+        self.push_trash(trashed);
         self.collections[ci].requests.remove(ri);
         let tab_pos = self.open_tabs.iter().position(|t| t == id);
         if let Some(tp) = tab_pos {
@@ -2951,6 +3041,83 @@ impl ApilogueApp {
                 }
             }
         }
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Push a recycle-bin entry (newest first) and cap the list (COL-12).
+    fn push_trash(&mut self, entry: TrashEntry) {
+        self.trash.insert(0, entry);
+        if self.trash.len() > apilogue_storage::MAX_TRASH {
+            self.trash.truncate(apilogue_storage::MAX_TRASH);
+        }
+    }
+
+    /// Open the recycle bin modal (COL-12).
+    pub fn open_trash(&mut self, cx: &mut Context<Self>) {
+        self.show_trash = true;
+        self.trash_feedback = None;
+        self.show_response_view = false;
+        self.show_tab_menu = false;
+        self.context_menu = None;
+        cx.notify();
+    }
+
+    pub fn close_trash(&mut self, cx: &mut Context<Self>) {
+        if self.show_trash {
+            self.show_trash = false;
+            self.trash_feedback = None;
+            cx.notify();
+        }
+    }
+
+    /// Restore a recycle-bin entry back into the collection tree (COL-12).
+    pub fn restore_trash_entry(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(entry) = self.trash.get(index).cloned() else {
+            return;
+        };
+        match restore_trashed_entry_into(&mut self.collections, &entry) {
+            Ok(done) => {
+                if index < self.trash.len() {
+                    self.trash.remove(index);
+                }
+                if let Some(cid) = &done.collection_id {
+                    self.collapsed_collections.retain(|c| c != cid);
+                }
+                for fid in &done.expand_folders {
+                    self.collapsed_folders.retain(|f| f != fid);
+                }
+                self.trash_feedback = Some((true, done.message));
+                self.persist(cx);
+            }
+            Err(message) => {
+                self.trash_feedback = Some((false, message));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Permanently remove one recycle-bin entry (COL-12).
+    pub fn permanently_delete_trash_entry(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.trash.len() {
+            let entry = self.trash.remove(index);
+            self.trash_feedback = Some((
+                true,
+                format!("已永久删除{}「{}」", entry.kind.label(), entry.name),
+            ));
+            self.persist(cx);
+            cx.notify();
+        }
+    }
+
+    /// Permanently clear the whole recycle bin (COL-12).
+    pub fn empty_trash(&mut self, cx: &mut Context<Self>) {
+        if self.trash.is_empty() {
+            return;
+        }
+        let count = self.trash.len();
+        self.trash.clear();
+        self.trash_feedback = Some((true, format!("已清空回收站（{count} 项）")));
         self.persist(cx);
         cx.notify();
     }
@@ -5936,6 +6103,7 @@ impl ApilogueApp {
                 delay_ms: parse_runner_delay(&self.runner_delay_input.read(cx).value()),
             },
             response_view: normalized_response_view(self.response_view.clone()),
+            trash: self.trash.clone(),
         }
     }
 
@@ -7095,6 +7263,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let trash_modal = if self.show_trash {
+            Some(screens::workspace::trash_modal(self, &t, cx))
+        } else {
+            None
+        };
 
         let mut root = div()
             .id("app-root")
@@ -7119,6 +7292,9 @@ impl Render for ApilogueApp {
                         if this.show_unsaved_prompt {
                             cx.stop_propagation();
                             this.cancel_unsaved(cx);
+                        } else if this.show_trash {
+                            cx.stop_propagation();
+                            this.close_trash(cx);
                         } else if this.show_tab_menu {
                             cx.stop_propagation();
                             this.close_tab_menu(cx);
@@ -7176,6 +7352,9 @@ impl Render for ApilogueApp {
             root = root.child(overlay);
         }
         if let Some(modal) = unsaved_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = trash_modal {
             root = root.child(modal);
         }
         root
@@ -8146,6 +8325,223 @@ fn restore_draft(collections: &mut [CollectionData], draft: &RequestDraftData) -
     false
 }
 
+/// Result of restoring one recycle-bin entry (COL-12).
+#[derive(Debug)]
+struct TrashRestore {
+    message: String,
+    collection_id: Option<String>,
+    expand_folders: Vec<String>,
+}
+
+/// `folder_id` plus all its ancestors (cycle-safe, at most 32 levels).
+fn folder_ancestors_with_self(folders: &[FolderData], folder_id: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = Some(folder_id.to_string());
+    while let Some(id) = current {
+        if out.contains(&id) || out.len() >= 32 {
+            break;
+        }
+        let Some(folder) = folders.iter().find(|f| f.id == id) else {
+            break;
+        };
+        out.push(id);
+        current = folder.parent_id.clone();
+    }
+    out
+}
+
+/// Restore a trashed request into its original collection (COL-12).
+fn restore_trashed_request_into(
+    collections: &mut [CollectionData],
+    entry: &TrashEntry,
+) -> Result<TrashRestore, String> {
+    let Some(mut req) = entry.requests.first().cloned() else {
+        return Err("回收站条目缺少请求数据".into());
+    };
+    let Some(collection) = collections
+        .iter_mut()
+        .find(|c| c.id == entry.collection_id)
+    else {
+        return Err(format!(
+            "无法恢复请求「{}」：所属集合已不存在",
+            entry.name
+        ));
+    };
+    if collection.requests.iter().any(|r| r.id == req.id) {
+        return Err(format!("无法恢复请求「{}」：同 ID 请求已存在", entry.name));
+    }
+    let kept_folder = req
+        .folder_id
+        .clone()
+        .filter(|fid| collection.folders.iter().any(|f| &f.id == fid));
+    let moved_to_root = req.folder_id.is_some() && kept_folder.is_none();
+    req.folder_id = kept_folder.clone();
+    collection.requests.push(req);
+
+    let collection_id = collection.id.clone();
+    let mut path = collection.name.clone();
+    let mut expand_folders = Vec::new();
+    if let Some(fid) = kept_folder.as_deref() {
+        let names = folder_path_names(&collection.folders, Some(fid));
+        if !names.is_empty() {
+            path.push_str(" / ");
+            path.push_str(&names.join(" / "));
+        }
+        expand_folders = folder_ancestors_with_self(&collection.folders, fid);
+    }
+    let suffix = if moved_to_root {
+        "（原文件夹已不存在，已恢复到集合根目录）"
+    } else {
+        ""
+    };
+    Ok(TrashRestore {
+        message: format!("已恢复请求「{}」到 {}{}", entry.name, path, suffix),
+        collection_id: Some(collection_id),
+        expand_folders,
+    })
+}
+
+/// Restore a trashed folder subtree (folders + requests) (COL-12).
+fn restore_trashed_folder_into(
+    collections: &mut [CollectionData],
+    entry: &TrashEntry,
+) -> Result<TrashRestore, String> {
+    let Some(root) = entry.folders.first().cloned() else {
+        return Err("回收站条目缺少文件夹数据".into());
+    };
+    let Some(collection) = collections
+        .iter_mut()
+        .find(|c| c.id == entry.collection_id)
+    else {
+        return Err(format!(
+            "无法恢复文件夹「{}」：所属集合已不存在",
+            entry.name
+        ));
+    };
+    if entry
+        .folders
+        .iter()
+        .any(|f| collection.folders.iter().any(|x| x.id == f.id))
+    {
+        return Err(format!(
+            "无法恢复文件夹「{}」：同 ID 文件夹已存在",
+            entry.name
+        ));
+    }
+    // The parent folder may have been deleted afterwards → fall back to collection root.
+    let parent_ok = root
+        .parent_id
+        .as_ref()
+        .is_some_and(|pid| collection.folders.iter().any(|f| &f.id == pid));
+    let parent_reset = root.parent_id.is_some() && !parent_ok;
+    let origin_path = if parent_ok {
+        let names = folder_path_names(&collection.folders, root.parent_id.as_deref());
+        if names.is_empty() {
+            collection.name.clone()
+        } else {
+            format!("{} / {}", collection.name, names.join(" / "))
+        }
+    } else {
+        collection.name.clone()
+    };
+    for (i, folder) in entry.folders.iter().enumerate() {
+        let mut folder = folder.clone();
+        if i == 0 && parent_reset {
+            folder.parent_id = None;
+        }
+        collection.folders.push(folder);
+    }
+    let restored_folders = entry.folders.len();
+    let existing_request_ids: Vec<String> =
+        collection.requests.iter().map(|r| r.id.clone()).collect();
+    let folder_ids: Vec<String> = collection.folders.iter().map(|f| f.id.clone()).collect();
+    let mut restored_requests = 0usize;
+    for req in &entry.requests {
+        if existing_request_ids.contains(&req.id) {
+            continue;
+        }
+        let mut req = req.clone();
+        if req
+            .folder_id
+            .as_deref()
+            .is_some_and(|fid| !folder_ids.iter().any(|id| id == fid))
+        {
+            req.folder_id = None;
+        }
+        collection.requests.push(req);
+        restored_requests += 1;
+    }
+
+    let collection_id = collection.id.clone();
+    let mut expand_folders: Vec<String> = entry.folders.iter().map(|f| f.id.clone()).collect();
+    let root_parent = collection
+        .folders
+        .iter()
+        .find(|f| f.id == root.id)
+        .and_then(|f| f.parent_id.clone());
+    if let Some(pid) = &root_parent {
+        expand_folders.extend(folder_ancestors_with_self(&collection.folders, pid));
+    }
+    let suffix = if parent_reset {
+        "（原父文件夹已不存在，已恢复到集合根目录）"
+    } else {
+        ""
+    };
+    Ok(TrashRestore {
+        message: format!(
+            "已恢复文件夹「{}」到 {}（{} 个文件夹、{} 个请求）{}",
+            entry.name, origin_path, restored_folders, restored_requests, suffix
+        ),
+        collection_id: Some(collection_id),
+        expand_folders,
+    })
+}
+
+/// Restore a trashed collection snapshot (COL-12).
+fn restore_trashed_collection_into(
+    collections: &mut Vec<CollectionData>,
+    entry: &TrashEntry,
+) -> Result<TrashRestore, String> {
+    let Some(mut collection) = entry.collection.clone() else {
+        return Err("回收站条目缺少集合数据".into());
+    };
+    let original_name = collection.name.clone();
+    let requests = collection.requests.len();
+    let folders = collection.folders.len();
+    let mut renamed = false;
+    if collections.iter().any(|c| c.id == collection.id) {
+        collection.id = new_id("col");
+        renamed = true;
+    }
+    let id = collection.id.clone();
+    collections.push(collection);
+    let suffix = if renamed {
+        "（原集合 ID 已被占用，已生成新 ID）"
+    } else {
+        ""
+    };
+    Ok(TrashRestore {
+        message: format!(
+            "已恢复集合「{}」（{} 个请求、{} 个文件夹）{}",
+            original_name, requests, folders, suffix
+        ),
+        collection_id: Some(id),
+        expand_folders: Vec::new(),
+    })
+}
+
+/// Dispatch restore by recycle-bin entry kind (COL-12).
+fn restore_trashed_entry_into(
+    collections: &mut Vec<CollectionData>,
+    entry: &TrashEntry,
+) -> Result<TrashRestore, String> {
+    match entry.kind {
+        TrashKind::Request => restore_trashed_request_into(collections, entry),
+        TrashKind::Folder => restore_trashed_folder_into(collections, entry),
+        TrashKind::Collection => restore_trashed_collection_into(collections, entry),
+    }
+}
+
 /// Clamp persisted response viewer settings to supported values (RES-17 / UX-02).
 fn normalized_response_view(mut view: ResponseViewData) -> ResponseViewData {
     if !(10..=18).contains(&view.font_size) {
@@ -8694,8 +9090,8 @@ mod tests {
         next_tab_index, normalized_response_view, parse_headers_text, parse_runner_delay,
         postman_auth_to_auth_data, postman_collection_file_name, postman_environment_file_name,
         request_in, request_matches_filter, response_match_ranges, response_search_analysis,
-        restore_draft, search_workspace, AuthKind, AuthLocation, HistoryEntry, RunResult,
-        SearchAction, SearchKind, VariableData,
+        restore_draft, restore_trashed_entry_into, search_workspace, AuthKind, AuthLocation,
+        HistoryEntry, RunResult, SearchAction, SearchKind, VariableData,
     };
     use apilogue_storage::{BundleApplySummary, EnvironmentData, FolderData};
     use apilogue_core::{
@@ -8704,7 +9100,7 @@ mod tests {
     };
     use apilogue_storage::{
         AuthData, CollectionData, FormFieldData, RequestData, RequestDraftData, ResponseLayout,
-        ResponseViewData,
+        ResponseViewData, TrashEntry, TrashKind,
     };
     use std::collections::{BTreeMap, HashSet};
 
@@ -10085,6 +10481,116 @@ mod tests {
             .expect("valid query")
             .expect("non-empty query");
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn trash_restore_handles_request_folder_and_collection_entries() {
+        let mut collections = default_collections();
+        // Request restore back into its collection.
+        let req = request_in(&collections, "req-users-create")
+            .unwrap()
+            .clone();
+        collections[0].requests.retain(|r| r.id != "req-users-create");
+        let req_entry = TrashEntry {
+            id: "t-req".into(),
+            kind: TrashKind::Request,
+            name: req.name.clone(),
+            origin: "用户服务".into(),
+            collection_id: "col-users".into(),
+            requests: vec![req.clone()],
+            ..TrashEntry::default()
+        };
+        let done =
+            restore_trashed_entry_into(&mut collections, &req_entry).expect("restore request");
+        assert!(done.message.contains("已恢复请求"), "{}", done.message);
+        assert_eq!(done.collection_id.as_deref(), Some("col-users"));
+        assert!(request_in(&collections, "req-users-create").is_some());
+
+        // Request whose origin collection is gone reports a clear error.
+        let mut missing = req_entry.clone();
+        missing.collection_id = "col-gone".into();
+        let err = restore_trashed_entry_into(&mut collections, &missing).unwrap_err();
+        assert!(err.contains("所属集合已不存在"), "{err}");
+
+        // Folder restore brings back the subtree, falling back to root when
+        // the original parent folder is gone.
+        let root = FolderData {
+            id: "fld-trash-root".into(),
+            name: "已删文件夹".into(),
+            parent_id: Some("fld-missing-parent".into()),
+            ..FolderData::default()
+        };
+        let child = FolderData {
+            id: "fld-trash-child".into(),
+            name: "子文件夹".into(),
+            parent_id: Some("fld-trash-root".into()),
+            ..FolderData::default()
+        };
+        let mut folder_req = req.clone();
+        folder_req.id = "req-in-folder".into();
+        folder_req.name = "文件夹请求".into();
+        folder_req.folder_id = Some("fld-trash-child".into());
+        let folder_entry = TrashEntry {
+            id: "t-folder".into(),
+            kind: TrashKind::Folder,
+            name: "已删文件夹".into(),
+            origin: "用户服务".into(),
+            collection_id: "col-users".into(),
+            folders: vec![root, child],
+            requests: vec![folder_req],
+            ..TrashEntry::default()
+        };
+        let done =
+            restore_trashed_entry_into(&mut collections, &folder_entry).expect("restore folder");
+        assert!(done.message.contains("已恢复文件夹"), "{}", done.message);
+        let col = collections.iter().find(|c| c.id == "col-users").unwrap();
+        let restored_root = col
+            .folders
+            .iter()
+            .find(|f| f.id == "fld-trash-root")
+            .unwrap();
+        assert_eq!(restored_root.parent_id, None);
+        assert!(col
+            .folders
+            .iter()
+            .any(|f| f.id == "fld-trash-child"
+                && f.parent_id.as_deref() == Some("fld-trash-root")));
+        let restored_req = col
+            .requests
+            .iter()
+            .find(|r| r.id == "req-in-folder")
+            .unwrap();
+        assert_eq!(restored_req.folder_id.as_deref(), Some("fld-trash-child"));
+        assert!(done.expand_folders.contains(&"fld-trash-root".to_string()));
+        assert!(done.expand_folders.contains(&"fld-trash-child".to_string()));
+
+        // Collection restore re-adds the snapshot, regenerating an id on collision.
+        let snapshot = collections
+            .iter()
+            .find(|c| c.id == "col-orders")
+            .cloned()
+            .unwrap();
+        collections.retain(|c| c.id != "col-orders");
+        let col_entry = TrashEntry {
+            id: "t-col".into(),
+            kind: TrashKind::Collection,
+            name: snapshot.name.clone(),
+            collection_id: snapshot.id.clone(),
+            collection: Some(snapshot.clone()),
+            ..TrashEntry::default()
+        };
+        let before = collections.len();
+        let done =
+            restore_trashed_entry_into(&mut collections, &col_entry).expect("restore collection");
+        assert!(done.message.contains("已恢复集合"), "{}", done.message);
+        assert_eq!(collections.len(), before + 1);
+        assert_eq!(done.collection_id.as_deref(), Some("col-orders"));
+        assert!(collections.iter().any(|c| c.id == "col-orders"));
+        let done = restore_trashed_entry_into(&mut collections, &col_entry).expect("restore copy");
+        let new_id = done.collection_id.clone().unwrap();
+        assert_ne!(new_id, "col-orders");
+        assert!(done.message.contains("新 ID"), "{}", done.message);
+        assert_eq!(collections.len(), before + 2);
     }
 }
 

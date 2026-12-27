@@ -10,6 +10,7 @@ use crate::app::{
 };
 use apilogue_storage::{
     CollectionData, FolderData, HistoryEntry, RequestData, ResponseLayout, ResponseViewData,
+    TrashKind,
 };
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
@@ -550,6 +551,26 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
                             }))
                             .child(icon_btn(Ic::Terminal, t.text_muted, 13., 24., t.panel_2)),
                     )
+                    .child({
+                        let trash_empty = app.trash.is_empty();
+                        let mut open = div()
+                            .id("trash-open")
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.open_trash(cx)))
+                            .child(icon_btn(
+                                Ic::Trash,
+                                if trash_empty { t.text_muted } else { t.warn_text },
+                                13.,
+                                24.,
+                                t.panel_2,
+                            ));
+                        if !trash_empty {
+                            open = open.child(count_badge(&t, &app.trash.len().to_string()));
+                        }
+                        open
+                    })
                     .child(
                         div()
                             .id("col-new")
@@ -6353,6 +6374,264 @@ pub fn unsaved_prompt_modal(
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(|this, _, _, cx| this.cancel_unsaved(cx)),
+        )
+        .child(panel)
+        .into_any_element()
+}
+
+/// Modal listing soft-deleted requests / folders / collections (COL-12).
+pub fn trash_modal(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+
+    let header = row()
+        .justify_between()
+        .px(px(16.))
+        .pt(px(14.))
+        .pb(px(10.))
+        .child(
+            row()
+                .gap(px(10.))
+                .child(icon_box(Ic::Trash, t.warn_text, 16., 32., 9., t.warn_soft))
+                .child(
+                    col()
+                        .gap(px(2.))
+                        .child(
+                            row()
+                                .gap(px(8.))
+                                .child(bold("回收站", 14., t.text))
+                                .child(count_badge(&t, &app.trash.len().to_string())),
+                        )
+                        .child(normal(
+                            "删除的请求、文件夹与集合会先保留在这里，可随时恢复",
+                            11.,
+                            t.text_muted,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .id("trash-close-x")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.close_trash(cx)))
+                .child(icon_btn(Ic::Close, t.text_muted, 12., 24., t.panel_2)),
+        );
+
+    let feedback: Option<AnyElement> = app.trash_feedback.as_ref().map(|(ok, message)| {
+        let (fg, bg, border, ic) = if *ok {
+            (t.ok_text, t.ok_soft, alpha_hex(0x34d399, 0.28), Ic::Check)
+        } else {
+            (t.danger_text, t.danger_soft, alpha_hex(0xf87171, 0.28), Ic::Alert)
+        };
+        row()
+            .mx(px(16.))
+            .mb(px(10.))
+            .px(px(10.))
+            .py(px(8.))
+            .gap(px(7.))
+            .rounded(px(8.))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .child(icon(ic, fg, 13.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(paragraph(message.clone(), 11., fg)),
+            )
+            .into_any_element()
+    });
+
+    let body: AnyElement = if app.trash.is_empty() {
+        col()
+            .h(px(200.))
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .child(icon_box(Ic::Trash, t.text_faint, 22., 48., 12., t.panel_2))
+            .child(semibold("回收站为空", 12.5, t.text_2))
+            .child(normal(
+                "删除请求、文件夹或集合后，它们会出现在这里",
+                11.,
+                t.text_faint,
+            ))
+            .into_any_element()
+    } else {
+        let list_h = ((app.trash.len() as f32) * 78.0 + 8.0).clamp(120., 360.);
+        let mut list = col().py(px(4.));
+        for (idx, entry) in app.trash.iter().enumerate() {
+            let (ic, fg, bg) = match entry.kind {
+                TrashKind::Request => (Ic::File, t.text_muted, t.panel_2),
+                TrashKind::Folder => (Ic::Folder, t.accent_text, t.accent_soft),
+                TrashKind::Collection => (Ic::Layers, t.accent_text, t.accent_soft),
+            };
+            let detail = match entry.kind {
+                TrashKind::Request => {
+                    format!("来自 {} · 删除于 {}", entry.origin, entry.deleted_at)
+                }
+                TrashKind::Folder => format!(
+                    "来自 {} · {} 个文件夹、{} 个请求 · 删除于 {}",
+                    entry.origin,
+                    entry.folders.len(),
+                    entry.requests.len(),
+                    entry.deleted_at
+                ),
+                TrashKind::Collection => {
+                    let (requests, folders) = entry
+                        .collection
+                        .as_ref()
+                        .map(|c| (c.requests.len(), c.folders.len()))
+                        .unwrap_or((0, 0));
+                    format!(
+                        "{} 个请求、{} 个文件夹 · 删除于 {}",
+                        requests, folders, entry.deleted_at
+                    )
+                }
+            };
+            let restore_id = SharedString::from(format!("trash-restore-{idx}"));
+            let purge_id = SharedString::from(format!("trash-delete-{idx}"));
+            list = list.child(
+                row()
+                    .h(px(74.))
+                    .mx(px(8.))
+                    .px(px(8.))
+                    .gap(px(10.))
+                    .rounded(px(8.))
+                    .hover(move |s| s.bg(t.panel_2))
+                    .border_b_1()
+                    .border_color(t.line)
+                    .child(icon_box(ic, fg, 14., 30., 8., bg))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(3.))
+                            .child(
+                                row()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .min_w(px(0.))
+                                            .overflow_hidden()
+                                            .child(
+                                                semibold(entry.name.clone(), 12., t.text)
+                                                    .truncate(),
+                                            ),
+                                    )
+                                    .child(pill(&t, Tone::Neutral, None, entry.kind.label())),
+                            )
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .overflow_hidden()
+                                    .child(normal(detail, 10.5, t.text_muted).truncate()),
+                            ),
+                    )
+                    .child(
+                        button(&t, BtnKind::Soft, Some(Ic::Refresh), "恢复", 28., true)
+                            .id(restore_id)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.restore_trash_entry(idx, cx)
+                            })),
+                    )
+                    .child(
+                        button(&t, BtnKind::DangerSoft, Some(Ic::Trash), "永久删除", 28., true)
+                            .id(purge_id)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.permanently_delete_trash_entry(idx, cx)
+                            })),
+                    ),
+            );
+        }
+        div()
+            .h(px(list_h))
+            .mx(px(8.))
+            .child(
+                div()
+                    .id("trash-list-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .child(list),
+            )
+            .into_any_element()
+    };
+
+    let mut footer_actions = row().gap(px(8.));
+    if !app.trash.is_empty() {
+        footer_actions = footer_actions.child(
+            button(&t, BtnKind::DangerSoft, Some(Ic::Trash), "清空回收站", 32., false)
+                .id("trash-empty")
+                .on_click(cx.listener(|this, _, _, cx| this.empty_trash(cx))),
+        );
+    }
+    footer_actions = footer_actions.child(
+        button(&t, BtnKind::Secondary, None, "关闭", 32., false)
+            .id("trash-close")
+            .on_click(cx.listener(|this, _, _, cx| this.close_trash(cx))),
+    );
+    let footer = row()
+        .justify_between()
+        .gap(px(12.))
+        .px(px(16.))
+        .pt(px(12.))
+        .pb(px(14.))
+        .child(
+            div().flex_1().min_w(px(0.)).child(paragraph(
+                "恢复会把条目放回原集合（原文件夹已不存在时回到集合根目录）；永久删除后无法恢复。",
+                10.5,
+                t.text_faint,
+            )),
+        )
+        .child(footer_actions);
+
+    let panel = col()
+        .w(px(680.))
+        .rounded(px(14.))
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.line)
+        .overflow_hidden()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .child(header);
+    let panel = if let Some(feedback) = feedback {
+        panel.child(feedback)
+    } else {
+        panel
+    };
+    let panel = panel.child(body).child(footer);
+
+    div()
+        .id("trash-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x040912a6))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.close_trash(cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.close_trash(cx);
+            }),
         )
         .child(panel)
         .into_any_element()
