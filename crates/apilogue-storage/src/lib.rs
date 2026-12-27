@@ -11,6 +11,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 mod bundle;
+mod secrets;
 
 pub use bundle::{
     apply_bundle, bundle_from_state, bundle_to_json, parse_bundle_json, BundleApplySummary,
@@ -349,6 +350,7 @@ pub fn load_state(dir: &Path) -> Option<AppStateData> {
             if state.history.len() > MAX_HISTORY {
                 state.history.truncate(MAX_HISTORY);
             }
+            secrets::unprotect_state(&mut state, dir);
             Some(state)
         }
         Err(err) => {
@@ -366,6 +368,8 @@ pub fn save_state(dir: &Path, state: &AppStateData) -> io::Result<()> {
     if data.history.len() > MAX_HISTORY {
         data.history.truncate(MAX_HISTORY);
     }
+    // SEC-01 / DAV-03: never write literal credentials in plaintext.
+    secrets::protect_state(&mut data, dir).map_err(io::Error::other)?;
     let bytes = serde_json::to_vec_pretty(&data).map_err(io::Error::other)?;
     atomic_write(&state_path(dir), &bytes)
 }
@@ -750,6 +754,133 @@ mod tests {
             Some(v) => unsafe { std::env::set_var("APILOGUE_DATA_DIR", v) },
             None => unsafe { std::env::remove_var("APILOGUE_DATA_DIR") },
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn credentials_are_encrypted_at_rest_and_decrypted_on_load() {
+        let dir = temp_dir("secrets-at-rest");
+        let mut state = sample_state();
+        state.auth = AuthData {
+            kind: "bearer".into(),
+            token: "literal-bearer-token".into(),
+            ..AuthData::default()
+        };
+        state.webdav.password = "webdav-plain-password".into();
+        state.environments[0].variables[1].value = "env-secret-value".into();
+        state.globals.push(VariableData {
+            key: "g_secret".into(),
+            value: "global-secret-value".into(),
+            description: String::new(),
+            secret: true,
+            enabled: true,
+        });
+        state.globals.push(VariableData {
+            key: "public".into(),
+            value: "public-value".into(),
+            description: String::new(),
+            secret: false,
+            enabled: true,
+        });
+        state.collections[0].auth = AuthData {
+            kind: "basic".into(),
+            username: "alice".into(),
+            password: "collection-basic-pass".into(),
+            ..AuthData::default()
+        };
+        state.collections[0].variables = vec![
+            VariableData {
+                key: "col_secret".into(),
+                value: "collection-secret-value".into(),
+                description: String::new(),
+                secret: true,
+                enabled: true,
+            },
+            VariableData {
+                key: "col_public".into(),
+                value: "collection-public-value".into(),
+                description: String::new(),
+                secret: false,
+                enabled: true,
+            },
+        ];
+        state.collections[0].requests[0].auth = AuthData {
+            kind: "api_key".into(),
+            api_key_name: "X-Key".into(),
+            api_key_value: "api-key-secret-value".into(),
+            ..AuthData::default()
+        };
+        state.history[0].request.as_mut().unwrap().auth = AuthData {
+            kind: "bearer".into(),
+            token: "history-token-secret".into(),
+            ..AuthData::default()
+        };
+
+        save_state(&dir, &state).unwrap();
+        let raw = fs::read_to_string(dir.join(STATE_FILE)).unwrap();
+        for secret in [
+            "literal-bearer-token",
+            "webdav-plain-password",
+            "env-secret-value",
+            "global-secret-value",
+            "collection-basic-pass",
+            "collection-secret-value",
+            "api-key-secret-value",
+            "history-token-secret",
+        ] {
+            assert!(!raw.contains(secret), "plaintext secret leaked: {secret}");
+        }
+        assert!(raw.contains(secrets::ENC_PREFIX), "no encrypted marker in state");
+        assert!(raw.contains("public-value"), "non-secret value should stay readable");
+        assert!(raw.contains("collection-public-value"));
+        assert!(raw.contains("\"alice\""), "username is not a secret field");
+
+        let loaded = load_state(&dir).unwrap();
+        let mut expected = state.clone();
+        expected.schema_version = STATE_SCHEMA_VERSION;
+        assert_eq!(loaded, expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_plaintext_state_loads_and_is_reencrypted_on_save() {
+        let dir = temp_dir("legacy-secret");
+        fs::create_dir_all(&dir).unwrap();
+        let mut state = sample_state();
+        state.webdav.password = "legacy-plain-password".into();
+        let legacy_json = serde_json::to_string_pretty(&state).unwrap();
+        fs::write(dir.join(STATE_FILE), legacy_json).unwrap();
+
+        let loaded = load_state(&dir).unwrap();
+        assert_eq!(loaded.webdav.password, "legacy-plain-password");
+        save_state(&dir, &loaded).unwrap();
+        let raw = fs::read_to_string(dir.join(STATE_FILE)).unwrap();
+        assert!(!raw.contains("legacy-plain-password"));
+        assert!(raw.contains(secrets::ENC_PREFIX));
+        let again = load_state(&dir).unwrap();
+        assert_eq!(again.webdav.password, "legacy-plain-password");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn template_references_and_empty_secrets_are_not_encrypted() {
+        let dir = temp_dir("tpl-secret");
+        let mut state = sample_state();
+        state.auth = AuthData {
+            kind: "bearer".into(),
+            token: "Bearer {{token}}".into(),
+            ..AuthData::default()
+        };
+        state.webdav.password = String::new();
+        state.collections[0].auth = AuthData::default();
+        state.collections[0].requests[0].auth = AuthData::default();
+        state.history.clear();
+        save_state(&dir, &state).unwrap();
+        let raw = fs::read_to_string(dir.join(STATE_FILE)).unwrap();
+        assert!(raw.contains("\"Bearer {{token}}\""));
+        let loaded = load_state(&dir).unwrap();
+        assert_eq!(loaded.auth.token, "Bearer {{token}}");
+        assert_eq!(loaded.webdav.password, "");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -203,6 +203,17 @@ fn connection_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>)
                             wd_input(&app.webdav_pass_input, t, false),
                         )),
                 )
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(6.))
+                        .child(icon(Ic::Lock, t.text_faint, 11.))
+                        .child(normal(
+                            "密码与请求/环境凭据在保存时使用系统凭据保护加密写入本地，不以明文落盘（导出配置时自动剔除）。",
+                            10.5,
+                            t.text_faint,
+                        )),
+                )
                 .child(status_row),
         )
         .into_any_element()

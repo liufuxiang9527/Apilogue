@@ -19,14 +19,14 @@
 # $env:CARGO_HTTP_PROXY = "http://127.0.0.1:7890"
 cargo run -p apilogue-app
 
-# 单元测试（核心模型 / 请求体构建 / cURL 解析导出 / Postman v2.1 解析与导出 / Postman Environment 导入导出 / 运行器数据文件 / 动态变量 / .env 解析导出 / JS 脚本沙箱（含异步、require 内置模块与旧语法）/ OpenAPI 与 Swagger 解析 / HTTP 传输 / 本地存储与 .apilogue 数据包 / WebDAV 同步 / 授权与设置辅助 / 集合与文件夹辅助 / 集合变量与授权继承 / 全局搜索 / 运行器数据文件与报告 / 响应预览、原始头、重定向记录与 Hex 视图 / 历史辅助，共 161 个）
+# 单元测试（核心模型 / 请求体构建 / cURL 解析导出 / Postman v2.1 解析与导出 / Postman Environment 导入导出 / 运行器数据文件 / 动态变量 / .env 解析导出 / JS 脚本沙箱（含异步、require 内置模块与旧语法）/ OpenAPI 与 Swagger 解析 / HTTP 传输 / 本地存储与 .apilogue 数据包 / WebDAV 同步 / 授权与设置辅助 / 集合与文件夹辅助 / 集合变量与授权继承 / 全局搜索 / 运行器数据文件与报告 / 响应预览、原始头、重定向记录与 Hex 视图 / 凭据加密存储 / 历史辅助，共 164 个）
 cargo test --workspace
 ```
 
 ### WebDAV 同步（MVP 核心）
 
 - 入口：侧栏底部「WebDAV 已同步」卡片或标题栏设置图标 →「WebDAV 同步」。
-- **连接配置可编辑**：服务器地址（如 `https://dav.jianguoyun.com/dav/`）、远程目录（默认 `Apilogue`）、用户名、密码 / 应用专用密码；配置保存在本地 `state.json`（原型阶段；后续接入系统 keyring）。「测试连接」使用 `PROPFIND Depth: 0` 探测目录（区分连接成功 / 目录尚不存在 / 认证失败 / 其他 HTTP 错误）。
+- **连接配置可编辑**：服务器地址（如 `https://dav.jianguoyun.com/dav/`）、远程目录（默认 `Apilogue`）、用户名、密码 / 应用专用密码；配置保存在本地 `state.json`，其中密码使用系统凭据保护加密后写入（Windows DPAPI；其他平台 AES-256-GCM），不以明文落盘（详见下方「凭据加密存储」）。「测试连接」使用 `PROPFIND Depth: 0` 探测目录（区分连接成功 / 目录尚不存在 / 认证失败 / 其他 HTTP 错误）。
 - **同步方向**：双向同步 / 仅上传 / 仅下载（切换立即生效，点击「立即同步」执行；右侧新增「保存配置」会立即落盘）。
 - **同步内容**：集合与全部已保存请求、当前工作区请求配置（URL / 方法 / Headers / 请求体类型与表单字段 / 二进制路径 / 脚本原文 / 授权 / 超时 / 重定向）、全部环境（含当前激活环境）、全局变量。**不参与同步**：历史记录、主题、WebDAV 连接配置。
 - **远端布局**（自动 `MKCOL` 创建目录）：
@@ -35,6 +35,18 @@ cargo test --workspace
 - **完整性校验**：上传先写 `workspace.json` 再写 `manifest.json`；下载读取 manifest 后校验 `workspace.json` 的 SHA-256，不一致时拒绝应用并报错；远端 schema 版本高于当前应用时提示升级。
 - **双向同步规则（保留较新版本）**：内容哈希一致 → 无需同步；远端为空 → 上传；远端 `updated_at` 晚于本地 `state.json` 修改时间 → 下载并应用到界面；本地较新 → 上传；时间相同但内容不同 → 提示冲突，需改用「仅上传」或「仅下载」。
 - 状态卡、同步日志（时间 / 符号 / 内容，最多保留 50 条，可清空）均为真实结果；下载成功后会立即更新集合树、已打开标签页、URL、方法、Headers、Body、授权、请求设置、环境与全局变量及参数表。
+
+### 凭据加密存储（SEC-01 / DAV-03）
+
+- `state.json` 中的敏感字面量在写盘前统一加密为 `enc:v1:<base64>`，加载时透明解密回内存使用：
+  - WebDAV 密码；
+  - 工作区、集合、各请求以及历史请求快照中的 Auth `token` / `password` / `api_key_value`；
+  - 环境变量、全局变量、集合变量中 `secret: true` 的值；
+  - 空值、`{{变量}}` 模板引用（如 `Bearer {{token}}`、默认 `{{token}}`）与用户名列保持明文，避免无意义加密。
+- **Windows**：使用当前 Windows 账户的 DPAPI（`CryptProtectData` / `CryptUnprotectData` + 应用固定 entropy），无需额外密钥文件，密文与当前用户账户绑定；复制到其他账户无法解密时保留原标记并写入 stderr，不会破坏其他数据。
+- **其他平台**：使用 AES-256-GCM（`ring`）加密，随机 256 位密钥保存在同目录 `credentials.key`（Unix 权限尽量收紧为 `0600`）。
+- **旧数据兼容**：旧版明文 `state.json` 正常读取，并在下一次保存时自动迁移为加密存储；`.apilogue` 数据包导出时仍按原规则剔除凭据（默认）或由用户显式选择包含明文。
+- **测试**：`apilogue-storage` 新增单测覆盖全字段加密落盘 / 透明解密往返、旧明文迁移与重新加密、模板/空值不加密。
 
 ### 集合树与多标签页已可交互
 
@@ -296,16 +308,17 @@ powershell -ExecutionPolicy Bypass -File scripts/shot.ps1 -Start workspace -Them
 ```
 apilogue/
 ├─ crates/apilogue-core/        # 无 UI / 无网络的核心层
-│  └─ src/{lib,model,template,query,curl,postman,postman_env,openapi,runner_data,dotenv}.rs # 请求模型、{{变量}}/动态变量替换、Query 解析/构造、cURL 解析/导出、Postman v2.1 解析与导出（含集合级脚本）、Postman Environment 导入导出、OpenAPI 3.x / Swagger 2.0（YAML/JSON）解析（openapi.rs，serde_yaml）、CSV/JSON 运行数据文件解析、.env 解析导出、multipart/urlencoded/binary 请求体构建、请求准备与校验、演示数据（75 个单测；CSV/JSON 运行数据文件支持 UTF-8 / GBK）
+│  └─ src/{lib,model,template,query,curl,postman,postman_env,openapi,runner_data,dotenv}.rs # 请求模型、{{变量}}/动态变量替换、Query 解析/构造、cURL 解析/导出、Postman v2.1 解析与导出（含集合级脚本/授权/变量）、Postman Environment 导入导出、OpenAPI 3.x / Swagger 2.0（YAML/JSON）解析（openapi.rs，serde_yaml）、CSV/JSON 运行数据文件解析、.env 解析导出、multipart/urlencoded/binary 请求体构建、请求准备与校验、演示数据（76 个单测；CSV/JSON 运行数据文件支持 UTF-8 / GBK）
 ├─ crates/apilogue-http/        # HTTP 传输层（reqwest blocking）
-│  └─ src/lib.rs                # 发送、超时、重定向开关、错误分类、charset 解码、响应解析（9 个单测）
-├─ crates/apilogue-storage/     # 本地持久化（状态文件、原子写入、历史、环境、集合/请求、WebDAV 配置、.apilogue 数据包）
-│  ├─ src/lib.rs                # 数据目录、load/save、损坏回退、schema 版本（8 个单测）
+│  └─ src/lib.rs                # 发送、超时、逐跳重定向与 RedirectHop 记录、响应头/首字节/下载耗时/大小测量、错误分类、charset 解码、响应解析（11 个单测）
+├─ crates/apilogue-storage/     # 本地持久化（状态文件、原子写入、凭据加密、历史、环境、集合/请求、WebDAV 配置、.apilogue 数据包）
+│  ├─ src/lib.rs                # 数据目录、load/save、损坏回退、schema 版本、加密集成（11 个单测）
+│  ├─ src/secrets.rs            # 凭据静态加密（Windows DPAPI / 其他平台 AES-256-GCM + credentials.key，enc:v1: 标记）
 │  └─ src/bundle.rs             # CollectionData/FolderData 数据包：.apilogue 导出/凭据剔除/校验/合并/覆盖/副本（6 个单测）
 ├─ crates/apilogue-sync/        # WebDAV 同步核心（reqwest blocking + sha2）
 │  └─ src/lib.rs                # PROPFIND/MKCOL/PUT/GET、manifest+SHA-256、上传/下载/双向同步（8 个单测，内置 Mock WebDAV）
 ├─ crates/apilogue-script/      # JavaScript 脚本沙箱（rquickjs 0.15 / QuickJS）
-│  ├─ src/lib.rs                # run_script、异步 job/定时器驱动、超时中断、pm.sendRequest 与摘要原生桥、iterationData、结果收集（22 个单测）
+│  ├─ src/lib.rs                # run_script、异步 job/定时器驱动、超时中断、pm.sendRequest 与摘要原生桥、iterationData、collectionVariables、结果收集（23 个单测）
 │  └─ src/prelude.js            # pm / expect / console / 定时器 / btoa·atob / require 内置模块 / Postman 旧语法（postman.*、tests[]、responseBody）
 ├─ crates/apilogue-app/         # GPUI 桌面应用
 │  ├─ build.rs                  # 扫描 themes/*.json 生成主题注册表（新增主题只加 JSON）
@@ -318,13 +331,13 @@ apilogue/
 │     ├─ ui.rs                  # 共享 UI 原语（按钮、标签、方法徽章、卡片…）
 │     ├─ icons.rs               # 内联 SVG 图标（与设计稿一致）
 │     ├─ screens/               # 7 个页面 + 共用设置侧栏
-│     └─ (app.rs 内含授权注入 / Headers 解析 / 集合种子数据 / cURL 辅助 / 运行报告 / 历史辅助 / .env 合并 / 脚本层级拼接 / 文件夹链与导入路径 / 集合导出映射 / 文件名清洗 / 数据包摘要 / 全局搜索排序与脱敏 / 运行器 HTML 与 JUnit 报告 / 运行器间隔解析 / 原始 Headers 与 HTML 安全预览等 24 个单元测试)
+│     └─ (app.rs 内含授权注入 / Headers 解析 / 集合种子数据 / cURL 辅助 / 运行报告 / 历史辅助 / .env 合并 / 脚本层级拼接 / 文件夹链与导入路径 / 集合导出映射 / 文件名清洗 / 数据包摘要 / 全局搜索排序与脱敏 / 运行器 HTML 与 JUnit 报告 / 运行器间隔解析 / 原始 Headers、HTML 安全预览与 Hex dump 等 29 个单元测试)
 ├─ scripts/shot.ps1             # 启动指定界面并抓图（Windows）
 └─ docs/                        # 需求、设计规范、设计稿源文件与导出图
 ```
 
 ## 当前范围说明
 
-- 已实现：7 个页面的静态布局与视觉、页面导航、深/亮主题实时切换（含持久化）、更新弹窗开关；**集合树与多标签页**（示例集合、集合/请求/嵌套文件夹增删改、展开折叠、**拖拽排序与跨文件夹/集合同步移动**、**集合/文件夹/请求右键菜单**、标签打开/切换/关闭、每个请求独立配置与自动保存、集合/文件夹/标签持久化）；**主工作区真实请求链路**（URL / Query Params 表格 / Headers / 请求体类型（无 / raw / form-data 文本与文件 / x-www-form-urlencoded / binary 文件）/ 授权 / 请求设置编辑、方法切换、变量替换与未定义变量警告、发送/加载/成功/错误状态、真实响应头/耗时/大小/版本、charset 解码、响应 Body/Headers/Cookies 与 Pretty/Raw 切换、复制响应体、JSON 高亮与滚动）；**环境与变量管理**（多环境新建 / 复制 / 重命名 / 删除 / 切换、全局变量编辑、变量增删改、启用/Secret、掩码切换、实时预览与引用统计、`.env` 与 Postman Environment 导入导出、`{{$guid}}` 等动态变量，驱动请求变量解析）；**cURL 导入 / 导出与请求复制**（弹窗粘贴解析、复制为 cURL、复制请求副本）；**Postman Collection v2.0 / v2.1 与 OpenAPI 3.x / Swagger 2.0 导入**（来源标签切换、文件读取与预览、兼容性报告、请求体/认证/参数变量/集合变量/脚本映射、新集合与集合变量/授权写入；OpenAPI 支持 YAML/JSON、servers→`base_url`、tags→文件夹、`$ref`/allOf/oneOf、JSON/form-data/urlencoded 请求体与状态码测试生成）；**Postman Collection 导出**（本地集合导出为标准 v2.1 JSON，导入迁移页点击下载）；**配置数据包 `.apilogue`**（全量备份导出：默认剔除凭据与 Secret、可选历史与明文凭据；导入前校验与预览，支持合并 / 覆盖 / 另存为副本，覆盖含主题与 WebDAV 配置）；**脚本执行与断言**（`apilogue-script` QuickJS 沙箱：Pre-request 变量改写与中止、Tests 断言、Console、`pm.sendRequest` 回调/Promise、异步 await/定时器、`require()` 内置 crypto-js/lodash/moment/uuid 与 `btoa/atob`、Postman 旧语法 `postman.*`/`tests[]`/`responseBody`、集合 → 文件夹链 → 请求脚本继承与集合/文件夹脚本弹窗、5s 超时、响应「测试」标签与底部测试条）；**集合运行器**（集合选择、1–50 次迭代或 CSV/JSON 数据文件每行一次迭代（UTF-8 / GBK / GB18030）、`pm.iterationData` 与 `{{列名}}`、请求间隔 0–60000 ms、开始 / 暂停 / 继续 / 停止、上次集合 / 迭代 / 数据文件 / 间隔配置持久化、实时队列与进度、结果明细、断言统计、Console、脚本变量改写持久化、导出 JSON / HTML / JUnit XML 报告）；**WebDAV 同步核心**（连接配置、连接测试、上传 / 下载 / 双向同步、manifest + SHA-256 校验、状态与日志、集合同步）；**请求历史**（请求快照记录 / 搜索 / 完整恢复 / 另存为请求 / 单条删除 / 清空）、**全局搜索与命令面板**（标题栏点击 / Ctrl+K，搜索请求 / 文件夹路径 / URL / 方法 / 环境 / 变量名 / 内置命令，Secret 值不参与搜索，点击或 Enter 跳转执行）、**响应增强**（Body 搜索过滤、保存响应体到文件、Body Preview 安全预览 HTML / 图片 / 文本、Hex 十六进制视图、Headers 列表 / 原始视图与复制原始响应头、重定向历史、Header / Body / 总计大小分解与首字节 / 下载耗时）与**本地持久化**（原子写入、损坏回退）。
-- 尚未实现（后续迭代）：`require()` 兼容模块的剩余部分（cheerio、xml2js、ajv/tv4、CryptoJS.AES 等）、真实浏览器级 HTML 渲染 / PDF 预览、当前集合内快速过滤与搜索结果键盘上下选择、拖拽时的放置高亮提示、删除确认与回收站、基于 DNS/TCP/TLS 分段的网络时间线（当前仅提供首字节与下载粗粒度耗时）、数据包加密 / 按项勾选增量导入 / ZIP 格式、OpenAPI 安全方案映射与 GraphQL/外部 `$ref`、在线更新逻辑等。
+- 已实现：7 个页面的静态布局与视觉、页面导航、深/亮主题实时切换（含持久化）、更新弹窗开关；**集合树与多标签页**（示例集合、集合/请求/嵌套文件夹增删改、展开折叠、**拖拽排序与跨文件夹/集合同步移动**、**集合/文件夹/请求右键菜单**、标签打开/切换/关闭、每个请求独立配置与自动保存、集合/文件夹/标签持久化）；**主工作区真实请求链路**（URL / Query Params 表格 / Headers / 请求体类型（无 / raw / form-data 文本与文件 / x-www-form-urlencoded / binary 文件）/ 授权 / 请求设置编辑、方法切换、变量替换与未定义变量警告、发送/加载/成功/错误状态、真实响应头/耗时/大小/版本、charset 解码、响应 Body/Headers/Cookies 与 Pretty/Raw 切换、复制响应体、JSON 高亮与滚动）；**环境与变量管理**（多环境新建 / 复制 / 重命名 / 删除 / 切换、全局变量编辑、变量增删改、启用/Secret、掩码切换、实时预览与引用统计、`.env` 与 Postman Environment 导入导出、`{{$guid}}` 等动态变量，驱动请求变量解析）；**cURL 导入 / 导出与请求复制**（弹窗粘贴解析、复制为 cURL、复制请求副本）；**Postman Collection v2.0 / v2.1 与 OpenAPI 3.x / Swagger 2.0 导入**（来源标签切换、文件读取与预览、兼容性报告、请求体/认证/参数变量/集合变量/脚本映射、新集合与集合变量/授权写入；OpenAPI 支持 YAML/JSON、servers→`base_url`、tags→文件夹、`$ref`/allOf/oneOf、JSON/form-data/urlencoded 请求体与状态码测试生成）；**Postman Collection 导出**（本地集合导出为标准 v2.1 JSON，导入迁移页点击下载）；**配置数据包 `.apilogue`**（全量备份导出：默认剔除凭据与 Secret、可选历史与明文凭据；导入前校验与预览，支持合并 / 覆盖 / 另存为副本，覆盖含主题与 WebDAV 配置）；**脚本执行与断言**（`apilogue-script` QuickJS 沙箱：Pre-request 变量改写与中止、Tests 断言、Console、`pm.sendRequest` 回调/Promise、异步 await/定时器、`require()` 内置 crypto-js/lodash/moment/uuid 与 `btoa/atob`、Postman 旧语法 `postman.*`/`tests[]`/`responseBody`、集合 → 文件夹链 → 请求脚本继承与集合/文件夹脚本弹窗、5s 超时、响应「测试」标签与底部测试条）；**集合运行器**（集合选择、1–50 次迭代或 CSV/JSON 数据文件每行一次迭代（UTF-8 / GBK / GB18030）、`pm.iterationData` 与 `{{列名}}`、请求间隔 0–60000 ms、开始 / 暂停 / 继续 / 停止、上次集合 / 迭代 / 数据文件 / 间隔配置持久化、实时队列与进度、结果明细、断言统计、Console、脚本变量改写持久化、导出 JSON / HTML / JUnit XML 报告）；**WebDAV 同步核心**（连接配置、连接测试、上传 / 下载 / 双向同步、manifest + SHA-256 校验、状态与日志、集合同步）；**请求历史**（请求快照记录 / 搜索 / 完整恢复 / 另存为请求 / 单条删除 / 清空）、**全局搜索与命令面板**（标题栏点击 / Ctrl+K，搜索请求 / 文件夹路径 / URL / 方法 / 环境 / 变量名 / 内置命令，Secret 值不参与搜索，点击或 Enter 跳转执行）、**响应增强**（Body 搜索过滤、保存响应体到文件、Body Preview 安全预览 HTML / 图片 / 文本、Hex 十六进制视图、Headers 列表 / 原始视图与复制原始响应头、重定向历史、Header / Body / 总计大小分解与首字节 / 下载耗时）、**凭据静态加密**（WebDAV 密码 / Auth 凭据 / Secret 变量在 `state.json` 中以 Windows DPAPI（其他平台 AES-256-GCM）加密为 `enc:v1:` 密文，加载时透明解密，旧明文自动迁移）与**本地持久化**（原子写入、损坏回退）。
+- 尚未实现（后续迭代）：`require()` 兼容模块的剩余部分（cheerio、xml2js、ajv/tv4、CryptoJS.AES 等）、真实浏览器级 HTML 渲染 / PDF 预览、当前集合内快速过滤与搜索结果键盘上下选择、拖拽时的放置高亮提示、删除确认与回收站、基于 DNS/TCP/TLS 分段的网络时间线（当前仅提供首字节与下载粗粒度耗时）、数据包加密 / 按项勾选增量导入 / ZIP 格式、主密码保护与系统 keyring 多平台适配（当前凭据加密已接入 Windows DPAPI / AES-256-GCM）、OpenAPI 安全方案映射与 GraphQL/外部 `$ref`、在线更新逻辑等。
 - 主题系统已按 M18 资源化：`crates/apilogue-app/themes/<id>.json` 提供 Token 与语法配色，由 `build.rs` 自动嵌入注册表；新增主题只需添加 JSON 文件（并在设置页加入对应入口/卡片）。
