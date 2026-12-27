@@ -3566,11 +3566,20 @@ fn preview_panel(
         || content_type.contains("json")
         || content_type.contains("xml")
     {
-        let (lines, mut note) = body_to_lines(&data.body_text, &t, data.body_bytes_len, true);
-        note = Some(
-            note.unwrap_or_else(|| "预览：文本 / JSON 按 Pretty 展示".to_string()),
-        );
-        return code_scroll(&t, &lines, note.as_deref(), &app.response_view);
+        let (lines, note) = body_to_lines(&data.body_text, &t, data.body_bytes_len, true);
+        let mut parts: Vec<String> = Vec::new();
+        match note {
+            Some(existing) => parts.push(existing),
+            None => parts.push("预览：文本 / JSON 按 Pretty 展示".to_string()),
+        }
+        if data.body_truncated {
+            parts.push(format!(
+                "达到 {} 上限，已截断（防解压炸弹保护）",
+                human_size(apilogue_http::MAX_RESPONSE_BYTES)
+            ));
+        }
+        let note = parts.join("；");
+        return code_scroll(&t, &lines, Some(note.as_str()), &app.response_view);
     }
     code_placeholder(
         &t,
@@ -4124,6 +4133,12 @@ fn success_panel(
             format!("{} 跳重定向", data.redirects.len()),
         ));
     }
+    if data.is_binary {
+        head = head.child(pill(&t, Tone::Neutral, Some(Ic::File), "二进制"));
+    }
+    if data.body_truncated {
+        head = head.child(pill(&t, Tone::Warn, Some(Ic::Alert), "响应体已截断"));
+    }
     head = head.child(div().flex_1()).child(response_actions(&t, cx));
 
     let cookie_count = data
@@ -4181,6 +4196,22 @@ fn success_panel(
                 let pretty = app.body_mode == BodyMode::Pretty;
                 let (lines, mut note) =
                     body_to_lines(&data.body_text, &t, data.body_bytes_len, pretty);
+                let mut extra: Vec<String> = Vec::new();
+                if data.is_binary {
+                    extra.push("检测到二进制响应，建议切换到 Hex 查看原始字节".to_string());
+                }
+                if data.body_truncated {
+                    extra.push(format!(
+                        "达到 {} 上限，已截断（防解压炸弹保护）",
+                        human_size(apilogue_http::MAX_RESPONSE_BYTES)
+                    ));
+                }
+                if !extra.is_empty() {
+                    note = Some(match note {
+                        Some(existing) => format!("{existing}；{}", extra.join("；")),
+                        None => extra.join("；"),
+                    });
+                }
                 let query = app.response_search_input.read(cx).value().trim().to_string();
                 let lines = if query.is_empty() {
                     lines
@@ -4245,6 +4276,18 @@ fn success_panel(
         .mt(px(8.))
         .gap(px(8.))
         .child(strip_left);
+    if data.body_truncated {
+        strip = strip.child(info_chip(
+            &t,
+            format!(
+                "已截断（上限 {}）",
+                human_size(apilogue_http::MAX_RESPONSE_BYTES)
+            ),
+        ));
+    }
+    if data.is_binary {
+        strip = strip.child(info_chip(&t, "二进制响应 · 可切换 Hex".to_string()));
+    }
     if app.test_results.is_empty() {
         strip = strip
             .child(info_chip(&t, format!("Content-Type: {ct_short}")))

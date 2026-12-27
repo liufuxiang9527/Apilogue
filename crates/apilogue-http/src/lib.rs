@@ -8,10 +8,16 @@ use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
 use std::fmt;
+use std::io::Read;
 use std::sync::OnceLock;
 use std::time::Instant;
 
 const MAX_REDIRECTS: usize = 10;
+
+/// Upper bound for the decompressed response body kept in memory (RES-11 /
+/// RES-18). Prevents gzip/deflate/brotli bombs and unbounded downloads from
+/// exhausting memory; bodies are streamed only up to this many bytes.
+pub const MAX_RESPONSE_BYTES: usize = 20 * 1024 * 1024;
 
 /// One hop of a followed redirect chain (RES-14).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +53,12 @@ pub struct HttpResponseData {
     pub body_text: String,
     /// Raw (decompressed) response body bytes, kept for binary previews (RES-04).
     pub body_bytes: Vec<u8>,
+    /// True when the decompressed body exceeded [`MAX_RESPONSE_BYTES`] and was
+    /// truncated to protect memory (RES-11 / RES-18).
+    pub body_truncated: bool,
+    /// Heuristic binary-content detection based on magic bytes / Content-Type /
+    /// control characters (RES-11).
+    pub is_binary: bool,
     /// Charset actually used to decode `body_text`, e.g. `UTF-8` or `GBK`.
     pub charset: String,
 }
@@ -157,6 +169,16 @@ fn header_size(
 /// `Content-Type` (falling back to UTF-8 / BOM sniffing). Redirects are
 /// followed manually up to [`MAX_REDIRECTS`] so every hop is captured.
 pub fn send(req: &PreparedRequest) -> Result<HttpResponseData, HttpError> {
+    send_with_limit(req, MAX_RESPONSE_BYTES)
+}
+
+/// Like [`send`], but truncates the decompressed body after `max_body_bytes`
+/// (exposed for tests and callers that need a tighter cap).
+pub fn send_with_limit(
+    req: &PreparedRequest,
+    max_body_bytes: usize,
+) -> Result<HttpResponseData, HttpError> {
+    let max_body_bytes = max_body_bytes.max(1);
     let mut method = reqwest::Method::from_bytes(req.method.as_str().as_bytes())
         .map_err(|e| HttpError::RequestBuild(e.to_string()))?;
     let mut headers = header_map(&req.headers)?;
@@ -251,13 +273,24 @@ pub fn send(req: &PreparedRequest) -> Result<HttpResponseData, HttpError> {
         }
 
         let ttfb = hop_start.elapsed();
-        let charset_label = response_headers
+        let content_type = response_headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-            .and_then(|(_, v)| parse_charset(v));
-        let bytes = response.bytes().map_err(map_body_error)?;
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        let charset_label = parse_charset(&content_type);
+        // Stream the (already decompressed by reqwest) body up to the limit so a
+        // gzip bomb cannot allocate unbounded memory (RES-11 / RES-18).
+        let mut reader = response.take(max_body_bytes as u64 + 1);
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).map_err(map_io_body_error)?;
+        let body_truncated = bytes.len() > max_body_bytes;
+        if body_truncated {
+            bytes.truncate(max_body_bytes);
+        }
         let hop_total = hop_start.elapsed();
         let elapsed_ms = started.elapsed().as_millis();
+        let is_binary = looks_binary(&bytes, &content_type);
         let (body_text, charset) = decode_body(&bytes, charset_label.as_deref());
         let headers_bytes_len =
             header_size(&http_version, status_code, &status_text, &response_headers);
@@ -273,7 +306,9 @@ pub fn send(req: &PreparedRequest) -> Result<HttpResponseData, HttpError> {
             redirects,
             headers: response_headers,
             body_text,
-            body_bytes: bytes.to_vec(),
+            body_bytes: bytes,
+            body_truncated,
+            is_binary,
             charset,
         });
     }
@@ -313,12 +348,58 @@ fn map_reqwest_error(e: reqwest::Error) -> HttpError {
     }
 }
 
-fn map_body_error(e: reqwest::Error) -> HttpError {
-    if e.is_timeout() {
+fn map_io_body_error(e: std::io::Error) -> HttpError {
+    if e.kind() == std::io::ErrorKind::TimedOut {
         HttpError::Timeout(e.to_string())
     } else {
         HttpError::Body(e.to_string())
     }
+}
+
+/// Heuristic binary detection (RES-11): Content-Type families, common magic
+/// bytes and control characters in the first 4 KiB.
+fn looks_binary(bytes: &[u8], content_type: &str) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let ct = content_type.trim().to_ascii_lowercase();
+    if ct.starts_with("text/")
+        || ct.contains("json")
+        || ct.contains("xml")
+        || ct.contains("javascript")
+        || ct.contains("ecmascript")
+        || ct.contains("x-www-form-urlencoded")
+        || ct.contains("graphql")
+        || ct.contains("yaml")
+        || ct.contains("csv")
+    {
+        return false;
+    }
+    if ct.starts_with("image/")
+        || ct.starts_with("audio/")
+        || ct.starts_with("video/")
+        || ct.starts_with("font/")
+        || ct.contains("octet-stream")
+        || ct.contains("pdf")
+        || ct.contains("zip")
+        || ct.contains("gzip")
+        || ct.contains("protobuf")
+    {
+        return true;
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G'])
+        || bytes.starts_with(&[0xff, 0xd8, 0xff])
+        || bytes.starts_with(b"GIF8")
+        || bytes.starts_with(b"%PDF-")
+        || bytes.starts_with(b"PK\x03\x04")
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+    {
+        return true;
+    }
+    let sample = &bytes[..bytes.len().min(4096)];
+    sample
+        .iter()
+        .any(|&b| b == 0 || b < 0x09 || (b > 0x0d && b < 0x20 && b != 0x1b))
 }
 
 /// Extract the charset label from a `Content-Type` header value.
@@ -748,5 +829,76 @@ mod tests {
         req.headers.push(("X-Bad".into(), "line\nbreak".into()));
         let err = send(&req).unwrap_err();
         assert!(matches!(err, HttpError::InvalidHeader { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn oversized_body_is_truncated_and_binary_is_detected() {
+        let (base, _rx, handle) = one_shot_server(raw_response(
+            "HTTP/1.1 200 OK",
+            &[("Content-Type", "application/octet-stream")],
+            &vec![b'A'; 200],
+        ));
+        let res = send_with_limit(&base_request(Method::Get, format!("{base}/big")), 100).unwrap();
+        let _ = _rx.recv_timeout(Duration::from_secs(2));
+        let _ = handle.join();
+        assert!(res.body_truncated);
+        assert!(res.is_binary);
+        assert_eq!(res.body_bytes_len, 100);
+        assert_eq!(res.body_bytes.len(), 100);
+        assert!(res.body_bytes.iter().all(|&b| b == b'A'));
+
+        let (base, _rx, handle) = one_shot_server(raw_response(
+            "HTTP/1.1 200 OK",
+            &[("Content-Type", "text/plain; charset=utf-8")],
+            b"hello world",
+        ));
+        let res = send_with_limit(&base_request(Method::Get, format!("{base}/small")), 100).unwrap();
+        let _ = _rx.recv_timeout(Duration::from_secs(2));
+        let _ = handle.join();
+        assert!(!res.body_truncated);
+        assert!(!res.is_binary);
+        assert_eq!(res.body_text, "hello world");
+        assert_eq!(res.body_bytes_len, 11);
+    }
+
+    #[test]
+    fn gzip_response_is_decompressed_and_capped_against_bombs() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write as _;
+
+        let plain = vec![b'a'; 50_000];
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(&plain).unwrap();
+        let gz = encoder.finish().unwrap();
+        assert!(gz.len() < 2_000, "gzip should compress very well");
+        let (base, _rx, handle) = one_shot_server(raw_response(
+            "HTTP/1.1 200 OK",
+            &[
+                ("Content-Type", "text/plain; charset=utf-8"),
+                ("Content-Encoding", "gzip"),
+            ],
+            &gz,
+        ));
+        let res = send_with_limit(&base_request(Method::Get, format!("{base}/bomb")), 1024).unwrap();
+        let _ = _rx.recv_timeout(Duration::from_secs(2));
+        let _ = handle.join();
+        assert!(res.body_truncated);
+        assert_eq!(res.body_bytes_len, 1024);
+        assert_eq!(res.body_text, "a".repeat(1024));
+        assert!(!res.is_binary);
+    }
+
+    #[test]
+    fn binary_heuristic_detects_magic_types_and_control_bytes() {
+        assert!(looks_binary(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a], ""));
+        assert!(looks_binary(b"%PDF-1.7", "application/pdf"));
+        assert!(looks_binary(b"whatever", "application/octet-stream"));
+        assert!(looks_binary(b"abc\x00def", ""));
+        assert!(looks_binary(b"abc\x01def", ""));
+        assert!(!looks_binary(b"", "application/octet-stream"));
+        assert!(!looks_binary(br#"{"ok":true}"#, "application/json; charset=utf-8"));
+        assert!(!looks_binary("中文文本".as_bytes(), "text/plain; charset=utf-8"));
+        assert!(!looks_binary(b"a\tb\r\nc", ""));
     }
 }
