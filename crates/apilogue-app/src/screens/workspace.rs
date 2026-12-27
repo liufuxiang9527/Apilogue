@@ -15,6 +15,7 @@ use apilogue_storage::{
     TrashKind,
 };
 use crate::icons::{icon, Ic};
+use crate::script_snippets::{ScriptSnippetTarget, SCRIPT_SNIPPETS};
 use crate::theme::Tokens;
 use crate::ui::*;
 use apilogue_core::{human_size, Method as CoreMethod};
@@ -1829,7 +1830,7 @@ fn request_panel(
         RequestTab::Headers => headers_editor(app, &t, headers_count),
         RequestTab::Params => params_editor(app, &t, cx),
         RequestTab::Auth => auth_editor(app, &t, cx),
-        RequestTab::Script => script_editor(app, &t),
+        RequestTab::Script => script_editor(app, &t, cx),
         RequestTab::Settings => settings_editor(app, &t, cx),
     };
 
@@ -2341,7 +2342,7 @@ fn binary_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueAp
         .into_any_element()
 }
 
-fn script_editor(app: &ApilogueApp, t: &Tokens) -> AnyElement {
+fn script_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
     let pane = |title: &'static str,
                 hint: &'static str,
@@ -2403,7 +2404,116 @@ fn script_editor(app: &ApilogueApp, t: &Tokens) -> AnyElement {
             "收到响应后执行（JavaScript）",
             &app.test_script_input,
         ))
+        .child(script_snippets_panel(app, &t, cx))
         .into_any_element()
+}
+
+/// Right-hand snippets library for the script editors (SCR-11). Clicking a
+/// snippet appends its code to the matching Pre-request / Tests editor.
+fn script_snippets_panel(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let mut list = col().w_full().gap(px(1.));
+    let mut current_target: Option<ScriptSnippetTarget> = None;
+    for snippet in SCRIPT_SNIPPETS {
+        if current_target != Some(snippet.target) {
+            current_target = Some(snippet.target);
+            list = list.child(
+                row()
+                    .pt(px(6.))
+                    .pb(px(2.))
+                    .px(px(6.))
+                    .gap(px(5.))
+                    .child(icon(Ic::Terminal, t.text_faint, 10.))
+                    .child(normal(snippet.target.label(), 10., t.text_faint)),
+            );
+        }
+        let target = snippet.target;
+        let title = snippet.title;
+        let code = snippet.code;
+        list = list.child(
+            row()
+                .id(SharedString::from(format!("script-snippet-{}", snippet.id)))
+                .h(px(28.))
+                .px(px(7.))
+                .gap(px(5.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(move |style| style.bg(t.panel_2))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.insert_script_snippet(target, title, code, window, cx)
+                }))
+                .child(icon(Ic::Plus, t.accent_text, 10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .child(normal(title, 10.5, t.text_2).truncate()),
+                ),
+        );
+    }
+    let notice = app.script_snippet_notice.as_ref().map(|message| {
+        row()
+            .flex_none()
+            .px(px(8.))
+            .py(px(6.))
+            .gap(px(4.))
+            .border_t_1()
+            .border_color(t.line)
+            .child(icon(Ic::Check, t.ok_text, 10.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .child(normal(message.clone(), 9.5, t.ok_text).truncate()),
+            )
+            .into_any_element()
+    });
+    let mut panel = col()
+        .flex_none()
+        .w(px(190.))
+        .h_full()
+        .rounded(px(10.))
+        .bg(t.code_bg)
+        .border_1()
+        .border_color(t.line)
+        .overflow_hidden()
+        .child(
+            row()
+                .flex_none()
+                .h(px(32.))
+                .px(px(8.))
+                .gap(px(5.))
+                .bg(t.bg_2)
+                .border_b_1()
+                .border_color(t.line)
+                .child(icon(Ic::Code, t.text_faint, 11.))
+                .child(semibold("代码片段", 10.5, t.text_2))
+                .child(div().flex_1())
+                .child(normal(
+                    format!("{} 个", SCRIPT_SNIPPETS.len()),
+                    9.5,
+                    t.text_faint,
+                )),
+        )
+        .child(
+            div()
+                .id("script-snippets-scroll")
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .overflow_y_scroll()
+                .child(div().px(px(4.)).py(px(2.)).child(list)),
+        );
+    if let Some(notice) = notice {
+        panel = panel.child(notice);
+    }
+    panel.into_any_element()
 }
 
 fn path_variables_card(app: &ApilogueApp, t: &Tokens, _cx: &mut Context<ApilogueApp>) -> AnyElement {

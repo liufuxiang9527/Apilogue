@@ -1,6 +1,7 @@
 mod app;
 mod icons;
 mod screens;
+mod script_snippets;
 mod theme;
 mod ui;
 

@@ -1143,6 +1143,8 @@ pub struct ApilogueApp {
     pub show_snippets: bool,
     pub snippet_language: SnippetLanguage,
     pub snippet_code: String,
+    /// Latest snippet inserted into the script editors (SCR-11, session only).
+    pub script_snippet_notice: Option<String>,
     pub snippet_warnings: Vec<String>,
     pub snippet_copied: bool,
     _subscriptions: Vec<Subscription>,
@@ -2072,6 +2074,7 @@ impl ApilogueApp {
             snippet_code: String::new(),
             snippet_warnings: Vec::new(),
             snippet_copied: false,
+            script_snippet_notice: None,
             _subscriptions: subscriptions,
             _env_subscriptions: Vec::new(),
             _param_subscriptions: Vec::new(),
@@ -2339,6 +2342,7 @@ impl ApilogueApp {
         self.rebuild_param_rows_from_url(window, cx);
         self.rebuild_path_rows(&req.path_vars, window, cx);
         self.warnings.clear();
+        self.script_snippet_notice = None;
         self.dirty = false;
         self.curl_copied = false;
         self.clean_request_snapshot = Some(req.clone());
@@ -4217,6 +4221,40 @@ impl ApilogueApp {
         self.snippet_copied = true;
         let label = self.snippet_language.label();
         self.push_toast(ToastTone::Success, format!("已复制 {label} 代码片段"), cx);
+        cx.notify();
+    }
+
+    /// Insert a built-in script snippet into the Pre-request or Tests editor
+    /// (SCR-11) and mark the request dirty (writes the auto draft).
+    pub fn insert_script_snippet(
+        &mut self,
+        target: crate::script_snippets::ScriptSnippetTarget,
+        title: &str,
+        code: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::script_snippets::{merge_script_snippet, ScriptSnippetTarget};
+        match target {
+            ScriptSnippetTarget::PreRequest => {
+                let current = self.pre_script_input.read(cx).value().to_string();
+                let combined = merge_script_snippet(&current, code);
+                self.pre_script_input.update(cx, |state, cx| {
+                    state.set_value(combined, window, cx);
+                    state.focus(window, cx);
+                });
+            }
+            ScriptSnippetTarget::Tests => {
+                let current = self.test_script_input.read(cx).value().to_string();
+                let combined = merge_script_snippet(&current, code);
+                self.test_script_input.update(cx, |state, cx| {
+                    state.set_value(combined, window, cx);
+                    state.focus(window, cx);
+                });
+            }
+        }
+        self.script_snippet_notice = Some(format!("已插入：{title}"));
+        self.mark_dirty(cx);
         cx.notify();
     }
 
