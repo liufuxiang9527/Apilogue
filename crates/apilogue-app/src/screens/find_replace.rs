@@ -5,7 +5,7 @@
 //! variables, previews every match and replaces all occurrences at once.
 
 use crate::app::{
-    find_replace_matches, ApilogueApp, FindCategory, FindMatch,
+    find_replace_matches_checked, ApilogueApp, FindCategory, FindMatch,
 };
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
@@ -125,17 +125,20 @@ pub fn find_replace_modal(
 ) -> AnyElement {
     let t = *t;
     let query = app.find_query_input.read(cx).value().to_string();
-    let matches: Vec<FindMatch> = if query.is_empty() {
-        Vec::new()
+    let matches_result: Result<Vec<FindMatch>, String> = if query.is_empty() {
+        Ok(Vec::new())
     } else {
-        find_replace_matches(
+        find_replace_matches_checked(
             &app.collections,
             &app.environments,
             &app.globals,
             &query,
             app.find_case_sensitive,
+            app.find_regex,
         )
     };
+    let regex_error = matches_result.as_ref().err().cloned();
+    let matches: Vec<FindMatch> = matches_result.unwrap_or_default();
 
     let header = row()
         .justify_between()
@@ -208,6 +211,25 @@ pub fn find_replace_modal(
     .id("find-replace-case")
     .on_click(cx.listener(|this, _, _, cx| this.toggle_find_case_sensitive(cx)));
 
+    let regex_button = button(
+        &t,
+        if app.find_regex {
+            BtnKind::Soft
+        } else {
+            BtnKind::Secondary
+        },
+        if app.find_regex {
+            Some(Ic::Check)
+        } else {
+            None
+        },
+        ".* 正则",
+        32.,
+        false,
+    )
+    .id("find-replace-regex")
+    .on_click(cx.listener(|this, _, _, cx| this.toggle_find_regex(cx)));
+
     let form = col()
         .w_full()
         .gap(px(10.))
@@ -232,6 +254,7 @@ pub fn find_replace_modal(
                 .items_center()
                 .gap(px(8.))
                 .child(case_button)
+                .child(regex_button)
                 .child(div().flex_1())
                 .child(
                     div()
@@ -239,7 +262,11 @@ pub fn find_replace_modal(
                         .overflow_hidden()
                         .child(
                             normal(
-                                "Secret 变量值不参与查找与替换；仅写入本地持久配置，不改历史 / 快照 / 草稿。",
+                                if app.find_regex {
+                                    "正则模式：替换支持 $1 / ${name} 捕获组与 $$ 字面量。"
+                                } else {
+                                    "Secret 变量值不参与查找与替换；仅写入本地持久配置，不改历史 / 快照 / 草稿。"
+                                },
                                 10.5,
                                 t.text_faint,
                             )
@@ -289,6 +316,18 @@ pub fn find_replace_modal(
                 10.5,
                 t.text_faint,
             ))
+            .into_any_element()
+    } else if let Some(err) = regex_error.clone() {
+        row()
+            .w_full()
+            .gap(px(8.))
+            .items_center()
+            .child(icon(Ic::Alert, t.danger_text, 13.))
+            .child(
+                div().flex_1().min_w(px(0.)).overflow_hidden().child(
+                    normal(err, 11., t.danger_text).truncate(),
+                ),
+            )
             .into_any_element()
     } else if matches.is_empty() {
         row()
@@ -345,6 +384,8 @@ pub fn find_replace_modal(
                 .child(normal(
                     if query.is_empty() {
                         "开始查找后，这里会列出每一条匹配及所在位置"
+                    } else if regex_error.is_some() {
+                        "请检查正则表达式语法（括号、方括号或转义是否完整）"
                     } else {
                         "尝试更换关键字，或关闭「区分大小写」"
                     },
@@ -397,7 +438,13 @@ pub fn find_replace_modal(
         .child(
             div().flex_1().min_w(px(0.)).child(
                 paragraph(
-                    "Enter 立即替换 · Esc 关闭 · Ctrl+Shift+F 再次打开；替换后当前请求编辑器与环境变量表会同步刷新。",
+                    if regex_error.is_some() {
+                        "请先修正正则表达式后再替换；Esc 关闭弹窗。"
+                    } else if app.find_regex {
+                        "Enter 立即替换 · Esc 关闭 · Ctrl+Shift+F 再次打开；正则模式支持 $1 / ${name} 捕获组。"
+                    } else {
+                        "Enter 立即替换 · Esc 关闭 · Ctrl+Shift+F 再次打开；切换「.* 正则」可启用捕获组替换。"
+                    },
                     10.5,
                     t.text_faint,
                 ),

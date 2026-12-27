@@ -1003,6 +1003,8 @@ pub struct ApilogueApp {
     pub find_replace_input: Entity<InputState>,
     /// Case-sensitive find & replace toggle (COL-14).
     pub find_case_sensitive: bool,
+    /// Treat the find query as a regular expression (COL-14 extension).
+    pub find_regex: bool,
     /// Feedback banner inside the find & replace modal (COL-14).
     pub find_feedback: Option<(bool, String)>,
     /// Right-click context menu in the collection tree (COL-05).
@@ -1897,6 +1899,7 @@ impl ApilogueApp {
             find_query_input,
             find_replace_input,
             find_case_sensitive: false,
+            find_regex: false,
             find_feedback: None,
             context_menu: None,
             response_saved: None,
@@ -7286,6 +7289,12 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    pub fn toggle_find_regex(&mut self, cx: &mut Context<Self>) {
+        self.find_regex = !self.find_regex;
+        self.find_feedback = None;
+        cx.notify();
+    }
+
     /// Whether a modal / popover is open that should swallow workspace-wide
     /// keyboard shortcuts (Ctrl+Enter / Ctrl+S / Ctrl+N, UX-05).
     fn workspace_shortcuts_blocked(&self) -> bool {
@@ -7457,14 +7466,23 @@ impl ApilogueApp {
             return;
         }
         let replacement = self.find_replace_input.read(cx).value().to_string();
-        let count = crate::app::apply_find_replace(
+        let count = match crate::app::apply_find_replace_checked(
             &mut self.collections,
             &mut self.environments,
             &mut self.globals,
             &query,
             &replacement,
             self.find_case_sensitive,
-        );
+            self.find_regex,
+        ) {
+            Ok(count) => count,
+            Err(err) => {
+                self.find_feedback = Some((false, err.clone()));
+                self.push_toast(ToastTone::Error, err, cx);
+                cx.notify();
+                return;
+            }
+        };
         if count == 0 {
             self.find_feedback = Some((false, "没有可替换的匹配项".to_string()));
             self.push_toast(ToastTone::Error, "没有可替换的匹配项", cx);
@@ -9510,14 +9528,20 @@ pub struct FindMatch {
     pub snippet_after: String,
 }
 
-fn find_replace_regex(query: &str, case_sensitive: bool) -> Option<regex::Regex> {
-    if query.is_empty() {
-        return None;
-    }
-    regex::RegexBuilder::new(&regex::escape(query))
+fn compile_find_regex(
+    query: &str,
+    case_sensitive: bool,
+    regex_mode: bool,
+) -> Result<regex::Regex, String> {
+    let pattern = if regex_mode {
+        query.to_string()
+    } else {
+        regex::escape(query)
+    };
+    regex::RegexBuilder::new(&pattern)
         .case_insensitive(!case_sensitive)
         .build()
-        .ok()
+        .map_err(|err| format!("正则表达式无效：{err}"))
 }
 
 fn find_snippet_around(text: &str, start: usize, end: usize) -> (String, String) {
@@ -9570,17 +9594,20 @@ fn push_find_matches(
 
 /// Preview all matches for a cross-collection find & replace query (COL-14):
 /// collection / folder / request names, URL, Headers, Body, scripts, collection
-/// variables, environment variables and globals.
-pub fn find_replace_matches(
+/// variables, environment variables and globals. Invalid regular expressions
+/// return an error message instead of matches.
+pub fn find_replace_matches_checked(
     collections: &[CollectionData],
     environments: &[EnvironmentData],
     globals: &[VariableData],
     query: &str,
     case_sensitive: bool,
-) -> Vec<FindMatch> {
-    let Some(re) = find_replace_regex(query, case_sensitive) else {
-        return Vec::new();
-    };
+    regex_mode: bool,
+) -> Result<Vec<FindMatch>, String> {
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let re = compile_find_regex(query, case_sensitive, regex_mode)?;
     let mut out = Vec::new();
     for col in collections {
         push_find_matches(
@@ -9699,7 +9726,27 @@ pub fn find_replace_matches(
             );
         }
     }
-    out
+    Ok(out)
+}
+
+/// Literal-preview wrapper kept for tests that do not use regex mode.
+#[cfg(test)]
+pub fn find_replace_matches(
+    collections: &[CollectionData],
+    environments: &[EnvironmentData],
+    globals: &[VariableData],
+    query: &str,
+    case_sensitive: bool,
+) -> Vec<FindMatch> {
+    find_replace_matches_checked(
+        collections,
+        environments,
+        globals,
+        query,
+        case_sensitive,
+        false,
+    )
+    .unwrap_or_default()
 }
 
 fn replace_all_literal(text: &mut String, re: &regex::Regex, replacement: &str) -> usize {
@@ -9722,8 +9769,102 @@ fn replace_all_literal(text: &mut String, re: &regex::Regex, replacement: &str) 
     ranges.len()
 }
 
+fn replace_all_regex(text: &mut String, re: &regex::Regex, replacement: &str) -> usize {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    let mut count = 0usize;
+    for caps in re.captures_iter(text) {
+        let Some(m) = caps.get(0) else {
+            continue;
+        };
+        if m.start() == m.end() {
+            continue;
+        }
+        if m.start() < last {
+            continue;
+        }
+        out.push_str(&text[last..m.start()]);
+        caps.expand(replacement, &mut out);
+        last = m.end();
+        count += 1;
+    }
+    if count == 0 {
+        return 0;
+    }
+    out.push_str(&text[last..]);
+    *text = out;
+    count
+}
+
+fn replace_field(
+    text: &mut String,
+    re: &regex::Regex,
+    replacement: &str,
+    regex_mode: bool,
+) -> usize {
+    if regex_mode {
+        replace_all_regex(text, re, replacement)
+    } else {
+        replace_all_literal(text, re, replacement)
+    }
+}
+
 /// Apply a cross-collection find & replace across all covered fields (COL-14).
-/// Replacement text is inserted literally (`$` / `\\` are not expanded).
+/// Literal mode inserts replacement text verbatim; regex mode expands `$1` /
+/// `${name}` / `$$` capture references. Secret variable values are untouched.
+pub fn apply_find_replace_checked(
+    collections: &mut [CollectionData],
+    environments: &mut [EnvironmentData],
+    globals: &mut [VariableData],
+    query: &str,
+    replacement: &str,
+    case_sensitive: bool,
+    regex_mode: bool,
+) -> Result<usize, String> {
+    if query.is_empty() {
+        return Ok(0);
+    }
+    let re = compile_find_regex(query, case_sensitive, regex_mode)?;
+    let mut total = 0usize;
+    for col in collections.iter_mut() {
+        total += replace_field(&mut col.name, &re, replacement, regex_mode);
+        for folder in &mut col.folders {
+            total += replace_field(&mut folder.name, &re, replacement, regex_mode);
+        }
+        for req in &mut col.requests {
+            total += replace_field(&mut req.name, &re, replacement, regex_mode);
+            total += replace_field(&mut req.url, &re, replacement, regex_mode);
+            total += replace_field(&mut req.headers_text, &re, replacement, regex_mode);
+            total += replace_field(&mut req.body_text, &re, replacement, regex_mode);
+            total += replace_field(&mut req.pre_request_script, &re, replacement, regex_mode);
+            total += replace_field(&mut req.test_script, &re, replacement, regex_mode);
+        }
+        for var in &mut col.variables {
+            total += replace_field(&mut var.key, &re, replacement, regex_mode);
+            if !var.secret {
+                total += replace_field(&mut var.value, &re, replacement, regex_mode);
+            }
+        }
+    }
+    for env in environments.iter_mut() {
+        for var in &mut env.variables {
+            total += replace_field(&mut var.key, &re, replacement, regex_mode);
+            if !var.secret {
+                total += replace_field(&mut var.value, &re, replacement, regex_mode);
+            }
+        }
+    }
+    for var in globals.iter_mut() {
+        total += replace_field(&mut var.key, &re, replacement, regex_mode);
+        if !var.secret {
+            total += replace_field(&mut var.value, &re, replacement, regex_mode);
+        }
+    }
+    Ok(total)
+}
+
+/// Literal-mode wrapper kept for tests.
+#[cfg(test)]
 pub fn apply_find_replace(
     collections: &mut [CollectionData],
     environments: &mut [EnvironmentData],
@@ -9732,45 +9873,16 @@ pub fn apply_find_replace(
     replacement: &str,
     case_sensitive: bool,
 ) -> usize {
-    let Some(re) = find_replace_regex(query, case_sensitive) else {
-        return 0;
-    };
-    let mut total = 0usize;
-    for col in collections.iter_mut() {
-        total += replace_all_literal(&mut col.name, &re, replacement);
-        for folder in &mut col.folders {
-            total += replace_all_literal(&mut folder.name, &re, replacement);
-        }
-        for req in &mut col.requests {
-            total += replace_all_literal(&mut req.name, &re, replacement);
-            total += replace_all_literal(&mut req.url, &re, replacement);
-            total += replace_all_literal(&mut req.headers_text, &re, replacement);
-            total += replace_all_literal(&mut req.body_text, &re, replacement);
-            total += replace_all_literal(&mut req.pre_request_script, &re, replacement);
-            total += replace_all_literal(&mut req.test_script, &re, replacement);
-        }
-        for var in &mut col.variables {
-            total += replace_all_literal(&mut var.key, &re, replacement);
-            if !var.secret {
-                total += replace_all_literal(&mut var.value, &re, replacement);
-            }
-        }
-    }
-    for env in environments.iter_mut() {
-        for var in &mut env.variables {
-            total += replace_all_literal(&mut var.key, &re, replacement);
-            if !var.secret {
-                total += replace_all_literal(&mut var.value, &re, replacement);
-            }
-        }
-    }
-    for var in globals.iter_mut() {
-        total += replace_all_literal(&mut var.key, &re, replacement);
-        if !var.secret {
-            total += replace_all_literal(&mut var.value, &re, replacement);
-        }
-    }
-    total
+    apply_find_replace_checked(
+        collections,
+        environments,
+        globals,
+        query,
+        replacement,
+        case_sensitive,
+        false,
+    )
+    .unwrap_or(0)
 }
 
 /// Manual response decoding choices (RES-18). `"auto"` follows Content-Type.
@@ -10881,7 +10993,8 @@ mod tests {
         collection_to_postman, compose_script, curl_name_from_url, default_collections,
         default_open_tabs, describe_auth, collection_matches_filter, describe_bundle_summary,
         diff_response_bodies, effective_request_auth, ensure_import_folder, favorite_first_order,
-        find_replace_matches, apply_find_replace, FindCategory,
+        find_replace_matches, find_replace_matches_checked, apply_find_replace,
+        apply_find_replace_checked, FindCategory,
         folder_matches_filter, folder_path_names, format_raw_headers, header_exists, hex_dump,
         history_matches, history_request_name, html_preview_text, inherited_scripts_for_request,
         json_path_child, locate_response_match, make_response_snapshot, merge_dotenv_vars,
@@ -12790,6 +12903,121 @@ mod tests {
         assert_eq!(workspace_shortcut("n", true, false, true), None);
         assert_eq!(workspace_shortcut("enter", true, true, false), None);
         assert_eq!(workspace_shortcut("k", true, false, false), None);
+    }
+
+    #[test]
+    fn regex_find_replace_supports_captures_and_invalid_patterns() {
+        let collection = CollectionData {
+            id: "col-rx".into(),
+            name: "Demo".into(),
+            requests: vec![RequestData {
+                id: "r1".into(),
+                name: "Get user42".into(),
+                url: "https://api.example.com/users/user42?u=user42".into(),
+                headers_text: "X-User: user7".into(),
+                body_text: "{\"user42\":\"user7\"}".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let empty_envs: Vec<EnvironmentData> = Vec::new();
+        let globals: Vec<VariableData> = Vec::new();
+
+        // Literal mode treats regex metacharacters literally.
+        assert!(find_replace_matches(
+            &[collection.clone()],
+            &empty_envs,
+            &globals,
+            "user(\\d+)",
+            false
+        )
+        .is_empty());
+
+        let matches = find_replace_matches_checked(
+            &[collection.clone()],
+            &empty_envs,
+            &globals,
+            "user(\\d+)",
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(matches.len(), 6);
+        assert!(matches.iter().any(|m| m.matched_text == "user42"));
+
+        // Invalid patterns return a readable error instead of matching / panicking.
+        let err = find_replace_matches_checked(
+            &[collection.clone()],
+            &empty_envs,
+            &globals,
+            "user(",
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("正则表达式无效"), "{err}");
+        let mut no_envs: Vec<EnvironmentData> = Vec::new();
+        let mut no_globals: Vec<VariableData> = Vec::new();
+        let mut bad_cols = vec![collection.clone()];
+        assert!(apply_find_replace_checked(
+            &mut bad_cols,
+            &mut no_envs,
+            &mut no_globals,
+            "user(",
+            "x",
+            false,
+            true
+        )
+        .is_err());
+        assert_eq!(bad_cols[0].requests[0].name, "Get user42");
+
+        // Capture groups expand in regex mode; `$$` becomes a literal `$`.
+        let mut cols = vec![collection];
+        let count = apply_find_replace_checked(
+            &mut cols,
+            &mut no_envs,
+            &mut no_globals,
+            "user(\\d+)",
+            "member-$1-$$",
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(count, 6);
+        let req = &cols[0].requests[0];
+        assert_eq!(req.name, "Get member-42-$");
+        assert_eq!(
+            req.url,
+            "https://api.example.com/users/member-42-$?u=member-42-$"
+        );
+        assert_eq!(req.headers_text, "X-User: member-7-$");
+        assert_eq!(req.body_text, "{\"member-42-$\":\"member-7-$\"}");
+
+        // Zero-length regex matches are ignored (no infinite loop / empty bumps).
+        let mut empty_cols: Vec<CollectionData> = Vec::new();
+        assert!(find_replace_matches_checked(
+            &empty_cols,
+            &empty_envs,
+            &globals,
+            "z*",
+            false,
+            true
+        )
+        .unwrap()
+        .is_empty());
+        assert_eq!(
+            apply_find_replace_checked(
+                &mut empty_cols,
+                &mut no_envs,
+                &mut no_globals,
+                "z*",
+                "x",
+                false,
+                true
+            )
+            .unwrap(),
+            0
+        );
     }
 
     #[test]
