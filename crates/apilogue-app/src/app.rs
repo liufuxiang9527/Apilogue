@@ -882,6 +882,20 @@ pub fn default_globals() -> Vec<VariableData> {
     ]
 }
 
+/// Resolved display info for one `{{variable}}` placeholder in the current
+/// request (ENV-07 / ENV-16): definition state, effective scope, current value
+/// and whether the value itself contains a reference cycle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VariableReferenceInfo {
+    pub name: String,
+    pub defined: bool,
+    pub secret: bool,
+    /// `"环境"` / `"集合"` / `"全局"`; empty when undefined.
+    pub source: &'static str,
+    pub value: String,
+    pub has_cycle: bool,
+}
+
 pub struct ApilogueApp {
     pub view: View,
     pub theme: ThemeMode,
@@ -6810,6 +6824,104 @@ impl ApilogueApp {
         unused
     }
 
+    /// Variable references of the current request editor with their effective
+    /// definition source and current value (ENV-07 / ENV-16). Recomputed on every
+    /// render so switching environments or script mutations refresh the bar.
+    pub fn active_request_variable_infos(&self, cx: &App) -> Vec<VariableReferenceInfo> {
+        let request = self.editor_request_snapshot(cx);
+        let auth = self.effective_editor_auth(cx);
+        let names = request_variable_names(&request, &auth);
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let vars = self.active_variable_map(cx);
+        // Priority: global < collection < environment.
+        let mut defs: BTreeMap<String, (String, bool, &'static str)> = BTreeMap::new();
+        if self.viewing_global {
+            for row in &self.env_rows {
+                let key = row.key.read(cx).value().trim().to_string();
+                if row.enabled && !key.is_empty() {
+                    defs.insert(
+                        key,
+                        (
+                            row.value.read(cx).value().to_string(),
+                            row.secret,
+                            "全局",
+                        ),
+                    );
+                }
+            }
+        } else {
+            for v in &self.globals {
+                let key = v.key.trim();
+                if v.enabled && !key.is_empty() {
+                    defs.insert(key.to_string(), (v.value.clone(), v.secret, "全局"));
+                }
+            }
+        }
+        if let Some(col) = self.active_collection() {
+            for v in &col.variables {
+                let key = v.key.trim();
+                if v.enabled && !key.is_empty() {
+                    defs.insert(key.to_string(), (v.value.clone(), v.secret, "集合"));
+                }
+            }
+        }
+        if self.viewing_global {
+            if let Some(env) = self
+                .environments
+                .iter()
+                .find(|e| e.id == self.active_environment)
+            {
+                for v in &env.variables {
+                    let key = v.key.trim();
+                    if v.enabled && !key.is_empty() {
+                        defs.insert(key.to_string(), (v.value.clone(), v.secret, "环境"));
+                    }
+                }
+            }
+        } else {
+            for row in &self.env_rows {
+                let key = row.key.read(cx).value().trim().to_string();
+                if row.enabled && !key.is_empty() {
+                    defs.insert(
+                        key,
+                        (
+                            row.value.read(cx).value().to_string(),
+                            row.secret,
+                            "环境",
+                        ),
+                    );
+                }
+            }
+        }
+        names
+            .into_iter()
+            .map(|name| {
+                if let Some((raw, secret, source)) = defs.get(&name) {
+                    let resolution = apilogue_core::resolve_template(raw, &vars);
+                    VariableReferenceInfo {
+                        name,
+                        defined: true,
+                        secret: *secret,
+                        source,
+                        value: raw.clone(),
+                        has_cycle: !resolution.cycles.is_empty(),
+                    }
+                } else {
+                    VariableReferenceInfo {
+                        name,
+                        defined: false,
+                        secret: false,
+                        source: "",
+                        value: String::new(),
+                        has_cycle: false,
+                    }
+                }
+            })
+            .collect()
+    }
+
     pub fn enable_count(&self, env: &EnvironmentData) -> usize {
         if env.id == self.active_environment && !self.viewing_global {
             self.env_rows.iter().filter(|r| r.enabled).count()
@@ -11760,6 +11872,47 @@ fn collect_reference_texts<'a>(texts: &[&'a str], out: &mut BTreeSet<String>) {
     }
 }
 
+/// Template variables referenced by one request's active fields (URL, path
+/// variables, headers, active body mode, scripts and the supplied effective
+/// auth), in first-appearance order. Used by the request variable highlight bar
+/// (ENV-07 / ENV-16) and by the workspace-wide unused scan (ENV-14).
+pub fn request_variable_names(request: &RequestData, auth: &AuthData) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut add_text = |text: &str| {
+        for name in template_variable_names(text) {
+            if !names.iter().any(|n| n == &name) {
+                names.push(name);
+            }
+        }
+    };
+    add_text(&request.url);
+    for pv in &request.path_vars {
+        add_text(&pv.value);
+    }
+    let (headers, _) = parse_headers_text(&request.headers_text);
+    for header in headers.iter().filter(|h| h.enabled) {
+        add_text(&header.name);
+        add_text(&header.value);
+    }
+    match resolve_body_kind(&request.body_mode, &request.body_text) {
+        RequestBodyKind::None => {}
+        RequestBodyKind::Raw => add_text(&request.body_text),
+        RequestBodyKind::FormData | RequestBodyKind::UrlEncoded => {
+            for field in request.form_fields.iter().filter(|f| f.enabled) {
+                add_text(&field.key);
+                add_text(&field.value);
+            }
+        }
+        RequestBodyKind::Binary => add_text(&request.binary_path),
+    }
+    add_text(&request.pre_request_script);
+    add_text(&request.test_script);
+    for text in auth_reference_texts(auth) {
+        add_text(text);
+    }
+    names
+}
+
 /// Collect every template variable referenced by a collection's requests,
 /// folder / collection scripts and active auth fields (ENV-14). Inactive body
 /// modes, disabled form fields, comments and inactive auth fields are skipped.
@@ -11783,34 +11936,9 @@ pub fn collection_variable_references(collection: &CollectionData) -> BTreeSet<S
         );
     }
     for req in &collection.requests {
-        collect_reference_texts(
-            &[
-                req.url.as_str(),
-                req.pre_request_script.as_str(),
-                req.test_script.as_str(),
-            ],
-            &mut out,
-        );
-        for pv in &req.path_vars {
-            out.extend(template_variable_names(&pv.value));
-        }
-        let (headers, _) = parse_headers_text(&req.headers_text);
-        for header in headers.iter().filter(|h| h.enabled) {
-            out.extend(template_variable_names(&header.name));
-            out.extend(template_variable_names(&header.value));
-        }
-        match resolve_body_kind(&req.body_mode, &req.body_text) {
-            RequestBodyKind::None => {}
-            RequestBodyKind::Raw => out.extend(template_variable_names(&req.body_text)),
-            RequestBodyKind::FormData | RequestBodyKind::UrlEncoded => {
-                for field in req.form_fields.iter().filter(|f| f.enabled) {
-                    out.extend(template_variable_names(&field.key));
-                    out.extend(template_variable_names(&field.value));
-                }
-            }
-            RequestBodyKind::Binary => out.extend(template_variable_names(&req.binary_path)),
-        }
-        collect_reference_texts(&auth_reference_texts(&req.auth), &mut out);
+        // Inherited requests keep `inherit` here; the collection auth was
+        // already scanned above and explicit request auth is scanned now.
+        out.extend(request_variable_names(req, &req.auth));
     }
     out
 }
@@ -12699,7 +12827,7 @@ mod tests {
         collection_variable_references, diff_response_bodies, effective_request_auth,
         ensure_import_folder, env_viewer_value, environment_variable_counts,
         execute_runner_request, expand_variable_references, favorite_first_order,
-        template_variable_names,
+        request_variable_names, template_variable_names,
         find_replace_matches, find_replace_matches_checked, apply_find_replace,
         apply_find_replace_checked, FindCategory,
         folder_matches_filter, folder_path_names, format_raw_headers, header_exists, hex_dump,
@@ -15443,6 +15571,21 @@ mod tests {
         }
         assert!(!used.contains("orphan"));
         assert!(!used.contains("lonely"));
+
+        // ENV-07 / ENV-16 helper: preserve request order and use effective auth.
+        let names = request_variable_names(&collection.requests[0], &collection.auth);
+        assert_eq!(
+            names,
+            vec![
+                "url_var".to_string(),
+                "path_var".to_string(),
+                "header_var".to_string(),
+                "body_var".to_string(),
+                "req_pre".to_string(),
+                "req_test".to_string(),
+                "coll_token".to_string(),
+            ]
+        );
     }
 
     #[test]

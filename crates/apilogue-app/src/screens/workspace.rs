@@ -8,7 +8,7 @@ use crate::app::{
     AuthKind, AuthLocation, BodyMode, CollectionModalTab, ContextMenuTarget, DragItem,
     MainScreen, RESPONSE_CHARSET_OPTIONS, PendingAction, RenameTarget, RequestBodyKind,
     RequestTab, ResponseFieldCopy, ResponseState, ResponseTab, SNAPSHOT_MAX_BODY_CHARS,
-    ScriptTarget, SettingsTab, SidebarTab, SyncStatus, UnsavedChoice, View,
+    ScriptTarget, SettingsTab, SidebarTab, SyncStatus, UnsavedChoice, VariableReferenceInfo, View,
 };
 use apilogue_storage::{
     CollectionData, FolderData, HistoryEntry, RequestData, ResponseLayout, ResponseViewData,
@@ -66,6 +66,194 @@ impl Render for DragGhost {
                     .child(normal(self.name.clone(), 11.5, t.text)),
             )
     }
+}
+
+/// Hover tooltip for a variable pill in the request variable bar (ENV-07).
+struct VariableTip {
+    t: Tokens,
+    name: String,
+    defined: bool,
+    secret: bool,
+    source: &'static str,
+    value: String,
+    has_cycle: bool,
+}
+
+impl Render for VariableTip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.t;
+        let token = format!("{{{{{}}}}}", self.name);
+        let mut panel = col()
+            .w(px(292.))
+            .p(px(10.))
+            .gap(px(6.))
+            .rounded(px(9.))
+            .bg(t.panel_3)
+            .border_1()
+            .border_color(t.line_2);
+        panel = panel.child(
+            row()
+                .gap(px(6.))
+                .items_center()
+                .child(icon(
+                    if self.defined { Ic::Check } else { Ic::Alert },
+                    if self.defined { t.accent_text } else { t.warn_text },
+                    11.,
+                ))
+                .child(mono(
+                    token.clone(),
+                    11.5,
+                    if self.defined {
+                        t.accent_text
+                    } else {
+                        t.warn_text
+                    },
+                    FontWeight::SEMIBOLD,
+                )),
+        );
+        if self.defined {
+            panel = panel.child(
+                row()
+                    .gap(px(5.))
+                    .items_center()
+                    .child(tag(
+                        &t,
+                        if self.secret { t.warn_text } else { t.text_muted },
+                        if self.secret { t.warn_soft } else { t.input },
+                        if self.secret {
+                            format!("Secret · {}", self.source)
+                        } else {
+                            format!("来源：{}", self.source)
+                        },
+                    ))
+                    .child(normal(
+                        if self.has_cycle {
+                            "循环引用"
+                        } else {
+                            "已定义"
+                        },
+                        10.,
+                        if self.has_cycle {
+                            t.warn_text
+                        } else {
+                            t.text_faint
+                        },
+                    )),
+            );
+            panel = panel.child(normal("当前值", 10., t.text_faint));
+            let display = if self.secret {
+                "••••••••（Secret 变量，已掩码）".to_string()
+            } else if self.value.is_empty() {
+                "（未填写）".to_string()
+            } else {
+                self.value.clone()
+            };
+            panel = panel.child(
+                div()
+                    .max_w(px(272.))
+                    .child(display)
+                    .text_size(px(11.))
+                    .text_color(t.text)
+                    .font_family(MONO_FONT)
+                    .line_height(relative(1.45)),
+            );
+            if self.secret {
+                panel = panel.child(paragraph(
+                    "Secret 值在悬浮提示中始终掩码显示，可在环境页点击眼睛查看。",
+                    10.,
+                    t.text_faint,
+                ));
+            }
+            if self.has_cycle {
+                panel = panel.child(paragraph(
+                    "该变量值存在循环引用，占位符会保留原文并在发送前警告。",
+                    10.,
+                    t.warn_text,
+                ));
+            }
+        } else {
+            panel = panel.child(paragraph(
+                format!(
+                    "未在当前环境、集合变量或全局变量中定义。发送请求时会保留 {token} 原文并给出未定义警告。"
+                ),
+                11.,
+                t.text_muted,
+            ));
+        }
+        panel
+    }
+}
+
+/// Variable highlight strip under the URL bar (ENV-07 / ENV-16): defined
+/// variables use accent chips, undefined ones use warning chips; hovering a
+/// chip shows its current value / definition source.
+fn variable_reference_strip(
+    infos: &[VariableReferenceInfo],
+    t: &Tokens,
+) -> AnyElement {
+    let t = *t;
+    let mut strip = row()
+        .id("request-variable-bar")
+        .w_full()
+        .min_w(px(0.))
+        .mb(px(8.))
+        .gap(px(6.))
+        .items_center()
+        .flex_wrap()
+        .child(
+            row()
+                .flex_none()
+                .gap(px(4.))
+                .items_center()
+                .child(icon(Ic::Braces, t.text_faint, 11.))
+                .child(normal("变量", 10.5, t.text_faint)),
+        );
+    for (idx, info) in infos.iter().enumerate() {
+        let defined = info.defined;
+        let (fg, bg, border, ic) = if defined {
+            (t.accent_text, t.accent_soft, t.accent_line, Ic::Check)
+        } else {
+            (t.warn_text, t.warn_soft, t.line, Ic::Alert)
+        };
+        let mut chip = row()
+            .id(SharedString::from(format!("var-chip-{idx}")))
+            .h(px(22.))
+            .px(px(7.))
+            .gap(px(4.))
+            .items_center()
+            .rounded(px(6.))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .child(icon(ic, fg, 10.))
+            .child(mono(
+                format!("{{{{{}}}}}", info.name),
+                10.5,
+                fg,
+                FontWeight::SEMIBOLD,
+            ));
+        if !defined {
+            chip = chip.child(normal("未定义", 10., fg));
+        } else if info.secret {
+            chip = chip.child(icon(Ic::Lock, fg, 9.));
+        }
+        let tip = info.clone();
+        chip = chip.tooltip(move |_window, cx| {
+            let tip = tip.clone();
+            let view = cx.new(|_| VariableTip {
+                t,
+                name: tip.name,
+                defined: tip.defined,
+                secret: tip.secret,
+                source: tip.source,
+                value: tip.value,
+                has_cycle: tip.has_cycle,
+            });
+            view.into()
+        });
+        strip = strip.child(chip);
+    }
+    strip.into_any_element()
 }
 
 const LINE_H: f32 = 23.5;
@@ -1705,6 +1893,12 @@ fn request_panel(
         );
 
     let url_text = app.url_input.read(cx).value().to_string();
+    let variable_infos = app.active_request_variable_infos(cx);
+    let variable_bar = if variable_infos.is_empty() {
+        None
+    } else {
+        Some(variable_reference_strip(&variable_infos, &t))
+    };
     let headers_text = app.headers_input.read(cx).value().to_string();
     let body_text = app.body_input.read(cx).value().to_string();
     let params_count = query_param_count(&url_text) + app.path_rows.len();
@@ -1890,12 +2084,11 @@ fn request_panel(
         ResponseLayout::Vertical => base.h(px(size)).w_full(),
         ResponseLayout::Horizontal => base.w(px(size)).h_full(),
     };
-    sized
-        .child(crumbs(app, &t))
-        .child(url_row)
-        .child(tabs)
-        .child(editor)
-        .into_any_element()
+    let mut sized = sized.child(crumbs(app, &t)).child(url_row);
+    if let Some(bar) = variable_bar {
+        sized = sized.child(bar);
+    }
+    sized.child(tabs).child(editor).into_any_element()
 }
 
 fn request_tab_id(tab: RequestTab) -> &'static str {
