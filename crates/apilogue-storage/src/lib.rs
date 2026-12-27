@@ -90,6 +90,24 @@ impl FormFieldData {
     }
 }
 
+/// One URL path variable (`:id`, `:post_id`, ...) value attached to a request
+/// (REQ-04). `name` excludes the leading colon.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PathVarData {
+    pub name: String,
+    pub value: String,
+}
+
+impl PathVarData {
+    pub fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            value: value.into(),
+        }
+    }
+}
+
 /// A saved request inside a collection (id + name + editable request config).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -100,6 +118,8 @@ pub struct RequestData {
     pub folder_id: Option<String>,
     pub method: String,
     pub url: String,
+    /// Values for URL path variables (`:id` etc.), matched by `name`.
+    pub path_vars: Vec<PathVarData>,
     pub headers_text: String,
     pub body_text: String,
     /// `""` (auto: raw when body_text non-empty) | `none` | `raw` | `form_data` |
@@ -126,6 +146,7 @@ impl Default for RequestData {
             folder_id: None,
             method: "GET".into(),
             url: String::new(),
+            path_vars: Vec::new(),
             headers_text: String::new(),
             body_text: String::new(),
             body_mode: String::new(),
@@ -686,6 +707,7 @@ mod tests {
                     folder_id: None,
                     method: "POST".into(),
                     url: "{{base_url}}/v1/users".into(),
+                    path_vars: Vec::new(),
                     headers_text: "Accept: application/json".into(),
                     body_text: "{\"name\":\"林知夏\"}".into(),
                     body_mode: "raw".into(),
@@ -773,6 +795,7 @@ mod tests {
                     folder_id: Some("fld-users".into()),
                     method: "POST".into(),
                     url: "{{base_url}}/{{api_version}}/users".into(),
+                    path_vars: Vec::new(),
                     headers_text: "Accept: application/json".into(),
                     body_text: "{\"name\":\"林知夏\"}".into(),
                     body_mode: "form_data".into(),

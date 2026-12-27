@@ -721,6 +721,7 @@ mod tests {
                     folder_id: None,
                     method: "POST".into(),
                     url: format!("{{{{base_url}}}}/v1/users?tag={tag}"),
+                    path_vars: Vec::new(),
                     headers_text: "Accept: application/json".into(),
                     body_text: "{\"name\":\"林知夏\"}".into(),
                     body_mode: "raw".into(),

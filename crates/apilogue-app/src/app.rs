@@ -13,8 +13,8 @@ use apilogue_core::{
 use apilogue_storage::{
     apply_bundle, bundle_from_state, bundle_to_json, parse_bundle_json, AppStateData, AuthData,
     BundleApplySummary, BundleData, BundleExportOptions, BundleImportMode, CollectionData,
-    EnvironmentData, FolderData, FormFieldData, HistoryEntry, RequestData, RequestDraftData,
-    ResponseLayout, ResponseSnapshotData, ResponseViewData, RunnerConfigData,
+    EnvironmentData, FolderData, FormFieldData, HistoryEntry, PathVarData, RequestData,
+    RequestDraftData, ResponseLayout, ResponseSnapshotData, ResponseViewData, RunnerConfigData,
     SnapshotResponseData, TrashEntry, TrashKind, VariableData, WebDavData, WorkspaceLayoutData,
     MAX_HISTORY,
 };
@@ -503,6 +503,14 @@ pub struct EnvVarRow {
     pub desc: Entity<InputState>,
 }
 
+/// Editable row of the Path Variables table (REQ-04); names are derived from
+/// `:name` placeholders in the URL path, only the value is editable.
+#[derive(Clone)]
+pub struct PathRow {
+    pub name: String,
+    pub value: Entity<InputState>,
+}
+
 /// Editable row of the Query Params table (mirrors the URL query string).
 pub struct ParamRow {
     pub enabled: bool,
@@ -638,6 +646,7 @@ fn seed_request(
         folder_id: None,
         method: method.into(),
         url: url.into(),
+        path_vars: Vec::new(),
         headers_text: headers_text.into(),
         body_text: body_text.into(),
         pre_request_script: String::new(),
@@ -1024,6 +1033,8 @@ pub struct ApilogueApp {
     pub viewing_global: bool,
     /// Feedback banner for `.env` import / export on the environment page.
     pub env_feedback: Option<(bool, String)>,
+    /// Editable Path Variables rows (derived from `:name` in the URL path, REQ-04).
+    pub path_rows: Vec<PathRow>,
     /// Editable Query Params rows (two-way synced with `url_input`).
     pub param_rows: Vec<ParamRow>,
     /// Authorization tab state.
@@ -1106,6 +1117,7 @@ pub struct ApilogueApp {
     _subscriptions: Vec<Subscription>,
     _env_subscriptions: Vec<Subscription>,
     _param_subscriptions: Vec<Subscription>,
+    _path_subscriptions: Vec<Subscription>,
     _form_subscriptions: Vec<Subscription>,
     _collection_var_subscriptions: Vec<Subscription>,
 }
@@ -1201,6 +1213,10 @@ impl ApilogueApp {
             .as_deref()
             .and_then(|id| request_in(&collections, id))
             .cloned();
+        let saved_path_vars: Vec<PathVarData> = initial_request
+            .as_ref()
+            .map(|req| req.path_vars.clone())
+            .unwrap_or_default();
         let clean_request_snapshot = if restored_draft {
             saved_active_before_draft
         } else {
@@ -1911,6 +1927,7 @@ impl ApilogueApp {
             reveal_secrets: false,
             viewing_global: false,
             env_feedback: None,
+            path_rows: Vec::new(),
             param_rows: Vec::new(),
             auth_kind,
             auth_location,
@@ -1962,12 +1979,14 @@ impl ApilogueApp {
             _subscriptions: subscriptions,
             _env_subscriptions: Vec::new(),
             _param_subscriptions: Vec::new(),
+            _path_subscriptions: Vec::new(),
             _form_subscriptions: Vec::new(),
             _collection_var_subscriptions: Vec::new(),
         };
         app.rebuild_form_rows(&saved_form_fields, window, cx);
         app.rebuild_env_rows(window, cx);
         app.rebuild_param_rows_from_url(window, cx);
+        app.rebuild_path_rows(&saved_path_vars, window, cx);
         app
     }
 
@@ -2160,11 +2179,13 @@ impl ApilogueApp {
         let test_script = self.test_script_input.read(cx).value().to_string();
         let timeout_ms = self.timeout_setting(cx).0;
         let follow_redirects = self.follow_redirects;
+        let path_vars = self.current_path_values(cx);
         let Some(req) = request_in_mut(&mut self.collections, &id) else {
             return false;
         };
         req.method = method;
         req.url = url;
+        req.path_vars = path_vars;
         req.headers_text = headers_text;
         req.body_text = body_text;
         req.body_mode = body_mode;
@@ -2219,6 +2240,7 @@ impl ApilogueApp {
             .update(cx, |s, cx| s.set_value(timeout_ms.to_string(), window, cx));
         self.follow_redirects = req.follow_redirects;
         self.rebuild_param_rows_from_url(window, cx);
+        self.rebuild_path_rows(&req.path_vars, window, cx);
         self.warnings.clear();
         self.dirty = false;
         self.curl_copied = false;
@@ -3223,6 +3245,7 @@ impl ApilogueApp {
             folder_id: folder_id.clone(),
             method: "GET".into(),
             url: "{{base_url}}".into(),
+            path_vars: Vec::new(),
             headers_text: "Accept: application/json".into(),
             body_text: String::new(),
             body_mode: "none".into(),
@@ -3790,6 +3813,7 @@ impl ApilogueApp {
             folder_id: None,
             method: parsed.method.clone(),
             url: parsed.url.clone(),
+            path_vars: Vec::new(),
             headers_text,
             body_text,
             body_mode,
@@ -4170,6 +4194,7 @@ impl ApilogueApp {
                 folder_id,
                 method,
                 url: r.url.clone(),
+                path_vars: Vec::new(),
                 headers_text,
                 body_text,
                 body_mode,
@@ -5326,6 +5351,7 @@ impl ApilogueApp {
         }
         self.rebuild_env_rows(window, cx);
         self.rebuild_param_rows_from_url(window, cx);
+        self.rebuild_path_rows_from_url(window, cx);
         self.warnings.clear();
         self.persist(cx);
     }
@@ -5550,6 +5576,72 @@ impl ApilogueApp {
         self._param_subscriptions.push(sub);
     }
 
+    /// Snapshot of current Path Variables row values (REQ-04).
+    fn current_path_values(&self, cx: &App) -> Vec<PathVarData> {
+        self.path_rows
+            .iter()
+            .map(|row| PathVarData {
+                name: row.name.clone(),
+                value: row.value.read(cx).value().to_string(),
+            })
+            .collect()
+    }
+
+    fn subscribe_path_input(
+        &mut self,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sub = cx.subscribe_in(
+            input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    this.mark_dirty(cx);
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+        self._path_subscriptions.push(sub);
+    }
+
+    /// Rebuild Path Variables rows from `:name` placeholders in the current
+    /// URL, preserving values from `saved` (REQ-04).
+    pub fn rebuild_path_rows(
+        &mut self,
+        saved: &[PathVarData],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.path_rows.clear();
+        self._path_subscriptions.clear();
+        let url = self.url_input.read(cx).value().to_string();
+        for name in apilogue_core::extract_path_variables(&url) {
+            let initial = saved
+                .iter()
+                .find(|item| item.name == name)
+                .map(|item| item.value.clone())
+                .unwrap_or_default();
+            let value = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(initial)
+                    .placeholder("变量值，支持 {{变量}}")
+            });
+            self.subscribe_path_input(&value, window, cx);
+            self.path_rows.push(PathRow { name, value });
+        }
+        cx.notify();
+    }
+
+    /// Re-extract path variables after the URL path changed, preserving values
+    /// for names that still exist.
+    fn rebuild_path_rows_from_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let values = self.current_path_values(cx);
+        self.rebuild_path_rows(&values, window, cx);
+    }
+
     /// Rebuild the Query Params table from the current URL text.
     pub fn rebuild_param_rows_from_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.param_rows.clear();
@@ -5577,6 +5669,15 @@ impl ApilogueApp {
         let current = self.current_param_values(cx);
         if !Self::params_equivalent(&current, &parsed) {
             self.rebuild_param_rows_from_url(window, cx);
+        }
+        let names = apilogue_core::extract_path_variables(&url);
+        let same_path_names = names.len() == self.path_rows.len()
+            && names
+                .iter()
+                .zip(self.path_rows.iter())
+                .all(|(name, row)| name == &row.name);
+        if !same_path_names {
+            self.rebuild_path_rows_from_url(window, cx);
         }
     }
 
@@ -6606,6 +6707,7 @@ impl ApilogueApp {
             folder_id,
             method: self.method.as_str().to_string(),
             url: self.url_input.read(cx).value().to_string(),
+            path_vars: self.current_path_values(cx),
             headers_text: self.headers_input.read(cx).value().to_string(),
             body_text: self.body_input.read(cx).value().to_string(),
             body_mode: self.request_body_kind.id().to_string(),
@@ -6691,6 +6793,7 @@ impl ApilogueApp {
             self.url_input
                 .update(cx, |state, cx| state.set_value(url, window, cx));
             self.rebuild_param_rows_from_url(window, cx);
+            self.rebuild_path_rows_from_url(window, cx);
         }
         self.warnings.clear();
         self.persist(cx);
@@ -6713,6 +6816,7 @@ impl ApilogueApp {
             folder_id: None,
             method: entry.method.clone(),
             url: entry.url.clone(),
+            path_vars: Vec::new(),
             headers_text: "Accept: application/json".into(),
             body_text: String::new(),
             body_mode: "none".into(),
@@ -7859,6 +7963,8 @@ impl ApilogueApp {
         if let Some(w) = timeout_warning {
             pre_warnings.push(w);
         }
+        let path_values = self.current_path_values(cx);
+        spec.url = substitute_request_path_vars(&raw_url, &path_values, &vars, &mut pre_warnings);
         let effective_auth = self.effective_editor_auth(cx);
         apply_auth(
             &mut spec,
@@ -10730,6 +10836,38 @@ fn inherited_scripts_for_request(
     (compose_script(&pre_parts), compose_script(&test_parts))
 }
 
+/// Substitute `:name` path variables for a request before `prepare` (REQ-04).
+/// Values resolve `{{variable}}` templates first; missing / empty values keep
+/// their placeholder and append a readable warning.
+fn substitute_request_path_vars(
+    url: &str,
+    path_vars: &[PathVarData],
+    vars: &BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
+) -> String {
+    let mut values: BTreeMap<String, String> = BTreeMap::new();
+    for item in path_vars {
+        if item.name.trim().is_empty() || item.value.trim().is_empty() {
+            continue;
+        }
+        let resolved = apilogue_core::resolve_template(&item.value, vars);
+        if !resolved.missing.is_empty() {
+            warnings.push(format!(
+                "路径变量 `{}` 中变量未定义：{}",
+                item.name,
+                resolved.missing.join("、")
+            ));
+            continue;
+        }
+        values.insert(item.name.clone(), resolved.text);
+    }
+    let (out, missing) = apilogue_core::substitute_path_variables(url, &values);
+    for name in missing {
+        warnings.push(format!("路径变量 `:{name}` 未填写，已保留占位符"));
+    }
+    out
+}
+
 /// Join collection/folder/request script layers in execution order (SCR-02),
 /// skipping layers that are empty or whitespace only.
 fn compose_script(parts: &[&str]) -> String {
@@ -10814,6 +10952,12 @@ fn execute_runner_request(
     spec.timeout_ms = Some(request.timeout_ms.max(1));
     spec.follow_redirects = request.follow_redirects;
     let mut warnings = Vec::new();
+    spec.url = substitute_request_path_vars(
+        &request.url,
+        &request.path_vars,
+        &vars,
+        &mut warnings,
+    );
     let auth = &request.auth;
     apply_auth(
         &mut spec,
@@ -11065,8 +11209,9 @@ mod tests {
         normalized_sidebar_width, parse_headers_text, parse_runner_delay,
         postman_auth_to_auth_data, postman_collection_file_name, postman_environment_file_name,
         request_in, request_matches_filter, response_match_ranges, response_search_analysis,
-        restore_draft, restore_trashed_entry_into, search_workspace, toast_lifetime_ms,
-        workspace_shortcut, ToastTone, WorkspaceShortcut, AuthKind, AuthLocation,
+        restore_draft, restore_trashed_entry_into, search_workspace,
+        substitute_request_path_vars, toast_lifetime_ms, workspace_shortcut, ToastTone,
+        WorkspaceShortcut, AuthKind, AuthLocation,
         DiffKind, HistoryEntry, RunResult, SNAPSHOT_MAX_BODY_CHARS, SearchAction, SearchKind,
         SidebarTab, VariableData,
     };
@@ -11076,8 +11221,8 @@ mod tests {
         PostmanFormField, RequestSpec,
     };
     use apilogue_storage::{
-        AuthData, CollectionData, FormFieldData, RequestData, RequestDraftData, ResponseLayout,
-        ResponseViewData, TrashEntry, TrashKind,
+        AuthData, CollectionData, FormFieldData, PathVarData, RequestData, RequestDraftData,
+        ResponseLayout, ResponseViewData, TrashEntry, TrashKind,
     };
     use std::collections::{BTreeMap, HashSet};
 
@@ -11625,6 +11770,7 @@ mod tests {
                     folder_id: None,
                     method: "POST".into(),
                     url: "{{base_url}}/users?x=1".into(),
+                    path_vars: Vec::new(),
                     headers_text: "Accept: application/json\n# 注释\nX-Tenant: {{tenant}}"
                         .into(),
                     body_text: "{\"name\":\"林知夏\"}".into(),
@@ -11648,6 +11794,7 @@ mod tests {
                     folder_id: Some("fld-upload".into()),
                     method: "POST".into(),
                     url: "https://upload.example.com/form".into(),
+                    path_vars: Vec::new(),
                     headers_text: String::new(),
                     body_text: String::new(),
                     body_mode: "form_data".into(),
@@ -13080,6 +13227,35 @@ mod tests {
             .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn path_variables_resolve_templates_encode_and_warn() {
+        let vars = BTreeMap::from([("user_id".to_string(), "林 知/夏".to_string())]);
+        let path_vars = vec![
+            PathVarData::new("id", "{{user_id}}"),
+            PathVarData::new("post", "p 1?x"),
+            PathVarData::new("missing_tpl", "{{nope}}"),
+            PathVarData::new("empty", ""),
+            PathVarData::new("unused", "ignored"),
+        ];
+        let mut warnings = Vec::new();
+        let out = substitute_request_path_vars(
+            "{{base_url}}/users/:id/posts/:post/:missing_tpl/:empty?x=:id#f",
+            &path_vars,
+            &vars,
+            &mut warnings,
+        );
+        assert_eq!(
+            out,
+            "{{base_url}}/users/%E6%9E%97%20%E7%9F%A5%2F%E5%A4%8F/posts/p%201%3Fx/:missing_tpl/:empty?x=:id#f"
+        );
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("路径变量 `missing_tpl` 中变量未定义：nope")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("路径变量 `:empty` 未填写")));
     }
 
     #[test]

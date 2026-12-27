@@ -1674,7 +1674,7 @@ fn request_panel(
     let url_text = app.url_input.read(cx).value().to_string();
     let headers_text = app.headers_input.read(cx).value().to_string();
     let body_text = app.body_input.read(cx).value().to_string();
-    let params_count = query_param_count(&url_text);
+    let params_count = query_param_count(&url_text) + app.path_rows.len();
     let headers_count = headers_text
         .lines()
         .filter(|line| {
@@ -2364,8 +2364,111 @@ fn script_editor(app: &ApilogueApp, t: &Tokens) -> AnyElement {
         .into_any_element()
 }
 
+fn path_variables_card(app: &ApilogueApp, t: &Tokens, _cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let t = *t;
+    let mut rows = col().w_full();
+    for row_data in &app.path_rows {
+        let input = Input::new(&row_data.value)
+            .appearance(false)
+            .bordered(false)
+            .focus_bordered(false)
+            .h(px(30.))
+            .w_full()
+            .text_size(px(12.))
+            .font_family(MONO_FONT)
+            .text_color(t.text);
+        rows = rows.child(
+            row()
+                .h(px(42.))
+                .px(px(12.))
+                .gap(px(8.))
+                .border_b_1()
+                .border_color(t.line)
+                .child(
+                    div()
+                        .w(px(180.))
+                        .flex_none()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .child(
+                            mono(
+                                format!(":{}", row_data.name),
+                                12.,
+                                t.syn_key,
+                                FontWeight::MEDIUM,
+                            )
+                            .truncate(),
+                        ),
+                )
+                .child(div().flex_1().min_w(px(0.)).child(input)),
+        );
+    }
+    col()
+        .flex_none()
+        .w_full()
+        .bg(t.code_bg)
+        .border_1()
+        .border_color(t.line)
+        .rounded(px(10.))
+        .overflow_hidden()
+        .child(
+            row()
+                .h(px(32.))
+                .px(px(12.))
+                .gap(px(8.))
+                .bg(t.bg_2)
+                .border_b_1()
+                .border_color(t.line)
+                .child(icon(Ic::Link, t.accent_text, 12.))
+                .child(semibold("Path Variables（路径变量）", 11.5, t.text_2))
+                .child(tag(
+                    &t,
+                    t.accent_text,
+                    t.accent_soft,
+                    format!("{} 个", app.path_rows.len()),
+                ))
+                .child(div().flex_1())
+                .child(normal(
+                    "来自 URL 路径中的 :name 占位符 · 发送时按路径段 URL 编码替换",
+                    10.5,
+                    t.text_faint,
+                )),
+        )
+        .child(
+            row()
+                .h(px(28.))
+                .px(px(12.))
+                .gap(px(8.))
+                .border_b_1()
+                .border_color(t.line)
+                .child(div().w(px(180.)).flex_none().child(normal(
+                    "变量名（来自 URL）",
+                    10.5,
+                    t.text_faint,
+                )))
+                .child(div().flex_1().child(normal(
+                    "变量值（支持 {{变量}}）",
+                    10.5,
+                    t.text_faint,
+                ))),
+        )
+        .child(
+            div()
+                .id("path-vars-scroll")
+                .max_h(px(180.))
+                .overflow_y_scroll()
+                .child(rows),
+        )
+        .into_any_element()
+}
+
 fn params_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
+    let path_card = if app.path_rows.is_empty() {
+        None
+    } else {
+        Some(path_variables_card(app, &t, cx))
+    };
     let mut rows = col().w_full();
     if app.param_rows.is_empty() {
         rows = rows.child(
@@ -2453,7 +2556,7 @@ fn params_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
         );
     }
 
-    div()
+    let query_card = div()
         .flex_1()
         .min_h(px(0.))
         .w_full()
@@ -2509,7 +2612,12 @@ fn params_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
                     t.text_faint,
                 )),
         )
-        .into_any_element()
+        .into_any_element();
+    let mut layout = col().flex_1().min_h(px(0.)).w_full().gap(px(10.));
+    if let Some(path_card) = path_card {
+        layout = layout.child(path_card);
+    }
+    layout.child(query_card).into_any_element()
 }
 
 fn form_input(
