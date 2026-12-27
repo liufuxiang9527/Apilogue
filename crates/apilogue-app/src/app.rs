@@ -559,6 +559,7 @@ fn seed_request(
         },
         timeout_ms: 30_000,
         follow_redirects: true,
+        favorite: false,
     }
 }
 
@@ -581,6 +582,7 @@ pub fn default_collections() -> Vec<CollectionData> {
             pre_request_script: String::new(),
             test_script: String::new(),
             folders: Vec::new(),
+            favorite: false,
             requests: vec![
                 seed_request(
                     "req-users-list",
@@ -631,6 +633,7 @@ pub fn default_collections() -> Vec<CollectionData> {
             pre_request_script: String::new(),
             test_script: String::new(),
             folders: Vec::new(),
+            favorite: false,
             requests: vec![
                 seed_request(
                     "req-orders-create",
@@ -673,6 +676,7 @@ pub fn default_collections() -> Vec<CollectionData> {
             pre_request_script: String::new(),
             test_script: String::new(),
             folders: Vec::new(),
+            favorite: false,
             requests: vec![
                 seed_request(
                     "req-auth-login",
@@ -905,6 +909,8 @@ pub struct ApilogueApp {
     pub sync_logs: Vec<SyncLogEntry>,
     /// Collections + saved requests shown in the sidebar tree (source of truth).
     pub collections: Vec<CollectionData>,
+    /// Quick filter text for the collection tree (COL-09, session only).
+    pub tree_filter_input: Entity<InputState>,
     /// Request ids of the open tabs, in tab order.
     pub open_tabs: Vec<String>,
     /// Request id currently loaded in the editor (`None` = unsaved draft).
@@ -1475,6 +1481,18 @@ impl ApilogueApp {
                 },
             ));
         }
+        let tree_filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("筛选集合 / 请求 / 方法 / URL…")
+        });
+        let tree_filter_sub = cx.subscribe_in(
+            &tree_filter_input,
+            window,
+            |_this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("名称"));
         let rename_sub = cx.subscribe_in(
             &rename_input,
@@ -1515,6 +1533,7 @@ impl ApilogueApp {
             history_search_sub,
             response_search_sub,
             search_sub,
+            tree_filter_sub,
         ];
         subscriptions.extend(script_subs);
         subscriptions.extend(form_subs);
@@ -1635,6 +1654,7 @@ impl ApilogueApp {
             sync_status: SyncStatus::Idle,
             sync_logs: Vec::new(),
             collections,
+            tree_filter_input,
             open_tabs,
             active_request,
             collapsed_collections: Vec::new(),
@@ -1710,6 +1730,59 @@ impl ApilogueApp {
             .iter()
             .find(|c| c.requests.iter().any(|r| r.id == id))
             .map(|c| c.id.clone())
+    }
+
+    /// Clear the collection tree quick filter (COL-09).
+    pub fn clear_tree_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tree_filter_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        cx.notify();
+    }
+
+    /// Toggle the favorite / pin flag of a collection, folder or request
+    /// (COL-03 收藏置顶; pinned items render before their siblings).
+    pub fn toggle_favorite(&mut self, target: ContextMenuTarget, cx: &mut Context<Self>) {
+        match &target {
+            ContextMenuTarget::Collection(id) => {
+                if let Some(col) = self.collections.iter_mut().find(|c| &c.id == id) {
+                    col.favorite = !col.favorite;
+                }
+            }
+            ContextMenuTarget::Folder(id) => {
+                'outer: for col in &mut self.collections {
+                    if let Some(folder) = col.folders.iter_mut().find(|f| &f.id == id) {
+                        folder.favorite = !folder.favorite;
+                        break 'outer;
+                    }
+                }
+            }
+            ContextMenuTarget::Request(id) => {
+                if let Some(req) = request_in_mut(&mut self.collections, id) {
+                    req.favorite = !req.favorite;
+                }
+            }
+        }
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Whether a collection / folder / request is currently pinned.
+    pub fn favorite_of(&self, target: &ContextMenuTarget) -> bool {
+        match target {
+            ContextMenuTarget::Collection(id) => self
+                .collections
+                .iter()
+                .find(|c| &c.id == id)
+                .is_some_and(|c| c.favorite),
+            ContextMenuTarget::Folder(id) => self
+                .collections
+                .iter()
+                .flat_map(|c| c.folders.iter())
+                .find(|f| &f.id == id)
+                .is_some_and(|f| f.favorite),
+            ContextMenuTarget::Request(id) => request_in(&self.collections, id)
+                .is_some_and(|r| r.favorite),
+        }
     }
 
     /// Collection that owns the currently active request (if any).
@@ -2458,6 +2531,7 @@ impl ApilogueApp {
             parent_id: parent_id.map(str::to_string),
             pre_request_script: String::new(),
             test_script: String::new(),
+            favorite: false,
         });
         self.collapsed_collections.retain(|c| c != collection_id);
         if let Some(pid) = parent_id {
@@ -2752,6 +2826,7 @@ impl ApilogueApp {
             },
             timeout_ms: 30_000,
             follow_redirects: true,
+            favorite: false,
         });
         self.collapsed_collections.retain(|c| c != collection_id);
         if let Some(fid) = &folder_id {
@@ -3164,6 +3239,7 @@ impl ApilogueApp {
             auth,
             timeout_ms: parsed.timeout_ms.unwrap_or(30_000).max(1),
             follow_redirects: parsed.follow_redirects,
+            favorite: false,
         };
 
         let mut target = self
@@ -3540,6 +3616,7 @@ impl ApilogueApp {
                 auth,
                 timeout_ms: r.timeout_ms.unwrap_or(30_000).max(1),
                 follow_redirects: r.follow_redirects,
+                favorite: false,
             });
         }
 
@@ -3577,6 +3654,7 @@ impl ApilogueApp {
             test_script: col_data.test_script.clone(),
             folders,
             requests,
+            favorite: false,
         });
         self.collapsed_collections.clear();
 
@@ -5866,6 +5944,12 @@ impl ApilogueApp {
             .as_deref()
             .and_then(|id| request_in(&self.collections, id))
             .and_then(|r| r.folder_id.clone());
+        let favorite = self
+            .active_request
+            .as_deref()
+            .and_then(|id| request_in(&self.collections, id))
+            .map(|r| r.favorite)
+            .unwrap_or(false);
         RequestData {
             id: self.active_request.clone().unwrap_or_default(),
             name,
@@ -5890,6 +5974,7 @@ impl ApilogueApp {
             },
             timeout_ms: self.timeout_setting(cx).0,
             follow_redirects: self.follow_redirects,
+            favorite,
         }
     }
 
@@ -5988,6 +6073,7 @@ impl ApilogueApp {
             auth: AuthData::default(),
             timeout_ms: 30_000,
             follow_redirects: true,
+            favorite: false,
         });
         let id = new_id("req");
         request.id = id.clone();
@@ -7835,6 +7921,70 @@ pub fn search_workspace(
     hits
 }
 
+/// Whether a request matches the sidebar quick filter (name / method / URL).
+pub fn request_matches_filter(req: &RequestData, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    req.name.to_lowercase().contains(&q)
+        || req.method.to_lowercase().contains(&q)
+        || req.url.to_lowercase().contains(&q)
+}
+
+fn folder_matches_filter_depth(
+    collection: &CollectionData,
+    folder: &FolderData,
+    q: &str,
+    depth: usize,
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    if folder.name.to_lowercase().contains(q) {
+        return true;
+    }
+    if collection
+        .requests
+        .iter()
+        .any(|r| r.folder_id.as_deref() == Some(folder.id.as_str()) && request_matches_filter(r, q))
+    {
+        return true;
+    }
+    collection
+        .folders
+        .iter()
+        .filter(|child| child.parent_id.as_deref() == Some(folder.id.as_str()))
+        .any(|child| folder_matches_filter_depth(collection, child, q, depth + 1))
+}
+
+/// Whether a folder or any of its descendants matches the quick filter.
+pub fn folder_matches_filter(collection: &CollectionData, folder: &FolderData, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    q.is_empty() || folder_matches_filter_depth(collection, folder, &q, 0)
+}
+
+/// Whether a collection name or any of its folders / requests matches.
+pub fn collection_matches_filter(collection: &CollectionData, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() || collection.name.to_lowercase().contains(&q) {
+        return true;
+    }
+    collection
+        .folders
+        .iter()
+        .any(|f| folder_matches_filter_depth(collection, f, &q, 0))
+        || collection.requests.iter().any(|r| request_matches_filter(r, &q))
+}
+
+/// Stable index order with favorite items first (COL-03 收藏置顶). Items
+/// within the favorite and non-favorite groups keep their original order.
+pub fn favorite_first_order<T>(items: &[T], is_favorite: impl Fn(&T) -> bool) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&i| !is_favorite(&items[i]));
+    order
+}
+
 /// Apply an auto-saved draft to its request in `collections` (COL-08).
 /// Keeps the saved request's id/name/folder (structural fields) and returns
 /// whether the draft actually differs from the saved request.
@@ -8320,13 +8470,14 @@ mod tests {
         apply_auth, apply_mutations_to_maps, auth_data_to_postman, build_runner_html_report,
         build_runner_junit_report, build_runner_report, collection_to_postman, compose_script,
         curl_name_from_url, default_collections, default_open_tabs, describe_auth,
-        describe_bundle_summary, effective_request_auth, ensure_import_folder, folder_path_names,
+        collection_matches_filter, describe_bundle_summary, effective_request_auth,
+        ensure_import_folder, favorite_first_order, folder_matches_filter, folder_path_names,
         format_raw_headers, header_exists, hex_dump, history_matches, history_request_name,
         html_preview_text, inherited_scripts_for_request, merge_dotenv_vars, merge_variable_scopes,
         next_tab_index, normalized_response_view, parse_headers_text, parse_runner_delay,
         postman_auth_to_auth_data, postman_collection_file_name, postman_environment_file_name,
-        request_in, restore_draft, search_workspace, AuthKind, AuthLocation, HistoryEntry,
-        RunResult, SearchAction, SearchKind, VariableData,
+        request_in, request_matches_filter, restore_draft, search_workspace, AuthKind,
+        AuthLocation, HistoryEntry, RunResult, SearchAction, SearchKind, VariableData,
     };
     use apilogue_storage::{BundleApplySummary, EnvironmentData, FolderData};
     use apilogue_core::{
@@ -8866,12 +9017,14 @@ mod tests {
             ],
             pre_request_script: "console.log('collection pre');".into(),
             test_script: "tests[\"collection ok\"] = true;".into(),
+            favorite: false,
             folders: vec![FolderData {
                 id: "fld-upload".into(),
                 name: "上传".into(),
                 parent_id: None,
                 pre_request_script: String::new(),
                 test_script: String::new(),
+                favorite: false,
             }],
             requests: vec![
                 RequestData {
@@ -8895,6 +9048,7 @@ mod tests {
                     },
                     timeout_ms: 12_000,
                     follow_redirects: false,
+                    favorite: false,
                 },
                 RequestData {
                     id: "req-2".into(),
@@ -8921,6 +9075,7 @@ mod tests {
                     },
                     timeout_ms: 30_000,
                     follow_redirects: true,
+                    favorite: false,
                 },
             ],
         };
@@ -9024,6 +9179,7 @@ mod tests {
             parent_id: parent.map(str::to_string),
             pre_request_script: pre.into(),
             test_script: test.into(),
+            favorite: false,
         };
         let collection = CollectionData {
             id: "col".into(),
@@ -9119,6 +9275,7 @@ mod tests {
                 parent_id: None,
                 pre_request_script: String::new(),
                 test_script: String::new(),
+                favorite: false,
             }],
             requests: vec![
                 RequestData {
@@ -9543,6 +9700,60 @@ mod tests {
     }
 
     #[test]
+    fn favorite_first_order_keeps_favorites_first_and_stable() {
+        let items = [("a", false), ("b", true), ("c", false), ("d", true)];
+        let order = favorite_first_order(&items, |(_, fav)| *fav);
+        assert_eq!(order, vec![1, 3, 0, 2]);
+        assert_eq!(
+            favorite_first_order(&[false, false], |fav| *fav),
+            vec![0, 1]
+        );
+        assert!(favorite_first_order::<bool>(&[], |_| true).is_empty());
+    }
+
+    #[test]
+    fn collection_tree_filter_matches_collections_folders_and_requests() {
+        let mut collections = default_collections();
+        let users = &mut collections[0];
+        users.folders.push(FolderData {
+            id: "fld-admin".into(),
+            name: "管理员".into(),
+            parent_id: None,
+            pre_request_script: String::new(),
+            test_script: String::new(),
+            favorite: false,
+        });
+        users.requests.push(RequestData {
+            id: "req-inside".into(),
+            name: "内部接口".into(),
+            folder_id: Some("fld-admin".into()),
+            method: "PATCH".into(),
+            url: "https://example.com/internal".into(),
+            ..Default::default()
+        });
+        let users = &collections[0];
+        let orders = &collections[1];
+        assert!(collection_matches_filter(users, "  "));
+        assert!(collection_matches_filter(users, "用户服务"));
+        assert!(collection_matches_filter(users, "users"));
+        assert!(collection_matches_filter(users, "管理员"));
+        assert!(collection_matches_filter(users, "patch"));
+        assert!(collection_matches_filter(users, "internal"));
+        assert!(!collection_matches_filter(users, "订单"));
+        assert!(collection_matches_filter(orders, "订单"));
+        let folder = users.folders.iter().find(|f| f.id == "fld-admin").unwrap();
+        assert!(folder_matches_filter(users, folder, "管理员"));
+        assert!(folder_matches_filter(users, folder, "internal"));
+        assert!(!folder_matches_filter(users, folder, "users"));
+        assert!(request_matches_filter(&users.requests[0], ""));
+        assert!(users
+            .requests
+            .iter()
+            .any(|r| r.method == "DELETE" && request_matches_filter(r, "delete")));
+        assert!(!request_matches_filter(&users.requests[0], "orders"));
+    }
+
+    #[test]
     fn restore_draft_replaces_editor_fields_but_keeps_structure() {
         let mut collections = default_collections();
         let draft = RequestDraftData {
@@ -9598,6 +9809,7 @@ fn ensure_import_folder(
                 parent_id: parent.clone(),
                 pre_request_script: String::new(),
                 test_script: String::new(),
+                favorite: false,
             });
             folder_paths.push((prefix.to_vec(), id.clone()));
             parent = Some(id);

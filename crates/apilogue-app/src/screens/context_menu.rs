@@ -18,6 +18,7 @@ enum MenuAction {
     },
     OpenCollectionScripts(String),
     OpenFolderScripts(String),
+    ToggleFavorite(ContextMenuTarget),
     ExportCollection(String),
     RenameCollection(String),
     RenameFolder(String),
@@ -38,11 +39,17 @@ struct MenuItem {
 }
 
 fn build_items(target: &ContextMenuTarget, app: &ApilogueApp) -> Vec<MenuItem> {
+    let context_target = target.clone();
     let item = |ic, label, action, danger| MenuItem {
         ic,
         label,
         action,
         danger,
+    };
+    let favorite_label = if app.favorite_of(target) {
+        "取消收藏"
+    } else {
+        "收藏置顶"
     };
     match target {
         ContextMenuTarget::Collection(cid) => vec![
@@ -68,6 +75,12 @@ fn build_items(target: &ContextMenuTarget, app: &ApilogueApp) -> Vec<MenuItem> {
                 Ic::Layers,
                 "集合配置",
                 MenuAction::OpenCollectionScripts(cid.clone()),
+                false,
+            ),
+            item(
+                Ic::Star,
+                favorite_label,
+                MenuAction::ToggleFavorite(context_target.clone()),
                 false,
             ),
             item(
@@ -124,6 +137,12 @@ fn build_items(target: &ContextMenuTarget, app: &ApilogueApp) -> Vec<MenuItem> {
                     false,
                 ),
                 item(
+                    Ic::Star,
+                    favorite_label,
+                    MenuAction::ToggleFavorite(context_target.clone()),
+                    false,
+                ),
+                item(
                     Ic::Pencil,
                     "重命名",
                     MenuAction::RenameFolder(fid.clone()),
@@ -154,6 +173,12 @@ fn build_items(target: &ContextMenuTarget, app: &ApilogueApp) -> Vec<MenuItem> {
                 Ic::Terminal,
                 "复制为 cURL",
                 MenuAction::CopyRequestCurl(rid.clone()),
+                false,
+            ),
+            item(
+                Ic::Star,
+                favorite_label,
+                MenuAction::ToggleFavorite(context_target.clone()),
                 false,
             ),
             item(
@@ -194,6 +219,7 @@ fn perform_action(
             app.open_collection_scripts(&cid, window, cx)
         }
         MenuAction::OpenFolderScripts(fid) => app.open_folder_scripts(&fid, window, cx),
+        MenuAction::ToggleFavorite(target) => app.toggle_favorite(target, cx),
         MenuAction::ExportCollection(cid) => app.export_collection_postman(&cid, window, cx),
         MenuAction::RenameCollection(cid) => {
             app.begin_rename(RenameTarget::Collection(cid), window, cx)

@@ -714,6 +714,7 @@ mod tests {
                 pre_request_script: String::new(),
                 test_script: String::new(),
                 folders: Vec::new(),
+                favorite: false,
                 requests: vec![apilogue_storage::RequestData {
                     id: "req-create-user".into(),
                     name: "创建用户".into(),
@@ -730,6 +731,7 @@ mod tests {
                     auth: AuthData::default(),
                     timeout_ms: 30_000,
                     follow_redirects: true,
+                    favorite: false,
                 }],
             }],
             ..Default::default()

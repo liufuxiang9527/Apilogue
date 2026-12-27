@@ -107,6 +107,8 @@ pub struct RequestData {
     pub auth: AuthData,
     pub timeout_ms: u64,
     pub follow_redirects: bool,
+    /// Pinned to the top of its folder / collection (COL-03 收藏置顶).
+    pub favorite: bool,
 }
 
 impl Default for RequestData {
@@ -127,6 +129,7 @@ impl Default for RequestData {
             auth: AuthData::default(),
             timeout_ms: 30_000,
             follow_redirects: true,
+            favorite: false,
         }
     }
 }
@@ -143,6 +146,8 @@ pub struct FolderData {
     pub pre_request_script: String,
     /// Folder-level Tests Script (runs after collection tests, before request tests).
     pub test_script: String,
+    /// Pinned to the top of its parent (COL-03 收藏置顶).
+    pub favorite: bool,
 }
 
 /// Top-level collection shown in the sidebar tree: folders (nested) plus a flat
@@ -167,6 +172,8 @@ pub struct CollectionData {
     /// Nested folders in display order.
     pub folders: Vec<FolderData>,
     pub requests: Vec<RequestData>,
+    /// Pinned to the top of the sidebar collection tree (COL-03 收藏置顶).
+    pub favorite: bool,
 }
 
 /// WebDAV server configuration (local, never uploaded to the remote itself).
@@ -518,6 +525,7 @@ mod tests {
                     auth: AuthData::default(),
                     timeout_ms: 12_345,
                     follow_redirects: false,
+                    favorite: false,
                 }),
             }],
             active_environment: "dev".into(),
@@ -585,7 +593,9 @@ mod tests {
                     parent_id: None,
                     pre_request_script: "console.log('folder pre');".into(),
                     test_script: "console.log('folder test');".into(),
+                    favorite: false,
                 }],
+                favorite: false,
                 requests: vec![RequestData {
                     id: "req-create-user".into(),
                     name: "创建用户".into(),
@@ -602,6 +612,7 @@ mod tests {
                     auth: AuthData::default(),
                     timeout_ms: 15_000,
                     follow_redirects: false,
+                    favorite: false,
                 }],
             }],
             open_tabs: vec!["req-create-user".into()],
@@ -938,6 +949,25 @@ mod tests {
 
         fs::write(dir.join(DRAFT_FILE), "{broken").unwrap();
         assert!(load_draft(&dir).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn favorite_flags_default_false_and_roundtrip() {
+        assert!(!RequestData::default().favorite);
+        assert!(!FolderData::default().favorite);
+        assert!(!CollectionData::default().favorite);
+
+        let dir = temp_dir("favorite");
+        let mut state = sample_state();
+        state.collections[0].favorite = true;
+        state.collections[0].folders[0].favorite = true;
+        state.collections[0].requests[0].favorite = true;
+        save_state(&dir, &state).unwrap();
+        let loaded = load_state(&dir).unwrap();
+        assert!(loaded.collections[0].favorite);
+        assert!(loaded.collections[0].folders[0].favorite);
+        assert!(loaded.collections[0].requests[0].favorite);
         let _ = fs::remove_dir_all(&dir);
     }
 

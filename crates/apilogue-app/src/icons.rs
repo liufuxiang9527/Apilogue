@@ -53,6 +53,7 @@ pub enum Ic {
     Pencil,
     Trash,
     Reload,
+    Star,
     LogoA,
 }
 
@@ -104,6 +105,7 @@ impl Ic {
             Ic::Pencil => r#"<path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/>"#,
             Ic::Trash => r#"<path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>"#,
             Ic::Reload => r#"<path d="M3 12a9 9 0 1 0 2.64-6.36L3 8"/><path d="M3 3v5h5"/>"#,
+            Ic::Star => r#"<path d="m12 2.6 2.92 5.92 6.53.95-4.72 4.6 1.11 6.51L12 17.5l-5.84 3.08 1.11-6.51-4.72-4.6 6.53-.95Z"/>"#,
             Ic::LogoA => r#"<path d="M5 19.5 12 4.5l7 15M8.1 13.6h7.8" stroke-width="2.6"/>"#,
         }
     }

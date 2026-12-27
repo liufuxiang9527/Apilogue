@@ -541,7 +541,9 @@ mod tests {
                     parent_id: None,
                     pre_request_script: "fpre();".into(),
                     test_script: "ftest();".into(),
+                    favorite: false,
                 }],
+                favorite: false,
                 requests: vec![request(
                     "req-1",
                     AuthData {

@@ -1,10 +1,11 @@
 //! 01 · 请求工作区（深色主界面）
 
 use crate::app::{
-    describe_auth, format_raw_headers, hex_dump, history_matches, html_preview_text, ApilogueApp,
-    AuthKind, AuthLocation, BodyMode, CollectionModalTab, ContextMenuTarget, DragItem, MainScreen,
-    PendingAction, RenameTarget, RequestBodyKind, RequestTab, ResponseState, ResponseTab,
-    ScriptTarget, SettingsTab, SidebarTab, SyncStatus, UnsavedChoice, View,
+    collection_matches_filter, describe_auth, favorite_first_order, folder_matches_filter,
+    format_raw_headers, hex_dump, history_matches, html_preview_text, request_matches_filter,
+    ApilogueApp, AuthKind, AuthLocation, BodyMode, CollectionModalTab, ContextMenuTarget,
+    DragItem, MainScreen, PendingAction, RenameTarget, RequestBodyKind, RequestTab, ResponseState,
+    ResponseTab, ScriptTarget, SettingsTab, SidebarTab, SyncStatus, UnsavedChoice, View,
 };
 use apilogue_storage::{CollectionData, FolderData, HistoryEntry, RequestData, ResponseViewData};
 use crate::icons::{icon, Ic};
@@ -555,6 +556,45 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
                     ),
             );
 
+        let filter_raw = app.tree_filter_input.read(cx).value().to_string();
+        let filter = filter_raw.trim().to_lowercase();
+        let filter_row = row()
+            .mx(px(8.))
+            .mb(px(6.))
+            .h(px(30.))
+            .px(px(8.))
+            .gap(px(6.))
+            .rounded(px(8.))
+            .bg(t.input)
+            .border_1()
+            .border_color(t.line)
+            .child(icon(Ic::Search, t.text_faint, 11.))
+            .child(
+                div().flex_1().min_w(px(0.)).child(
+                    Input::new(&app.tree_filter_input)
+                        .appearance(false)
+                        .bordered(false)
+                        .focus_bordered(false)
+                        .h(px(26.))
+                        .w_full()
+                        .text_size(px(11.5))
+                        .text_color(t.text),
+                ),
+            );
+        let filter_row = if filter_raw.trim().is_empty() {
+            filter_row
+        } else {
+            filter_row.child(
+                div()
+                    .id("tree-filter-clear")
+                    .cursor_pointer()
+                    .rounded(px(5.))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.clear_tree_filter(window, cx)),
+                    )
+                    .child(icon_btn(Ic::Close, t.text_faint, 10., 20., t.panel_2)),
+            )
+        };
         let mut list = col().px(px(8.)).pb(px(8.)).gap(px(1.));
         if app.collections.is_empty() {
             list = list.child(
@@ -573,35 +613,87 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
                     ),
             );
         } else {
-            for (ci, collection) in app.collections.iter().enumerate() {
-                let collapsed = app.collapsed_collections.contains(&collection.id);
-                list = list.child(collection_group(app, &t, cx, collection, ci, collapsed));
-                if !collapsed {
-                    let root_folders: Vec<&FolderData> = collection
-                        .folders
-                        .iter()
-                        .filter(|f| {
-                            f.parent_id
-                                .as_deref()
-                                .is_none_or(|pid| !collection.folders.iter().any(|p| p.id == pid))
-                        })
-                        .collect();
-                    for folder in root_folders {
-                        list = list.child(folder_node(app, &t, cx, collection, folder, 0, ci));
-                    }
-                    for (ri, req) in collection.requests.iter().enumerate() {
-                        let at_root = req
-                            .folder_id
-                            .as_deref()
-                            .is_none_or(|fid| !collection.folders.iter().any(|f| f.id == fid));
-                        if at_root {
+            let visible_cols: Vec<usize> = app
+                .collections
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| collection_matches_filter(c, &filter))
+                .map(|(ci, _)| ci)
+                .collect();
+            if visible_cols.is_empty() {
+                list = list.child(
+                    col()
+                        .items_center()
+                        .pt(px(38.))
+                        .gap(px(6.))
+                        .child(icon(Ic::Search, t.text_faint, 18.))
+                        .child(normal("没有匹配的集合或请求", 11.5, t.text_faint))
+                        .child(
+                            div()
+                                .id("tree-filter-empty-clear")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.clear_tree_filter(window, cx)
+                                }))
+                                .child(semibold("清除筛选", 11.5, t.accent_text)),
+                        ),
+                );
+            } else {
+                let col_order =
+                    favorite_first_order(&visible_cols, |&ci| app.collections[ci].favorite);
+                let col_count = col_order.len();
+                for (pos, oi) in col_order.into_iter().enumerate() {
+                    let ci = visible_cols[oi];
+                    let collection = &app.collections[ci];
+                    let collection_hit =
+                        filter.is_empty() || collection.name.to_lowercase().contains(&filter);
+                    let collapsed =
+                        filter.is_empty() && app.collapsed_collections.contains(&collection.id);
+                    list = list.child(collection_group(app, &t, cx, collection, ci, collapsed));
+                    if !collapsed {
+                        let root_folders: Vec<&FolderData> = collection
+                            .folders
+                            .iter()
+                            .filter(|f| {
+                                f.parent_id
+                                    .as_deref()
+                                    .is_none_or(|pid| !collection.folders.iter().any(|p| p.id == pid))
+                                    && (collection_hit || folder_matches_filter(collection, f, &filter))
+                            })
+                            .collect();
+                        let folder_order = favorite_first_order(&root_folders, |f| f.favorite);
+                        for fi in folder_order {
+                            list = list.child(folder_node(
+                                app,
+                                &t,
+                                cx,
+                                collection,
+                                root_folders[fi],
+                                0,
+                                ci,
+                                &filter,
+                            ));
+                        }
+                        let root_reqs: Vec<(usize, &RequestData)> = collection
+                            .requests
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, req)| {
+                                req.folder_id.as_deref().is_none_or(|fid| {
+                                    !collection.folders.iter().any(|f| f.id == fid)
+                                }) && (collection_hit || request_matches_filter(req, &filter))
+                            })
+                            .collect();
+                        let req_order = favorite_first_order(&root_reqs, |(_, req)| req.favorite);
+                        for ri_idx in req_order {
+                            let (ri, req) = root_reqs[ri_idx];
                             let active = app.active_request.as_deref() == Some(req.id.as_str());
                             list = list.child(request_leaf(app, &t, cx, req, ci, ri, active, 27.));
                         }
                     }
-                }
-                if ci + 1 < app.collections.len() {
-                    list = list.child(div().h(px(5.)));
+                    if pos + 1 < col_count {
+                        list = list.child(div().h(px(5.)));
+                    }
                 }
             }
         }
@@ -609,6 +701,7 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
             .flex_1()
             .min_h(px(0.))
             .child(head)
+            .child(filter_row)
             .child(
                 div()
                     .id("collection-tree")
@@ -734,7 +827,7 @@ fn collection_group(
     let cid = collection.id.clone();
     let renaming = app.rename_target == Some(RenameTarget::Collection(cid.clone()));
 
-    let base_main = row()
+    let mut base_main = row()
         .flex_1()
         .min_w(px(0.))
         .h_full()
@@ -742,6 +835,9 @@ fn collection_group(
         .cursor_pointer()
         .child(icon(if collapsed { Ic::ChevRight } else { Ic::ChevDown }, t.text_faint, 11.))
         .child(icon(Ic::Folder, t.accent_text, 13.));
+    if collection.favorite {
+        base_main = base_main.child(icon(Ic::Star, t.warn_text, 11.));
+    }
     let main: AnyElement = if renaming {
         base_main.child(rename_inline(app, t)).into_any_element()
     } else {
@@ -861,14 +957,18 @@ fn folder_node(
     folder: &FolderData,
     depth: usize,
     ci: usize,
+    filter: &str,
 ) -> AnyElement {
-    let collapsed = app.collapsed_folders.contains(&folder.id);
+    let q = filter.trim().to_lowercase();
+    let collection_hit = q.is_empty() || collection.name.to_lowercase().contains(&q);
+    let self_hit = collection_hit || folder.name.to_lowercase().contains(&q);
+    let collapsed = q.is_empty() && app.collapsed_folders.contains(&folder.id);
     let renaming = app.rename_target == Some(RenameTarget::Folder(folder.id.clone()));
     let fid = folder.id.clone();
     let cid = collection.id.clone();
     let indent = 14.0 + depth as f32 * 14.0;
 
-    let base_main = row()
+    let mut base_main = row()
         .flex_1()
         .min_w(px(0.))
         .h_full()
@@ -880,6 +980,9 @@ fn folder_node(
             10.,
         ))
         .child(icon(Ic::Folder, t.accent_text, 12.));
+    if folder.favorite {
+        base_main = base_main.child(icon(Ic::Star, t.warn_text, 10.));
+    }
     let main: AnyElement = if renaming {
         base_main.child(rename_inline(app, t)).into_any_element()
     } else {
@@ -1003,28 +1106,51 @@ fn folder_node(
 
     let mut children = col().w_full();
     if !collapsed {
-        for child in collection
+        let child_folders: Vec<&FolderData> = collection
             .folders
             .iter()
-            .filter(|f| f.parent_id.as_deref() == Some(folder.id.as_str()))
-        {
-            children = children.child(folder_node(app, t, cx, collection, child, depth + 1, ci));
+            .filter(|f| {
+                f.parent_id.as_deref() == Some(folder.id.as_str())
+                    && (self_hit || folder_matches_filter(collection, f, &q))
+            })
+            .collect();
+        let folder_order = favorite_first_order(&child_folders, |f| f.favorite);
+        for oi in folder_order {
+            children = children.child(folder_node(
+                app,
+                t,
+                cx,
+                collection,
+                child_folders[oi],
+                depth + 1,
+                ci,
+                filter,
+            ));
         }
         let child_indent = 27.0 + (depth as f32 + 1.0) * 14.0;
-        for (ri, req) in collection.requests.iter().enumerate() {
-            if req.folder_id.as_deref() == Some(folder.id.as_str()) {
-                let active = app.active_request.as_deref() == Some(req.id.as_str());
-                children = children.child(request_leaf(
-                    app,
-                    t,
-                    cx,
-                    req,
-                    ci,
-                    ri,
-                    active,
-                    child_indent,
-                ));
-            }
+        let child_reqs: Vec<(usize, &RequestData)> = collection
+            .requests
+            .iter()
+            .enumerate()
+            .filter(|(_, req)| {
+                req.folder_id.as_deref() == Some(folder.id.as_str())
+                    && (self_hit || request_matches_filter(req, &q))
+            })
+            .collect();
+        let req_order = favorite_first_order(&child_reqs, |(_, req)| req.favorite);
+        for oi in req_order {
+            let (ri, req) = child_reqs[oi];
+            let active = app.active_request.as_deref() == Some(req.id.as_str());
+            children = children.child(request_leaf(
+                app,
+                t,
+                cx,
+                req,
+                ci,
+                ri,
+                active,
+                child_indent,
+            ));
         }
     }
     col()
@@ -1114,7 +1240,7 @@ fn request_leaf(
             name: req.name.clone(),
         };
         let drag_t = *t;
-        base_main
+        let mut open_el = base_main
             .id(SharedString::from(format!("req-open-{}-{}-{}", req.id, ci, ri)))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1126,7 +1252,11 @@ fn request_leaf(
                     cx.new(|_| DragGhost::new(info, position, &drag_t))
                 },
             )
-            .child(method_tag(t, m, 17., 34., 9.))
+            .child(method_tag(t, m, 17., 34., 9.));
+        if req.favorite {
+            open_el = open_el.child(icon(Ic::Star, t.warn_text, 10.));
+        }
+        open_el
             .child(
                 div().flex_1().min_w(px(0.)).overflow_hidden().child(
                     if active {
