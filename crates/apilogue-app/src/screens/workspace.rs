@@ -2,9 +2,8 @@
 
 use crate::app::{
     format_raw_headers, history_matches, html_preview_text, ApilogueApp, AuthKind, AuthLocation,
-    BodyMode, MainScreen, RenameTarget,
-    RequestBodyKind, RequestTab, ResponseState, ResponseTab, ScriptTarget, SettingsTab,
-    SidebarTab, SyncStatus, View,
+    BodyMode, ContextMenuTarget, DragItem, MainScreen, RenameTarget, RequestBodyKind, RequestTab,
+    ResponseState, ResponseTab, ScriptTarget, SettingsTab, SidebarTab, SyncStatus, View,
 };
 use apilogue_storage::{CollectionData, FolderData, HistoryEntry, RequestData};
 use crate::icons::{icon, Ic};
@@ -14,6 +13,50 @@ use apilogue_core::{human_size, Method as CoreMethod};
 use apilogue_http::HttpResponseData;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::*;
+
+/// Floating ghost shown under the pointer while dragging a request / folder.
+struct DragGhost {
+    name: String,
+    is_folder: bool,
+    pos: Point<Pixels>,
+    t: Tokens,
+}
+
+impl DragGhost {
+    fn new(item: &DragItem, pos: Point<Pixels>, t: &Tokens) -> Self {
+        Self {
+            name: item.name.clone(),
+            is_folder: item.is_folder,
+            pos,
+            t: *t,
+        }
+    }
+}
+
+impl Render for DragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+        let t = self.t;
+        div()
+            .pl(self.pos.x - px(76.))
+            .pt(self.pos.y - px(14.))
+            .child(
+                row()
+                    .h(px(28.))
+                    .px(px(10.))
+                    .gap(px(6.))
+                    .rounded(px(7.))
+                    .bg(t.panel_3)
+                    .border_1()
+                    .border_color(t.accent_line)
+                    .child(icon(
+                        if self.is_folder { Ic::Folder } else { Ic::File },
+                        t.accent_text,
+                        12.,
+                    ))
+                    .child(normal(self.name.clone(), 11.5, t.text)),
+            )
+    }
+}
 
 const LINE_H: f32 = 23.5;
 const MAX_BODY_CHARS: usize = 200_000;
@@ -678,12 +721,34 @@ fn collection_group(
             .into_any_element()
     };
 
+    let drop_cid = cid.clone();
+    let menu_cid = cid.clone();
     let mut head = row()
+        .id(SharedString::from(format!("col-drop-{}", cid)))
         .h(px(30.))
         .pl(px(3.))
         .pr(px(2.))
         .gap(px(2.))
         .rounded(px(7.))
+        .on_drop(cx.listener(move |this, item: &DragItem, _, cx| {
+            if item.is_folder {
+                this.move_folder_to(&item.id, &drop_cid, None, cx);
+            } else {
+                this.move_request_to(&item.id, &drop_cid, None, None, cx);
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                this.open_context_menu(
+                    ContextMenuTarget::Collection(menu_cid.clone()),
+                    f32::from(event.position.x),
+                    f32::from(event.position.y),
+                    cx,
+                );
+            }),
+        )
         .child(main);
     if !renaming {
         let has_scripts = !collection.pre_request_script.trim().is_empty()
@@ -781,9 +846,22 @@ fn folder_node(
         base_main.child(rename_inline(app, t)).into_any_element()
     } else {
         let toggle_fid = fid.clone();
+        let drag_item = DragItem {
+            is_folder: true,
+            id: fid.clone(),
+            name: folder.name.clone(),
+        };
+        let drag_t = *t;
         base_main
             .id(SharedString::from(format!("folder-toggle-{}", fid)))
+            .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(&toggle_fid, cx)))
+            .on_drag(
+                drag_item,
+                move |info: &DragItem, position, _, cx| {
+                    cx.new(|_| DragGhost::new(info, position, &drag_t))
+                },
+            )
             .child(
                 div().flex_1().min_w(px(0.)).overflow_hidden().child(
                     semibold(folder.name.clone(), 12., t.text_2).truncate(),
@@ -794,12 +872,35 @@ fn folder_node(
 
     let has_scripts = !folder.pre_request_script.trim().is_empty()
         || !folder.test_script.trim().is_empty();
+    let drop_cid = cid.clone();
+    let drop_fid = fid.clone();
+    let menu_fid = fid.clone();
     let mut head = row()
+        .id(SharedString::from(format!("folder-drop-{}", fid)))
         .h(px(29.))
         .pl(px(indent))
         .pr(px(2.))
         .gap(px(2.))
         .rounded(px(7.))
+        .on_drop(cx.listener(move |this, item: &DragItem, _, cx| {
+            if item.is_folder {
+                this.move_folder_to(&item.id, &drop_cid, Some(&drop_fid), cx);
+            } else {
+                this.move_request_to(&item.id, &drop_cid, Some(&drop_fid), None, cx);
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                this.open_context_menu(
+                    ContextMenuTarget::Folder(menu_fid.clone()),
+                    f32::from(event.position.x),
+                    f32::from(event.position.y),
+                    cx,
+                );
+            }),
+        )
         .child(main);
     if !renaming {
         head = head
@@ -908,14 +1009,53 @@ fn request_leaf(
     let renaming = app.rename_target == Some(RenameTarget::Request(req.id.clone()));
     let core = CoreMethod::from_name(&req.method).unwrap_or(CoreMethod::Get);
     let m = ui_method(core);
+    let target_cid = app
+        .collections
+        .get(ci)
+        .map(|c| c.id.clone())
+        .unwrap_or_default();
+    let target_folder = req.folder_id.clone();
+    let drop_cid = target_cid.clone();
+    let drop_folder = target_folder.clone();
+    let target_rid = req.id.clone();
+    let menu_rid = req.id.clone();
 
     let mut outer = row()
+        .id(SharedString::from(format!(
+            "req-drop-{}-{}-{}",
+            req.id, ci, ri
+        )))
         .relative()
         .h(px(30.))
         .pl(px(indent))
         .pr(px(3.))
         .gap(px(2.))
-        .rounded(px(7.));
+        .rounded(px(7.))
+        .on_drop(cx.listener(move |this, item: &DragItem, _, cx| {
+            if item.is_folder {
+                this.move_folder_to(&item.id, &drop_cid, drop_folder.as_deref(), cx);
+            } else if item.id != target_rid {
+                this.move_request_to(
+                    &item.id,
+                    &drop_cid,
+                    drop_folder.as_deref(),
+                    Some(&target_rid),
+                    cx,
+                );
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                cx.stop_propagation();
+                this.open_context_menu(
+                    ContextMenuTarget::Request(menu_rid.clone()),
+                    f32::from(event.position.x),
+                    f32::from(event.position.y),
+                    cx,
+                );
+            }),
+        );
     if active {
         outer = outer.bg(t.sel);
     } else {
@@ -930,12 +1070,24 @@ fn request_leaf(
             .into_any_element()
     } else {
         let open_id = req.id.clone();
+        let drag_item = DragItem {
+            is_folder: false,
+            id: req.id.clone(),
+            name: req.name.clone(),
+        };
+        let drag_t = *t;
         base_main
             .id(SharedString::from(format!("req-open-{}-{}-{}", req.id, ci, ri)))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_request(open_id.clone(), window, cx)
             }))
+            .on_drag(
+                drag_item,
+                move |info: &DragItem, position, _, cx| {
+                    cx.new(|_| DragGhost::new(info, position, &drag_t))
+                },
+            )
             .child(method_tag(t, m, 17., 34., 9.))
             .child(
                 div().flex_1().min_w(px(0.)).overflow_hidden().child(

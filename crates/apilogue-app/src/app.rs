@@ -296,6 +296,30 @@ pub enum SearchKind {
     Command,
 }
 
+/// What a right-click context menu was opened for (COL-05).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContextMenuTarget {
+    Collection(String),
+    Folder(String),
+    Request(String),
+}
+
+/// Open context menu position and target.
+#[derive(Clone, Debug)]
+pub struct ContextMenuState {
+    pub target: ContextMenuTarget,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Payload carried while dragging a request / folder in the collection tree (COL-04).
+#[derive(Clone, Debug)]
+pub struct DragItem {
+    pub is_folder: bool,
+    pub id: String,
+    pub name: String,
+}
+
 /// One entry in the global search / command palette (COL-09).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchHit {
@@ -750,6 +774,8 @@ pub struct ApilogueApp {
     /// Global search / command palette overlay (COL-09).
     pub show_search: bool,
     pub search_input: Entity<InputState>,
+    /// Right-click context menu in the collection tree (COL-05).
+    pub context_menu: Option<ContextMenuState>,
     /// Path the response body was last saved to (shown in the response strip).
     pub response_saved: Option<String>,
     /// All environments (persisted model; the active one is mirrored by `env_rows`).
@@ -1408,6 +1434,7 @@ impl ApilogueApp {
             response_preview_image: None,
             show_search: false,
             search_input,
+            context_menu: None,
             response_saved: None,
             environments,
             globals,
@@ -1996,6 +2023,169 @@ impl ApilogueApp {
                 }
             }
         }
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn open_context_menu(
+        &mut self,
+        target: ContextMenuTarget,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = Some(ContextMenuState { target, x, y });
+        cx.notify();
+    }
+
+    pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.is_some() {
+            self.context_menu = None;
+            cx.notify();
+        }
+    }
+
+    /// Copy a saved request as cURL from the context menu (opens it first).
+    pub fn copy_request_curl(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_request(id.to_string(), window, cx);
+        self.copy_curl(cx);
+    }
+
+    /// Move a request into a target collection / folder, optionally before a
+    /// sibling request (drag & drop reorder, COL-04).
+    pub fn move_request_to(
+        &mut self,
+        request_id: &str,
+        target_collection_id: &str,
+        target_folder_id: Option<&str>,
+        before_request_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((src_ci, src_ri)) = self.collections.iter().enumerate().find_map(|(ci, c)| {
+            c.requests
+                .iter()
+                .position(|r| r.id == request_id)
+                .map(|ri| (ci, ri))
+        }) else {
+            return;
+        };
+        let Some(dst_ci) = self
+            .collections
+            .iter()
+            .position(|c| c.id == target_collection_id)
+        else {
+            return;
+        };
+        let folder_id = target_folder_id
+            .map(str::to_string)
+            .filter(|fid| self.collections[dst_ci].folders.iter().any(|f| &f.id == fid));
+        let mut req = self.collections[src_ci].requests.remove(src_ri);
+        req.folder_id = folder_id.clone();
+        let insert_at = before_request_id
+            .and_then(|before| {
+                self.collections[dst_ci]
+                    .requests
+                    .iter()
+                    .position(|r| r.id == before)
+            })
+            .unwrap_or(self.collections[dst_ci].requests.len());
+        self.collections[dst_ci]
+            .requests
+            .insert(insert_at, req);
+        self.collapsed_collections
+            .retain(|c| c != target_collection_id);
+        if let Some(fid) = &folder_id {
+            self.collapsed_folders.retain(|f| f != fid);
+        }
+        self.rename_target = None;
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Move a folder (with its nested folders and requests) into a target
+    /// collection and optional parent folder (drag & drop, COL-04). Moving a
+    /// folder into itself or one of its descendants is ignored.
+    pub fn move_folder_to(
+        &mut self,
+        folder_id: &str,
+        target_collection_id: &str,
+        new_parent_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(src_ci) = self
+            .collections
+            .iter()
+            .position(|c| c.folders.iter().any(|f| f.id == folder_id))
+        else {
+            return;
+        };
+        let Some(dst_ci) = self
+            .collections
+            .iter()
+            .position(|c| c.id == target_collection_id)
+        else {
+            return;
+        };
+        let mut moved_ids = vec![folder_id.to_string()];
+        let mut idx = 0;
+        while idx < moved_ids.len() {
+            let current = moved_ids[idx].clone();
+            for folder in &self.collections[src_ci].folders {
+                if folder.parent_id.as_deref() == Some(current.as_str()) {
+                    moved_ids.push(folder.id.clone());
+                }
+            }
+            idx += 1;
+        }
+        let parent = match new_parent_id {
+            Some(p) if moved_ids.iter().any(|m| m == p) => return,
+            Some(p)
+                if self.collections[dst_ci]
+                    .folders
+                    .iter()
+                    .any(|f| f.id == p) =>
+            {
+                Some(p.to_string())
+            }
+            _ => None,
+        };
+
+        let mut moved_folders = Vec::new();
+        let mut remaining_folders = Vec::new();
+        for folder in self.collections[src_ci].folders.drain(..) {
+            if moved_ids.contains(&folder.id) {
+                moved_folders.push(folder);
+            } else {
+                remaining_folders.push(folder);
+            }
+        }
+        self.collections[src_ci].folders = remaining_folders;
+        let mut moved_requests = Vec::new();
+        let mut remaining_requests = Vec::new();
+        for req in self.collections[src_ci].requests.drain(..) {
+            let in_moved = req
+                .folder_id
+                .as_deref()
+                .is_some_and(|fid| moved_ids.iter().any(|m| m == fid));
+            if in_moved {
+                moved_requests.push(req);
+            } else {
+                remaining_requests.push(req);
+            }
+        }
+        self.collections[src_ci].requests = remaining_requests;
+
+        if let Some(root) = moved_folders.iter_mut().find(|f| f.id == folder_id) {
+            root.parent_id = parent.clone();
+        }
+        self.collections[dst_ci].folders.extend(moved_folders);
+        self.collections[dst_ci].requests.extend(moved_requests);
+        self.collapsed_collections
+            .retain(|c| c != target_collection_id);
+        if let Some(pid) = &parent {
+            self.collapsed_folders.retain(|f| f != pid);
+        }
+        self.rename_target = None;
         self.persist(cx);
         cx.notify();
     }
@@ -3143,6 +3333,7 @@ impl ApilogueApp {
     /* ----------------------------- global search ----------------------------- */
 
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
         self.show_search = true;
         self.search_input.update(cx, |state, cx| {
             state.set_value("", window, cx);
@@ -6046,6 +6237,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let context_menu = if self.context_menu.is_some() {
+            Some(screens::context_menu::context_menu_overlay(self, &t, cx))
+        } else {
+            None
+        };
         let search_overlay = if self.show_search {
             Some(screens::search::search_modal(self, &t, cx))
         } else {
@@ -6090,6 +6286,9 @@ impl Render for ApilogueApp {
         }
         if let Some(modal) = bundle_import {
             root = root.child(modal);
+        }
+        if let Some(menu) = context_menu {
+            root = root.child(menu);
         }
         if let Some(overlay) = search_overlay {
             root = root.child(overlay);

@@ -1,0 +1,308 @@
+//! Right-click context menu for the collection tree (COL-05).
+
+use crate::app::{ApilogueApp, ContextMenuTarget, RenameTarget};
+use crate::icons::{icon, Ic};
+use crate::theme::Tokens;
+use crate::ui::*;
+use gpui_kit::*;
+
+#[derive(Clone, Debug)]
+enum MenuAction {
+    AddRequest {
+        collection_id: String,
+        folder_id: Option<String>,
+    },
+    AddFolder {
+        collection_id: String,
+        parent_id: Option<String>,
+    },
+    OpenCollectionScripts(String),
+    OpenFolderScripts(String),
+    ExportCollection(String),
+    RenameCollection(String),
+    RenameFolder(String),
+    RenameRequest(String),
+    DeleteCollection(String),
+    DeleteFolder(String),
+    OpenRequest(String),
+    DuplicateRequest(String),
+    CopyRequestCurl(String),
+    DeleteRequest(String),
+}
+
+struct MenuItem {
+    ic: Ic,
+    label: &'static str,
+    action: MenuAction,
+    danger: bool,
+}
+
+fn build_items(target: &ContextMenuTarget, app: &ApilogueApp) -> Vec<MenuItem> {
+    let item = |ic, label, action, danger| MenuItem {
+        ic,
+        label,
+        action,
+        danger,
+    };
+    match target {
+        ContextMenuTarget::Collection(cid) => vec![
+            item(
+                Ic::Plus,
+                "新建请求",
+                MenuAction::AddRequest {
+                    collection_id: cid.clone(),
+                    folder_id: None,
+                },
+                false,
+            ),
+            item(
+                Ic::Folder,
+                "新建文件夹",
+                MenuAction::AddFolder {
+                    collection_id: cid.clone(),
+                    parent_id: None,
+                },
+                false,
+            ),
+            item(
+                Ic::Terminal,
+                "集合脚本",
+                MenuAction::OpenCollectionScripts(cid.clone()),
+                false,
+            ),
+            item(
+                Ic::Pencil,
+                "重命名",
+                MenuAction::RenameCollection(cid.clone()),
+                false,
+            ),
+            item(
+                Ic::Download,
+                "导出为 Postman JSON",
+                MenuAction::ExportCollection(cid.clone()),
+                false,
+            ),
+            item(
+                Ic::Trash,
+                "删除集合",
+                MenuAction::DeleteCollection(cid.clone()),
+                true,
+            ),
+        ],
+        ContextMenuTarget::Folder(fid) => {
+            let Some(cid) = app
+                .collections
+                .iter()
+                .find(|c| c.folders.iter().any(|f| &f.id == fid))
+                .map(|c| c.id.clone())
+            else {
+                return Vec::new();
+            };
+            vec![
+                item(
+                    Ic::Plus,
+                    "新建请求",
+                    MenuAction::AddRequest {
+                        collection_id: cid.clone(),
+                        folder_id: Some(fid.clone()),
+                    },
+                    false,
+                ),
+                item(
+                    Ic::Folder,
+                    "新建子文件夹",
+                    MenuAction::AddFolder {
+                        collection_id: cid,
+                        parent_id: Some(fid.clone()),
+                    },
+                    false,
+                ),
+                item(
+                    Ic::Terminal,
+                    "文件夹脚本",
+                    MenuAction::OpenFolderScripts(fid.clone()),
+                    false,
+                ),
+                item(
+                    Ic::Pencil,
+                    "重命名",
+                    MenuAction::RenameFolder(fid.clone()),
+                    false,
+                ),
+                item(
+                    Ic::Trash,
+                    "删除文件夹",
+                    MenuAction::DeleteFolder(fid.clone()),
+                    true,
+                ),
+            ]
+        }
+        ContextMenuTarget::Request(rid) => vec![
+            item(
+                Ic::ArrowRight,
+                "打开请求",
+                MenuAction::OpenRequest(rid.clone()),
+                false,
+            ),
+            item(
+                Ic::Copy,
+                "复制请求",
+                MenuAction::DuplicateRequest(rid.clone()),
+                false,
+            ),
+            item(
+                Ic::Terminal,
+                "复制为 cURL",
+                MenuAction::CopyRequestCurl(rid.clone()),
+                false,
+            ),
+            item(
+                Ic::Pencil,
+                "重命名",
+                MenuAction::RenameRequest(rid.clone()),
+                false,
+            ),
+            item(
+                Ic::Trash,
+                "删除请求",
+                MenuAction::DeleteRequest(rid.clone()),
+                true,
+            ),
+        ],
+    }
+}
+
+fn perform_action(
+    app: &mut ApilogueApp,
+    action: MenuAction,
+    window: &mut Window,
+    cx: &mut Context<ApilogueApp>,
+) {
+    match action {
+        MenuAction::AddRequest {
+            collection_id,
+            folder_id,
+        } => match folder_id {
+            Some(fid) => app.add_request_in_folder(&collection_id, &fid, window, cx),
+            None => app.add_request(&collection_id, window, cx),
+        },
+        MenuAction::AddFolder {
+            collection_id,
+            parent_id,
+        } => app.add_folder(&collection_id, parent_id.as_deref(), cx),
+        MenuAction::OpenCollectionScripts(cid) => {
+            app.open_collection_scripts(&cid, window, cx)
+        }
+        MenuAction::OpenFolderScripts(fid) => app.open_folder_scripts(&fid, window, cx),
+        MenuAction::ExportCollection(cid) => app.export_collection_postman(&cid, window, cx),
+        MenuAction::RenameCollection(cid) => {
+            app.begin_rename(RenameTarget::Collection(cid), window, cx)
+        }
+        MenuAction::RenameFolder(fid) => {
+            app.begin_rename(RenameTarget::Folder(fid), window, cx)
+        }
+        MenuAction::RenameRequest(rid) => {
+            app.begin_rename(RenameTarget::Request(rid), window, cx)
+        }
+        MenuAction::DeleteCollection(cid) => app.delete_collection(&cid, window, cx),
+        MenuAction::DeleteFolder(fid) => app.delete_folder(&fid, window, cx),
+        MenuAction::OpenRequest(rid) => app.open_request(rid, window, cx),
+        MenuAction::DuplicateRequest(rid) => app.duplicate_request(&rid, window, cx),
+        MenuAction::CopyRequestCurl(rid) => app.copy_request_curl(&rid, window, cx),
+        MenuAction::DeleteRequest(rid) => app.delete_request(&rid, window, cx),
+    }
+}
+
+pub fn context_menu_overlay(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let Some(menu) = &app.context_menu else {
+        return div().into_any_element();
+    };
+    let items = build_items(&menu.target, app);
+    if items.is_empty() {
+        return div().into_any_element();
+    }
+    let height = items.len() as f32 * 31.0 + 12.0;
+    let x = menu.x.min(1584.0 - 220.0).max(4.0);
+    let y = menu.y.min(976.0 - height - 12.0).max(4.0);
+
+    let mut panel = col()
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .w(px(208.))
+        .py(px(5.))
+        .rounded(px(10.))
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.line)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                let _ = this;
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.close_context_menu(cx);
+            }),
+        );
+    for (idx, item) in items.into_iter().enumerate() {
+        let action = item.action;
+        let color = if item.danger {
+            t.danger_text
+        } else {
+            t.text
+        };
+        panel = panel.child(
+            row()
+                .id(SharedString::from(format!("ctx-item-{idx}")))
+                .h(px(30.))
+                .px(px(10.))
+                .gap(px(8.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.panel_2))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.context_menu = None;
+                        perform_action(this, action.clone(), window, cx);
+                        cx.notify();
+                    }),
+                )
+                .child(icon(
+                    item.ic,
+                    if item.danger {
+                        t.danger_text
+                    } else {
+                        t.text_muted
+                    },
+                    12.,
+                ))
+                .child(normal(item.label, 11.5, color)),
+        );
+    }
+
+    div()
+        .id("context-menu-backdrop")
+        .absolute()
+        .inset_0()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.close_context_menu(cx)),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| this.close_context_menu(cx)),
+        )
+        .child(panel)
+        .into_any_element()
+}
