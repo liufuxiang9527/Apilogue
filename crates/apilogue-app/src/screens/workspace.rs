@@ -2,8 +2,9 @@
 
 use crate::app::{
     collection_matches_filter, describe_auth, favorite_first_order, folder_matches_filter,
-    format_raw_headers, hex_dump, history_matches, html_preview_text, request_matches_filter,
-    ApilogueApp, AuthKind, AuthLocation, BodyMode, CollectionModalTab, ContextMenuTarget,
+    format_raw_headers, hex_dump, history_matches, html_preview_text, locate_response_match,
+    request_matches_filter, response_search_analysis, ApilogueApp, AuthKind, AuthLocation,
+    BodyMode, CollectionModalTab, ContextMenuTarget,
     DragItem, MainScreen, PendingAction, RenameTarget, RequestBodyKind, RequestTab, ResponseState,
     ResponseTab, ScriptTarget, SettingsTab, SidebarTab, SyncStatus, UnsavedChoice, View,
 };
@@ -3265,33 +3266,16 @@ fn response_tools(
     app: &ApilogueApp,
     t: &Tokens,
     cx: &mut Context<ApilogueApp>,
+    search: SearchSummary,
 ) -> AnyElement {
-    row()
-        .gap(px(8.))
-        .ml(px(8.))
-        .child(
-            row()
-                .p(px(2.))
-                .gap(px(2.))
-                .rounded(px(7.))
-                .border_1()
-                .border_color(t.line)
-                .bg(t.input)
-                .child(body_mode_btn(t, cx, BodyMode::Pretty, "Pretty", app.body_mode == BodyMode::Pretty))
-                .child(body_mode_btn(t, cx, BodyMode::Raw, "Raw", app.body_mode == BodyMode::Raw))
-                .child(body_mode_btn(
-                    t,
-                    cx,
-                    BodyMode::Preview,
-                    "Preview",
-                    app.body_mode == BodyMode::Preview,
-                ))
-                .child(body_mode_btn(t, cx, BodyMode::Hex, "Hex", app.body_mode == BodyMode::Hex)),
-        )
+    let t = *t;
+    let query = app.response_search_input.read(cx).value().trim().to_string();
+    let mut cluster = row()
+        .gap(px(4.))
         .child(
             row()
                 .w(px(if app.response_view.layout == ResponseLayout::Horizontal {
-                    140.
+                    128.
                 } else {
                     170.
                 }))
@@ -3316,6 +3300,91 @@ fn response_tools(
                     ),
                 ),
         )
+        .child(search_toggle_btn(
+            &t,
+            cx,
+            "response-search-case",
+            "Aa",
+            app.response_search_case_sensitive,
+            false,
+        ))
+        .child(search_toggle_btn(
+            &t,
+            cx,
+            "response-search-regex",
+            ".*",
+            app.response_search_regex,
+            true,
+        ));
+    if !query.is_empty() {
+        let invalid = matches!(search, SearchSummary::Invalid);
+        let total = match search {
+            SearchSummary::Count(n) => n,
+            _ => 0,
+        };
+        let has_matches = total > 0 && !invalid;
+        let counter_text = if invalid {
+            "正则错误".to_string()
+        } else if total == 0 {
+            "0/0".to_string()
+        } else {
+            format!("{}/{}", app.response_search_current % total + 1, total)
+        };
+        cluster = cluster
+            .child(
+                row().flex_none().justify_end().min_w(px(44.)).child(normal(
+                    counter_text,
+                    10.5,
+                    if invalid {
+                        t.danger_text
+                    } else if has_matches {
+                        t.text_2
+                    } else {
+                        t.text_faint
+                    },
+                )),
+            )
+            .child(search_nav_btn(
+                &t,
+                cx,
+                "response-search-prev",
+                Ic::ChevUp,
+                false,
+                has_matches,
+            ))
+            .child(search_nav_btn(
+                &t,
+                cx,
+                "response-search-next",
+                Ic::ChevDown,
+                true,
+                has_matches,
+            ));
+    }
+
+    row()
+        .gap(px(8.))
+        .ml(px(8.))
+        .child(
+            row()
+                .p(px(2.))
+                .gap(px(2.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(t.line)
+                .bg(t.input)
+                .child(body_mode_btn(&t, cx, BodyMode::Pretty, "Pretty", app.body_mode == BodyMode::Pretty))
+                .child(body_mode_btn(&t, cx, BodyMode::Raw, "Raw", app.body_mode == BodyMode::Raw))
+                .child(body_mode_btn(
+                    &t,
+                    cx,
+                    BodyMode::Preview,
+                    "Preview",
+                    app.body_mode == BodyMode::Preview,
+                ))
+                .child(body_mode_btn(&t, cx, BodyMode::Hex, "Hex", app.body_mode == BodyMode::Hex)),
+        )
+        .child(cluster)
         .child(
             div()
                 .id("response-view-settings")
@@ -3338,6 +3407,78 @@ fn response_tools(
                     },
                 )),
         )
+        .into_any_element()
+}
+
+/// Compact text toggle (`Aa` case sensitivity / `.*` regex) for response search (RES-19).
+fn search_toggle_btn(
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    regex: bool,
+) -> AnyElement {
+    let t = *t;
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(26.))
+        .px(px(6.))
+        .rounded(px(6.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .bg(if active { t.accent_soft } else { t.input })
+        .border_1()
+        .border_color(if active { t.accent_line } else { t.line })
+        .hover(move |s| s.border_color(t.line_3))
+        .child(mono(
+            label,
+            11.,
+            if active { t.accent_text } else { t.text_muted },
+            if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            },
+        ))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if regex {
+                this.toggle_response_search_regex(cx);
+            } else {
+                this.toggle_response_search_case_sensitive(cx);
+            }
+        }))
+        .into_any_element()
+}
+
+/// Previous / next response search match button (RES-19).
+fn search_nav_btn(
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    id: &'static str,
+    ic: Ic,
+    forward: bool,
+    enabled: bool,
+) -> AnyElement {
+    let t = *t;
+    let color = if enabled { t.text_2 } else { t.text_faint };
+    div()
+        .id(id)
+        .flex_none()
+        .size(px(24.))
+        .rounded(px(6.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(t.panel_2))
+        .child(icon(ic, color, 12.))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.jump_response_search(forward, cx);
+        }))
         .into_any_element()
 }
 
@@ -3402,7 +3543,7 @@ fn hex_body_panel(t: &Tokens, bytes: &[u8], view: &ResponseViewData) -> AnyEleme
         None
     };
     let (lines, _) = body_to_lines(&dump, &t, dump.len(), false);
-    code_scroll(&t, &lines, note.as_deref(), view)
+    code_scroll(&t, &lines, note.as_deref(), view, None, None)
 }
 
 fn headers_panel(
@@ -3821,7 +3962,7 @@ fn preview_panel(
             ));
         }
         let note = parts.join("；");
-        return code_scroll(&t, &lines, Some(note.as_str()), &app.response_view);
+        return code_scroll(&t, &lines, Some(note.as_str()), &app.response_view, None, None);
     }
     code_placeholder(
         &t,
@@ -4121,6 +4262,11 @@ fn raw_lines(text: &str, t: &Tokens) -> Vec<CodeLine> {
 
 struct VisualCodeLine {
     line_no: Option<usize>,
+    /// Source `CodeLine` index this visual line belongs to.
+    source_line: usize,
+    /// Byte range of the source line covered by this visual line.
+    byte_start: usize,
+    byte_end: usize,
     continuation: bool,
     line: CodeLine,
 }
@@ -4152,7 +4298,9 @@ fn wrap_code_lines(
         let mut cur_toks: Vec<CodeTok> = Vec::new();
         let mut pending_text = String::new();
         let mut pending_color: Option<Rgba> = None;
-        let mut visual: Vec<(CodeLine, bool)> = Vec::new();
+        let mut visual: Vec<(CodeLine, bool, usize, usize)> = Vec::new();
+        let mut src_pos = 0usize;
+        let mut visual_start = 0usize;
         for tok in &line.toks {
             for ch in tok.text.chars() {
                 let w = if ch.is_ascii() { 1 } else { 2 };
@@ -4167,9 +4315,12 @@ fn wrap_code_lines(
                                 toks: std::mem::take(&mut cur_toks),
                             },
                             continuation,
+                            visual_start,
+                            src_pos,
                         ));
                         cur_indent = cont_indent;
                         cur_cols = (cur_indent * indent_width).min(max_cols.saturating_sub(8));
+                        visual_start = src_pos;
                     }
                 }
                 if pending_color != Some(tok.color) {
@@ -4178,6 +4329,7 @@ fn wrap_code_lines(
                 }
                 pending_text.push(ch);
                 cur_cols += w;
+                src_pos += ch.len_utf8();
             }
         }
         push_pending_tok(&mut cur_toks, &mut pending_text, pending_color);
@@ -4189,11 +4341,18 @@ fn wrap_code_lines(
                     toks: cur_toks,
                 },
                 continuation,
+                visual_start,
+                src_pos,
             ));
         }
-        for (j, (code_line, continuation)) in visual.into_iter().enumerate() {
+        for (j, (code_line, continuation, byte_start, byte_end)) in
+            visual.into_iter().enumerate()
+        {
             out.push(VisualCodeLine {
                 line_no: if j == 0 { Some(idx + 1) } else { None },
+                source_line: idx,
+                byte_start,
+                byte_end,
                 continuation,
                 line: code_line,
             });
@@ -4202,11 +4361,97 @@ fn wrap_code_lines(
     out
 }
 
+/// Display columns available for response code soft wrapping (RES-17 / UX-02).
+fn wrap_columns(view: &ResponseViewData) -> usize {
+    let font_size = view.font_size.clamp(10, 18) as f32;
+    let char_w = (font_size * 0.62).max(6.0);
+    // Window is a fixed 1568px: subtract sidebar (286), response padding
+    // (40), gutter (40) and inner breathing room (28). Horizontal layout
+    // also takes away the request pane and the split divider (8).
+    let avail = if view.layout == ResponseLayout::Horizontal {
+        (1568.0_f32 - 286.0 - 8.0 - view.horizontal_split as f32 - 40.0 - 40.0 - 28.0)
+            .max(260.0)
+    } else {
+        (1568.0_f32 - 286.0 - 40.0 - 40.0 - 28.0).max(420.0)
+    };
+    ((avail / char_w).floor() as usize).max(24)
+}
+
+fn visual_lines_for(lines: &[CodeLine], view: &ResponseViewData) -> Vec<VisualCodeLine> {
+    let indent_width = if view.indent_width >= 4 { 4 } else { 2 };
+    if view.wrap_lines {
+        wrap_code_lines(lines, wrap_columns(view), indent_width as usize)
+    } else {
+        lines
+            .iter()
+            .enumerate()
+            .map(|(idx, line)| VisualCodeLine {
+                line_no: Some(idx + 1),
+                source_line: idx,
+                byte_start: 0,
+                byte_end: line.toks.iter().map(|tok| tok.text.len()).sum(),
+                continuation: false,
+                line: line.clone(),
+            })
+            .collect()
+    }
+}
+
+/// Source `CodeLine`s used by response search (Body Pretty / Raw views only).
+fn response_search_lines(app: &ApilogueApp) -> Option<Vec<CodeLine>> {
+    let ResponseState::Success(data) = &app.response else {
+        return None;
+    };
+    let pretty = match app.body_mode {
+        BodyMode::Pretty => true,
+        BodyMode::Raw => false,
+        _ => return None,
+    };
+    let t = crate::theme::tokens(app.theme);
+    let (lines, _) = body_to_lines(&data.body_text, &t, data.body_bytes_len, pretty);
+    Some(lines)
+}
+
+/// Plain text of each searchable response line (RES-19).
+pub(crate) fn response_search_line_texts(app: &ApilogueApp) -> Option<Vec<String>> {
+    response_search_lines(app).map(|lines| lines.iter().map(code_line_text).collect())
+}
+
+/// Scroll the response body view so the visual row containing
+/// `(source_line, byte_offset)` sits at the top of the viewport (RES-19).
+pub(crate) fn scroll_response_to_match(app: &ApilogueApp, source_line: usize, byte_offset: usize) {
+    let target = if app.response_view.wrap_lines {
+        response_search_lines(app)
+            .map(|lines| {
+                let visual = visual_lines_for(&lines, &app.response_view);
+                visual
+                    .iter()
+                    .position(|v| {
+                        v.source_line == source_line
+                            && v.byte_start <= byte_offset
+                            && byte_offset < v.byte_end
+                    })
+                    .or_else(|| {
+                        visual
+                            .iter()
+                            .position(|v| v.source_line == source_line && v.line_no.is_some())
+                    })
+                    .unwrap_or(source_line)
+            })
+            .unwrap_or(source_line)
+    } else {
+        source_line
+    };
+    app.response_scroll_handle.scroll_to_top_of_item(target);
+}
+
 fn code_scroll(
     t: &Tokens,
     lines: &[CodeLine],
     note: Option<&str>,
     view: &ResponseViewData,
+    marks: Option<&[Vec<(usize, usize, bool)>]>,
+    scroll: Option<&ScrollHandle>,
 ) -> AnyElement {
     let t = *t;
     let font_size = view.font_size.clamp(10, 18) as f32;
@@ -4214,65 +4459,138 @@ fn code_scroll(
     let indent_px = indent_width as f32 * 7.5;
     let line_h = (font_size * 1.9).max(22.0);
     let gutter_font = (font_size - 1.0).max(10.0);
-    let mut list = col().py(px(12.));
+    let mut list = col()
+        .id("response-body-scroll")
+        .size_full()
+        .overflow_y_scroll()
+        .py(px(12.));
+    if let Some(handle) = scroll {
+        list = list.track_scroll(handle);
+    }
     if lines.is_empty() {
         list = list.child(
             row()
                 .h(px(line_h))
                 .pl(px(16.))
-                .child(normal(
-                    if note.is_some() {
-                        "（无匹配行）"
-                    } else {
-                        "（响应体为空）"
-                    },
-                    12.,
-                    t.text_faint,
-                )),
+                .child(normal("（响应体为空）", 12., t.text_faint)),
         );
     }
-    let visual_lines: Vec<VisualCodeLine> = if view.wrap_lines {
-        let char_w = (font_size * 0.62).max(6.0);
-        // Window is a fixed 1568px: subtract sidebar (286), response padding
-        // (40), gutter (40) and inner breathing room (28).
-        let avail = (1568.0_f32 - 286.0 - 40.0 - 40.0 - 28.0).max(420.0);
-        let cols = ((avail / char_w).floor() as usize).max(24);
-        wrap_code_lines(lines, cols, indent_width as usize)
-    } else {
-        lines
-            .iter()
-            .enumerate()
-            .map(|(idx, line)| VisualCodeLine {
-                line_no: Some(idx + 1),
-                continuation: false,
-                line: line.clone(),
-            })
-            .collect()
-    };
+    let visual_lines = visual_lines_for(lines, view);
     for visual in &visual_lines {
         let line = &visual.line;
+        let visible_ranges: Vec<(usize, usize, bool)> = marks
+            .and_then(|all| all.get(visual.source_line))
+            .map(|ranges| {
+                ranges
+                    .iter()
+                    .copied()
+                    .filter(|&(s, e, _)| s < e && e > visual.byte_start && s < visual.byte_end)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let source_ranges = visible_ranges.as_slice();
         let mut code_row = row().h_full().items_center();
         if line.indent > 0 {
             code_row = code_row.pl(px(indent_px * line.indent as f32));
         }
+        let mut pos = visual.byte_start;
         for tok in &line.toks {
-            if let Some(trimmed) = tok.text.strip_suffix(' ') {
-                if !trimmed.is_empty() {
+            let tok_start = pos;
+            let tok_end = pos + tok.text.len();
+            pos = tok_end;
+            if source_ranges.is_empty() {
+                if let Some(trimmed) = tok.text.strip_suffix(' ') {
+                    if !trimmed.is_empty() {
+                        code_row = code_row.child(mono(
+                            trimmed.to_string(),
+                            font_size,
+                            tok.color,
+                            FontWeight::NORMAL,
+                        ));
+                    }
+                    code_row = code_row.child(spacer(4., 0.));
+                } else if !tok.text.is_empty() {
                     code_row = code_row.child(mono(
-                        trimmed.to_string(),
+                        tok.text.clone(),
                         font_size,
                         tok.color,
                         FontWeight::NORMAL,
                     ));
                 }
-                code_row = code_row.child(spacer(4., 0.));
-            } else if !tok.text.is_empty() {
-                code_row = code_row.child(mono(
-                    tok.text.clone(),
-                    font_size,
-                    tok.color,
-                    FontWeight::NORMAL,
-                ));
+                continue;
+            }
+            // Split the token at search match boundaries and paint matches
+            // with an amber background; the current match is solid (RES-19).
+            let mut cuts: Vec<usize> = vec![tok_start, tok_end];
+            for &(s, e, _) in source_ranges {
+                if s > tok_start && s < tok_end {
+                    cuts.push(s);
+                }
+                if e > tok_start && e < tok_end {
+                    cuts.push(e);
+                }
+            }
+            cuts.sort_unstable();
+            cuts.dedup();
+            for pair in cuts.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                if a >= b {
+                    continue;
+                }
+                let Some(piece) = tok.text.get((a - tok_start)..(b - tok_start)) else {
+                    continue;
+                };
+                let mark = source_ranges
+                    .iter()
+                    .find(|&&(s, e, _)| s <= a && b <= e)
+                    .map(|&(_, _, current)| current);
+                match mark {
+                    Some(current) => {
+                        let bg = if current { t.warn } else { t.warn_soft };
+                        let fg = if current { t.bg } else { tok.color };
+                        let trimmed = piece.trim_end_matches(' ');
+                        if !trimmed.is_empty() {
+                            code_row = code_row.child(
+                                div()
+                                    .h(px(line_h))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(2.))
+                                    .bg(bg)
+                                    .child(mono(
+                                        trimmed.to_string(),
+                                        font_size,
+                                        fg,
+                                        FontWeight::NORMAL,
+                                    )),
+                            );
+                        }
+                        let spaces = piece.len() - trimmed.len();
+                        if spaces > 0 {
+                            code_row = code_row.child(spacer(4.0 * spaces as f32, 0.));
+                        }
+                    }
+                    None => {
+                        if let Some(trimmed) = piece.strip_suffix(' ') {
+                            if !trimmed.is_empty() {
+                                code_row = code_row.child(mono(
+                                    trimmed.to_string(),
+                                    font_size,
+                                    tok.color,
+                                    FontWeight::NORMAL,
+                                ));
+                            }
+                            code_row = code_row.child(spacer(4., 0.));
+                        } else if !piece.is_empty() {
+                            code_row = code_row.child(mono(
+                                piece.to_string(),
+                                font_size,
+                                tok.color,
+                                FontWeight::NORMAL,
+                            ));
+                        }
+                    }
+                }
             }
         }
         let gutter_text = if visual.continuation {
@@ -4328,14 +4646,60 @@ fn code_scroll(
         .border_color(t.line)
         .rounded(px(10.))
         .overflow_hidden()
-        .child(
-            div()
-                .id("response-body-scroll")
-                .size_full()
-                .overflow_y_scroll()
-                .child(list),
-        )
+        .child(list)
         .into_any_element()
+}
+
+/// Compact result counter shown next to the response search box (RES-19).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchSummary {
+    Idle,
+    Invalid,
+    Count(usize),
+}
+
+/// Compute the search summary and per-line highlight ranges (start, end,
+/// is_current) for the current response body (RES-19).
+fn compute_response_search(
+    app: &ApilogueApp,
+    query: &str,
+) -> (SearchSummary, Vec<Vec<(usize, usize, bool)>>) {
+    if query.is_empty() {
+        return (SearchSummary::Idle, Vec::new());
+    }
+    let Some(texts) = response_search_line_texts(app) else {
+        return (SearchSummary::Idle, Vec::new());
+    };
+    match response_search_analysis(
+        query,
+        &texts,
+        app.response_search_case_sensitive,
+        app.response_search_regex,
+    ) {
+        Ok(Some((ranges, total))) => {
+            let current_pos = if total == 0 {
+                None
+            } else {
+                locate_response_match(&ranges, app.response_search_current % total)
+            };
+            let marks = ranges
+                .iter()
+                .enumerate()
+                .map(|(line_idx, line_ranges)| {
+                    line_ranges
+                        .iter()
+                        .enumerate()
+                        .map(|(match_idx, &(start, end))| {
+                            (start, end, current_pos == Some((line_idx, match_idx)))
+                        })
+                        .collect()
+                })
+                .collect();
+            (SearchSummary::Count(total), marks)
+        }
+        Ok(None) => (SearchSummary::Idle, Vec::new()),
+        Err(_) => (SearchSummary::Invalid, Vec::new()),
+    }
 }
 
 fn success_panel(
@@ -4383,15 +4747,19 @@ fn success_panel(
     }
     head = head.child(div().flex_1()).child(response_actions(app, &t, cx));
 
+    let search_query = app.response_search_input.read(cx).value().trim().to_string();
+    let (search_summary, search_marks) = compute_response_search(app, &search_query);
+
     let cookie_count = data
         .headers
         .iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
         .count();
     let sub = row()
-        .h(px(32.))
+        .min_h(px(32.))
         .mb(px(8.))
         .gap(px(2.))
+        .flex_wrap()
         .child(res_tab_btn(app, &t, cx, ResponseTab::Body, "Body", None))
         .child(res_tab_btn(
             app,
@@ -4417,7 +4785,7 @@ fn success_panel(
             "测试",
             tests_badge(app),
         ))
-        .child(response_tools(app, &t, cx));
+        .child(response_tools(app, &t, cx, search_summary));
 
     let raw_headers = format_raw_headers(
         &data.http_version,
@@ -4454,25 +4822,18 @@ fn success_panel(
                         None => extra.join("；"),
                     });
                 }
-                let query = app.response_search_input.read(cx).value().trim().to_string();
-                let lines = if query.is_empty() {
-                    lines
-                } else {
-                    let total = lines.len();
-                    let needle = query.to_lowercase();
-                    let matched: Vec<CodeLine> = lines
-                        .into_iter()
-                        .filter(|line| code_line_text(line).to_lowercase().contains(&needle))
-                        .collect();
-                    note = Some(format!(
-                        "搜索「{}」：匹配 {} / {} 行",
-                        query,
-                        matched.len(),
-                        total
-                    ));
-                    matched
-                };
-                code_scroll(&t, &lines, note.as_deref(), &app.response_view)
+                code_scroll(
+                    &t,
+                    &lines,
+                    note.as_deref(),
+                    &app.response_view,
+                    if search_marks.is_empty() {
+                        None
+                    } else {
+                        Some(search_marks.as_slice())
+                    },
+                    Some(&app.response_scroll_handle),
+                )
             }
         }
     };
@@ -4594,15 +4955,16 @@ fn sample_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
         .child(response_actions(app, &t, cx));
 
     let sub = row()
-        .h(px(32.))
+        .min_h(px(32.))
         .mb(px(8.))
         .gap(px(2.))
+        .flex_wrap()
         .child(res_tab_btn(app, &t, cx, ResponseTab::Body, "Body", None))
         .child(res_tab_btn(app, &t, cx, ResponseTab::Headers, "Headers", Some("8".to_string())))
         .child(res_tab_btn(app, &t, cx, ResponseTab::Cookies, "Cookies", Some("2".to_string())))
         .child(res_tab_btn(app, &t, cx, ResponseTab::Tests, "测试", None))
         .child(res_tab_dyn(&t, "耗时", None, false))
-        .child(response_tools(app, &t, cx));
+        .child(response_tools(app, &t, cx, SearchSummary::Idle));
 
     let editor: AnyElement = match app.response_tab {
         ResponseTab::Body => {
@@ -4613,7 +4975,7 @@ fn sample_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
             } else if app.body_mode == BodyMode::Raw {
                 let (lines, note) =
                     body_to_lines(SAMPLE_RESPONSE_RAW, &t, SAMPLE_RESPONSE_RAW.len(), false);
-                code_scroll(&t, &lines, note.as_deref(), &app.response_view)
+                code_scroll(&t, &lines, note.as_deref(), &app.response_view, None, None)
             } else {
                 // response JSON (static design sample)
                 let mut code = col().flex_1().min_w(px(0.)).pt(px(12.));

@@ -862,8 +862,16 @@ pub struct ApilogueApp {
     pub data_dir: PathBuf,
     /// Whether the response body was copied since the last send.
     pub copied: bool,
-    /// Response search query (filters Body lines in success state).
+    /// Response search query (highlights Body lines in success state, RES-19).
     pub response_search_input: Entity<InputState>,
+    /// Case-sensitive response search toggle (RES-19).
+    pub response_search_case_sensitive: bool,
+    /// Treat the response search query as a regular expression (RES-19).
+    pub response_search_regex: bool,
+    /// Currently selected response search match index, 0-based (session only).
+    pub response_search_current: usize,
+    /// Scroll handle attached to the response code view for match jumps (RES-19).
+    pub response_scroll_handle: ScrollHandle,
     /// Whether the response Headers tab shows the raw header block (RES-05).
     pub response_headers_raw: bool,
     /// Temp file holding the latest image response body for preview (RES-04).
@@ -1314,8 +1322,14 @@ impl ApilogueApp {
         let response_search_sub = cx.subscribe_in(
             &response_search_input,
             window,
-            |_this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
-                InputEvent::Change => cx.notify(),
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    this.response_search_current = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    this.jump_response_search(!*shift, cx);
+                }
                 _ => {}
             },
         );
@@ -1625,6 +1639,10 @@ impl ApilogueApp {
             data_dir,
             copied: false,
             response_search_input,
+            response_search_case_sensitive: false,
+            response_search_regex: false,
+            response_search_current: 0,
+            response_scroll_handle: ScrollHandle::new(),
             response_headers_raw: false,
             response_preview_image: None,
             show_search: false,
@@ -6236,6 +6254,56 @@ impl ApilogueApp {
         }
     }
 
+    /// Toggle case-sensitive response search (RES-19).
+    pub fn toggle_response_search_case_sensitive(&mut self, cx: &mut Context<Self>) {
+        self.response_search_case_sensitive = !self.response_search_case_sensitive;
+        self.response_search_current = 0;
+        cx.notify();
+    }
+
+    /// Toggle regular-expression mode for response search (RES-19).
+    pub fn toggle_response_search_regex(&mut self, cx: &mut Context<Self>) {
+        self.response_search_regex = !self.response_search_regex;
+        self.response_search_current = 0;
+        cx.notify();
+    }
+
+    /// Jump to the next / previous response search match (wraps around, RES-19).
+    pub fn jump_response_search(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let query = self
+            .response_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if query.is_empty() {
+            return;
+        }
+        let Some(lines) = crate::screens::workspace::response_search_line_texts(self) else {
+            return;
+        };
+        let Ok(Some((ranges, total))) = response_search_analysis(
+            &query,
+            &lines,
+            self.response_search_case_sensitive,
+            self.response_search_regex,
+        ) else {
+            return;
+        };
+        if total == 0 {
+            return;
+        }
+        self.response_search_current =
+            next_response_match(self.response_search_current, total, forward);
+        if let Some((line_idx, match_idx)) = locate_response_match(&ranges, self.response_search_current)
+        {
+            let match_start = ranges[line_idx][match_idx].0;
+            self.response_tab = ResponseTab::Body;
+            crate::screens::workspace::scroll_response_to_match(self, line_idx, match_start);
+        }
+        cx.notify();
+    }
+
     /// Copy the raw response headers (status line + headers) to the clipboard.
     pub fn copy_response_headers(&mut self, cx: &mut Context<Self>) {
         let text = match &self.response {
@@ -6400,6 +6468,7 @@ impl ApilogueApp {
         self.copied = false;
         self.response_saved = None;
         self.response_preview_image = None;
+        self.response_search_current = 0;
         self.test_results.clear();
         self.script_logs.clear();
         self.script_error = None;
@@ -8088,6 +8157,83 @@ fn normalized_response_view(mut view: ResponseViewData) -> ResponseViewData {
     view
 }
 
+/// Compile a response search query (RES-19). Plain queries are regex-escaped;
+/// regex mode passes the pattern through. Empty queries return `Ok(None)`.
+pub fn build_response_search(
+    query: &str,
+    case_sensitive: bool,
+    regex_mode: bool,
+) -> Result<Option<regex::Regex>, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let pattern = if regex_mode {
+        trimmed.to_string()
+    } else {
+        regex::escape(trimmed)
+    };
+    regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .build()
+        .map(Some)
+        .map_err(|err| err.to_string())
+}
+
+/// All non-overlapping, non-empty match byte ranges of `re` inside `line`.
+pub fn response_match_ranges(re: &regex::Regex, line: &str) -> Vec<(usize, usize)> {
+    re.find_iter(line)
+        .filter(|m| !m.as_str().is_empty())
+        .map(|m| (m.start(), m.end()))
+        .collect()
+}
+
+/// Per-line match ranges and total match count for response search (RES-19).
+pub fn response_search_analysis(
+    query: &str,
+    lines: &[String],
+    case_sensitive: bool,
+    regex_mode: bool,
+) -> Result<Option<(Vec<Vec<(usize, usize)>>, usize)>, String> {
+    let Some(re) = build_response_search(query, case_sensitive, regex_mode)? else {
+        return Ok(None);
+    };
+    let ranges: Vec<Vec<(usize, usize)>> = lines
+        .iter()
+        .map(|line| response_match_ranges(&re, line))
+        .collect();
+    let total = ranges.iter().map(|r| r.len()).sum();
+    Ok(Some((ranges, total)))
+}
+
+/// Wrap-around navigation between response search matches (RES-19).
+pub fn next_response_match(current: usize, total: usize, forward: bool) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let cur = current % total;
+    if forward {
+        (cur + 1) % total
+    } else {
+        (cur + total - 1) % total
+    }
+}
+
+/// Map a global match index to `(line_index, match_index_within_line)`.
+pub fn locate_response_match(
+    ranges: &[Vec<(usize, usize)>],
+    target: usize,
+) -> Option<(usize, usize)> {
+    let mut seen = 0usize;
+    for (line_idx, line_ranges) in ranges.iter().enumerate() {
+        if target < seen + line_ranges.len() {
+            return Some((line_idx, target - seen));
+        }
+        seen += line_ranges.len();
+    }
+    None
+}
+
 /// Format bytes as a classic `offset  hex bytes  |ascii|` dump, showing at
 /// most `max_bytes` bytes and appending a truncation note when clipped (RES-12).
 pub fn hex_dump(bytes: &[u8], max_bytes: usize) -> String {
@@ -8537,17 +8683,19 @@ mod tests {
     // Import explicitly: `use super::*` would pull gpui's `test` macro into scope
     // and shadow the built-in `#[test]` attribute.
     use super::{
-        apply_auth, apply_mutations_to_maps, auth_data_to_postman, build_runner_html_report,
-        build_runner_junit_report, build_runner_report, collection_to_postman, compose_script,
-        curl_name_from_url, default_collections, default_open_tabs, describe_auth,
-        collection_matches_filter, describe_bundle_summary, effective_request_auth,
-        ensure_import_folder, favorite_first_order, folder_matches_filter, folder_path_names,
-        format_raw_headers, header_exists, hex_dump, history_matches, history_request_name,
-        html_preview_text, inherited_scripts_for_request, merge_dotenv_vars, merge_variable_scopes,
+        apply_auth, apply_mutations_to_maps, auth_data_to_postman, build_response_search,
+        build_runner_html_report, build_runner_junit_report, build_runner_report,
+        collection_to_postman, compose_script, curl_name_from_url, default_collections,
+        default_open_tabs, describe_auth, collection_matches_filter, describe_bundle_summary,
+        effective_request_auth, ensure_import_folder, favorite_first_order, folder_matches_filter,
+        folder_path_names, format_raw_headers, header_exists, hex_dump, history_matches,
+        history_request_name, html_preview_text, inherited_scripts_for_request,
+        locate_response_match, merge_dotenv_vars, merge_variable_scopes, next_response_match,
         next_tab_index, normalized_response_view, parse_headers_text, parse_runner_delay,
         postman_auth_to_auth_data, postman_collection_file_name, postman_environment_file_name,
-        request_in, request_matches_filter, restore_draft, search_workspace, AuthKind,
-        AuthLocation, HistoryEntry, RunResult, SearchAction, SearchKind, VariableData,
+        request_in, request_matches_filter, response_match_ranges, response_search_analysis,
+        restore_draft, search_workspace, AuthKind, AuthLocation, HistoryEntry, RunResult,
+        SearchAction, SearchKind, VariableData,
     };
     use apilogue_storage::{BundleApplySummary, EnvironmentData, FolderData};
     use apilogue_core::{
@@ -9868,6 +10016,75 @@ mod tests {
             request: RequestData::default(),
         };
         assert!(!restore_draft(&mut collections, &missing));
+    }
+
+    #[test]
+    fn response_search_plain_and_case_sensitive_ranges() {
+        let insensitive = build_response_search("alice", false, false)
+            .expect("valid plain query")
+            .expect("non-empty query");
+        let line = "Alice alice ALICE";
+        let ranges = response_match_ranges(&insensitive, line);
+        assert_eq!(ranges.len(), 3);
+        assert_eq!(&line[ranges[0].0..ranges[0].1], "Alice");
+        assert_eq!(&line[ranges[1].0..ranges[1].1], "alice");
+        assert_eq!(&line[ranges[2].0..ranges[2].1], "ALICE");
+
+        let sensitive = build_response_search("alice", true, false)
+            .expect("valid plain query")
+            .expect("non-empty query");
+        let ranges = response_match_ranges(&sensitive, line);
+        assert_eq!(ranges, vec![(6, 11)]);
+
+        // Plain queries treat regex metacharacters literally.
+        let literal = build_response_search("a.b(", false, false)
+            .expect("escaped query")
+            .expect("non-empty query");
+        assert_eq!(response_match_ranges(&literal, "xa.b(y"), vec![(1, 5)]);
+        assert!(response_match_ranges(&literal, "axb").is_empty());
+    }
+
+    #[test]
+    fn response_search_regex_mode_and_invalid_pattern() {
+        let regex = build_response_search(r"\d{3}", false, true)
+            .expect("valid regex")
+            .expect("non-empty query");
+        assert_eq!(
+            response_match_ranges(&regex, "id=123 phone=4567"),
+            vec![(3, 6), (13, 16)]
+        );
+        // Zero-length regex matches are skipped.
+        let empty = build_response_search("a*", false, true)
+            .expect("valid regex")
+            .expect("non-empty query");
+        assert!(response_match_ranges(&empty, "bbb").is_empty());
+        assert!(build_response_search("(", false, true).is_err());
+        assert!(build_response_search("   ", false, true)
+            .expect("empty query")
+            .is_none());
+    }
+
+    #[test]
+    fn response_search_navigation_wraps_and_locates_matches() {
+        let lines = vec!["foo bar".to_string(), "FOO".to_string(), "none".to_string()];
+        let (ranges, total) = response_search_analysis("foo", &lines, false, false)
+            .expect("valid query")
+            .expect("non-empty query");
+        assert_eq!(total, 2);
+        assert_eq!(locate_response_match(&ranges, 0), Some((0, 0)));
+        assert_eq!(locate_response_match(&ranges, 1), Some((1, 0)));
+        assert_eq!(locate_response_match(&ranges, 2), None);
+
+        assert_eq!(next_response_match(0, 2, true), 1);
+        assert_eq!(next_response_match(1, 2, true), 0);
+        assert_eq!(next_response_match(0, 2, false), 1);
+        assert_eq!(next_response_match(1, 2, false), 0);
+        assert_eq!(next_response_match(5, 0, true), 0);
+
+        let (_, count) = response_search_analysis("foo", &lines, true, false)
+            .expect("valid query")
+            .expect("non-empty query");
+        assert_eq!(count, 1);
     }
 }
 

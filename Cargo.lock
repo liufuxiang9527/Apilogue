@@ -295,6 +295,7 @@ dependencies = [
  "apilogue-sync",
  "base64 0.22.1",
  "gpui-kit",
+ "regex",
  "serde",
  "serde_json",
  "time",

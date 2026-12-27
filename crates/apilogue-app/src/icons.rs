@@ -10,6 +10,7 @@ use gpui_kit::*;
 pub enum Ic {
     Search,
     ChevDown,
+    ChevUp,
     ChevRight,
     Plus,
     Folder,
@@ -64,6 +65,7 @@ impl Ic {
         match self {
             Ic::Search => r#"<circle cx="11" cy="11" r="7.5"/><path d="m21 21-4.2-4.2"/>"#,
             Ic::ChevDown => r#"<path d="m6 9 6 6 6-6"/>"#,
+            Ic::ChevUp => r#"<path d="m18 15-6-6-6 6"/>"#,
             Ic::ChevRight => r#"<path d="m9 18 6-6-6-6"/>"#,
             Ic::Plus => r#"<path d="M12 5v14M5 12h14"/>"#,
             Ic::Folder => r#"<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>"#,
