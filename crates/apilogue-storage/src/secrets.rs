@@ -331,6 +331,10 @@ pub(crate) fn protect_state(state: &mut AppStateData, dir: &Path) -> Result<(), 
             protect_auth(&mut request.auth, &vault)?;
         }
     }
+    // RES-16: snapshot request auth must also stay encrypted at rest.
+    for snapshot in &mut state.snapshots {
+        protect_auth(&mut snapshot.request.auth, &vault)?;
+    }
     Ok(())
 }
 
@@ -372,5 +376,8 @@ pub(crate) fn unprotect_state(state: &mut AppStateData, dir: &Path) {
         for request in &mut item.requests {
             unprotect_auth(&mut request.auth, &vault);
         }
+    }
+    for snapshot in &mut state.snapshots {
+        unprotect_auth(&mut snapshot.request.auth, &vault);
     }
 }

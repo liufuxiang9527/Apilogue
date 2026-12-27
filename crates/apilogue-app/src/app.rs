@@ -14,8 +14,9 @@ use apilogue_storage::{
     apply_bundle, bundle_from_state, bundle_to_json, parse_bundle_json, AppStateData, AuthData,
     BundleApplySummary, BundleData, BundleExportOptions, BundleImportMode, CollectionData,
     EnvironmentData, FolderData, FormFieldData, HistoryEntry, RequestData, RequestDraftData,
-    ResponseLayout, ResponseViewData, RunnerConfigData, TrashEntry, TrashKind, VariableData,
-    WebDavData, WorkspaceLayoutData, MAX_HISTORY,
+    ResponseLayout, ResponseSnapshotData, ResponseViewData, RunnerConfigData,
+    SnapshotResponseData, TrashEntry, TrashKind, VariableData, WebDavData, WorkspaceLayoutData,
+    MAX_HISTORY,
 };
 use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -954,6 +955,14 @@ pub struct ApilogueApp {
     pub collections: Vec<CollectionData>,
     /// Soft-deleted requests / folders / collections kept for restore (COL-12).
     pub trash: Vec<TrashEntry>,
+    /// Saved request + response snapshots (RES-16, persisted, newest first).
+    pub snapshots: Vec<ResponseSnapshotData>,
+    /// Whether the snapshots modal is open (session only).
+    pub show_snapshots: bool,
+    /// Selected snapshot id inside the snapshots modal (session only).
+    pub selected_snapshot: Option<String>,
+    /// Whether the current response was just saved as a snapshot (strip hint).
+    pub snapshot_saved: bool,
     /// Whether the recycle bin modal is open (session only).
     pub show_trash: bool,
     /// Feedback banner inside the recycle bin modal (success, message).
@@ -1767,6 +1776,10 @@ impl ApilogueApp {
             sync_logs: Vec::new(),
             collections,
             trash: saved.trash,
+            snapshots: saved.snapshots,
+            show_snapshots: false,
+            selected_snapshot: None,
+            snapshot_saved: false,
             show_trash: false,
             trash_feedback: None,
             tree_filter_input,
@@ -6227,6 +6240,7 @@ impl ApilogueApp {
             },
             response_view: normalized_response_view(self.response_view.clone()),
             trash: self.trash.clone(),
+            snapshots: self.snapshots.clone(),
         }
     }
 
@@ -6689,6 +6703,75 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    /// Save the current request + response as a snapshot (RES-16).
+    pub fn save_response_snapshot(&mut self, cx: &mut Context<Self>) {
+        let ResponseState::Success(data) = &self.response else {
+            return;
+        };
+        let request = self.editor_request_snapshot(cx);
+        let snapshot = make_response_snapshot(new_id("snap"), now_display(), request, data);
+        self.snapshots.insert(0, snapshot);
+        if self.snapshots.len() > apilogue_storage::MAX_SNAPSHOTS {
+            self.snapshots.truncate(apilogue_storage::MAX_SNAPSHOTS);
+        }
+        self.selected_snapshot = self.snapshots.first().map(|s| s.id.clone());
+        self.snapshot_saved = true;
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Open the saved snapshots modal (RES-16).
+    pub fn open_snapshots(&mut self, cx: &mut Context<Self>) {
+        self.show_snapshots = true;
+        self.show_response_view = false;
+        self.show_charset_menu = false;
+        self.context_menu = None;
+        self.show_tab_menu = false;
+        let selected_valid = self
+            .selected_snapshot
+            .as_ref()
+            .is_some_and(|id| self.snapshots.iter().any(|s| &s.id == id));
+        if !selected_valid {
+            self.selected_snapshot = self.snapshots.first().map(|s| s.id.clone());
+        }
+        cx.notify();
+    }
+
+    pub fn close_snapshots(&mut self, cx: &mut Context<Self>) {
+        if self.show_snapshots {
+            self.show_snapshots = false;
+            cx.notify();
+        }
+    }
+
+    pub fn select_snapshot(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.selected_snapshot.as_deref() != Some(id.as_str()) {
+            self.selected_snapshot = Some(id);
+            cx.notify();
+        }
+    }
+
+    /// Delete one saved snapshot (RES-16).
+    pub fn delete_snapshot(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.snapshots.retain(|s| s.id != id);
+        if self.selected_snapshot.as_deref() == Some(id) {
+            self.selected_snapshot = self.snapshots.first().map(|s| s.id.clone());
+        }
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Remove every saved snapshot (RES-16).
+    pub fn clear_snapshots(&mut self, cx: &mut Context<Self>) {
+        if self.snapshots.is_empty() {
+            return;
+        }
+        self.snapshots.clear();
+        self.selected_snapshot = None;
+        self.persist(cx);
+        cx.notify();
+    }
+
     /// Copy the raw response headers (status line + headers) to the clipboard.
     pub fn copy_response_headers(&mut self, cx: &mut Context<Self>) {
         let text = match &self.response {
@@ -6856,6 +6939,7 @@ impl ApilogueApp {
         self.response_search_current = 0;
         self.response_charset_override = None;
         self.show_charset_menu = false;
+        self.snapshot_saved = false;
         self.test_results.clear();
         self.script_logs.clear();
         self.script_error = None;
@@ -7492,6 +7576,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let snapshots_modal = if self.show_snapshots {
+            Some(screens::workspace::snapshots_modal(self, &t, cx))
+        } else {
+            None
+        };
 
         let mut root = div()
             .id("app-root")
@@ -7532,6 +7621,9 @@ impl Render for ApilogueApp {
                         } else if this.show_charset_menu {
                             cx.stop_propagation();
                             this.close_charset_menu(cx);
+                        } else if this.show_snapshots {
+                            cx.stop_propagation();
+                            this.close_snapshots(cx);
                         } else if this.show_tab_menu {
                             cx.stop_propagation();
                             this.close_tab_menu(cx);
@@ -7597,6 +7689,9 @@ impl Render for ApilogueApp {
             root = root.child(modal);
         }
         if let Some(modal) = charset_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = snapshots_modal {
             root = root.child(modal);
         }
         root
@@ -8259,6 +8354,50 @@ footer { color: #64748b; font-size: 12px; margin-top: 18px; }
     }
     html.push_str("</tbody>\n</table>\n<footer>由 Apilogue 集合运行器生成</footer>\n</main>\n</body>\n</html>\n");
     html
+}
+
+/// Maximum decoded response body characters stored in a snapshot (RES-16).
+pub const SNAPSHOT_MAX_BODY_CHARS: usize = 120_000;
+
+/// Build a saved request / response snapshot from the editor snapshot and the
+/// current response (RES-16). Large response bodies are clipped to keep
+/// `state.json` compact while preserving the full byte-size metadata.
+pub fn make_response_snapshot(
+    id: impl Into<String>,
+    saved_at: impl Into<String>,
+    request: RequestData,
+    data: &apilogue_http::HttpResponseData,
+) -> ResponseSnapshotData {
+    let body_chars = data.body_text.chars().count();
+    let body_clipped = body_chars > SNAPSHOT_MAX_BODY_CHARS;
+    let body_text = if body_clipped {
+        data.body_text
+            .chars()
+            .take(SNAPSHOT_MAX_BODY_CHARS)
+            .collect()
+    } else {
+        data.body_text.clone()
+    };
+    ResponseSnapshotData {
+        id: id.into(),
+        name: request.name.clone(),
+        saved_at: saved_at.into(),
+        request,
+        response: SnapshotResponseData {
+            status: data.status,
+            status_text: data.status_text.clone(),
+            http_version: data.http_version.clone(),
+            headers: data.headers.clone(),
+            body_text,
+            body_clipped,
+            body_bytes_len: data.body_bytes_len,
+            wire_bytes_len: data.wire_bytes_len,
+            encodings: data.encodings.clone(),
+            charset: data.charset.clone(),
+            decode_error: data.decode_error,
+            elapsed_ms: data.elapsed_ms.min(u64::MAX as u128) as u64,
+        },
+    }
 }
 
 /// Manual response decoding choices (RES-18). `"auto"` follows Content-Type.
@@ -9366,13 +9505,14 @@ mod tests {
         effective_request_auth, ensure_import_folder, favorite_first_order, folder_matches_filter,
         folder_path_names, format_raw_headers, header_exists, hex_dump, history_matches,
         history_request_name, html_preview_text, inherited_scripts_for_request,
-        locate_response_match, merge_dotenv_vars, merge_variable_scopes, move_selection_index,
-        next_response_match, next_tab_index, normalized_response_view, normalized_sidebar_width,
-        parse_headers_text, parse_runner_delay, postman_auth_to_auth_data,
-        postman_collection_file_name, postman_environment_file_name, request_in,
-        request_matches_filter, response_match_ranges, response_search_analysis, restore_draft,
-        restore_trashed_entry_into, search_workspace, AuthKind, AuthLocation, HistoryEntry,
-        RunResult, SearchAction, SearchKind, SidebarTab, VariableData,
+        locate_response_match, make_response_snapshot, merge_dotenv_vars, merge_variable_scopes,
+        move_selection_index, next_response_match, next_tab_index, normalized_response_view,
+        normalized_sidebar_width, parse_headers_text, parse_runner_delay,
+        postman_auth_to_auth_data, postman_collection_file_name, postman_environment_file_name,
+        request_in, request_matches_filter, response_match_ranges, response_search_analysis,
+        restore_draft, restore_trashed_entry_into, search_workspace, AuthKind, AuthLocation,
+        HistoryEntry, RunResult, SNAPSHOT_MAX_BODY_CHARS, SearchAction, SearchKind, SidebarTab,
+        VariableData,
     };
     use apilogue_storage::{BundleApplySummary, EnvironmentData, FolderData};
     use apilogue_core::{
@@ -10896,6 +11036,63 @@ mod tests {
         assert_eq!(move_selection_index(1, 3, -1), 0);
         assert_eq!(move_selection_index(99, 3, 1), 1);
         assert_eq!(move_selection_index(0, 3, 7), 1);
+    }
+
+    #[test]
+    fn response_snapshot_captures_request_response_and_clips_large_body() {
+        let request = RequestData {
+            id: "req-snap".into(),
+            name: "快照请求".into(),
+            method: "POST".into(),
+            url: "https://api.example.com/users".into(),
+            headers_text: "Accept: application/json".into(),
+            body_text: "{\"a\":1}".into(),
+            ..RequestData::default()
+        };
+        let base = apilogue_http::HttpResponseData {
+            status: 201,
+            status_text: "Created".into(),
+            http_version: "HTTP/1.1".into(),
+            elapsed_ms: 128,
+            body_bytes_len: 1024,
+            wire_bytes_len: 320,
+            encodings: vec!["gzip".into()],
+            encoding_note: None,
+            decode_error: false,
+            headers_bytes_len: 120,
+            ttfb_ms: 20,
+            download_ms: 8,
+            redirects: Vec::new(),
+            headers: vec![("content-type".into(), "application/json".into())],
+            body_text: "ok".into(),
+            body_bytes: b"ok".to_vec(),
+            body_truncated: false,
+            is_binary: false,
+            charset: "UTF-8".into(),
+        };
+        let snap = make_response_snapshot("snap-1", "2026-12-27 10:00", request.clone(), &base);
+        assert_eq!(snap.id, "snap-1");
+        assert_eq!(snap.name, "快照请求");
+        assert_eq!(snap.saved_at, "2026-12-27 10:00");
+        assert_eq!(snap.request.url, request.url);
+        assert_eq!(snap.request.method, "POST");
+        assert_eq!(snap.response.status, 201);
+        assert_eq!(snap.response.status_text, "Created");
+        assert_eq!(snap.response.body_text, "ok");
+        assert!(!snap.response.body_clipped);
+        assert_eq!(snap.response.encodings, vec!["gzip".to_string()]);
+        assert_eq!(snap.response.wire_bytes_len, 320);
+        assert_eq!(snap.response.body_bytes_len, 1024);
+        assert_eq!(snap.response.elapsed_ms, 128);
+
+        let mut big = base;
+        big.body_text = "x".repeat(SNAPSHOT_MAX_BODY_CHARS + 20);
+        let snap = make_response_snapshot("snap-2", "t", request, &big);
+        assert!(snap.response.body_clipped);
+        assert_eq!(
+            snap.response.body_text.chars().count(),
+            SNAPSHOT_MAX_BODY_CHARS
+        );
     }
 }
 

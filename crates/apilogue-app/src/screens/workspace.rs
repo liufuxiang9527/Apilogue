@@ -6,8 +6,8 @@ use crate::app::{
     locate_response_match, request_matches_filter, response_search_analysis, ApilogueApp,
     AuthKind, AuthLocation, BodyMode, CollectionModalTab, ContextMenuTarget,
     DragItem, MainScreen, RESPONSE_CHARSET_OPTIONS, PendingAction, RenameTarget, RequestBodyKind,
-    RequestTab, ResponseState, ResponseTab, ScriptTarget, SettingsTab, SidebarTab, SyncStatus,
-    UnsavedChoice, View,
+    RequestTab, ResponseState, ResponseTab, SNAPSHOT_MAX_BODY_CHARS, ScriptTarget,
+    SettingsTab, SidebarTab, SyncStatus, UnsavedChoice, View,
 };
 use apilogue_storage::{
     CollectionData, FolderData, HistoryEntry, RequestData, ResponseLayout, ResponseViewData,
@@ -2962,7 +2962,42 @@ fn response_actions(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
                 .on_click(cx.listener(|this, _, window, cx| this.save_response_file(window, cx)))
                 .child(icon_btn(Ic::Save, t.text_muted, 13., 24., t.panel_2)),
         )
-        .child(icon_btn(Ic::More, t.text_muted, 13., 24., t.panel_2))
+        .child(
+            div()
+                .id("res-snapshot")
+                .rounded(px(7.))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.save_response_snapshot(cx)))
+                .child(icon_btn(
+                    Ic::Camera,
+                    if matches!(app.response, ResponseState::Success(_)) {
+                        t.text_muted
+                    } else {
+                        t.text_faint
+                    },
+                    13.,
+                    24.,
+                    t.panel_2,
+                )),
+        )
+        .child(
+            div()
+                .id("res-snapshots")
+                .rounded(px(7.))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.open_snapshots(cx)))
+                .child(icon_btn(
+                    Ic::Layers,
+                    if app.snapshots.is_empty() {
+                        t.text_muted
+                    } else {
+                        t.accent_text
+                    },
+                    13.,
+                    24.,
+                    t.panel_2,
+                )),
+        )
         .into_any_element()
 }
 
@@ -4974,6 +5009,16 @@ fn success_panel(
                     .overflow_hidden()
                     .child(txt(format!("已保存到 {name}"), 11., t.ok_text, FontWeight::SEMIBOLD).truncate()),
             )
+    } else if app.snapshot_saved {
+        row()
+            .gap(px(5.))
+            .child(icon(Ic::Camera, t.ok, 13.))
+            .child(txt(
+                "已保存请求/响应快照",
+                11.,
+                t.ok_text,
+                FontWeight::SEMIBOLD,
+            ))
     } else {
         row()
             .gap(px(5.))
@@ -6938,6 +6983,413 @@ pub fn charset_modal(
             cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
                 this.close_charset_menu(cx);
+            }),
+        )
+        .child(panel)
+        .into_any_element()
+}
+
+fn snapshot_preview(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max_chars).collect();
+        out.push_str("\n…（预览已截断）");
+        out
+    }
+}
+
+fn snapshot_section(t: &Tokens, title: &'static str, content: &str) -> AnyElement {
+    col()
+        .w_full()
+        .min_w(px(0.))
+        .gap(px(5.))
+        .child(semibold(title, 11., t.text_2))
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.))
+                .p(px(9.))
+                .rounded(px(8.))
+                .bg(t.code_bg)
+                .border_1()
+                .border_color(t.line)
+                .overflow_hidden()
+                .child(
+                    paragraph(content.to_string(), 11., t.code_fg)
+                        .font_family(MONO_FONT)
+                        .w_full()
+                        .min_w(px(0.))
+                        .line_height(relative(1.45)),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Modal listing saved request / response snapshots (RES-16).
+pub fn snapshots_modal(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let selected = app
+        .snapshots
+        .iter()
+        .find(|s| app.selected_snapshot.as_deref() == Some(s.id.as_str()))
+        .or_else(|| app.snapshots.first());
+
+    let header = row()
+        .justify_between()
+        .px(px(16.))
+        .pt(px(14.))
+        .pb(px(10.))
+        .child(
+            row()
+                .gap(px(10.))
+                .child(icon_box(Ic::Camera, t.accent_text, 16., 32., 9., t.accent_soft))
+                .child(
+                    col()
+                        .gap(px(2.))
+                        .child(bold("请求 / 响应快照", 14., t.text))
+                        .child(normal(
+                            format!(
+                                "已保存 {} / {} 个快照 · 选择左侧快照查看当时的请求与响应",
+                                app.snapshots.len(),
+                                apilogue_storage::MAX_SNAPSHOTS
+                            ),
+                            11.,
+                            t.text_muted,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .id("snapshots-close-x")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.close_snapshots(cx)))
+                .child(icon_btn(Ic::Close, t.text_muted, 12., 24., t.panel_2)),
+        );
+
+    let list_inner: AnyElement = if app.snapshots.is_empty() {
+        col()
+            .w_full()
+            .h(px(480.))
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .px(px(12.))
+            .child(icon_box(Ic::Camera, t.text_faint, 20., 44., 12., t.panel_2))
+            .child(semibold("暂无快照", 12., t.text_2))
+            .child(
+                div().w(px(210.)).child(paragraph(
+                    "发送请求成功后，点击响应工具栏相机图标保存当次请求与响应快照。",
+                    10.5,
+                    t.text_faint,
+                )),
+            )
+            .into_any_element()
+    } else {
+        let mut rows = col().py(px(6.)).gap(px(2.));
+        for snap in &app.snapshots {
+            let active = selected.is_some_and(|s| s.id == snap.id);
+            let id_select = snap.id.clone();
+            let id_delete = snap.id.clone();
+            let method = CoreMethod::from_name(&snap.request.method)
+                .map(ui_method)
+                .unwrap_or(Method::Post);
+            let meta = format!(
+                "{} · {} · {}",
+                snap.response.status,
+                human_size(snap.response.body_bytes_len),
+                snap.saved_at
+            );
+            let snippet: String = snap
+                .response
+                .body_text
+                .chars()
+                .take(30)
+                .collect::<String>()
+                .replace('\n', " ")
+                .replace('\r', " ");
+            let mut info = col()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(2.))
+                .child(semibold(snap.name.clone(), 11.5, t.text).truncate())
+                .child(
+                    div().min_w(px(0.)).overflow_hidden().child(
+                        normal(
+                            format!("{} {}", snap.request.method, snap.request.url),
+                            10.,
+                            t.text_faint,
+                        )
+                        .truncate(),
+                    ),
+                )
+                .child(normal(meta, 9.5, t.text_faint));
+            if !snippet.trim().is_empty() {
+                info = info.child(
+                    div().min_w(px(0.)).overflow_hidden().child(
+                        normal(format!("“{snippet}”"), 9.5, t.text_faint).truncate(),
+                    ),
+                );
+            }
+            rows = rows.child(
+                row()
+                    .mx(px(6.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .gap(px(7.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(if active {
+                        t.accent_line
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .bg(if active {
+                        t.accent_soft
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("snapshot-item-{}", snap.id)))
+                            .flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .items_center()
+                            .gap(px(7.))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_snapshot(id_select.clone(), cx)
+                            }))
+                            .child(method_tag(&t, method, 16., 32., 8.))
+                            .child(info),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("snapshot-del-{}", snap.id)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.delete_snapshot(&id_delete, cx)
+                            }))
+                            .child(icon_btn(Ic::Trash, t.text_faint, 11., 22., t.panel_2)),
+                    ),
+            );
+        }
+        rows.into_any_element()
+    };
+
+    let list_scroll = div()
+        .id("snapshot-list-scroll")
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .overflow_y_scroll()
+        .child(list_inner);
+
+    let detail: AnyElement = match selected {
+        None => col()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .child(icon(Ic::Camera, t.text_faint, 18.))
+            .child(normal("在左侧选择一个快照查看详情", 11.5, t.text_faint))
+            .into_any_element(),
+        Some(snap) => {
+            let req = &snap.request;
+            let resp = &snap.response;
+            let method = CoreMethod::from_name(&req.method)
+                .map(ui_method)
+                .unwrap_or(Method::Post);
+            let mut status_label = resp.status.to_string();
+            if !resp.status_text.trim().is_empty() {
+                status_label.push(' ');
+                status_label.push_str(resp.status_text.trim());
+            }
+            let status_pill = pill(&t, status_tone(resp.status), None, status_label);
+            let req_headers = if req.headers_text.trim().is_empty() {
+                "（无 Headers）".to_string()
+            } else {
+                req.headers_text.clone()
+            };
+            let req_body = if req.body_text.trim().is_empty() {
+                "（无请求体）".to_string()
+            } else {
+                snapshot_preview(&req.body_text, 4000)
+            };
+            let resp_headers = if resp.headers.is_empty() {
+                "（无响应头）".to_string()
+            } else {
+                resp.headers
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {v}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let mut resp_body = if resp.body_text.is_empty() {
+                "（空响应体）".to_string()
+            } else {
+                snapshot_preview(&resp.body_text, 12000)
+            };
+            if resp.body_clipped {
+                resp_body.push_str(&format!(
+                    "\n… 快照仅保留前 {} 字符（完整响应 {} 字节）",
+                    SNAPSHOT_MAX_BODY_CHARS,
+                    human_size(resp.body_bytes_len)
+                ));
+            }
+            let size_meta = if !resp.encodings.is_empty()
+                && resp.wire_bytes_len != resp.body_bytes_len
+            {
+                format!(
+                    "{} · {} → {} · {}",
+                    resp.encodings.join("+").to_ascii_uppercase(),
+                    human_size(resp.wire_bytes_len),
+                    human_size(resp.body_bytes_len),
+                    resp.charset
+                )
+            } else {
+                format!("{} · {}", human_size(resp.body_bytes_len), resp.charset)
+            };
+            let mut resp_meta_row = row()
+                .gap(px(6.))
+                .items_center()
+                .mt(px(2.))
+                .child(semibold("响应", 11.5, t.text_2))
+                .child(status_pill)
+                .child(normal(format!("{} ms", resp.elapsed_ms), 10.5, t.text_faint))
+                .child(normal(size_meta, 10.5, t.text_faint));
+            if resp.decode_error {
+                resp_meta_row = resp_meta_row.child(pill(
+                    &t,
+                    Tone::Warn,
+                    Some(Ic::Alert),
+                    "解码含非法字节",
+                ));
+            }
+            let detail_body = col()
+                .w_full()
+                .min_w(px(0.))
+                .p(px(14.))
+                .gap(px(12.))
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(bold(snap.name.clone(), 13., t.text))
+                        .child(method_tag(&t, method, 16., 32., 8.))
+                        .child(div().flex_1())
+                        .child(normal(snap.saved_at.clone(), 10.5, t.text_faint)),
+                )
+                .child(normal(req.url.clone(), 11.5, t.text_2))
+                .child(snapshot_section(&t, "请求 Headers", &req_headers))
+                .child(snapshot_section(&t, "请求体", &req_body))
+                .child(resp_meta_row)
+                .child(snapshot_section(&t, "响应 Headers", &resp_headers))
+                .child(snapshot_section(&t, "响应体", &resp_body));
+            div()
+                .id("snapshot-detail-scroll")
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .overflow_y_scroll()
+                .child(detail_body)
+                .into_any_element()
+        }
+    };
+
+    let mut actions = row().gap(px(8.));
+    if !app.snapshots.is_empty() {
+        actions = actions.child(
+            button(&t, BtnKind::DangerSoft, Some(Ic::Trash), "清空快照", 32., false)
+                .id("snapshots-clear")
+                .on_click(cx.listener(|this, _, _, cx| this.clear_snapshots(cx))),
+        );
+    }
+    actions = actions.child(
+        button(&t, BtnKind::Secondary, None, "关闭", 32., false)
+            .id("snapshots-close")
+            .on_click(cx.listener(|this, _, _, cx| this.close_snapshots(cx))),
+    );
+    let footer = row()
+        .justify_between()
+        .gap(px(12.))
+        .px(px(16.))
+        .pt(px(10.))
+        .pb(px(12.))
+        .border_t_1()
+        .border_color(t.line)
+        .child(
+            div().flex_1().min_w(px(0.)).child(paragraph(
+                "快照保存当时的请求配置与解码后响应（状态、Headers、Body、耗时）；最多保留 20 个，请求 Auth 凭据在保存时加密。",
+                10.5,
+                t.text_faint,
+            )),
+        )
+        .child(actions);
+
+    let panel = col()
+        .w(px(920.))
+        .h(px(600.))
+        .rounded(px(14.))
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.line)
+        .overflow_hidden()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .child(header)
+        .child(
+            row()
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .child(
+                    col()
+                        .flex_none()
+                        .w(px(280.))
+                        .h_full()
+                        .min_h(px(0.))
+                        .border_r_1()
+                        .border_color(t.line)
+                        .child(list_scroll),
+                )
+                .child(col().flex_1().min_w(px(0.)).h_full().child(detail)),
+        )
+        .child(footer);
+
+    div()
+        .id("snapshots-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x040912a6))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.close_snapshots(cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.close_snapshots(cx);
             }),
         )
         .child(panel)

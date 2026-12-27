@@ -28,6 +28,8 @@ pub const STATE_SCHEMA_VERSION: u32 = 1;
 pub const MAX_HISTORY: usize = 50;
 /// Maximum number of soft-deleted items kept in the recycle bin (COL-12).
 pub const MAX_TRASH: usize = 50;
+/// Maximum number of saved request / response snapshots (RES-16).
+pub const MAX_SNAPSHOTS: usize = 20;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HistoryEntry {
@@ -339,6 +341,42 @@ pub struct TrashEntry {
     pub requests: Vec<RequestData>,
 }
 
+/// Captured response data for a saved snapshot (RES-16).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SnapshotResponseData {
+    pub status: u16,
+    pub status_text: String,
+    pub http_version: String,
+    pub headers: Vec<(String, String)>,
+    /// Decoded response body captured at snapshot time (bounded in length).
+    pub body_text: String,
+    /// True when the stored `body_text` was clipped to keep the snapshot compact.
+    pub body_clipped: bool,
+    /// Full decompressed body size in bytes at snapshot time.
+    pub body_bytes_len: usize,
+    /// Encoded payload size on the wire at snapshot time.
+    pub wire_bytes_len: usize,
+    pub encodings: Vec<String>,
+    pub charset: String,
+    pub decode_error: bool,
+    pub elapsed_ms: u64,
+}
+
+/// A saved request / response snapshot kept for later reference (RES-16).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ResponseSnapshotData {
+    pub id: String,
+    /// Request name captured from the editor.
+    pub name: String,
+    /// Timestamp string when the snapshot was taken.
+    pub saved_at: String,
+    /// Full request configuration snapshot (Auth encrypted at rest).
+    pub request: RequestData,
+    pub response: SnapshotResponseData,
+}
+
 /// Everything persisted between launches. All fields use `#[serde(default)]`
 /// so older files stay readable when new fields are added (DATA-02).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -384,6 +422,8 @@ pub struct AppStateData {
     pub response_view: ResponseViewData,
     /// Soft-deleted items waiting for restore (recycle bin, COL-12).
     pub trash: Vec<TrashEntry>,
+    /// Saved request / response snapshots (RES-16, newest first).
+    pub snapshots: Vec<ResponseSnapshotData>,
 }
 
 impl Default for AppStateData {
@@ -414,6 +454,7 @@ impl Default for AppStateData {
             runner: RunnerConfigData::default(),
             response_view: ResponseViewData::default(),
             trash: Vec::new(),
+            snapshots: Vec::new(),
         }
     }
 }
@@ -458,6 +499,9 @@ pub fn load_state(dir: &Path) -> Option<AppStateData> {
             if state.trash.len() > MAX_TRASH {
                 state.trash.truncate(MAX_TRASH);
             }
+            if state.snapshots.len() > MAX_SNAPSHOTS {
+                state.snapshots.truncate(MAX_SNAPSHOTS);
+            }
             secrets::unprotect_state(&mut state, dir);
             Some(state)
         }
@@ -478,6 +522,9 @@ pub fn save_state(dir: &Path, state: &AppStateData) -> io::Result<()> {
     }
     if data.trash.len() > MAX_TRASH {
         data.trash.truncate(MAX_TRASH);
+    }
+    if data.snapshots.len() > MAX_SNAPSHOTS {
+        data.snapshots.truncate(MAX_SNAPSHOTS);
     }
     // SEC-01 / DAV-03: never write literal credentials in plaintext.
     secrets::protect_state(&mut data, dir).map_err(io::Error::other)?;
@@ -1272,5 +1319,76 @@ mod tests {
         fs::write(dir.join(LAYOUT_FILE), b"{not json").unwrap();
         assert!(load_layout(&dir).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshots_roundtrip_encrypt_request_auth_and_cap() {
+        let dir = temp_dir("snapshots");
+        let mut state = sample_state();
+        let mut request = state.collections[0].requests[0].clone();
+        request.name = "快照请求".into();
+        request.auth = AuthData {
+            kind: "bearer".into(),
+            token: "snapshot-token-secret".into(),
+            ..AuthData::default()
+        };
+        state.snapshots.push(ResponseSnapshotData {
+            id: "snap-1".into(),
+            name: request.name.clone(),
+            saved_at: "2026-12-27 10:00".into(),
+            request: request.clone(),
+            response: SnapshotResponseData {
+                status: 201,
+                status_text: "Created".into(),
+                http_version: "HTTP/1.1".into(),
+                headers: vec![(
+                    "content-type".into(),
+                    "application/json; charset=utf-8".into(),
+                )],
+                body_text: "{\"ok\":true}".into(),
+                body_clipped: false,
+                body_bytes_len: 11,
+                wire_bytes_len: 4,
+                encodings: vec!["gzip".into()],
+                charset: "UTF-8".into(),
+                decode_error: false,
+                elapsed_ms: 12,
+            },
+        });
+        save_state(&dir, &state).unwrap();
+        let raw = fs::read_to_string(dir.join(STATE_FILE)).unwrap();
+        assert!(!raw.contains("snapshot-token-secret"));
+        assert!(raw.contains("snap-1"));
+        assert!(raw.contains("gzip"));
+
+        let loaded = load_state(&dir).unwrap();
+        let mut expected = state.clone();
+        expected.schema_version = STATE_SCHEMA_VERSION;
+        assert_eq!(loaded, expected);
+        assert_eq!(
+            loaded.snapshots[0].request.auth.token,
+            "snapshot-token-secret"
+        );
+        assert_eq!(loaded.snapshots[0].response.status, 201);
+
+        // Snapshots are capped on save and load (newest kept at the front).
+        let dir2 = temp_dir("snapshots-cap");
+        let mut crowded = AppStateData::default();
+        for i in 0..(MAX_SNAPSHOTS + 4) {
+            crowded.snapshots.push(ResponseSnapshotData {
+                id: format!("s{i}"),
+                ..ResponseSnapshotData::default()
+            });
+        }
+        save_state(&dir2, &crowded).unwrap();
+        let loaded = load_state(&dir2).unwrap();
+        assert_eq!(loaded.snapshots.len(), MAX_SNAPSHOTS);
+        assert_eq!(loaded.snapshots[0].id, "s0");
+        assert_eq!(
+            loaded.snapshots[MAX_SNAPSHOTS - 1].id,
+            format!("s{}", MAX_SNAPSHOTS - 1)
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }
