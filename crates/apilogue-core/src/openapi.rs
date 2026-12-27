@@ -16,7 +16,8 @@
 //!   code test script.
 
 use crate::postman::{
-    PostmanBody, PostmanCollection, PostmanFormField, PostmanRequest, PostmanVariable,
+    PostmanAuth, PostmanBody, PostmanCollection, PostmanFormField, PostmanRequest,
+    PostmanVariable,
 };
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
@@ -117,6 +118,35 @@ pub fn parse_openapi_document(text: &str) -> Result<PostmanCollection, String> {
         value: base_url.trim_end_matches('/').to_string(),
     }];
 
+    // Security schemes (OpenAPI 3 `components.securitySchemes` / Swagger 2
+    // `securityDefinitions`): map the first supported requirement to auth.
+    let schemes: Map<String, Value> = if is_swagger2 {
+        root.get("securityDefinitions")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        value
+            .pointer("/components/securitySchemes")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let root_security = root.get("security").and_then(Value::as_array).cloned();
+    let mut warned_security: BTreeSet<String> = BTreeSet::new();
+    let collection_auth: Option<PostmanAuth> = root_security
+        .as_ref()
+        .filter(|reqs| !reqs.is_empty())
+        .and_then(|reqs| {
+            map_security_requirements(
+                reqs,
+                &schemes,
+                &mut variables,
+                &mut warnings,
+                &mut warned_security,
+            )
+        });
+
     let Some(paths) = root.get("paths").and_then(Value::as_object) else {
         return Err("不是有效的 OpenAPI / Swagger 文档：缺少 `paths` 对象".into());
     };
@@ -159,18 +189,15 @@ pub fn parse_openapi_document(text: &str) -> Result<PostmanCollection, String> {
                 op,
                 &path_params,
                 is_swagger2,
+                &schemes,
+                collection_auth.as_ref(),
                 &mut variables,
                 &mut tag_names,
                 &mut warnings,
+                &mut warned_security,
             );
             requests.push(request);
         }
-    }
-
-    if value.pointer("/components/securitySchemes").is_some()
-        || root.get("securityDefinitions").is_some()
-    {
-        warnings.push("安全方案（securitySchemes）暂未自动映射为授权配置，请导入后按需设置授权".into());
     }
 
     Ok(PostmanCollection {
@@ -182,7 +209,7 @@ pub fn parse_openapi_document(text: &str) -> Result<PostmanCollection, String> {
         test_script: String::new(),
         requests,
         variables,
-        auth: None,
+        auth: collection_auth,
         warnings,
     })
 }
@@ -509,9 +536,12 @@ fn build_request(
     op: &Map<String, Value>,
     path_params: &[Value],
     is_swagger2: bool,
+    schemes: &Map<String, Value>,
+    collection_auth: Option<&PostmanAuth>,
     variables: &mut Vec<PostmanVariable>,
     tag_names: &mut BTreeSet<String>,
     warnings: &mut Vec<String>,
+    warned_security: &mut BTreeSet<String>,
 ) -> PostmanRequest {
     let method_upper = method.to_uppercase();
     let op_id = op.get("operationId").and_then(Value::as_str).unwrap_or("");
@@ -762,6 +792,24 @@ fn build_request(
 
     let test_script = response_test_script(op);
 
+    // Operation-level `security` overrides the root requirement; `security: []`
+    // explicitly disables auth for this operation.
+    let auth = if let Some(op_security) = op.get("security").and_then(Value::as_array) {
+        if op_security.is_empty() {
+            Some(PostmanAuth::NoAuth)
+        } else {
+            map_security_requirements(
+                op_security,
+                schemes,
+                variables,
+                warnings,
+                warned_security,
+            )
+        }
+    } else {
+        collection_auth.cloned()
+    };
+
     PostmanRequest {
         name,
         folder,
@@ -769,12 +817,182 @@ fn build_request(
         url,
         headers,
         body,
-        auth: None,
+        auth,
         timeout_ms: None,
         follow_redirects: true,
         pre_request_script: String::new(),
         test_script,
     }
+}
+
+/// Variable name derived from an API key header / query name, e.g.
+/// `X-API-Key` -> `x_api_key`.
+fn security_variable_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut last_underscore = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_underscore = false;
+        } else if !last_underscore {
+            out.push('_');
+            last_underscore = true;
+        }
+    }
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() {
+        "api_key".to_string()
+    } else if trimmed.as_bytes()[0].is_ascii_digit() {
+        format!("key_{trimmed}")
+    } else {
+        trimmed
+    }
+}
+
+fn basic_auth_mapping(variables: &mut Vec<PostmanVariable>) -> PostmanAuth {
+    add_variable(variables, "basic_username", String::new());
+    add_variable(variables, "basic_password", String::new());
+    PostmanAuth::Basic {
+        username: "{{basic_username}}".into(),
+        password: "{{basic_password}}".into(),
+    }
+}
+
+fn warn_unsupported_security(
+    warned: &mut BTreeSet<String>,
+    warnings: &mut Vec<String>,
+    scheme_name: &str,
+    reason: &str,
+) {
+    if warned.insert(format!("unsupported:{scheme_name}")) {
+        warnings.push(format!(
+            "安全方案 `{scheme_name}` {reason}，未自动映射为授权配置"
+        ));
+    }
+}
+
+fn map_security_scheme(
+    scheme_name: &str,
+    scheme: &Value,
+    variables: &mut Vec<PostmanVariable>,
+    warnings: &mut Vec<String>,
+    warned: &mut BTreeSet<String>,
+) -> Option<PostmanAuth> {
+    let Some(obj) = scheme.as_object() else {
+        warn_unsupported_security(warned, warnings, scheme_name, "格式无效");
+        return None;
+    };
+    let kind = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match kind.as_str() {
+        "apikey" => {
+            let name = obj.get("name").and_then(Value::as_str).unwrap_or("").trim();
+            let location = obj
+                .get("in")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if name.is_empty() || !matches!(location.as_str(), "header" | "query") {
+                warn_unsupported_security(
+                    warned,
+                    warnings,
+                    scheme_name,
+                    "缺少有效的 name / in（仅支持 header 或 query）",
+                );
+                return None;
+            }
+            let var = security_variable_name(name);
+            add_variable(variables, &var, String::new());
+            Some(PostmanAuth::ApiKey {
+                key: name.to_string(),
+                value: placeholder(&var),
+                in_query: location == "query",
+            })
+        }
+        "http" => {
+            let http_scheme = obj
+                .get("scheme")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            match http_scheme.as_str() {
+                "bearer" => {
+                    add_variable(variables, "bearer_token", String::new());
+                    Some(PostmanAuth::Bearer {
+                        token: "{{bearer_token}}".into(),
+                    })
+                }
+                "basic" => Some(basic_auth_mapping(variables)),
+                other => {
+                    let label = if other.is_empty() { "?" } else { other };
+                    warn_unsupported_security(
+                        warned,
+                        warnings,
+                        scheme_name,
+                        &format!("类型为 HTTP `{label}`（仅支持 bearer / basic）"),
+                    );
+                    None
+                }
+            }
+        }
+        "basic" => Some(basic_auth_mapping(variables)),
+        "oauth2" => {
+            warn_unsupported_security(warned, warnings, scheme_name, "类型为 OAuth2");
+            None
+        }
+        "openidconnect" => {
+            warn_unsupported_security(warned, warnings, scheme_name, "类型为 OpenID Connect");
+            None
+        }
+        other => {
+            let label = if other.is_empty() { "未知" } else { other };
+            warn_unsupported_security(
+                warned,
+                warnings,
+                scheme_name,
+                &format!("类型 `{label}` 暂不支持"),
+            );
+            None
+        }
+    }
+}
+
+/// Pick the first supported scheme from a list of OpenAPI security requirements
+/// (OR between entries, AND inside each entry).
+fn map_security_requirements(
+    requirements: &[Value],
+    schemes: &Map<String, Value>,
+    variables: &mut Vec<PostmanVariable>,
+    warnings: &mut Vec<String>,
+    warned: &mut BTreeSet<String>,
+) -> Option<PostmanAuth> {
+    for entry in requirements {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        for name in obj.keys() {
+            let Some(scheme) = schemes.get(name) else {
+                if warned.insert(format!("missing:{name}")) {
+                    warnings.push(format!(
+                        "安全方案 `{name}` 未在 securitySchemes / securityDefinitions 中定义，已跳过授权映射"
+                    ));
+                }
+                continue;
+            };
+            if let Some(auth) =
+                map_security_scheme(name, scheme, variables, warnings, warned)
+            {
+                return Some(auth);
+            }
+        }
+    }
+    None
 }
 
 fn form_fields_from_schema(
@@ -1183,6 +1401,8 @@ info:
   title: 引用测试
 servers:
   - url: https://api.example.com
+security:
+  - bearerAuth: []
 paths:
   /nodes:
     post:
@@ -1217,7 +1437,13 @@ components:
             panic!("expected raw body");
         };
         let _: Value = serde_json::from_str(content).expect("body should still be valid JSON");
-        assert!(c.warnings.iter().any(|w| w.contains("安全方案")));
+        assert!(!c.warnings.iter().any(|w| w.contains("安全方案")));
+        let bearer = PostmanAuth::Bearer {
+            token: "{{bearer_token}}".into(),
+        };
+        assert_eq!(c.auth, Some(bearer.clone()));
+        assert_eq!(req.auth, Some(bearer));
+        assert!(c.variables.iter().any(|v| v.key == "bearer_token"));
         assert!(c
             .warnings
             .iter()
@@ -1230,6 +1456,191 @@ components:
             .warnings
             .iter()
             .any(|w| w.contains("schema 嵌套层级过深")));
+    }
+
+    #[test]
+    fn openapi_security_schemes_map_bearer_basic_apikey_and_operation_overrides() {
+        let doc = r#"
+openapi: 3.0.3
+info:
+  title: 安全方案测试
+servers:
+  - url: https://api.example.com
+security:
+  - bearerAuth: []
+paths:
+  /inherited:
+    get:
+      summary: 继承
+      responses:
+        '200': { description: ok }
+  /none:
+    get:
+      summary: 显式无授权
+      security: []
+      responses:
+        '200': { description: ok }
+  /basic:
+    post:
+      summary: 基础认证
+      security:
+        - basicAuth: []
+      responses:
+        '200': { description: ok }
+  /header-key:
+    get:
+      summary: 请求头 Key
+      security:
+        - headerKey: []
+      responses:
+        '200': { description: ok }
+  /query-key:
+    get:
+      summary: 查询 Key
+      security:
+        - queryKey: []
+      responses:
+        '200': { description: ok }
+  /oauth:
+    get:
+      summary: OAuth
+      security:
+        - oauth: []
+      responses:
+        '200': { description: ok }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+    basicAuth:
+      type: http
+      scheme: basic
+    headerKey:
+      type: apiKey
+      in: header
+      name: X-API-Key
+    queryKey:
+      type: apiKey
+      in: query
+      name: api_key
+    oauth:
+      type: oauth2
+      flows: {}
+"#;
+        let c = parse_openapi_document(doc).unwrap();
+        let bearer = PostmanAuth::Bearer {
+            token: "{{bearer_token}}".into(),
+        };
+        assert_eq!(c.auth, Some(bearer.clone()));
+        let by_name = |name: &str| {
+            c.requests
+                .iter()
+                .find(|r| r.name == name)
+                .unwrap_or_else(|| panic!("missing request {name}"))
+        };
+        assert_eq!(by_name("继承").auth, Some(bearer));
+        assert_eq!(by_name("显式无授权").auth, Some(PostmanAuth::NoAuth));
+        assert_eq!(
+            by_name("基础认证").auth,
+            Some(PostmanAuth::Basic {
+                username: "{{basic_username}}".into(),
+                password: "{{basic_password}}".into(),
+            })
+        );
+        assert_eq!(
+            by_name("请求头 Key").auth,
+            Some(PostmanAuth::ApiKey {
+                key: "X-API-Key".into(),
+                value: "{{x_api_key}}".into(),
+                in_query: false,
+            })
+        );
+        assert_eq!(
+            by_name("查询 Key").auth,
+            Some(PostmanAuth::ApiKey {
+                key: "api_key".into(),
+                value: "{{api_key}}".into(),
+                in_query: true,
+            })
+        );
+        assert_eq!(by_name("OAuth").auth, None);
+
+        for key in [
+            "bearer_token",
+            "basic_username",
+            "basic_password",
+            "x_api_key",
+            "api_key",
+        ] {
+            let var = c
+                .variables
+                .iter()
+                .find(|v| v.key == key)
+                .unwrap_or_else(|| panic!("missing security variable {key}"));
+            assert!(var.value.is_empty(), "security variable {key} should be empty");
+        }
+        assert!(c
+            .warnings
+            .iter()
+            .any(|w| w.contains("安全方案 `oauth`") && w.contains("未自动映射")));
+        assert!(!c.warnings.iter().any(|w| w.contains("`bearerAuth`")));
+    }
+
+    #[test]
+    fn swagger2_security_definitions_map_api_key_and_basic() {
+        let doc = r#"
+swagger: '2.0'
+info:
+  title: Swagger 安全
+host: api.example.com
+basePath: /v2
+schemes: [https]
+security:
+  - apiKeyQuery: []
+paths:
+  /items:
+    get:
+      summary: 列表
+      responses:
+        '200': { description: ok }
+  /secure:
+    get:
+      summary: 基础
+      security:
+        - basicDef: []
+      responses:
+        '200': { description: ok }
+securityDefinitions:
+  apiKeyQuery:
+    type: apiKey
+    in: query
+    name: access_token
+  basicDef:
+    type: basic
+"#;
+        let c = parse_openapi_document(doc).unwrap();
+        let api_key = PostmanAuth::ApiKey {
+            key: "access_token".into(),
+            value: "{{access_token}}".into(),
+            in_query: true,
+        };
+        assert_eq!(c.auth, Some(api_key.clone()));
+        assert_eq!(c.requests[0].auth, Some(api_key));
+        assert_eq!(
+            c.requests[1].auth,
+            Some(PostmanAuth::Basic {
+                username: "{{basic_username}}".into(),
+                password: "{{basic_password}}".into(),
+            })
+        );
+        for key in ["access_token", "basic_username", "basic_password"] {
+            assert!(
+                c.variables.iter().any(|v| v.key == key),
+                "missing security variable {key}"
+            );
+        }
+        assert!(!c.warnings.iter().any(|w| w.contains("安全方案")));
     }
 }
 

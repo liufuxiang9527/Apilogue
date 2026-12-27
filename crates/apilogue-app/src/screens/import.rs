@@ -313,7 +313,7 @@ fn source_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
         ),
         ImportSource::OpenApi => (
             "OpenAPI / Swagger 文件（OpenAPI 3.x · Swagger 2.0）",
-            "选择或粘贴 OpenAPI / Swagger 文档路径（.yaml / .yml / .json）；支持服务器地址、tags 文件夹、参数变量、$ref 与请求体示例生成，确认前不会写入任何本地数据",
+            "选择或粘贴 OpenAPI / Swagger 文档路径（.yaml / .yml / .json）；支持服务器地址、tags 文件夹、参数变量、$ref、请求体示例与 Bearer / Basic / API Key 安全方案映射，确认前不会写入任何本地数据",
         ),
     };
 
@@ -502,7 +502,7 @@ fn compat_card(collection: &PostmanCollection, t: &Tokens) -> AnyElement {
     let var_note = if collection.variables.is_empty() {
         "无集合变量".to_string()
     } else {
-        format!("将生成环境「{} 变量」", collection.name)
+        format!("写入集合「{}」的集合变量", collection.name)
     };
     body = body.child(compat_row(
         Ic::Check,
@@ -1021,7 +1021,7 @@ fn aside(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEle
         .child(side_head(t, Ic::Info, "导入规则", None))
         .child(rule("新集合：", "始终作为新集合导入，同名时自动追加序号，不覆盖已有集合。"))
         .child(rule("文件夹：", "重建为可嵌套文件夹树，保留名称与层级，可折叠并支持文件夹级脚本继承。"))
-        .child(rule("变量：", "集合变量生成新环境「集合名 变量」，可用 {{变量}} 引用。"))
+        .child(rule("变量与安全：", "集合变量写入新集合（集合配置 → 变量），可用 {{变量}} 引用；Bearer / Basic / API Key 安全方案映射为集合或请求授权并生成对应空值变量。"))
         .child(rule("脚本：", "请求级与集合级 Pre-request / Tests 原文保留，发送与运行器按 集合 → 请求 真实执行。"))
         .child(div().h(px(12.)));
 
