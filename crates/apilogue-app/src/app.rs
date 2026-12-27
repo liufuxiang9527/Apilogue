@@ -394,6 +394,30 @@ pub struct ConfirmDialogState {
     pub action: ConfirmAction,
 }
 
+/// Visual tone of a transient toast notification (UX-11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastTone {
+    Success,
+    Info,
+    Error,
+}
+
+/// One transient toast message (UX-11, session only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToastState {
+    pub id: String,
+    pub tone: ToastTone,
+    pub message: String,
+}
+
+/// Auto-dismiss delay for a toast; errors stay visible a little longer.
+pub fn toast_lifetime_ms(tone: ToastTone) -> u64 {
+    match tone {
+        ToastTone::Success | ToastTone::Info => 2_800,
+        ToastTone::Error => 5_000,
+    }
+}
+
 /// What a right-click context menu was opened for (COL-05).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContextMenuTarget {
@@ -1063,6 +1087,8 @@ pub struct ApilogueApp {
     pub show_unsaved_prompt: bool,
     /// Active destructive-action confirmation dialog (UX-11, session only).
     pub confirm_dialog: Option<ConfirmDialogState>,
+    /// Transient toast notifications, newest first (UX-11, session only).
+    pub toasts: Vec<ToastState>,
     /// Whether the tab overflow menu is open (COL-07, session only).
     pub show_tab_menu: bool,
     /// Inline rename state for the collection tree / environments.
@@ -1921,6 +1947,7 @@ impl ApilogueApp {
             pending_action: None,
             show_unsaved_prompt: false,
             confirm_dialog: None,
+            toasts: Vec::new(),
             show_tab_menu: false,
             rename_target: None,
             rename_input,
@@ -2020,7 +2047,17 @@ impl ApilogueApp {
                 }
             }
         }
+        let pinned = self.favorite_of(&target);
         self.persist(cx);
+        self.push_toast(
+            ToastTone::Info,
+            if pinned {
+                "已收藏置顶"
+            } else {
+                "已取消收藏"
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -3660,6 +3697,7 @@ impl ApilogueApp {
         let command = apilogue_core::export_curl(&request);
         cx.write_to_clipboard(ClipboardItem::new_string(command));
         self.curl_copied = true;
+        self.push_toast(ToastTone::Success, "已复制 cURL 命令", cx);
         cx.notify();
     }
 
@@ -6969,6 +7007,7 @@ impl ApilogueApp {
         self.snapshot_saved = true;
         self.response_field_notice = None;
         self.persist(cx);
+        self.push_toast(ToastTone::Success, "已保存请求/响应快照", cx);
         cx.notify();
     }
 
@@ -7208,6 +7247,7 @@ impl ApilogueApp {
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.response_field_notice = Some(notice.to_string());
+        self.push_toast(ToastTone::Success, notice, cx);
         cx.notify();
     }
 
@@ -7278,6 +7318,12 @@ impl ApilogueApp {
     /// unsaved marker and marks the current auto draft obsolete.
     pub fn save_active_request(&mut self, cx: &mut Context<Self>) {
         self.persist(cx);
+        let message = if self.active_request.is_some() {
+            "已保存当前请求与工作区"
+        } else {
+            "已保存工作区"
+        };
+        self.push_toast(ToastTone::Success, message, cx);
         cx.notify();
     }
 
@@ -7308,10 +7354,57 @@ impl ApilogueApp {
         }
     }
 
+    /// Show a transient toast notification in the top-right corner (UX-11).
+    pub fn push_toast(&mut self, tone: ToastTone, message: impl Into<String>, cx: &mut Context<Self>) {
+        let id = new_id("toast");
+        self.toasts.insert(
+            0,
+            ToastState {
+                id: id.clone(),
+                tone,
+                message: message.into(),
+            },
+        );
+        if self.toasts.len() > 4 {
+            self.toasts.truncate(4);
+        }
+        let lifetime = toast_lifetime_ms(tone);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(lifetime))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(pos) = this.toasts.iter().position(|toast| toast.id == id) {
+                    this.toasts.remove(pos);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn dismiss_toast(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(pos) = self.toasts.iter().position(|toast| toast.id == id) {
+            self.toasts.remove(pos);
+            cx.notify();
+        }
+    }
+
     /// Execute the confirmed destructive action (UX-11).
     pub fn confirm_accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(dialog) = self.confirm_dialog.take() else {
             return;
+        };
+        let toast_message = match &dialog.action {
+            ConfirmAction::DeleteCollection(_)
+            | ConfirmAction::DeleteFolder(_)
+            | ConfirmAction::DeleteRequest(_) => "已移入回收站",
+            ConfirmAction::DeleteSnapshot(_) => "已删除快照",
+            ConfirmAction::ClearSnapshots => "已清空全部快照",
+            ConfirmAction::ClearHistory => "已清空请求历史",
+            ConfirmAction::PermanentlyDeleteTrash(_) => "已永久删除回收站条目",
+            ConfirmAction::EmptyTrash => "已清空回收站",
         };
         match dialog.action {
             ConfirmAction::DeleteCollection(id) => {
@@ -7327,6 +7420,7 @@ impl ApilogueApp {
             }
             ConfirmAction::EmptyTrash => self.empty_trash_now(cx),
         }
+        self.push_toast(ToastTone::Success, toast_message, cx);
         cx.notify();
     }
 
@@ -7358,6 +7452,7 @@ impl ApilogueApp {
         let query = self.find_query_input.read(cx).value().to_string();
         if query.is_empty() {
             self.find_feedback = Some((false, "请输入查找内容".to_string()));
+            self.push_toast(ToastTone::Error, "请输入查找内容", cx);
             cx.notify();
             return;
         }
@@ -7372,6 +7467,7 @@ impl ApilogueApp {
         );
         if count == 0 {
             self.find_feedback = Some((false, "没有可替换的匹配项".to_string()));
+            self.push_toast(ToastTone::Error, "没有可替换的匹配项", cx);
             cx.notify();
             return;
         }
@@ -7383,6 +7479,7 @@ impl ApilogueApp {
         self.rebuild_env_rows(window, cx);
         self.persist(cx);
         self.find_feedback = Some((true, format!("已替换 {count} 处匹配并保存到本地配置")));
+        self.push_toast(ToastTone::Success, format!("已替换 {count} 处匹配并保存"), cx);
         cx.notify();
     }
 
@@ -7400,6 +7497,7 @@ impl ApilogueApp {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.copied = true;
         self.response_field_notice = None;
+        self.push_toast(ToastTone::Success, "已复制原始响应头", cx);
         cx.notify();
     }
 
@@ -7413,6 +7511,7 @@ impl ApilogueApp {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.copied = true;
         self.response_field_notice = None;
+        self.push_toast(ToastTone::Success, "已复制响应体", cx);
         cx.notify();
     }
 
@@ -8232,6 +8331,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let toast_layer = if self.toasts.is_empty() {
+            None
+        } else {
+            Some(screens::toast::toast_overlay(self, &t, cx))
+        };
 
         let mut root = div()
             .id("app-root")
@@ -8395,6 +8499,9 @@ impl Render for ApilogueApp {
         }
         if let Some(modal) = confirm_modal {
             root = root.child(modal);
+        }
+        if let Some(layer) = toast_layer {
+            root = root.child(layer);
         }
         root
     }
@@ -10783,8 +10890,8 @@ mod tests {
         normalized_sidebar_width, parse_headers_text, parse_runner_delay,
         postman_auth_to_auth_data, postman_collection_file_name, postman_environment_file_name,
         request_in, request_matches_filter, response_match_ranges, response_search_analysis,
-        restore_draft, restore_trashed_entry_into, search_workspace, workspace_shortcut,
-        WorkspaceShortcut, AuthKind, AuthLocation,
+        restore_draft, restore_trashed_entry_into, search_workspace, toast_lifetime_ms,
+        workspace_shortcut, ToastTone, WorkspaceShortcut, AuthKind, AuthLocation,
         DiffKind, HistoryEntry, RunResult, SNAPSHOT_MAX_BODY_CHARS, SearchAction, SearchKind,
         SidebarTab, VariableData,
     };
@@ -12683,6 +12790,13 @@ mod tests {
         assert_eq!(workspace_shortcut("n", true, false, true), None);
         assert_eq!(workspace_shortcut("enter", true, true, false), None);
         assert_eq!(workspace_shortcut("k", true, false, false), None);
+    }
+
+    #[test]
+    fn toast_lifetime_keeps_errors_longer() {
+        assert_eq!(toast_lifetime_ms(ToastTone::Success), 2_800);
+        assert_eq!(toast_lifetime_ms(ToastTone::Info), 2_800);
+        assert_eq!(toast_lifetime_ms(ToastTone::Error), 5_000);
     }
 }
 

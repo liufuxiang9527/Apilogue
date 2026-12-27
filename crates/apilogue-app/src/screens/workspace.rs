@@ -1777,10 +1777,7 @@ fn request_panel(
                     div()
                         .id("req-save")
                         .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.persist(cx);
-                            cx.notify();
-                        }))
+                        .on_click(cx.listener(|this, _, _, cx| this.save_active_request(cx)))
                         .child(icon_btn(Ic::Save, t.text_muted, 13., 24., t.panel_2)),
                 ),
         );

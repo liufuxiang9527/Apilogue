@@ -8,6 +8,7 @@ pub mod import;
 pub mod runner;
 pub mod search;
 pub mod settings_common;
+pub mod toast;
 pub mod update;
 pub mod webdav;
 pub mod workspace;
