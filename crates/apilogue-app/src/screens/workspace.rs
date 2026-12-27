@@ -257,6 +257,189 @@ fn variable_reference_strip(
     strip.into_any_element()
 }
 
+/// Floating variable autocomplete popup for `{{` input (ENV-06). Anchored near
+/// the request editor; clicking an item or pressing Enter inserts `{{name}}`.
+pub fn variable_completion_overlay(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let Some(state) = &app.var_completion else {
+        return div().into_any_element();
+    };
+    let selected = if state.items.is_empty() {
+        0
+    } else {
+        state.selected.min(state.items.len() - 1)
+    };
+    let mut list = col()
+        .id("var-completion-scroll")
+        .w_full()
+        .max_h(px(224.))
+        .overflow_y_scroll()
+        .track_scroll(&app.var_completion_scroll)
+        .px(px(4.))
+        .py(px(4.))
+        .gap(px(1.));
+    for (idx, item) in state.items.iter().enumerate() {
+        let active = idx == selected;
+        let display_value = if item.secret {
+            "••••••••".to_string()
+        } else if item.source == "动态" {
+            "发送时自动生成".to_string()
+        } else if item.value.is_empty() {
+            "（未填写）".to_string()
+        } else {
+            item.value.clone()
+        };
+        let mut row_el = row()
+            .id(SharedString::from(format!("var-completion-{idx}")))
+            .h(px(30.))
+            .px(px(8.))
+            .gap(px(6.))
+            .items_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.panel_2))
+            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                this.select_variable_completion(idx, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.select_and_accept_variable_completion(idx, window, cx);
+                }),
+            )
+            .child(icon(
+                Ic::Braces,
+                if active { t.accent_text } else { t.text_muted },
+                11.,
+            ))
+            .child(mono(
+                format!("{{{{{}}}}}", item.name),
+                11.,
+                if active { t.accent_text } else { t.text },
+                FontWeight::SEMIBOLD,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .child(mono(display_value, 10., t.text_faint, FontWeight::NORMAL).truncate()),
+            );
+        if item.secret {
+            row_el = row_el.child(icon(Ic::Lock, t.warn_text, 9.));
+        }
+        row_el = row_el.child(tag(
+            &t,
+            if item.source == "动态" {
+                t.accent_text
+            } else if item.secret {
+                t.warn_text
+            } else {
+                t.text_muted
+            },
+            if item.source == "动态" {
+                t.accent_soft
+            } else if item.secret {
+                t.warn_soft
+            } else {
+                t.input
+            },
+            item.source,
+        ));
+        if active {
+            row_el = row_el.bg(t.accent_soft);
+        }
+        list = list.child(row_el);
+    }
+    if state.items.is_empty() {
+        list = list.child(
+            row()
+                .px(px(8.))
+                .py(px(14.))
+                .justify_center()
+                .child(normal(
+                    format!("没有匹配「{}」的变量", state.query),
+                    11.,
+                    t.text_faint,
+                )),
+        );
+    }
+
+    let header = row()
+        .justify_between()
+        .items_center()
+        .px(px(10.))
+        .py(px(7.))
+        .border_b_1()
+        .border_color(t.line)
+        .child(
+            row()
+                .gap(px(5.))
+                .items_center()
+                .child(icon(Ic::Braces, t.accent_text, 12.))
+                .child(semibold("变量补全", 11., t.text_2)),
+        )
+        .child(normal(
+            if state.query.is_empty() {
+                format!("{} 个可用变量", state.items.len())
+            } else {
+                format!("「{}」· {} 个匹配", state.query, state.items.len())
+            },
+            10.,
+            t.text_faint,
+        ));
+    let footer = row()
+        .justify_between()
+        .items_center()
+        .px(px(10.))
+        .py(px(6.))
+        .border_t_1()
+        .border_color(t.line)
+        .child(normal("↑↓ 选择 · Enter 插入 · Esc 关闭", 9.5, t.text_faint))
+        .child(normal(
+            format!(
+                "{}/{}",
+                if state.items.is_empty() {
+                    0
+                } else {
+                    selected + 1
+                },
+                state.items.len()
+            ),
+            9.5,
+            t.text_faint,
+        ));
+
+    col()
+        .id("var-completion-panel")
+        .absolute()
+        .top(px(252.))
+        .left(px(330.))
+        .w(px(360.))
+        .rounded(px(10.))
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.accent_line)
+        .overflow_hidden()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .child(header)
+        .child(list)
+        .child(footer)
+        .into_any_element()
+}
+
 const LINE_H: f32 = 23.5;
 const MAX_BODY_CHARS: usize = 200_000;
 /// Rows per response Body page (RES-11) and line limit for the Preview text.

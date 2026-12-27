@@ -896,6 +896,73 @@ pub struct VariableReferenceInfo {
     pub has_cycle: bool,
 }
 
+/// Built-in Postman-style dynamic variable names offered by autocomplete (ENV-06).
+pub const DYNAMIC_VARIABLE_NAMES: &[&str] = &[
+    "$guid",
+    "$randomUUID",
+    "$timestamp",
+    "$isoTimestamp",
+    "$randomInt",
+    "$randomAlphaNumeric",
+    "$randomBoolean",
+    "$randomEmail",
+    "$randomFirstName",
+    "$randomLastName",
+    "$randomFullName",
+    "$randomUserName",
+    "$randomIP",
+    "$randomColor",
+    "$randomHexColor",
+    "$randomPhoneNumber",
+];
+
+/// One candidate shown by the `{{` variable autocomplete popup (ENV-06).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VariableCompletionItem {
+    pub name: String,
+    pub value: String,
+    /// `"环境"` / `"集合"` / `"全局"` / `"动态"`.
+    pub source: &'static str,
+    pub secret: bool,
+}
+
+/// Editor field that currently owns the variable autocomplete popup (ENV-06).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompletionTarget {
+    Url,
+    Headers,
+    Body,
+    AuthToken,
+    AuthUser,
+    AuthPass,
+    AuthKeyName,
+    AuthKeyValue,
+    BinaryPath,
+    PathVar(usize),
+    ParamKey(usize),
+    ParamValue(usize),
+    FormKey(usize),
+    FormValue(usize),
+    PreScript,
+    TestScript,
+}
+
+/// Active variable autocomplete state (ENV-06, session only).
+#[derive(Clone, Debug)]
+pub struct VariableCompletionState {
+    pub target: CompletionTarget,
+    /// Byte offset of the triggering `{{`.
+    pub trigger_start: usize,
+    /// Byte offset of the cursor when the state was last refreshed.
+    pub cursor: usize,
+    pub query: String,
+    pub items: Vec<VariableCompletionItem>,
+    pub selected: usize,
+    /// Text snapshot at trigger refresh; used to strip an Enter-inserted newline
+    /// when accepting in multiline editors.
+    pub value_snapshot: String,
+}
+
 pub struct ApilogueApp {
     pub view: View,
     pub theme: ThemeMode,
@@ -1065,6 +1132,9 @@ pub struct ApilogueApp {
     pub show_env_batch: bool,
     pub env_batch_input: Entity<TextareaState>,
     pub env_batch_error: Option<String>,
+    /// Active `{{` variable autocomplete popup (ENV-06, session only).
+    pub var_completion: Option<VariableCompletionState>,
+    pub var_completion_scroll: ScrollHandle,
     /// Editable Path Variables rows (derived from `:name` in the URL path, REQ-04).
     pub path_rows: Vec<PathRow>,
     /// Editable Query Params rows (two-way synced with `url_input`).
@@ -1423,13 +1493,24 @@ impl ApilogueApp {
                 .default_value(saved_binary_path)
                 .placeholder("文件路径，例如 C:\\data\\upload.bin")
         });
+        let binary_comp = binary_path_input.clone();
         let binary_sub = cx.subscribe_in(
             &binary_path_input,
             window,
-            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+            move |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.mark_dirty(cx);
+                    this.refresh_completion_input(
+                        &binary_comp,
+                        CompletionTarget::BinaryPath,
+                        cx,
+                    );
                     cx.notify();
+                }
+                InputEvent::PressEnter { secondary, shift }
+                    if !*secondary && !*shift && this.var_completion.is_some() =>
+                {
+                    this.accept_variable_completion(window, cx);
                 }
                 _ => {}
             },
@@ -1510,14 +1591,25 @@ impl ApilogueApp {
             ));
         }
         let mut script_subs = Vec::new();
-        for input in [&pre_script_input, &test_script_input] {
+        let script_targets = [
+            (pre_script_input.clone(), CompletionTarget::PreScript),
+            (test_script_input.clone(), CompletionTarget::TestScript),
+        ];
+        for (input, target) in script_targets {
+            let comp_input = input.clone();
             script_subs.push(cx.subscribe_in(
-                input,
+                &input,
                 window,
-                |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                move |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => {
                         this.mark_dirty(cx);
+                        this.refresh_completion_textarea(&comp_input, target, cx);
                         cx.notify();
+                    }
+                    InputEvent::PressEnter { secondary, shift }
+                        if !*secondary && !*shift && this.var_completion.is_some() =>
+                    {
+                        this.accept_variable_completion(window, cx);
                     }
                     _ => {}
                 },
@@ -1689,39 +1781,63 @@ impl ApilogueApp {
             },
         );
 
+        let url_comp = url_input.clone();
         let url_sub = cx.subscribe_in(
             &url_input,
             window,
-            |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
+            move |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { secondary, shift } if !*secondary && !*shift => {
-                    this.send_request(window, cx)
+                    if this.var_completion.is_some() {
+                        this.accept_variable_completion(window, cx);
+                    } else {
+                        this.send_request(window, cx);
+                    }
                 }
                 InputEvent::Change => {
                     this.mark_dirty(cx);
                     this.on_url_changed(window, cx);
+                    this.refresh_completion_input(&url_comp, CompletionTarget::Url, cx);
                 }
                 _ => {}
             },
         );
+        let headers_comp = headers_input.clone();
         let headers_sub = cx.subscribe_in(
             &headers_input,
             window,
-            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+            move |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.mark_dirty(cx);
+                    this.refresh_completion_textarea(
+                        &headers_comp,
+                        CompletionTarget::Headers,
+                        cx,
+                    );
                     cx.notify();
+                }
+                InputEvent::PressEnter { secondary, shift }
+                    if !*secondary && !*shift && this.var_completion.is_some() =>
+                {
+                    this.accept_variable_completion(window, cx);
                 }
                 _ => {}
             },
         );
+        let body_comp = body_input.clone();
         let body_sub = cx.subscribe_in(
             &body_input,
             window,
-            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+            move |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.body_format_feedback = None;
                     this.mark_dirty(cx);
+                    this.refresh_completion_textarea(&body_comp, CompletionTarget::Body, cx);
                     cx.notify();
+                }
+                InputEvent::PressEnter { secondary, shift }
+                    if !*secondary && !*shift && this.var_completion.is_some() =>
+                {
+                    this.accept_variable_completion(window, cx);
                 }
                 _ => {}
             },
@@ -1802,26 +1918,44 @@ impl ApilogueApp {
         });
 
         let mut form_subs = Vec::new();
-        for input in [
-            &auth_token_input,
-            &auth_user_input,
-            &auth_pass_input,
-            &auth_key_name_input,
-            &auth_key_value_input,
-            &timeout_input,
-        ] {
+        let auth_completion_inputs: Vec<(Entity<InputState>, CompletionTarget)> = vec![
+            (auth_token_input.clone(), CompletionTarget::AuthToken),
+            (auth_user_input.clone(), CompletionTarget::AuthUser),
+            (auth_pass_input.clone(), CompletionTarget::AuthPass),
+            (auth_key_name_input.clone(), CompletionTarget::AuthKeyName),
+            (auth_key_value_input.clone(), CompletionTarget::AuthKeyValue),
+        ];
+        for (input, target) in auth_completion_inputs {
+            let comp_input = input.clone();
             form_subs.push(cx.subscribe_in(
-                input,
+                &input,
                 window,
-                |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                move |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => {
                         this.mark_dirty(cx);
+                        this.refresh_completion_input(&comp_input, target, cx);
                         cx.notify();
+                    }
+                    InputEvent::PressEnter { secondary, shift }
+                        if !*secondary && !*shift && this.var_completion.is_some() =>
+                    {
+                        this.accept_variable_completion(window, cx);
                     }
                     _ => {}
                 },
             ));
         }
+        form_subs.push(cx.subscribe_in(
+            &timeout_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    this.mark_dirty(cx);
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
         for input in [
             &webdav_url_input,
             &webdav_dir_input,
@@ -2077,6 +2211,8 @@ impl ApilogueApp {
             show_env_batch: false,
             env_batch_input,
             env_batch_error: None,
+            var_completion: None,
+            var_completion_scroll: ScrollHandle::new(),
             path_rows: Vec::new(),
             param_rows: Vec::new(),
             auth_kind,
@@ -2386,6 +2522,7 @@ impl ApilogueApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.var_completion = None;
         self.method = Method::from_name(&req.method).unwrap_or(Method::Get);
         self.url_input
             .update(cx, |s, cx| s.set_value(req.url.clone(), window, cx));
@@ -5189,6 +5326,7 @@ impl ApilogueApp {
         self.show_response_view = false;
         self.show_env_menu = false;
         self.show_env_batch = false;
+        self.var_completion = None;
         self.show_cookies = false;
         self.show_snippets = false;
         self.confirm_dialog = None;
@@ -6259,17 +6397,25 @@ impl ApilogueApp {
     fn subscribe_param_input(
         &mut self,
         input: &Entity<InputState>,
+        target: CompletionTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let comp_input = input.clone();
         let sub = cx.subscribe_in(
             input,
             window,
-            |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
+            move |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.sync_url_from_params(window, cx);
                     this.mark_dirty(cx);
+                    this.refresh_completion_input(&comp_input, target, cx);
                     cx.notify();
+                }
+                InputEvent::PressEnter { secondary, shift }
+                    if !*secondary && !*shift && this.var_completion.is_some() =>
+                {
+                    this.accept_variable_completion(window, cx);
                 }
                 _ => {}
             },
@@ -6291,16 +6437,24 @@ impl ApilogueApp {
     fn subscribe_path_input(
         &mut self,
         input: &Entity<InputState>,
+        target: CompletionTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let comp_input = input.clone();
         let sub = cx.subscribe_in(
             input,
             window,
-            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+            move |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.mark_dirty(cx);
+                    this.refresh_completion_input(&comp_input, target, cx);
                     cx.notify();
+                }
+                InputEvent::PressEnter { secondary, shift }
+                    if !*secondary && !*shift && this.var_completion.is_some() =>
+                {
+                    this.accept_variable_completion(window, cx);
                 }
                 _ => {}
             },
@@ -6330,7 +6484,8 @@ impl ApilogueApp {
                     .default_value(initial)
                     .placeholder("变量值，支持 {{变量}}")
             });
-            self.subscribe_path_input(&value, window, cx);
+            let target = CompletionTarget::PathVar(self.path_rows.len());
+            self.subscribe_path_input(&value, target, window, cx);
             self.path_rows.push(PathRow { name, value });
         }
         cx.notify();
@@ -6352,8 +6507,9 @@ impl ApilogueApp {
         for p in params {
             let key = cx.new(|cx| InputState::new(window, cx).default_value(p.name));
             let value = cx.new(|cx| InputState::new(window, cx).default_value(p.value));
-            self.subscribe_param_input(&key, window, cx);
-            self.subscribe_param_input(&value, window, cx);
+            let idx = self.param_rows.len();
+            self.subscribe_param_input(&key, CompletionTarget::ParamKey(idx), window, cx);
+            self.subscribe_param_input(&value, CompletionTarget::ParamValue(idx), window, cx);
             self.param_rows.push(ParamRow {
                 enabled: true,
                 key,
@@ -6396,8 +6552,9 @@ impl ApilogueApp {
     pub fn add_param_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let key = cx.new(|cx| InputState::new(window, cx));
         let value = cx.new(|cx| InputState::new(window, cx));
-        self.subscribe_param_input(&key, window, cx);
-        self.subscribe_param_input(&value, window, cx);
+        let idx = self.param_rows.len();
+        self.subscribe_param_input(&key, CompletionTarget::ParamKey(idx), window, cx);
+        self.subscribe_param_input(&value, CompletionTarget::ParamValue(idx), window, cx);
         self.param_rows.push(ParamRow {
             enabled: true,
             key,
@@ -6453,16 +6610,24 @@ impl ApilogueApp {
     fn subscribe_form_input(
         &mut self,
         input: &Entity<InputState>,
+        target: CompletionTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let comp_input = input.clone();
         let sub = cx.subscribe_in(
             input,
             window,
-            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+            move |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.mark_dirty(cx);
+                    this.refresh_completion_input(&comp_input, target, cx);
                     cx.notify();
+                }
+                InputEvent::PressEnter { secondary, shift }
+                    if !*secondary && !*shift && this.var_completion.is_some() =>
+                {
+                    this.accept_variable_completion(window, cx);
                 }
                 _ => {}
             },
@@ -6494,8 +6659,9 @@ impl ApilogueApp {
                     .default_value(field.value.clone())
                     .placeholder(value_placeholder)
             });
-            self.subscribe_form_input(&key, window, cx);
-            self.subscribe_form_input(&value, window, cx);
+            let idx = self.form_rows.len();
+            self.subscribe_form_input(&key, CompletionTarget::FormKey(idx), window, cx);
+            self.subscribe_form_input(&value, CompletionTarget::FormValue(idx), window, cx);
             self.form_rows.push(FormRow {
                 enabled: field.enabled,
                 is_file: field.is_file,
@@ -6882,18 +7048,12 @@ impl ApilogueApp {
         unused
     }
 
-    /// Variable references of the current request editor with their effective
-    /// definition source and current value (ENV-07 / ENV-16). Recomputed on every
-    /// render so switching environments or script mutations refresh the bar.
-    pub fn active_request_variable_infos(&self, cx: &App) -> Vec<VariableReferenceInfo> {
-        let request = self.editor_request_snapshot(cx);
-        let auth = self.effective_editor_auth(cx);
-        let names = request_variable_names(&request, &auth);
-        if names.is_empty() {
-            return Vec::new();
-        }
-        let vars = self.active_variable_map(cx);
-        // Priority: global < collection < environment.
+    /// Effective enabled variables of the current request scope: global <
+    /// collection < environment, values `(raw_value, secret, source)`.
+    fn effective_variable_definitions(
+        &self,
+        cx: &App,
+    ) -> BTreeMap<String, (String, bool, &'static str)> {
         let mut defs: BTreeMap<String, (String, bool, &'static str)> = BTreeMap::new();
         if self.viewing_global {
             for row in &self.env_rows {
@@ -6953,6 +7113,347 @@ impl ApilogueApp {
                 }
             }
         }
+        defs
+    }
+
+    /// Viable variables for `{{` autocomplete: effective environment / collection
+    /// / global variables followed by built-in dynamic variables (ENV-06).
+    pub fn completion_variables(&self, cx: &App) -> Vec<VariableCompletionItem> {
+        let mut items: Vec<VariableCompletionItem> = self
+            .effective_variable_definitions(cx)
+            .into_iter()
+            .map(|(name, (value, secret, source))| VariableCompletionItem {
+                name,
+                value,
+                source,
+                secret,
+            })
+            .collect();
+        for name in DYNAMIC_VARIABLE_NAMES {
+            items.push(VariableCompletionItem {
+                name: (*name).to_string(),
+                value: "发送时自动生成".to_string(),
+                source: "动态",
+                secret: false,
+            });
+        }
+        items
+    }
+
+    /// Refresh the autocomplete popup after an input change (ENV-06). Keeps the
+    /// previous state across an Enter-inserted newline so submit can accept it.
+    pub fn update_variable_completion(
+        &mut self,
+        target: CompletionTarget,
+        value: &str,
+        cursor: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = &self.var_completion {
+            if existing.target == target
+                && is_single_newline_insertion(&existing.value_snapshot, value, existing.cursor)
+            {
+                return;
+            }
+        }
+        if let Some((trigger_start, query)) = detect_variable_completion(value, cursor) {
+            let candidates = self.completion_variables(cx);
+            let items = filter_variable_completions(&candidates, &query);
+            self.var_completion = Some(VariableCompletionState {
+                target,
+                trigger_start,
+                cursor,
+                query,
+                items,
+                selected: 0,
+                value_snapshot: value.to_string(),
+            });
+        } else {
+            self.var_completion = None;
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_completion_input(
+        &mut self,
+        input: &Entity<InputState>,
+        target: CompletionTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let (value, cursor) = {
+            let state = input.read(cx);
+            (state.value().to_string(), state.cursor())
+        };
+        self.update_variable_completion(target, &value, cursor, cx);
+    }
+
+    pub fn refresh_completion_textarea(
+        &mut self,
+        input: &Entity<TextareaState>,
+        target: CompletionTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let (value, cursor) = {
+            let state = input.read(cx);
+            (state.value().to_string(), state.cursor())
+        };
+        self.update_variable_completion(target, &value, cursor, cx);
+    }
+
+    pub fn close_variable_completion(&mut self, cx: &mut Context<Self>) {
+        if self.var_completion.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn move_variable_completion(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(state) = self.var_completion.as_mut() else {
+            return;
+        };
+        if state.items.is_empty() {
+            return;
+        }
+        let len = state.items.len() as isize;
+        state.selected = (state.selected as isize + delta).rem_euclid(len) as usize;
+        let target = state.target;
+        let cursor = state.cursor;
+        let selected = state.selected;
+        self.var_completion_scroll.scroll_to_item(selected);
+        self.restore_completion_cursor(target, cursor, cx);
+        cx.notify();
+    }
+
+    fn restore_completion_cursor(
+        &self,
+        target: CompletionTarget,
+        cursor: usize,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            CompletionTarget::Url => restore_input_cursor(&self.url_input, cursor, cx),
+            CompletionTarget::Headers => restore_textarea_cursor(&self.headers_input, cursor, cx),
+            CompletionTarget::Body => restore_textarea_cursor(&self.body_input, cursor, cx),
+            CompletionTarget::AuthToken => restore_input_cursor(&self.auth_token_input, cursor, cx),
+            CompletionTarget::AuthUser => restore_input_cursor(&self.auth_user_input, cursor, cx),
+            CompletionTarget::AuthPass => restore_input_cursor(&self.auth_pass_input, cursor, cx),
+            CompletionTarget::AuthKeyName => {
+                restore_input_cursor(&self.auth_key_name_input, cursor, cx)
+            }
+            CompletionTarget::AuthKeyValue => {
+                restore_input_cursor(&self.auth_key_value_input, cursor, cx)
+            }
+            CompletionTarget::BinaryPath => {
+                restore_input_cursor(&self.binary_path_input, cursor, cx)
+            }
+            CompletionTarget::PathVar(idx) => {
+                if let Some(row) = self.path_rows.get(idx) {
+                    restore_input_cursor(&row.value, cursor, cx);
+                }
+            }
+            CompletionTarget::ParamKey(idx) => {
+                if let Some(row) = self.param_rows.get(idx) {
+                    restore_input_cursor(&row.key, cursor, cx);
+                }
+            }
+            CompletionTarget::ParamValue(idx) => {
+                if let Some(row) = self.param_rows.get(idx) {
+                    restore_input_cursor(&row.value, cursor, cx);
+                }
+            }
+            CompletionTarget::FormKey(idx) => {
+                if let Some(row) = self.form_rows.get(idx) {
+                    restore_input_cursor(&row.key, cursor, cx);
+                }
+            }
+            CompletionTarget::FormValue(idx) => {
+                if let Some(row) = self.form_rows.get(idx) {
+                    restore_input_cursor(&row.value, cursor, cx);
+                }
+            }
+            CompletionTarget::PreScript => {
+                restore_textarea_cursor(&self.pre_script_input, cursor, cx)
+            }
+            CompletionTarget::TestScript => {
+                restore_textarea_cursor(&self.test_script_input, cursor, cx)
+            }
+        }
+    }
+
+    fn apply_completion_to_target(
+        &self,
+        target: CompletionTarget,
+        state: &VariableCompletionState,
+        insertion: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let start = state.trigger_start;
+        let cursor = state.cursor;
+        let snapshot = state.value_snapshot.as_str();
+        match target {
+            CompletionTarget::Url => apply_input_completion(
+                &self.url_input, start, cursor, insertion, snapshot, window, cx,
+            ),
+            CompletionTarget::Headers => apply_textarea_completion(
+                &self.headers_input, start, cursor, insertion, snapshot, window, cx,
+            ),
+            CompletionTarget::Body => apply_textarea_completion(
+                &self.body_input, start, cursor, insertion, snapshot, window, cx,
+            ),
+            CompletionTarget::AuthToken => apply_input_completion(
+                &self.auth_token_input, start, cursor, insertion, snapshot, window, cx,
+            ),
+            CompletionTarget::AuthUser => apply_input_completion(
+                &self.auth_user_input, start, cursor, insertion, snapshot, window, cx,
+            ),
+            CompletionTarget::AuthPass => apply_input_completion(
+                &self.auth_pass_input, start, cursor, insertion, snapshot, window, cx,
+            ),
+            CompletionTarget::AuthKeyName => apply_input_completion(
+                &self.auth_key_name_input, start, cursor, insertion, snapshot, window, cx,
+            ),
+            CompletionTarget::AuthKeyValue => apply_input_completion(
+                &self.auth_key_value_input, start, cursor, insertion, snapshot, window, cx,
+            ),
+            CompletionTarget::BinaryPath => apply_input_completion(
+                &self.binary_path_input, start, cursor, insertion, snapshot, window, cx,
+            ),
+            CompletionTarget::PathVar(idx) => self
+                .path_rows
+                .get(idx)
+                .map(|row| {
+                    apply_input_completion(
+                        &row.value, start, cursor, insertion, snapshot, window, cx,
+                    )
+                })
+                .unwrap_or(false),
+            CompletionTarget::ParamKey(idx) => self
+                .param_rows
+                .get(idx)
+                .map(|row| {
+                    apply_input_completion(
+                        &row.key, start, cursor, insertion, snapshot, window, cx,
+                    )
+                })
+                .unwrap_or(false),
+            CompletionTarget::ParamValue(idx) => self
+                .param_rows
+                .get(idx)
+                .map(|row| {
+                    apply_input_completion(
+                        &row.value, start, cursor, insertion, snapshot, window, cx,
+                    )
+                })
+                .unwrap_or(false),
+            CompletionTarget::FormKey(idx) => self
+                .form_rows
+                .get(idx)
+                .map(|row| {
+                    apply_input_completion(
+                        &row.key, start, cursor, insertion, snapshot, window, cx,
+                    )
+                })
+                .unwrap_or(false),
+            CompletionTarget::FormValue(idx) => self
+                .form_rows
+                .get(idx)
+                .map(|row| {
+                    apply_input_completion(
+                        &row.value, start, cursor, insertion, snapshot, window, cx,
+                    )
+                })
+                .unwrap_or(false),
+            CompletionTarget::PreScript => apply_textarea_completion(
+                &self.pre_script_input,
+                start,
+                cursor,
+                insertion,
+                snapshot,
+                window,
+                cx,
+            ),
+            CompletionTarget::TestScript => apply_textarea_completion(
+                &self.test_script_input,
+                start,
+                cursor,
+                insertion,
+                snapshot,
+                window,
+                cx,
+            ),
+        }
+    }
+
+    /// Accept the selected autocomplete item, inserting `{{name}}` in place of
+    /// the typed `{{query` in the owning input and moving the cursor after it
+    /// (ENV-06).
+    pub fn accept_variable_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.var_completion.clone() else {
+            return;
+        };
+        let Some(item) = state.items.get(state.selected).cloned() else {
+            return;
+        };
+        let insertion = format!("{{{{{}}}}}", item.name);
+        let target = state.target;
+        let applied = self.apply_completion_to_target(target, &state, &insertion, window, cx);
+        self.var_completion = None;
+        if applied {
+            match target {
+                CompletionTarget::Url => {
+                    self.mark_dirty(cx);
+                    self.on_url_changed(window, cx);
+                }
+                CompletionTarget::ParamKey(_) | CompletionTarget::ParamValue(_) => {
+                    self.sync_url_from_params(window, cx);
+                    self.mark_dirty(cx);
+                }
+                CompletionTarget::Body => {
+                    self.body_format_feedback = None;
+                    self.mark_dirty(cx);
+                }
+                _ => self.mark_dirty(cx),
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn select_variable_completion(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(state) = self.var_completion.as_mut() {
+            if index < state.items.len() && state.selected != index {
+                state.selected = index;
+                self.var_completion_scroll.scroll_to_item(index);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn select_and_accept_variable_completion(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = self.var_completion.as_mut() {
+            if index < state.items.len() {
+                state.selected = index;
+            }
+        }
+        self.accept_variable_completion(window, cx);
+    }
+
+    /// Variable references of the current request editor with their effective
+    /// definition source and current value (ENV-07 / ENV-16). Recomputed on every
+    /// render so switching environments or script mutations refresh the bar.
+    pub fn active_request_variable_infos(&self, cx: &App) -> Vec<VariableReferenceInfo> {
+        let request = self.editor_request_snapshot(cx);
+        let auth = self.effective_editor_auth(cx);
+        let names = request_variable_names(&request, &auth);
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let vars = self.active_variable_map(cx);
+        let defs = self.effective_variable_definitions(cx);
         names
             .into_iter()
             .map(|name| {
@@ -8474,6 +8975,7 @@ impl ApilogueApp {
         self.show_tab_menu = false;
         self.show_env_menu = false;
         self.show_env_batch = false;
+        self.var_completion = None;
         self.show_charset_menu = false;
         self.show_snapshots = false;
         self.show_compare = false;
@@ -9228,6 +9730,7 @@ impl ApilogueApp {
         self.env_menu_show_globals = false;
         self.show_env_batch = false;
         self.env_batch_error = None;
+        self.var_completion = None;
         cx.notify();
     }
 
@@ -9577,6 +10080,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let var_completion = if self.var_completion.is_some() {
+            Some(screens::workspace::variable_completion_overlay(self, &t, cx))
+        } else {
+            None
+        };
         let context_menu = if self.context_menu.is_some() {
             Some(screens::context_menu::context_menu_overlay(self, &t, cx))
         } else {
@@ -9671,6 +10179,25 @@ impl Render for ApilogueApp {
                     } else if primary && key.eq_ignore_ascii_case("k") {
                         cx.stop_propagation();
                         this.open_search(window, cx);
+                    } else if this.var_completion.is_some()
+                        && !primary
+                        && !event.keystroke.modifiers.alt
+                        && matches!(key.as_str(), "down" | "arrowdown" | "arrow_down")
+                    {
+                        cx.stop_propagation();
+                        this.move_variable_completion(1, cx);
+                    } else if this.var_completion.is_some()
+                        && !primary
+                        && !event.keystroke.modifiers.alt
+                        && matches!(key.as_str(), "up" | "arrowup" | "arrow_up")
+                    {
+                        cx.stop_propagation();
+                        this.move_variable_completion(-1, cx);
+                    } else if this.var_completion.is_some()
+                        && matches!(key.as_str(), "escape" | "esc")
+                    {
+                        cx.stop_propagation();
+                        this.close_variable_completion(cx);
                     } else if let Some(shortcut) = workspace_shortcut(
                         &key,
                         primary,
@@ -9751,6 +10278,15 @@ impl Render for ApilogueApp {
                     }
                 },
             ))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.var_completion.is_some() {
+                        this.var_completion = None;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_move(cx.listener(
                 |this, event: &gpui_kit::MouseMoveEvent, _window, cx| {
                     if this.dragging_sidebar {
@@ -9795,6 +10331,9 @@ impl Render for ApilogueApp {
         }
         if let Some(menu) = env_menu {
             root = root.child(menu);
+        }
+        if let Some(popup) = var_completion {
+            root = root.child(popup);
         }
         if let Some(menu) = context_menu {
             root = root.child(menu);
@@ -12080,6 +12619,184 @@ pub fn apply_env_batch_text(
     Ok((out, added, updated, removed))
 }
 
+/// Detect an open `{{partial` immediately before `cursor` (ENV-06). Returns the
+/// byte offset of `{{` and the trimmed query. Closed placeholders later on the
+/// line, newlines and very long tails suppress completion.
+pub fn detect_variable_completion(value: &str, cursor: usize) -> Option<(usize, String)> {
+    if cursor > value.len() || !value.is_char_boundary(cursor) {
+        return None;
+    }
+    let before = &value[..cursor];
+    let start = before.rfind("{{")?;
+    let tail = &before[start + 2..];
+    if tail.contains("}}")
+        || tail.contains('\n')
+        || tail.contains('\r')
+        || tail.chars().count() > 64
+    {
+        return None;
+    }
+    let after = &value[cursor..];
+    if let Some(close) = after.find("}}") {
+        if !after[..close].contains("{{") {
+            // Cursor sits inside an already-closed placeholder.
+            return None;
+        }
+    }
+    Some((start, tail.trim().to_string()))
+}
+
+/// Filter completion candidates case-insensitively; prefix matches come before
+/// other substring matches while preserving source order within each group.
+pub fn filter_variable_completions(
+    items: &[VariableCompletionItem],
+    query: &str,
+) -> Vec<VariableCompletionItem> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return items.to_vec();
+    }
+    let mut prefix = Vec::new();
+    let mut contains = Vec::new();
+    for item in items {
+        let lower = item.name.to_lowercase();
+        if lower.starts_with(&q) {
+            prefix.push(item.clone());
+        } else if lower.contains(&q) {
+            contains.push(item.clone());
+        }
+    }
+    prefix.extend(contains);
+    prefix
+}
+
+fn is_single_newline_insertion(old: &str, new: &str, cursor: usize) -> bool {
+    if cursor > old.len() || !old.is_char_boundary(cursor) {
+        return false;
+    }
+    let prefix = &old[..cursor];
+    let suffix = &old[cursor..];
+    if let Some(rest) = new.strip_prefix(prefix) {
+        if let Some(after) = rest.strip_prefix("\r\n") {
+            return after == suffix;
+        }
+        if let Some(after) = rest.strip_prefix('\n') {
+            return after == suffix;
+        }
+    }
+    false
+}
+
+fn completion_base_value(current: &str, snapshot: &str, cursor: usize) -> Option<String> {
+    if current == snapshot {
+        return Some(current.to_string());
+    }
+    if is_single_newline_insertion(snapshot, current, cursor) {
+        return Some(snapshot.to_string());
+    }
+    None
+}
+
+fn apply_input_completion(
+    entity: &Entity<InputState>,
+    start: usize,
+    cursor: usize,
+    insertion: &str,
+    snapshot: &str,
+    window: &mut Window,
+    cx: &mut Context<ApilogueApp>,
+) -> bool {
+    let mut applied = false;
+    entity.update(cx, |state, cx| {
+        let current = state.value().to_string();
+        let Some(base) = completion_base_value(&current, snapshot, cursor) else {
+            return;
+        };
+        if start > cursor
+            || cursor > base.len()
+            || !base.is_char_boundary(start)
+            || !base.is_char_boundary(cursor)
+        {
+            return;
+        }
+        let mut next = String::with_capacity(base.len() + insertion.len());
+        next.push_str(&base[..start]);
+        next.push_str(insertion);
+        next.push_str(&base[cursor..]);
+        let caret = start + insertion.len();
+        state.set_value(next, window, cx);
+        state.set_selected_range(caret..caret, cx);
+        state.focus(window, cx);
+        applied = true;
+    });
+    applied
+}
+
+fn apply_textarea_completion(
+    entity: &Entity<TextareaState>,
+    start: usize,
+    cursor: usize,
+    insertion: &str,
+    snapshot: &str,
+    window: &mut Window,
+    cx: &mut Context<ApilogueApp>,
+) -> bool {
+    let mut applied = false;
+    entity.update(cx, |state, cx| {
+        let current = state.value().to_string();
+        let Some(base) = completion_base_value(&current, snapshot, cursor) else {
+            return;
+        };
+        if start > cursor
+            || cursor > base.len()
+            || !base.is_char_boundary(start)
+            || !base.is_char_boundary(cursor)
+        {
+            return;
+        }
+        let mut next = String::with_capacity(base.len() + insertion.len());
+        next.push_str(&base[..start]);
+        next.push_str(insertion);
+        next.push_str(&base[cursor..]);
+        let caret = start + insertion.len();
+        state.set_value(next, window, cx);
+        state.set_selected_range(caret..caret, cx);
+        state.focus(window, cx);
+        applied = true;
+    });
+    applied
+}
+
+fn restore_input_cursor(
+    entity: &Entity<InputState>,
+    cursor: usize,
+    cx: &mut Context<ApilogueApp>,
+) {
+    entity.update(cx, |state, cx| {
+        let value = state.value();
+        let mut pos = cursor.min(value.len());
+        while pos > 0 && !value.is_char_boundary(pos) {
+            pos -= 1;
+        }
+        state.set_selected_range(pos..pos, cx);
+    });
+}
+
+fn restore_textarea_cursor(
+    entity: &Entity<TextareaState>,
+    cursor: usize,
+    cx: &mut Context<ApilogueApp>,
+) {
+    entity.update(cx, |state, cx| {
+        let value = state.value();
+        let mut pos = cursor.min(value.len());
+        while pos > 0 && !value.is_char_boundary(pos) {
+            pos -= 1;
+        }
+        state.set_selected_range(pos..pos, cx);
+    });
+}
+
 /// Extract unique template variable names from `{{name}}` placeholders in first-
 /// appearance order. Dynamic variables (`{{$guid}}` etc.) are ignored because
 /// they are not stored environment / global variables (ENV-14).
@@ -13073,7 +13790,8 @@ mod tests {
         collection_variable_references, diff_response_bodies, effective_request_auth,
         ensure_import_folder, env_viewer_value, environment_variable_counts,
         execute_runner_request, expand_variable_references, favorite_first_order,
-        request_variable_names, template_variable_names, variable_counts,
+        detect_variable_completion, filter_variable_completions, request_variable_names,
+        template_variable_names, variable_counts, VariableCompletionItem,
         find_replace_matches, find_replace_matches_checked, apply_find_replace,
         apply_find_replace_checked, FindCategory,
         folder_matches_filter, folder_path_names, format_raw_headers, header_exists, hex_dump,
@@ -15923,6 +16641,67 @@ mod tests {
         let token2 = rotated.iter().find(|v| v.key == "token2").unwrap();
         assert_eq!(token2.value, "plain");
         assert!(!token2.secret);
+    }
+
+    #[test]
+    fn variable_completion_detects_open_placeholder_and_filters_candidates() {
+        let s = "https://x/{{ba";
+        assert_eq!(
+            detect_variable_completion(s, s.len()),
+            Some((s.find("{{").unwrap(), "ba".to_string()))
+        );
+        let spaced = "{{ base";
+        assert_eq!(
+            detect_variable_completion(spaced, spaced.len()),
+            Some((0, "base".to_string()))
+        );
+        let second = "{{a}}\n{{b";
+        assert_eq!(
+            detect_variable_completion(second, second.len()),
+            Some((second.rfind("{{").unwrap(), "b".to_string()))
+        );
+        assert!(detect_variable_completion("{{a}}/x", 2).is_none());
+        assert!(detect_variable_completion("plain text", 5).is_none());
+        assert!(detect_variable_completion("{{line\nbreak", "{{line\n".len()).is_none());
+
+        let items = vec![
+            VariableCompletionItem {
+                name: "base_url".into(),
+                value: "https://example.com".into(),
+                source: "环境",
+                secret: false,
+            },
+            VariableCompletionItem {
+                name: "api_base".into(),
+                value: "https://api.example.com".into(),
+                source: "集合",
+                secret: false,
+            },
+            VariableCompletionItem {
+                name: "token".into(),
+                value: "s3cret".into(),
+                source: "环境",
+                secret: true,
+            },
+            VariableCompletionItem {
+                name: "$guid".into(),
+                value: "发送时自动生成".into(),
+                source: "动态",
+                secret: false,
+            },
+        ];
+        let all = filter_variable_completions(&items, "");
+        assert_eq!(all.len(), 4);
+        let base_hits = filter_variable_completions(&items, "BASE");
+        let base: Vec<&str> = base_hits.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(base, vec!["base_url", "api_base"]);
+        let token_hits = filter_variable_completions(&items, "TO");
+        let token: Vec<&str> = token_hits.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(token, vec!["token"]);
+        let guid_hits = filter_variable_completions(&items, "$g");
+        let guid: Vec<&str> = guid_hits.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(guid, vec!["$guid"]);
+        assert!(filter_variable_completions(&items, "zzz").is_empty());
     }
 
     #[test]
