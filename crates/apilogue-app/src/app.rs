@@ -926,6 +926,9 @@ pub struct ApilogueApp {
     pub response_search_current: usize,
     /// Scroll handle attached to the response code view for match jumps (RES-19).
     pub response_scroll_handle: ScrollHandle,
+    /// Collapsed JSON object / array JSONPaths in the Pretty response viewer
+    /// (RES-02, session only).
+    pub response_collapsed_folds: BTreeSet<String>,
     /// Whether the response Headers tab shows the raw header block (RES-05).
     pub response_headers_raw: bool,
     /// Manual response charset override (`None` = auto, RES-18).
@@ -1823,6 +1826,7 @@ impl ApilogueApp {
             response_search_case_sensitive: false,
             response_search_regex: false,
             response_search_current: 0,
+            response_collapsed_folds: BTreeSet::new(),
             response_scroll_handle: ScrollHandle::new(),
             response_headers_raw: false,
             response_charset_override: None,
@@ -6763,6 +6767,15 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    /// Collapse / expand a JSON object or array in the Pretty response body
+    /// (RES-02). Folds are stored by JSONPath so nested toggles stay stable.
+    pub fn toggle_response_fold(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !self.response_collapsed_folds.remove(path) {
+            self.response_collapsed_folds.insert(path.to_string());
+        }
+        cx.notify();
+    }
+
     /// Open / close the manual response charset selector (RES-18).
     pub fn toggle_charset_menu(&mut self, cx: &mut Context<Self>) {
         self.show_charset_menu = !self.show_charset_menu;
@@ -7305,6 +7318,7 @@ impl ApilogueApp {
         self.response_saved = None;
         self.response_preview_image = None;
         self.response_search_current = 0;
+        self.response_collapsed_folds.clear();
         self.response_charset_override = None;
         self.show_charset_menu = false;
         self.response_field_menu = None;

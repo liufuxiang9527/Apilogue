@@ -21,6 +21,7 @@ use apilogue_core::{human_size, Method as CoreMethod};
 use apilogue_http::HttpResponseData;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::*;
+use std::collections::BTreeSet;
 
 /// Floating ghost shown under the pointer while dragging a request / folder.
 struct DragGhost {
@@ -72,6 +73,8 @@ const MAX_RENDER_LINES: usize = 400;
 /// Maximum bytes rendered in the Hex body view (RES-12; 384 lines of 16 bytes,
 /// leaving room for the truncation note inside the 400-line render limit).
 const MAX_HEX_BYTES: usize = 6_144;
+/// Width of the response code gutter (line numbers + JSON fold toggles).
+const CODE_GUTTER_WIDTH: f32 = 50.0;
 
 /// Pretty sample response shown before the first request is sent (design 01).
 pub const SAMPLE_RESPONSE_TEXT: &str = "{\n  \"id\": \"usr_8f3a2c\",\n  \"name\": \"林知夏\",\n  \"email\": \"zhixia@example.com\",\n  \"role\": \"admin\",\n  \"status\": \"active\",\n  \"createdAt\": \"2026-12-26T08:14:22Z\"\n}";
@@ -3691,7 +3694,17 @@ fn hex_body_panel(
         None
     };
     let (lines, _) = body_to_lines(&dump, &t, dump.len(), false);
-    code_scroll(&t, &lines, note.as_deref(), view, None, None, sidebar_width, cx)
+    code_scroll(
+        &t,
+        &lines,
+        note.as_deref(),
+        view,
+        None,
+        None,
+        sidebar_width,
+        None,
+        cx,
+    )
 }
 
 fn headers_panel(
@@ -4128,6 +4141,7 @@ fn preview_panel(
             None,
             None,
             app.sidebar_width as f32,
+            Some(&app.response_collapsed_folds),
             cx,
         );
     }
@@ -4246,6 +4260,9 @@ struct CodeLine {
     toks: Vec<CodeTok>,
     /// JSONPath / copy metadata when this line comes from Pretty JSON (RES-21).
     json: Option<JsonLineMeta>,
+    /// For the opening line of a non-empty JSON object / array: index of the
+    /// matching closing line, enabling collapsible Pretty JSON (RES-02).
+    fold_end: Option<usize>,
 }
 
 fn json_quote(s: &str) -> String {
@@ -4302,10 +4319,12 @@ fn json_lines(
                 text: "{".into(),
                 color: t.syn_punc,
             });
+            let open_idx = out.len();
             out.push(CodeLine {
                 indent,
                 toks,
                 json: Some(meta.clone()),
+                fold_end: None,
             });
             let len = map.len();
             for (i, (k, v)) in map.iter().enumerate() {
@@ -4322,11 +4341,14 @@ fn json_lines(
                     color: t.syn_punc,
                 });
             }
+            let close_idx = out.len();
             out.push(CodeLine {
                 indent,
                 toks: end,
                 json: Some(meta),
+                fold_end: None,
             });
+            out[open_idx].fold_end = Some(close_idx);
         }
         serde_json::Value::Array(arr) if !arr.is_empty() => {
             let meta = JsonLineMeta::from_value(path, value);
@@ -4345,10 +4367,12 @@ fn json_lines(
                 text: "[".into(),
                 color: t.syn_punc,
             });
+            let open_idx = out.len();
             out.push(CodeLine {
                 indent,
                 toks,
                 json: Some(meta.clone()),
+                fold_end: None,
             });
             let len = arr.len();
             for (i, v) in arr.iter().enumerate() {
@@ -4365,11 +4389,14 @@ fn json_lines(
                     color: t.syn_punc,
                 });
             }
+            let close_idx = out.len();
             out.push(CodeLine {
                 indent,
                 toks: end,
                 json: Some(meta),
+                fold_end: None,
             });
+            out[open_idx].fold_end = Some(close_idx);
         }
         other => {
             let meta = JsonLineMeta::from_value(path, other);
@@ -4409,6 +4436,7 @@ fn json_lines(
                 indent,
                 toks,
                 json: Some(meta),
+                fold_end: None,
             });
         }
     }
@@ -4459,6 +4487,32 @@ fn body_to_lines(
     (lines, note)
 }
 
+/// Lines hidden by the active JSON object / array folds. The opening and
+/// matching closing bracket lines stay visible; only lines strictly between
+/// them are hidden (RES-02).
+fn fold_hidden_lines(lines: &[CodeLine], collapsed: &BTreeSet<String>) -> Vec<bool> {
+    let mut hidden = vec![false; lines.len()];
+    if collapsed.is_empty() {
+        return hidden;
+    }
+    for (idx, line) in lines.iter().enumerate() {
+        let Some(end) = line.fold_end else {
+            continue;
+        };
+        let Some(path) = line.json.as_ref().map(|meta| meta.path.as_str()) else {
+            continue;
+        };
+        if !collapsed.contains(path) {
+            continue;
+        }
+        let stop = end.min(lines.len());
+        for flag in hidden.iter_mut().take(stop).skip(idx + 1) {
+            *flag = true;
+        }
+    }
+    hidden
+}
+
 fn code_line_text(line: &CodeLine) -> String {
     let mut out = String::new();
     for tok in &line.toks {
@@ -4476,6 +4530,7 @@ fn raw_lines(text: &str, t: &Tokens) -> Vec<CodeLine> {
                 color: t.code_fg,
             }],
             json: None,
+            fold_end: None,
         })
         .collect()
 }
@@ -4534,6 +4589,7 @@ fn wrap_code_lines(
                                 indent: cur_indent,
                                 toks: std::mem::take(&mut cur_toks),
                                 json: None,
+                                fold_end: None,
                             },
                             continuation,
                             visual_start,
@@ -4561,6 +4617,7 @@ fn wrap_code_lines(
                     indent: cur_indent,
                     toks: cur_toks,
                     json: None,
+                    fold_end: None,
                 },
                 continuation,
                 visual_start,
@@ -4588,13 +4645,21 @@ fn wrap_columns(view: &ResponseViewData, sidebar_width: f32) -> usize {
     let font_size = view.font_size.clamp(10, 18) as f32;
     let char_w = (font_size * 0.62).max(6.0);
     // Window is a fixed 1568px: subtract the sidebar width, response padding
-    // (40), gutter (40) and inner breathing room (28). Horizontal layout
+    // (40), code gutter and inner breathing room (28). Horizontal layout
     // also takes away the request pane and the split divider (8).
     let avail = if view.layout == ResponseLayout::Horizontal {
-        (1568.0_f32 - sidebar_width - 8.0 - view.horizontal_split as f32 - 40.0 - 40.0 - 28.0)
-            .max(260.0)
+        (
+            1568.0_f32
+                - sidebar_width
+                - 8.0
+                - view.horizontal_split as f32
+                - 40.0
+                - CODE_GUTTER_WIDTH
+                - 28.0
+        )
+        .max(260.0)
     } else {
-        (1568.0_f32 - sidebar_width - 40.0 - 40.0 - 28.0).max(420.0)
+        (1568.0_f32 - sidebar_width - 40.0 - CODE_GUTTER_WIDTH - 28.0).max(420.0)
     };
     ((avail / char_w).floor() as usize).max(24)
 }
@@ -4680,6 +4745,7 @@ fn code_scroll(
     marks: Option<&[Vec<(usize, usize, bool)>]>,
     scroll: Option<&ScrollHandle>,
     sidebar_width: f32,
+    collapsed: Option<&BTreeSet<String>>,
     cx: &mut Context<ApilogueApp>,
 ) -> AnyElement {
     let t = *t;
@@ -4705,8 +4771,27 @@ fn code_scroll(
         );
     }
     let visual_lines = visual_lines_for(lines, view, sidebar_width);
+    let hidden = collapsed
+        .map(|set| fold_hidden_lines(lines, set))
+        .unwrap_or_else(|| vec![false; lines.len()]);
     for (vis_idx, visual) in visual_lines.iter().enumerate() {
+        if hidden
+            .get(visual.source_line)
+            .copied()
+            .unwrap_or(false)
+        {
+            continue;
+        }
         let line = &visual.line;
+        let fold_info = collapsed.and_then(|set| {
+            if visual.line_no.is_none() {
+                return None;
+            }
+            let source = lines.get(visual.source_line)?;
+            let end = source.fold_end?;
+            let meta = source.json.as_ref()?;
+            Some((meta.path.clone(), set.contains(&meta.path), end))
+        });
         let visible_ranges: Vec<(usize, usize, bool)> = marks
             .and_then(|all| all.get(visual.source_line))
             .map(|ranges| {
@@ -4822,6 +4907,21 @@ fn code_scroll(
                 }
             }
         }
+        if let Some((_, true, end)) = &fold_info {
+            let hidden_count = end.saturating_sub(visual.source_line + 1);
+            code_row = code_row.child(
+                div()
+                    .flex_none()
+                    .ml(px(8.))
+                    .px(px(6.))
+                    .h(px((line_h - 6.0).max(16.)))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .bg(t.panel_2)
+                    .child(normal(format!("… {hidden_count} 行"), 10., t.text_faint)),
+            );
+        }
         let gutter_text = if visual.continuation {
             "↪".to_string()
         } else {
@@ -4854,29 +4954,62 @@ fn code_scroll(
                 }),
             );
         }
-        list = list.child(
-            line_row
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(40.))
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .pr(px(9.))
-                        .bg(t.code_gutter)
-                        .border_r_1()
-                        .border_color(t.line)
-                        .child(mono(
-                            gutter_text,
-                            gutter_font,
-                            t.text_faint,
-                            FontWeight::NORMAL,
-                        )),
-                )
-                .child(code_row),
-        );
+        let mut gutter = div()
+            .relative()
+            .flex_none()
+            .w(px(CODE_GUTTER_WIDTH))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_end()
+            .pr(px(9.))
+            .bg(t.code_gutter)
+            .border_r_1()
+            .border_color(t.line);
+        if let Some((path, folded, _)) = fold_info {
+            gutter = gutter.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "response-fold-{}",
+                        visual.source_line
+                    )))
+                    .absolute()
+                    .left(px(3.))
+                    .top(px(0.))
+                    .w(px(16.))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.panel_2))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_response_fold(&path, cx);
+                    }))
+                    .child(icon(
+                        if folded {
+                            Ic::ChevRight
+                        } else {
+                            Ic::ChevDown
+                        },
+                        if folded {
+                            t.accent_text
+                        } else {
+                            t.text_faint
+                        },
+                        11.,
+                    )),
+            );
+        }
+        gutter = gutter.child(mono(
+            gutter_text,
+            gutter_font,
+            t.text_faint,
+            FontWeight::NORMAL,
+        ));
+        list = list.child(line_row.child(gutter).child(code_row));
     }
     if let Some(note) = note {
         list = list.child(
@@ -5100,6 +5233,11 @@ fn success_panel(
                     },
                     Some(&app.response_scroll_handle),
                     app.sidebar_width as f32,
+                    if search_query.is_empty() {
+                        Some(&app.response_collapsed_folds)
+                    } else {
+                        None
+                    },
                     cx,
                 )
             }
@@ -5328,6 +5466,7 @@ fn sample_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
                     None,
                     None,
                     app.sidebar_width as f32,
+                    None,
                     cx,
                 )
             } else {
@@ -7672,4 +7811,61 @@ pub fn response_field_menu_overlay(
         )
         .child(panel)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    // Keep imports explicit: `use super::*` would pull gpui's `test` macro in.
+    use super::{body_to_lines, fold_hidden_lines};
+    use crate::theme::{tokens, ThemeMode};
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn pretty_json_folds_hide_nested_lines_by_jsonpath() {
+        let t = tokens(ThemeMode::Dark);
+        let raw = r#"{"user":{"name":"a","tags":["x","y"]},"count":1}"#;
+        let (lines, note) = body_to_lines(raw, &t, raw.len(), true);
+        assert!(note.is_none());
+        assert_eq!(lines.len(), 10);
+
+        let path_line = |path: &str| {
+            lines
+                .iter()
+                .position(|l| l.json.as_ref().is_some_and(|m| m.path == path))
+                .unwrap_or_else(|| panic!("missing path {path}"))
+        };
+        let root = path_line("$");
+        let user = path_line("$.user");
+        let tags = path_line("$.user.tags");
+        assert_eq!(lines[root].fold_end, Some(9));
+        assert_eq!(lines[user].fold_end, Some(7));
+        assert_eq!(lines[tags].fold_end, Some(6));
+        assert!(lines[path_line("$.count")].fold_end.is_none());
+
+        // Collapsing the parent hides all nested children but keeps both
+        // opening and matching closing bracket lines visible.
+        let mut collapsed = BTreeSet::new();
+        collapsed.insert("$.user".to_string());
+        let hidden = fold_hidden_lines(&lines, &collapsed);
+        assert_eq!(
+            hidden,
+            vec![false, false, true, true, true, true, true, false, false, false]
+        );
+
+        // Collapsing only the nested array hides its two elements.
+        let mut only_tags = BTreeSet::new();
+        only_tags.insert("$.user.tags".to_string());
+        let hidden = fold_hidden_lines(&lines, &only_tags);
+        let visible: Vec<usize> = hidden
+            .iter()
+            .enumerate()
+            .filter(|(_, hidden)| !**hidden)
+            .map(|(idx, _)| idx)
+            .collect();
+        assert_eq!(visible, vec![0, 1, 2, 3, 6, 7, 8, 9]);
+
+        // Raw text / non-JSON views never get fold metadata.
+        let (raw_lines, _) = body_to_lines(raw, &t, raw.len(), false);
+        assert!(raw_lines.iter().all(|l| l.fold_end.is_none()));
+    }
 }
