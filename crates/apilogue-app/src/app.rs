@@ -21,7 +21,7 @@ use apilogue_storage::{
 use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 /// User-facing application version shown in the status bar and `.apilogue` bundles.
@@ -963,6 +963,14 @@ pub struct ApilogueApp {
     pub selected_snapshot: Option<String>,
     /// Whether the current response was just saved as a snapshot (strip hint).
     pub snapshot_saved: bool,
+    /// Whether the response comparison modal is open (RES-20, session only).
+    pub show_compare: bool,
+    /// Which comparison side is picking a source (None = not picking).
+    pub compare_picking: Option<CompareSide>,
+    /// Left/base comparison source id (`"current"` or snapshot id).
+    pub compare_left: Option<String>,
+    /// Right/compare comparison source id (`"current"` or snapshot id).
+    pub compare_right: Option<String>,
     /// Whether the recycle bin modal is open (session only).
     pub show_trash: bool,
     /// Feedback banner inside the recycle bin modal (success, message).
@@ -1780,6 +1788,10 @@ impl ApilogueApp {
             show_snapshots: false,
             selected_snapshot: None,
             snapshot_saved: false,
+            show_compare: false,
+            compare_picking: None,
+            compare_left: None,
+            compare_right: None,
             show_trash: false,
             trash_feedback: None,
             tree_filter_input,
@@ -6723,6 +6735,8 @@ impl ApilogueApp {
     /// Open the saved snapshots modal (RES-16).
     pub fn open_snapshots(&mut self, cx: &mut Context<Self>) {
         self.show_snapshots = true;
+        self.show_compare = false;
+        self.compare_picking = None;
         self.show_response_view = false;
         self.show_charset_menu = false;
         self.context_menu = None;
@@ -6770,6 +6784,117 @@ impl ApilogueApp {
         self.selected_snapshot = None;
         self.persist(cx);
         cx.notify();
+    }
+
+    /// Whether a comparison source id resolves to a response (RES-20).
+    pub fn compare_source_available(&self, id: &str) -> bool {
+        if id == "current" {
+            matches!(self.response, ResponseState::Success(_))
+        } else {
+            self.snapshots.iter().any(|s| s.id == id)
+        }
+    }
+
+    /// Resolve a comparison source into `(display_label, body_text)` (RES-20).
+    pub fn comparison_source(&self, id: &str) -> Option<(String, String)> {
+        if id == "current" {
+            if let ResponseState::Success(data) = &self.response {
+                return Some((
+                    format!("当前响应 · {}", data.status),
+                    data.body_text.clone(),
+                ));
+            }
+            return None;
+        }
+        self.snapshots.iter().find(|s| s.id == id).map(|snap| {
+            (
+                format!("快照 · {}（{}）", snap.name, snap.saved_at),
+                snap.response.body_text.clone(),
+            )
+        })
+    }
+
+    /// Open the response comparison modal (RES-20).
+    pub fn open_compare(&mut self, cx: &mut Context<Self>) {
+        self.show_compare = true;
+        self.show_snapshots = false;
+        self.show_charset_menu = false;
+        self.show_response_view = false;
+        self.context_menu = None;
+        self.show_tab_menu = false;
+        self.compare_picking = None;
+        let left_ok = self
+            .compare_left
+            .as_deref()
+            .is_some_and(|id| self.compare_source_available(id));
+        let right_ok = self
+            .compare_right
+            .as_deref()
+            .is_some_and(|id| self.compare_source_available(id));
+        if left_ok && right_ok {
+            cx.notify();
+            return;
+        }
+        self.compare_left = None;
+        self.compare_right = None;
+        let has_current = matches!(self.response, ResponseState::Success(_));
+        let first_snapshot = self.snapshots.first().map(|s| s.id.clone());
+        let second_snapshot = self.snapshots.get(1).map(|s| s.id.clone());
+        if let (Some(older), Some(newer)) = (second_snapshot, first_snapshot.clone()) {
+            self.compare_left = Some(older);
+            self.compare_right = Some(newer);
+        } else if has_current && first_snapshot.is_some() {
+            self.compare_left = Some("current".to_string());
+            self.compare_right = first_snapshot;
+        } else if let Some(only) = first_snapshot {
+            self.compare_left = Some(only);
+        } else if has_current {
+            self.compare_left = Some("current".to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn close_compare(&mut self, cx: &mut Context<Self>) {
+        if self.show_compare {
+            self.show_compare = false;
+            self.compare_picking = None;
+            cx.notify();
+        }
+    }
+
+    pub fn open_compare_picker(&mut self, side: CompareSide, cx: &mut Context<Self>) {
+        self.compare_picking = Some(side);
+        cx.notify();
+    }
+
+    pub fn cancel_compare_picker(&mut self, cx: &mut Context<Self>) {
+        if self.compare_picking.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn select_compare_source(
+        &mut self,
+        side: CompareSide,
+        source: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.compare_source_available(&source) {
+            return;
+        }
+        match side {
+            CompareSide::Left => self.compare_left = Some(source),
+            CompareSide::Right => self.compare_right = Some(source),
+        }
+        self.compare_picking = None;
+        cx.notify();
+    }
+
+    pub fn swap_compare_sides(&mut self, cx: &mut Context<Self>) {
+        if self.compare_left.is_some() || self.compare_right.is_some() {
+            std::mem::swap(&mut self.compare_left, &mut self.compare_right);
+            cx.notify();
+        }
     }
 
     /// Copy the raw response headers (status line + headers) to the clipboard.
@@ -7581,6 +7706,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let compare_modal = if self.show_compare {
+            Some(screens::compare::compare_modal(self, &t, cx))
+        } else {
+            None
+        };
 
         let mut root = div()
             .id("app-root")
@@ -7624,6 +7754,13 @@ impl Render for ApilogueApp {
                         } else if this.show_snapshots {
                             cx.stop_propagation();
                             this.close_snapshots(cx);
+                        } else if this.show_compare {
+                            cx.stop_propagation();
+                            if this.compare_picking.is_some() {
+                                this.cancel_compare_picker(cx);
+                            } else {
+                                this.close_compare(cx);
+                            }
                         } else if this.show_tab_menu {
                             cx.stop_propagation();
                             this.close_tab_menu(cx);
@@ -7692,6 +7829,9 @@ impl Render for ApilogueApp {
             root = root.child(modal);
         }
         if let Some(modal) = snapshots_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = compare_modal {
             root = root.child(modal);
         }
         root
@@ -8398,6 +8538,254 @@ pub fn make_response_snapshot(
             elapsed_ms: data.elapsed_ms.min(u64::MAX as u128) as u64,
         },
     }
+}
+
+/// Which side of the response comparison is being picked (RES-20).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CompareSide {
+    Left,
+    Right,
+}
+
+/// One field-level difference between two comparison responses (RES-20).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffKind {
+    Added,
+    Removed,
+    Changed,
+}
+
+/// A single field-level diff entry (RES-20).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffEntry {
+    pub path: String,
+    pub kind: DiffKind,
+    pub left: Option<String>,
+    pub right: Option<String>,
+}
+
+/// Result of comparing two response bodies (RES-20).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResponseDiff {
+    pub entries: Vec<DiffEntry>,
+    pub added: usize,
+    pub removed: usize,
+    pub changed: usize,
+    /// Set when bodies were compared as text lines (non-JSON) or clipped.
+    pub note: Option<String>,
+}
+
+const MAX_DIFF_BODY_CHARS: usize = 200_000;
+const MAX_DIFF_VALUE_CHARS: usize = 320;
+
+fn clip_diff_input(text: &str) -> (String, bool) {
+    if text.chars().count() <= MAX_DIFF_BODY_CHARS {
+        (text.to_string(), false)
+    } else {
+        (
+            text.chars().take(MAX_DIFF_BODY_CHARS).collect(),
+            true,
+        )
+    }
+}
+
+fn truncate_diff_text(text: &str) -> String {
+    if text.chars().count() > MAX_DIFF_VALUE_CHARS {
+        let mut out: String = text.chars().take(MAX_DIFF_VALUE_CHARS).collect();
+        out.push('…');
+        out
+    } else {
+        text.to_string()
+    }
+}
+
+fn format_diff_value(value: &serde_json::Value) -> String {
+    let text = serde_json::to_string(value).unwrap_or_else(|_| "null".to_string());
+    truncate_diff_text(&text)
+}
+
+fn json_path_child(base: &str, key: &str) -> String {
+    let simple = !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if simple {
+        format!("{base}.{key}")
+    } else {
+        format!(
+            "{base}[{}]",
+            serde_json::to_string(key).unwrap_or_else(|_| format!("\"{key}\""))
+        )
+    }
+}
+
+fn diff_json_values(
+    path: &str,
+    left: &serde_json::Value,
+    right: &serde_json::Value,
+    entries: &mut Vec<DiffEntry>,
+    depth: usize,
+) {
+    if left == right {
+        return;
+    }
+    if depth > 64 {
+        entries.push(DiffEntry {
+            path: path.to_string(),
+            kind: DiffKind::Changed,
+            left: Some(format_diff_value(left)),
+            right: Some(format_diff_value(right)),
+        });
+        return;
+    }
+    match (left, right) {
+        (serde_json::Value::Object(l), serde_json::Value::Object(r)) => {
+            let keys: BTreeSet<&String> = l.keys().chain(r.keys()).collect();
+            for key in keys {
+                let child = json_path_child(path, key);
+                match (l.get(key), r.get(key)) {
+                    (Some(lv), Some(rv)) => {
+                        diff_json_values(&child, lv, rv, entries, depth + 1)
+                    }
+                    (Some(lv), None) => entries.push(DiffEntry {
+                        path: child,
+                        kind: DiffKind::Removed,
+                        left: Some(format_diff_value(lv)),
+                        right: None,
+                    }),
+                    (None, Some(rv)) => entries.push(DiffEntry {
+                        path: child,
+                        kind: DiffKind::Added,
+                        left: None,
+                        right: Some(format_diff_value(rv)),
+                    }),
+                    (None, None) => {}
+                }
+            }
+        }
+        (serde_json::Value::Array(l), serde_json::Value::Array(r)) => {
+            for idx in 0..l.len().max(r.len()) {
+                let child = format!("{path}[{idx}]");
+                match (l.get(idx), r.get(idx)) {
+                    (Some(lv), Some(rv)) => {
+                        diff_json_values(&child, lv, rv, entries, depth + 1)
+                    }
+                    (Some(lv), None) => entries.push(DiffEntry {
+                        path: child,
+                        kind: DiffKind::Removed,
+                        left: Some(format_diff_value(lv)),
+                        right: None,
+                    }),
+                    (None, Some(rv)) => entries.push(DiffEntry {
+                        path: child,
+                        kind: DiffKind::Added,
+                        left: None,
+                        right: Some(format_diff_value(rv)),
+                    }),
+                    (None, None) => {}
+                }
+            }
+        }
+        _ => entries.push(DiffEntry {
+            path: path.to_string(),
+            kind: DiffKind::Changed,
+            left: Some(format_diff_value(left)),
+            right: Some(format_diff_value(right)),
+        }),
+    }
+}
+
+fn diff_text_lines(left: &str, right: &str) -> Vec<DiffEntry> {
+    let left_lines: Vec<&str> = left.lines().take(300).collect();
+    let right_lines: Vec<&str> = right.lines().take(300).collect();
+    let n = left_lines.len();
+    let m = right_lines.len();
+    let mut dp = vec![vec![0u16; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if left_lines[i] == right_lines[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    let mut entries = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if left_lines[i] == right_lines[j] {
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            entries.push(DiffEntry {
+                path: format!("第 {} 行（文本）", i + 1),
+                kind: DiffKind::Removed,
+                left: Some(truncate_diff_text(left_lines[i])),
+                right: None,
+            });
+            i += 1;
+        } else {
+            entries.push(DiffEntry {
+                path: format!("第 {} 行（文本）", j + 1),
+                kind: DiffKind::Added,
+                left: None,
+                right: Some(truncate_diff_text(right_lines[j])),
+            });
+            j += 1;
+        }
+    }
+    while i < n {
+        entries.push(DiffEntry {
+            path: format!("第 {} 行（文本）", i + 1),
+            kind: DiffKind::Removed,
+            left: Some(truncate_diff_text(left_lines[i])),
+            right: None,
+        });
+        i += 1;
+    }
+    while j < m {
+        entries.push(DiffEntry {
+            path: format!("第 {} 行（文本）", j + 1),
+            kind: DiffKind::Added,
+            left: None,
+            right: Some(truncate_diff_text(right_lines[j])),
+        });
+        j += 1;
+    }
+    entries
+}
+
+/// Compare two response bodies field-by-field (JSON), falling back to a text
+/// line diff when either body is not valid JSON (RES-20).
+pub fn diff_response_bodies(left_body: &str, right_body: &str) -> ResponseDiff {
+    let (left, left_clipped) = clip_diff_input(left_body);
+    let (right, right_clipped) = clip_diff_input(right_body);
+    let mut diff = ResponseDiff::default();
+    match (
+        serde_json::from_str::<serde_json::Value>(&left),
+        serde_json::from_str::<serde_json::Value>(&right),
+    ) {
+        (Ok(lv), Ok(rv)) => {
+            diff_json_values("$", &lv, &rv, &mut diff.entries, 0);
+            if left_clipped || right_clipped {
+                diff.note = Some(format!(
+                    "响应体超过 {MAX_DIFF_BODY_CHARS} 字符，仅对比前 {MAX_DIFF_BODY_CHARS} 字符"
+                ));
+            }
+        }
+        _ => {
+            diff.entries = diff_text_lines(&left, &right);
+            diff.note = Some("响应体不是合法 JSON，已按文本行对比（最多 300 行）".to_string());
+        }
+    }
+    for entry in &diff.entries {
+        match entry.kind {
+            DiffKind::Added => diff.added += 1,
+            DiffKind::Removed => diff.removed += 1,
+            DiffKind::Changed => diff.changed += 1,
+        }
+    }
+    diff
 }
 
 /// Manual response decoding choices (RES-18). `"auto"` follows Content-Type.
@@ -9502,17 +9890,17 @@ mod tests {
         build_runner_html_report, build_runner_junit_report, build_runner_report,
         collection_to_postman, compose_script, curl_name_from_url, default_collections,
         default_open_tabs, describe_auth, collection_matches_filter, describe_bundle_summary,
-        effective_request_auth, ensure_import_folder, favorite_first_order, folder_matches_filter,
-        folder_path_names, format_raw_headers, header_exists, hex_dump, history_matches,
-        history_request_name, html_preview_text, inherited_scripts_for_request,
+        diff_response_bodies, effective_request_auth, ensure_import_folder, favorite_first_order,
+        folder_matches_filter, folder_path_names, format_raw_headers, header_exists, hex_dump,
+        history_matches, history_request_name, html_preview_text, inherited_scripts_for_request,
         locate_response_match, make_response_snapshot, merge_dotenv_vars, merge_variable_scopes,
         move_selection_index, next_response_match, next_tab_index, normalized_response_view,
         normalized_sidebar_width, parse_headers_text, parse_runner_delay,
         postman_auth_to_auth_data, postman_collection_file_name, postman_environment_file_name,
         request_in, request_matches_filter, response_match_ranges, response_search_analysis,
         restore_draft, restore_trashed_entry_into, search_workspace, AuthKind, AuthLocation,
-        HistoryEntry, RunResult, SNAPSHOT_MAX_BODY_CHARS, SearchAction, SearchKind, SidebarTab,
-        VariableData,
+        DiffKind, HistoryEntry, RunResult, SNAPSHOT_MAX_BODY_CHARS, SearchAction, SearchKind,
+        SidebarTab, VariableData,
     };
     use apilogue_storage::{BundleApplySummary, EnvironmentData, FolderData};
     use apilogue_core::{
@@ -11093,6 +11481,55 @@ mod tests {
             snap.response.body_text.chars().count(),
             SNAPSHOT_MAX_BODY_CHARS
         );
+    }
+
+    #[test]
+    fn response_diff_reports_added_removed_and_changed_json_fields() {
+        let left =
+            r#"{"user":{"name":"Alice","role":"admin"},"items":[1,2],"old":true,"same":"x"}"#;
+        let right = r#"{"user":{"name":"Bob","role":"admin","email":"b@example.com"},"items":[1,2,3],"same":"x"}"#;
+        let diff = diff_response_bodies(left, right);
+        assert!(diff.note.is_none(), "{:?}", diff.note);
+        assert_eq!(diff.added, 2);
+        assert_eq!(diff.removed, 1);
+        assert_eq!(diff.changed, 1);
+        assert_eq!(diff.entries.len(), 4);
+        let find = |path: &str| diff.entries.iter().find(|e| e.path == path).unwrap();
+        let name = find("$.user.name");
+        assert_eq!(name.kind, DiffKind::Changed);
+        assert_eq!(name.left.as_deref(), Some("\"Alice\""));
+        assert_eq!(name.right.as_deref(), Some("\"Bob\""));
+        let email = find("$.user.email");
+        assert_eq!(email.kind, DiffKind::Added);
+        assert_eq!(email.left, None);
+        assert_eq!(email.right.as_deref(), Some("\"b@example.com\""));
+        let item = find("$.items[2]");
+        assert_eq!(item.kind, DiffKind::Added);
+        assert_eq!(item.right.as_deref(), Some("3"));
+        let old = find("$.old");
+        assert_eq!(old.kind, DiffKind::Removed);
+        assert_eq!(old.left.as_deref(), Some("true"));
+        assert_eq!(old.right, None);
+        assert!(diff
+            .entries
+            .iter()
+            .all(|e| e.path != "$.same" && e.path != "$.user.role"));
+
+        assert!(diff_response_bodies(left, left).entries.is_empty());
+
+        // Non-JSON bodies fall back to a text line diff.
+        let text_diff = diff_response_bodies("alpha\nbeta", "alpha\ngamma\nbeta");
+        assert!(text_diff
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("文本行"));
+        assert_eq!(text_diff.added, 1);
+        assert_eq!(text_diff.removed, 0);
+        assert!(text_diff
+            .entries
+            .iter()
+            .any(|e| e.kind == DiffKind::Added && e.right.as_deref() == Some("gamma")));
     }
 }
 

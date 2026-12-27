@@ -1,4 +1,5 @@
 pub mod appearance;
+pub mod compare;
 pub mod context_menu;
 pub mod environment;
 pub mod import;

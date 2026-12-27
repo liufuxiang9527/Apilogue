@@ -2998,6 +2998,14 @@ fn response_actions(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
                     t.panel_2,
                 )),
         )
+        .child(
+            div()
+                .id("res-compare")
+                .rounded(px(7.))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.open_compare(cx)))
+                .child(icon_btn(Ic::Diff, t.text_muted, 13., 24., t.panel_2)),
+        )
         .into_any_element()
 }
 
@@ -7305,6 +7313,11 @@ pub fn snapshots_modal(
     };
 
     let mut actions = row().gap(px(8.));
+    actions = actions.child(
+        button(&t, BtnKind::Soft, Some(Ic::Diff), "响应对比", 32., false)
+            .id("snapshots-compare")
+            .on_click(cx.listener(|this, _, _, cx| this.open_compare(cx))),
+    );
     if !app.snapshots.is_empty() {
         actions = actions.child(
             button(&t, BtnKind::DangerSoft, Some(Ic::Trash), "清空快照", 32., false)
