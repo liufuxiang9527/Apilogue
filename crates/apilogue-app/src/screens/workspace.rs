@@ -8,7 +8,8 @@ use crate::app::{
     AuthKind, AuthLocation, BodyMode, CollectionModalTab, ContextMenuTarget, DragItem,
     MainScreen, RESPONSE_CHARSET_OPTIONS, PendingAction, RenameTarget, RequestBodyKind,
     RequestTab, ResponseFieldCopy, ResponseState, ResponseTab, SNAPSHOT_MAX_BODY_CHARS,
-    ScriptTarget, SettingsTab, SidebarTab, SyncStatus, UnsavedChoice, VariableReferenceInfo, View,
+    ScriptTarget, SettingsTab, SidebarTab, SyncStatus, UnsavedChoice, VariableReferenceInfo,
+    View, variable_counts,
 };
 use apilogue_storage::{
     CollectionData, FolderData, HistoryEntry, RequestData, ResponseLayout, ResponseViewData,
@@ -8130,8 +8131,45 @@ fn collection_description_pane(app: &ApilogueApp, t: &Tokens) -> AnyElement {
         .into_any_element()
 }
 
+/// Scope tab inside the env quick viewer (ENV-13): active environment vs globals.
+fn env_scope_tab(
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    id: &'static str,
+    label: String,
+    active: bool,
+    show_globals: bool,
+) -> AnyElement {
+    let t = *t;
+    let base = row()
+        .id(id)
+        .h(px(25.))
+        .px(px(8.))
+        .gap(px(4.))
+        .items_center()
+        .rounded(px(6.))
+        .border_1()
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.set_env_menu_show_globals(show_globals, cx);
+        }));
+    let el = if active {
+        base.bg(t.accent_soft)
+            .border_color(t.accent_line)
+            .child(icon(Ic::Check, t.accent_text, 10.))
+            .child(semibold(label, 10.5, t.accent_text))
+    } else {
+        base.bg(t.input)
+            .border_color(t.line)
+            .hover(move |s| s.bg(t.panel_2))
+            .child(normal(label, 10.5, t.text_muted))
+    };
+    el.into_any_element()
+}
+
 /// Top-bar environment quick switcher + current variable value viewer
-/// (ENV-09). Anchored under the environment selector in the tab strip.
+/// (ENV-09) with an active-environment / Global Variables scope switch (ENV-13).
+/// Anchored under the environment selector in the tab strip.
 pub fn env_menu_overlay(
     app: &ApilogueApp,
     t: &Tokens,
@@ -8188,21 +8226,13 @@ pub fn env_menu_overlay(
         env_list = env_list.child(item);
     }
 
-    let active_env = app
-        .environments
-        .iter()
-        .find(|e| e.id == app.active_environment);
-    let variables = active_env
-        .map(|e| e.variables.as_slice())
-        .unwrap_or(&[]);
-    let non_empty = variables
-        .iter()
-        .filter(|v| !v.key.trim().is_empty())
-        .count();
-    let enabled_count = variables
-        .iter()
-        .filter(|v| v.enabled && !v.key.trim().is_empty())
-        .count();
+    let show_globals = app.env_menu_show_globals;
+    let env_vars = app.quick_viewer_variables(false, cx);
+    let global_vars = app.quick_viewer_variables(true, cx);
+    let env_counts = variable_counts(&env_vars);
+    let global_counts = variable_counts(&global_vars);
+    let viewer_vars = if show_globals { global_vars } else { env_vars };
+    let variables = viewer_vars.as_slice();
 
     let mut var_list = col().w_full().gap(px(1.));
     let mut shown_vars = 0usize;
@@ -8256,7 +8286,15 @@ pub fn env_menu_overlay(
                 .px(px(8.))
                 .py(px(14.))
                 .justify_center()
-                .child(normal("当前环境暂无变量，可前往环境页添加", 11., t.text_faint)),
+                .child(normal(
+                    if show_globals {
+                        "暂无全局变量，可点击右上角「编辑全局变量」添加"
+                    } else {
+                        "当前环境暂无变量，可前往环境页添加"
+                    },
+                    11.,
+                    t.text_faint,
+                )),
         );
     }
 
@@ -8284,6 +8322,41 @@ pub fn env_menu_overlay(
             .border_color(t.line)
             .child(icon(Ic::Eye, t.text_muted, 11.))
             .child(normal("显示 Secret", 10., t.text_muted))
+    };
+
+    let header_action: AnyElement = if show_globals {
+        div()
+            .id("env-menu-edit-globals")
+            .h(px(26.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.panel_2))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.show_env_menu = false;
+                this.go(View::Main(MainScreen::Environment), cx);
+                this.switch_to_globals(window, cx);
+            }))
+            .child(normal("编辑全局变量", 10.5, t.accent_text))
+            .into_any_element()
+    } else {
+        div()
+            .id("env-menu-manage")
+            .h(px(26.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.panel_2))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_env_menu = false;
+                this.go(View::Main(MainScreen::Environment), cx);
+            }))
+            .child(normal("管理环境", 10.5, t.accent_text))
+            .into_any_element()
     };
 
     let panel = col()
@@ -8329,22 +8402,7 @@ pub fn env_menu_overlay(
                     row()
                         .gap(px(4.))
                         .items_center()
-                        .child(
-                            div()
-                                .id("env-menu-manage")
-                                .h(px(26.))
-                                .px(px(8.))
-                                .flex()
-                                .items_center()
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(t.panel_2))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_env_menu = false;
-                                    this.go(View::Main(MainScreen::Environment), cx);
-                                }))
-                                .child(normal("管理环境", 10.5, t.accent_text)),
-                        )
+                        .child(header_action)
                         .child(
                             div()
                                 .id("env-menu-close")
@@ -8390,15 +8448,23 @@ pub fn env_menu_overlay(
                 .gap(px(8.))
                 .child(
                     row()
-                        .gap(px(6.))
+                        .gap(px(4.))
                         .items_center()
-                        .child(icon(Ic::Braces, t.text_muted, 12.))
-                        .child(semibold("当前变量值", 11.5, t.text_2))
-                        .child(tag(
+                        .child(env_scope_tab(
                             &t,
-                            t.text_muted,
-                            t.input,
-                            format!("{enabled_count}/{non_empty} 启用"),
+                            cx,
+                            "env-menu-tab-env",
+                            format!("环境变量 {}/{}", env_counts.0, env_counts.1),
+                            !show_globals,
+                            false,
+                        ))
+                        .child(env_scope_tab(
+                            &t,
+                            cx,
+                            "env-menu-tab-globals",
+                            format!("全局变量 {}/{}", global_counts.0, global_counts.1),
+                            show_globals,
+                            true,
                         )),
                 )
                 .child(
@@ -8427,7 +8493,15 @@ pub fn env_menu_overlay(
                 .px(px(12.))
                 .pt(px(7.))
                 .pb(px(9.))
-                .child(normal("生效顺序：全局 < 集合 < 当前环境", 10., t.text_faint))
+                .child(normal(
+                    if show_globals {
+                        "全局变量在所有环境可用，同名会被集合 / 环境覆盖"
+                    } else {
+                        "生效顺序：全局 < 集合 < 当前环境"
+                    },
+                    10.,
+                    t.text_faint,
+                ))
                 .child(normal("Esc 关闭", 10., t.text_faint)),
         );
 

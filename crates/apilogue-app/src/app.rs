@@ -1156,6 +1156,9 @@ pub struct ApilogueApp {
     pub show_env_menu: bool,
     /// Whether Secret values are revealed inside the environment quick viewer (session only).
     pub env_menu_reveal: bool,
+    /// Whether the quick viewer shows Global Variables instead of the active
+    /// environment's variables (ENV-13, session only).
+    pub env_menu_show_globals: bool,
     /// Inline rename state for the collection tree / environments.
     pub rename_target: Option<RenameTarget>,
     pub rename_input: Entity<InputState>,
@@ -2115,6 +2118,7 @@ impl ApilogueApp {
             show_tab_menu: false,
             show_env_menu: false,
             env_menu_reveal: false,
+            env_menu_show_globals: false,
             rename_target: None,
             rename_input,
             show_curl_import: false,
@@ -2582,6 +2586,7 @@ impl ApilogueApp {
         if self.show_env_menu {
             // Re-open masked every time so secrets are not exposed accidentally.
             self.env_menu_reveal = false;
+            self.env_menu_show_globals = false;
             self.show_tab_menu = false;
             self.show_response_view = false;
             self.context_menu = None;
@@ -2601,6 +2606,35 @@ impl ApilogueApp {
     pub fn toggle_env_menu_reveal(&mut self, cx: &mut Context<Self>) {
         self.env_menu_reveal = !self.env_menu_reveal;
         cx.notify();
+    }
+
+    /// Switch the quick viewer between active environment variables and Global
+    /// Variables (ENV-13).
+    pub fn set_env_menu_show_globals(&mut self, show_globals: bool, cx: &mut Context<Self>) {
+        if self.env_menu_show_globals != show_globals {
+            self.env_menu_show_globals = show_globals;
+            cx.notify();
+        }
+    }
+
+    /// Current variables for the quick viewer, reading the live edited scope so
+    /// unsaved edits on the environment page are reflected (ENV-09 / ENV-13).
+    pub fn quick_viewer_variables(&self, show_globals: bool, cx: &App) -> Vec<VariableData> {
+        if show_globals {
+            if self.viewing_global {
+                self.current_env_variables(cx)
+            } else {
+                self.globals.clone()
+            }
+        } else if self.viewing_global {
+            self.environments
+                .iter()
+                .find(|e| e.id == self.active_environment)
+                .map(|e| e.variables.clone())
+                .unwrap_or_default()
+        } else {
+            self.current_env_variables(cx)
+        }
     }
 
     pub fn add_collection(&mut self, cx: &mut Context<Self>) {
@@ -9110,6 +9144,7 @@ impl ApilogueApp {
         self.view = view;
         self.show_env_menu = false;
         self.env_menu_reveal = false;
+        self.env_menu_show_globals = false;
         cx.notify();
     }
 
@@ -11805,12 +11840,12 @@ fn merge_variable_scopes(
     globals
 }
 
-/// Enabled / total non-empty variable counts shown in the environment quick
-/// switcher (ENV-09).
-pub fn environment_variable_counts(env: &EnvironmentData) -> (usize, usize) {
+/// Enabled / total non-empty variable counts for any variable list (ENV-09 /
+/// ENV-13 quick viewer).
+pub fn variable_counts(variables: &[VariableData]) -> (usize, usize) {
     let mut total = 0usize;
     let mut enabled = 0usize;
-    for v in &env.variables {
+    for v in variables {
         if v.key.trim().is_empty() {
             continue;
         }
@@ -11820,6 +11855,12 @@ pub fn environment_variable_counts(env: &EnvironmentData) -> (usize, usize) {
         }
     }
     (enabled, total)
+}
+
+/// Enabled / total non-empty variable counts shown in the environment quick
+/// switcher (ENV-09).
+pub fn environment_variable_counts(env: &EnvironmentData) -> (usize, usize) {
+    variable_counts(&env.variables)
 }
 
 /// Display value for the environment quick variable viewer: Secret values are
@@ -12827,7 +12868,7 @@ mod tests {
         collection_variable_references, diff_response_bodies, effective_request_auth,
         ensure_import_folder, env_viewer_value, environment_variable_counts,
         execute_runner_request, expand_variable_references, favorite_first_order,
-        request_variable_names, template_variable_names,
+        request_variable_names, template_variable_names, variable_counts,
         find_replace_matches, find_replace_matches_checked, apply_find_replace,
         apply_find_replace_checked, FindCategory,
         folder_matches_filter, folder_path_names, format_raw_headers, header_exists, hex_dump,
@@ -15443,6 +15484,8 @@ mod tests {
             ],
         };
         assert_eq!(environment_variable_counts(&env), (2, 3));
+        assert_eq!(variable_counts(&env.variables), (2, 3));
+        assert_eq!(variable_counts(&[]), (0, 0));
         assert_eq!(env_viewer_value("s3cret", true, false), "••••••••");
         assert_eq!(env_viewer_value("s3cret", true, true), "s3cret");
         assert_eq!(env_viewer_value("", false, false), "（未填写）");
