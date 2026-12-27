@@ -3403,6 +3403,44 @@ fn body_mode_btn(
     .into_any_element()
 }
 
+fn fold_action_btn(
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    id: &'static str,
+    label: &'static str,
+    collapse: bool,
+) -> AnyElement {
+    let t = *t;
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(24.))
+        .px(px(7.))
+        .gap(px(4.))
+        .flex()
+        .items_center()
+        .rounded(px(6.))
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.line)
+        .cursor_pointer()
+        .hover(move |s| s.bg(t.panel_2))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if collapse {
+                this.collapse_all_response_folds(cx);
+            } else {
+                this.expand_all_response_folds(cx);
+            }
+        }))
+        .child(icon(
+            if collapse { Ic::ChevUp } else { Ic::ChevDown },
+            t.text_muted,
+            11.,
+        ))
+        .child(normal(label, 10.5, t.text_muted))
+        .into_any_element()
+}
+
 fn response_tools(
     app: &ApilogueApp,
     t: &Tokens,
@@ -3411,8 +3449,16 @@ fn response_tools(
 ) -> AnyElement {
     let t = *t;
     let query = app.response_search_input.read(cx).value().trim().to_string();
-    let mut cluster = row()
-        .gap(px(4.))
+    let can_fold = app.response_tab == ResponseTab::Body
+        && app.body_mode == BodyMode::Pretty
+        && matches!(app.response, ResponseState::Success(_));
+    let mut cluster = row().gap(px(4.));
+    if can_fold {
+        cluster = cluster
+            .child(fold_action_btn(&t, cx, "res-fold-all", "全部折叠", true))
+            .child(fold_action_btn(&t, cx, "res-expand-all", "全部展开", false));
+    }
+    cluster = cluster
         .child(
             row()
                 .w(px(if app.response_view.layout == ResponseLayout::Horizontal {
@@ -5255,6 +5301,22 @@ fn response_search_lines(app: &ApilogueApp) -> Option<Vec<CodeLine>> {
 /// Plain text of each searchable response line (RES-19).
 pub(crate) fn response_search_line_texts(app: &ApilogueApp) -> Option<Vec<String>> {
     response_search_lines(app).map(|lines| lines.iter().map(code_line_text).collect())
+}
+
+fn collect_fold_paths(lines: &[CodeLine]) -> Vec<String> {
+    lines
+        .iter()
+        .filter(|line| line.fold_end.is_some())
+        .filter_map(|line| line.fold_path.clone())
+        .collect()
+}
+
+/// All foldable JSONPath / XML element keys in the current Pretty response
+/// (used by the toolbar's collapse-all / expand-all actions).
+pub(crate) fn response_fold_paths(app: &ApilogueApp) -> Vec<String> {
+    response_search_lines(app)
+        .map(|lines| collect_fold_paths(&lines))
+        .unwrap_or_default()
 }
 
 /// Scroll the response body view so the visual row containing
@@ -8520,8 +8582,8 @@ pub fn response_field_menu_overlay(
 mod tests {
     // Keep imports explicit: `use super::*` would pull gpui's `test` macro in.
     use super::{
-        body_to_lines, code_line_text, display_code_lines, fold_hidden_lines, page_window,
-        visible_source_indices, RESPONSE_PAGE_SIZE,
+        body_to_lines, code_line_text, collect_fold_paths, display_code_lines,
+        fold_hidden_lines, page_window, visible_source_indices, RESPONSE_PAGE_SIZE,
     };
     use crate::theme::{tokens, ThemeMode};
     use std::collections::BTreeSet;
@@ -8547,6 +8609,10 @@ mod tests {
         assert_eq!(lines[user].fold_end, Some(7));
         assert_eq!(lines[tags].fold_end, Some(6));
         assert!(lines[path_line("$.count")].fold_end.is_none());
+        assert_eq!(
+            collect_fold_paths(&lines),
+            vec!["$".to_string(), "$.user".to_string(), "$.user.tags".to_string()]
+        );
 
         // Collapsing the parent hides all nested children but keeps both
         // opening and matching closing bracket lines visible.

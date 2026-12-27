@@ -378,6 +378,7 @@ pub enum ConfirmAction {
     DeleteCollection(String),
     DeleteFolder(String),
     DeleteRequest(String),
+    DeleteEnvironment(String),
     DeleteSnapshot(String),
     ClearSnapshots,
     ClearHistory,
@@ -3964,6 +3965,7 @@ impl ApilogueApp {
             .cloned()
         else {
             self.collection_export_feedback = Some((false, "找不到要导出的集合".into()));
+            self.push_toast(ToastTone::Error, "导出集合失败：找不到要导出的集合", cx);
             cx.notify();
             return;
         };
@@ -3985,10 +3987,12 @@ impl ApilogueApp {
                                     path.display()
                                 ),
                             ));
+                            this.push_toast(ToastTone::Success, "已导出 Postman 集合", cx);
                         }
                         Err(err) => {
                             this.collection_export_feedback =
                                 Some((false, format!("导出集合失败：{err}")));
+                            this.push_toast(ToastTone::Error, "导出 Postman 集合失败", cx);
                         }
                     }
                     cx.notify();
@@ -4293,6 +4297,7 @@ impl ApilogueApp {
             Err(err) => {
                 self.show_bundle_export = false;
                 self.bundle_feedback = Some((false, err));
+                self.push_toast(ToastTone::Error, "导出配置数据包失败", cx);
                 cx.notify();
                 return;
             }
@@ -4319,11 +4324,13 @@ impl ApilogueApp {
                             }
                             msg.push('）');
                             this.bundle_feedback = Some((true, msg));
+                            this.push_toast(ToastTone::Success, "配置数据包已导出", cx);
                         }
                         Err(err) => {
                             this.show_bundle_export = false;
                             this.bundle_feedback =
                                 Some((false, format!("导出配置数据包失败：{err}")));
+                            this.push_toast(ToastTone::Error, "导出配置数据包失败", cx);
                         }
                     }
                     cx.notify();
@@ -4751,14 +4758,20 @@ impl ApilogueApp {
             if let Ok(Ok(Some(path))) = rx.await {
                 let _ = this.update_in(cx, |this, _window, cx| {
                     match std::fs::write(&path, report.as_bytes()) {
-                        Ok(_) => this.push_runner_log(
-                            RunnerLogKind::Ok,
-                            format!("{label} 报告已导出：{}", path.display()),
-                        ),
-                        Err(err) => this.push_runner_log(
-                            RunnerLogKind::Fail,
-                            format!("{label} 报告导出失败：{err}"),
-                        ),
+                        Ok(_) => {
+                            this.push_runner_log(
+                                RunnerLogKind::Ok,
+                                format!("{label} 报告已导出：{}", path.display()),
+                            );
+                            this.push_toast(ToastTone::Success, format!("{label} 报告已导出"), cx);
+                        }
+                        Err(err) => {
+                            this.push_runner_log(
+                                RunnerLogKind::Fail,
+                                format!("{label} 报告导出失败：{err}"),
+                            );
+                            this.push_toast(ToastTone::Error, format!("{label} 报告导出失败"), cx);
+                        }
                     }
                     cx.notify();
                 });
@@ -6390,7 +6403,30 @@ impl ApilogueApp {
     }
 
     /// Delete an environment (the last remaining one cannot be deleted).
-    pub fn delete_environment(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn delete_environment(&mut self, id: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.environments.len() <= 1 {
+            return;
+        }
+        let Some(env) = self.environments.iter().find(|e| e.id == id) else {
+            return;
+        };
+        let name = env.name.clone();
+        let count = env.variables.len();
+        let message = if count == 0 {
+            format!("将删除环境「{name}」及其变量，此操作无法撤销。")
+        } else {
+            format!("将删除环境「{name}」及其 {count} 个变量，此操作无法撤销。")
+        };
+        self.open_confirm(
+            ConfirmAction::DeleteEnvironment(id.to_string()),
+            "删除环境？",
+            message,
+            "删除环境",
+            cx,
+        );
+    }
+
+    fn delete_environment_now(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.environments.len() <= 1 {
             return;
         }
@@ -6942,6 +6978,28 @@ impl ApilogueApp {
         }
     }
 
+    /// Collapse every foldable node in the Pretty response and return to page 1.
+    pub fn collapse_all_response_folds(&mut self, cx: &mut Context<Self>) {
+        let paths = crate::screens::workspace::response_fold_paths(self);
+        if paths.is_empty() {
+            self.push_toast(ToastTone::Info, "当前响应没有可折叠节点", cx);
+            return;
+        }
+        self.response_collapsed_folds = paths.into_iter().collect();
+        self.response_page = 0;
+        self.response_scroll_handle.scroll_to_top_of_item(0);
+        cx.notify();
+    }
+
+    /// Expand every collapsed node in the Pretty response.
+    pub fn expand_all_response_folds(&mut self, cx: &mut Context<Self>) {
+        if self.response_collapsed_folds.is_empty() {
+            return;
+        }
+        self.response_collapsed_folds.clear();
+        cx.notify();
+    }
+
     /// Collapse / expand a JSON object or array in the Pretty response body
     /// (RES-02). Folds are stored by JSONPath so nested toggles stay stable.
     pub fn toggle_response_fold(&mut self, path: &str, cx: &mut Context<Self>) {
@@ -7409,6 +7467,7 @@ impl ApilogueApp {
             ConfirmAction::DeleteCollection(_)
             | ConfirmAction::DeleteFolder(_)
             | ConfirmAction::DeleteRequest(_) => "已移入回收站",
+            ConfirmAction::DeleteEnvironment(_) => "已删除环境",
             ConfirmAction::DeleteSnapshot(_) => "已删除快照",
             ConfirmAction::ClearSnapshots => "已清空全部快照",
             ConfirmAction::ClearHistory => "已清空请求历史",
@@ -7421,6 +7480,9 @@ impl ApilogueApp {
             }
             ConfirmAction::DeleteFolder(id) => self.delete_folder_now(&id, window, cx),
             ConfirmAction::DeleteRequest(id) => self.delete_request_now(&id, window, cx),
+            ConfirmAction::DeleteEnvironment(id) => {
+                self.delete_environment_now(&id, window, cx)
+            }
             ConfirmAction::DeleteSnapshot(id) => self.delete_snapshot_now(&id, cx),
             ConfirmAction::ClearSnapshots => self.clear_snapshots_now(cx),
             ConfirmAction::ClearHistory => self.clear_history_now(cx),
