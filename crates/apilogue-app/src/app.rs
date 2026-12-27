@@ -916,6 +916,46 @@ pub const DYNAMIC_VARIABLE_NAMES: &[&str] = &[
     "$randomPhoneNumber",
 ];
 
+/// Result of resolving which scope wins for a variable key (ENV-11).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VariableScopeResolution {
+    pub key: String,
+    /// `"Environment"` / `"Collection"` / `"Global"` / `"Dynamic"` / `"未定义"`.
+    pub scope: &'static str,
+    pub detail: String,
+    pub value: String,
+    pub secret: bool,
+    /// Lower-priority scopes that also define the key and are shadowed.
+    pub overridden: Vec<&'static str>,
+}
+
+/// Pick the highest-priority scope among Environment > Collection > Global and
+/// report lower scopes that were shadowed (ENV-11).
+pub fn resolve_scope_precedence(
+    environment: Option<(String, bool)>,
+    collection: Option<(String, bool)>,
+    global: Option<(String, bool)>,
+) -> Option<(&'static str, (String, bool), Vec<&'static str>)> {
+    if let Some(value) = environment {
+        let mut overridden = Vec::new();
+        if collection.is_some() {
+            overridden.push("Collection");
+        }
+        if global.is_some() {
+            overridden.push("Global");
+        }
+        return Some(("Environment", value, overridden));
+    }
+    if let Some(value) = collection {
+        let mut overridden = Vec::new();
+        if global.is_some() {
+            overridden.push("Global");
+        }
+        return Some(("Collection", value, overridden));
+    }
+    global.map(|value| ("Global", value, Vec::new()))
+}
+
 /// One candidate shown by the `{{` variable autocomplete popup (ENV-06).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VariableCompletionItem {
@@ -1135,6 +1175,8 @@ pub struct ApilogueApp {
     /// Active `{{` variable autocomplete popup (ENV-06, session only).
     pub var_completion: Option<VariableCompletionState>,
     pub var_completion_scroll: ScrollHandle,
+    /// Environment page scope-resolution probe input (ENV-11, session only).
+    pub scope_probe_input: Entity<InputState>,
     /// Editable Path Variables rows (derived from `:name` in the URL path, REQ-04).
     pub path_rows: Vec<PathRow>,
     /// Editable Query Params rows (two-way synced with `url_input`).
@@ -1984,6 +2026,19 @@ impl ApilogueApp {
                 }
             },
         );
+        let scope_probe_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入变量名查看最终命中…")
+        });
+        let scope_probe_sub = cx.subscribe_in(
+            &scope_probe_input,
+            window,
+            |_this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        form_subs.push(scope_probe_sub);
         let cookie_filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("按名称 / 域名 / 路径筛选 Cookie")
         });
@@ -2213,6 +2268,7 @@ impl ApilogueApp {
             env_batch_error: None,
             var_completion: None,
             var_completion_scroll: ScrollHandle::new(),
+            scope_probe_input,
             path_rows: Vec::new(),
             param_rows: Vec::new(),
             auth_kind,
@@ -7114,6 +7170,102 @@ impl ApilogueApp {
             }
         }
         defs
+    }
+
+    /// Resolve which scope would win for a variable key in the current request
+    /// context: Environment > Collection > Global > Dynamic > undefined, with
+    /// shadowed lower scopes listed (ENV-11).
+    pub fn resolve_variable_scope(&self, raw_key: &str, cx: &App) -> VariableScopeResolution {
+        let key = raw_key.trim();
+        if key.is_empty() {
+            return VariableScopeResolution {
+                key: String::new(),
+                scope: "未定义",
+                detail: "输入变量名查看最终命中作用域".to_string(),
+                value: String::new(),
+                secret: false,
+                overridden: Vec::new(),
+            };
+        }
+        let env_match: Option<(String, bool)> = if self.viewing_global {
+            self.environments
+                .iter()
+                .find(|e| e.id == self.active_environment)
+                .and_then(|env| {
+                    env.variables
+                        .iter()
+                        .find(|v| {
+                            v.enabled && !v.key.trim().is_empty() && v.key.trim() == key
+                        })
+                        .map(|v| (v.value.clone(), v.secret))
+                })
+        } else {
+            self.env_rows
+                .iter()
+                .find(|row| {
+                    let k = row.key.read(cx).value();
+                    row.enabled && k.trim() == key
+                })
+                .map(|row| (row.value.read(cx).value().to_string(), row.secret))
+        };
+        let col_match: Option<(String, bool)> = self.active_collection().and_then(|col| {
+            col.variables
+                .iter()
+                .find(|v| v.enabled && !v.key.trim().is_empty() && v.key.trim() == key)
+                .map(|v| (v.value.clone(), v.secret))
+        });
+        let global_match: Option<(String, bool)> = if self.viewing_global {
+            self.env_rows
+                .iter()
+                .find(|row| {
+                    let k = row.key.read(cx).value();
+                    row.enabled && k.trim() == key
+                })
+                .map(|row| (row.value.read(cx).value().to_string(), row.secret))
+        } else {
+            self.globals
+                .iter()
+                .find(|v| v.enabled && !v.key.trim().is_empty() && v.key.trim() == key)
+                .map(|v| (v.value.clone(), v.secret))
+        };
+        if let Some((scope, (value, secret), overridden)) =
+            resolve_scope_precedence(env_match, col_match, global_match)
+        {
+            let detail = match scope {
+                "Environment" => self.active_env_name(),
+                "Collection" => self
+                    .active_collection()
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| "（无集合）".to_string()),
+                _ => "全局变量".to_string(),
+            };
+            VariableScopeResolution {
+                key: key.to_string(),
+                scope,
+                detail,
+                value,
+                secret,
+                overridden,
+            }
+        } else if DYNAMIC_VARIABLE_NAMES.contains(&key) {
+            VariableScopeResolution {
+                key: key.to_string(),
+                scope: "Dynamic",
+                detail: "内置动态变量".to_string(),
+                value: "发送时自动生成".to_string(),
+                secret: false,
+                overridden: Vec::new(),
+            }
+        } else {
+            VariableScopeResolution {
+                key: key.to_string(),
+                scope: "未定义",
+                detail: "未命中任何作用域".to_string(),
+                value: String::new(),
+                secret: false,
+                overridden: Vec::new(),
+            }
+        }
     }
 
     /// Viable variables for `{{` autocomplete: effective environment / collection
@@ -13791,7 +13943,7 @@ mod tests {
         ensure_import_folder, env_viewer_value, environment_variable_counts,
         execute_runner_request, expand_variable_references, favorite_first_order,
         detect_variable_completion, filter_variable_completions, request_variable_names,
-        template_variable_names, variable_counts, VariableCompletionItem,
+        resolve_scope_precedence, template_variable_names, variable_counts, VariableCompletionItem,
         find_replace_matches, find_replace_matches_checked, apply_find_replace,
         apply_find_replace_checked, FindCategory,
         folder_matches_filter, folder_path_names, format_raw_headers, header_exists, hex_dump,
@@ -16702,6 +16854,34 @@ mod tests {
         let guid: Vec<&str> = guid_hits.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(guid, vec!["$guid"]);
         assert!(filter_variable_completions(&items, "zzz").is_empty());
+    }
+
+    #[test]
+    fn scope_precedence_prefers_environment_then_collection_then_global() {
+        let env = Some(("env-value".to_string(), true));
+        let coll = Some(("coll-value".to_string(), false));
+        let global = Some(("global-value".to_string(), false));
+        let (scope, (value, secret), overridden) =
+            resolve_scope_precedence(env.clone(), coll.clone(), global.clone()).unwrap();
+        assert_eq!(scope, "Environment");
+        assert_eq!(value, "env-value");
+        assert!(secret);
+        assert_eq!(overridden, vec!["Collection", "Global"]);
+
+        let (scope, (value, secret), overridden) =
+            resolve_scope_precedence(None, coll.clone(), global.clone()).unwrap();
+        assert_eq!(scope, "Collection");
+        assert_eq!(value, "coll-value");
+        assert!(!secret);
+        assert_eq!(overridden, vec!["Global"]);
+
+        let (scope, (value, _), overridden) =
+            resolve_scope_precedence(None, None, global).unwrap();
+        assert_eq!(scope, "Global");
+        assert_eq!(value, "global-value");
+        assert!(overridden.is_empty());
+
+        assert!(resolve_scope_precedence(None, None, None).is_none());
     }
 
     #[test]

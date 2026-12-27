@@ -566,14 +566,18 @@ fn main_area(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> An
         .child(variables_card(app, &t, cx, enabled, total))
         .child(
             col()
+                .id("env-right-scroll")
                 .flex_none()
                 .w(px(322.))
                 .min_w(px(322.))
                 .max_w(px(322.))
                 .h_full()
+                .overflow_y_scroll()
                 .gap(px(12.))
                 .child(scope_card(
+                    app,
                     &t,
+                    cx,
                     &env_name,
                     env_enabled,
                     global_enabled,
@@ -920,13 +924,28 @@ fn variables_card(
 }
 
 fn scope_card(
+    app: &ApilogueApp,
     t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
     env_name: &str,
     env_enabled: usize,
     global_enabled: usize,
     viewing_global: bool,
 ) -> AnyElement {
     let t = *t;
+    let collection_name = app
+        .active_collection()
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| "无集合".to_string());
+    let collection_enabled = app
+        .active_collection()
+        .map(|c| {
+            c.variables
+                .iter()
+                .filter(|v| v.enabled && !v.key.trim().is_empty())
+                .count()
+        })
+        .unwrap_or(0);
     let item = |rank: &'static str,
                 name: &'static str,
                 src: String,
@@ -979,7 +998,14 @@ fn scope_card(
                     !viewing_global,
                     false,
                 ))
-                .child(item("4", "Collection", "用户服务".into(), "2".into(), false, false))
+                .child(item(
+                    "4",
+                    "Collection",
+                    collection_name,
+                    collection_enabled.to_string(),
+                    false,
+                    collection_enabled == 0,
+                ))
                 .child(item(
                     "5",
                     "Global",
@@ -997,6 +1023,139 @@ fn scope_card(
                 .pb(px(10.))
                 .child(normal("同名变量按序号靠前者生效", 10.5, t.text_faint)),
         )
+        .child(div().mx(px(12.)).h(px(1.)).bg(t.line))
+        .child({
+            let probe_key = app.scope_probe_input.read(cx).value().trim().to_string();
+            let resolution = if probe_key.is_empty() {
+                None
+            } else {
+                Some(app.resolve_variable_scope(&probe_key, cx))
+            };
+            let mut block = col()
+                .px(px(12.))
+                .pt(px(10.))
+                .pb(px(12.))
+                .gap(px(7.))
+                .child(
+                    row()
+                        .gap(px(5.))
+                        .items_center()
+                        .child(icon(Ic::Search, t.text_faint, 11.))
+                        .child(normal("作用域解析预览", 10.5, t.text_faint)),
+                )
+                .child(
+                    row()
+                        .h(px(32.))
+                        .px(px(8.))
+                        .gap(px(6.))
+                        .rounded(px(7.))
+                        .bg(t.input)
+                        .border_1()
+                        .border_color(t.line)
+                        .child(icon(Ic::Braces, t.text_faint, 11.))
+                        .child(
+                            div().flex_1().min_w(px(0.)).child(
+                                Input::new(&app.scope_probe_input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .focus_bordered(false)
+                                    .h(px(28.))
+                                    .w_full()
+                                    .text_size(px(11.5))
+                                    .text_color(t.text),
+                            ),
+                        ),
+                );
+            match resolution {
+                None => {
+                    block = block.child(paragraph(
+                        "输入变量名即可查看最终命中的作用域、当前值与是否覆盖了低优先级同名变量。",
+                        10.,
+                        t.text_faint,
+                    ));
+                }
+                Some(res) if res.scope == "未定义" => {
+                    block = block.child(
+                        row()
+                            .items_start()
+                            .gap(px(6.))
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(7.))
+                            .bg(t.warn_soft)
+                            .border_1()
+                            .border_color(t.line)
+                            .child(icon(Ic::Alert, t.warn_text, 12.))
+                            .child(
+                                div().flex_1().min_w(px(0.)).child(paragraph(
+                                    format!(
+                                        "未命中任何作用域：{{{{{}}}}} 发送时将保留原文并提示未定义。",
+                                        res.key
+                                    ),
+                                    10.5,
+                                    t.warn_text,
+                                )),
+                            ),
+                    );
+                }
+                Some(res) => {
+                    let fg = t.accent_text;
+                    let display = if res.secret {
+                        "••••••••（Secret 已掩码）".to_string()
+                    } else if res.value.is_empty() {
+                        "（未填写）".to_string()
+                    } else {
+                        res.value.clone()
+                    };
+                    let mut box_el = col()
+                        .gap(px(4.))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(7.))
+                        .bg(t.accent_soft)
+                        .border_1()
+                        .border_color(t.accent_line)
+                        .child(
+                            row()
+                                .gap(px(5.))
+                                .items_center()
+                                .child(icon(Ic::Check, fg, 11.))
+                                .child(semibold(
+                                    format!("{} · {}", res.scope, res.detail),
+                                    10.5,
+                                    fg,
+                                ))
+                                .child(div().flex_1())
+                                .child(tag(
+                                    &t,
+                                    if res.secret { t.warn_text } else { fg },
+                                    if res.secret { t.warn_soft } else { t.panel },
+                                    if res.secret { "Secret" } else { "命中" },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .child(format!("{} = {}", res.key, display))
+                                .text_size(px(10.5))
+                                .text_color(t.text_2)
+                                .font_family(MONO_FONT)
+                                .line_height(relative(1.4)),
+                        );
+                    if !res.overridden.is_empty() {
+                        box_el = box_el.child(paragraph(
+                            format!(
+                                "同名变量在 {} 中也有定义，已被当前作用域覆盖。",
+                                res.overridden.join("、")
+                            ),
+                            10.,
+                            t.text_faint,
+                        ));
+                    }
+                    block = block.child(box_el);
+                }
+            }
+            block
+        })
         .into_any_element()
 }
 
