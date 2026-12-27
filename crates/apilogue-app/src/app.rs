@@ -14,7 +14,7 @@ use apilogue_storage::{
     apply_bundle, bundle_from_state, bundle_to_json, parse_bundle_json, AppStateData, AuthData,
     BundleApplySummary, BundleData, BundleExportOptions, BundleImportMode, CollectionData,
     EnvironmentData, FolderData, FormFieldData, HistoryEntry, RequestData, RequestDraftData,
-    ResponseViewData, RunnerConfigData, VariableData, WebDavData, MAX_HISTORY,
+    ResponseLayout, ResponseViewData, RunnerConfigData, VariableData, WebDavData, MAX_HISTORY,
 };
 use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -846,6 +846,8 @@ pub struct ApilogueApp {
     pub response_view: ResponseViewData,
     /// Whether the response view settings popover is open (session only).
     pub show_response_view: bool,
+    /// Whether the request/response split divider is being dragged (UX-02).
+    pub dragging_split: bool,
     pub sidebar_tab: SidebarTab,
     pub response: ResponseState,
     /// Test results / console output from the latest Pre-request + Tests run.
@@ -1611,6 +1613,7 @@ impl ApilogueApp {
             body_mode: BodyMode::Pretty,
             response_view: normalized_response_view(saved.response_view),
             show_response_view: false,
+            dragging_split: false,
             sidebar_tab: SidebarTab::Collections,
             response: ResponseState::Sample,
             test_results: Vec::new(),
@@ -6183,6 +6186,56 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    /// Toggle the request / response split direction (UX-02).
+    pub fn toggle_response_layout(&mut self, cx: &mut Context<Self>) {
+        self.response_view.layout = match self.response_view.layout {
+            ResponseLayout::Vertical => ResponseLayout::Horizontal,
+            ResponseLayout::Horizontal => ResponseLayout::Vertical,
+        };
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Start dragging the request / response split divider (UX-02).
+    pub fn begin_split_drag(&mut self, cx: &mut Context<Self>) {
+        self.dragging_split = true;
+        self.show_response_view = false;
+        self.context_menu = None;
+        cx.notify();
+    }
+
+    /// Update split size while dragging; coordinates are window-local pixels.
+    pub fn update_split_drag(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        if !self.dragging_split {
+            return;
+        }
+        match self.response_view.layout {
+            ResponseLayout::Vertical => {
+                let height = ((y - 84.0).round() as i32).clamp(220, 640) as u32;
+                if height != self.response_view.vertical_split {
+                    self.response_view.vertical_split = height;
+                    cx.notify();
+                }
+            }
+            ResponseLayout::Horizontal => {
+                let width = ((x - 286.0).round() as i32).clamp(360, 600) as u32;
+                if width != self.response_view.horizontal_split {
+                    self.response_view.horizontal_split = width;
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// Finish a split drag and persist the new size (UX-02).
+    pub fn end_split_drag(&mut self, cx: &mut Context<Self>) {
+        if self.dragging_split {
+            self.dragging_split = false;
+            self.persist(cx);
+            cx.notify();
+        }
+    }
+
     /// Copy the raw response headers (status line + headers) to the clipboard.
     pub fn copy_response_headers(&mut self, cx: &mut Context<Self>) {
         let text = match &self.response {
@@ -7007,6 +7060,21 @@ impl Render for ApilogueApp {
                     }
                 },
             ))
+            .on_mouse_move(cx.listener(
+                |this, event: &gpui_kit::MouseMoveEvent, _window, cx| {
+                    if this.dragging_split {
+                        this.update_split_drag(
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                            cx,
+                        );
+                    }
+                },
+            ))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.end_split_drag(cx)),
+            )
             .child(titlebar)
             .child(div().flex_1().min_h_0().w_full().flex().flex_col().child(content))
             .child(statusbar);
@@ -8009,12 +8077,14 @@ fn restore_draft(collections: &mut [CollectionData], draft: &RequestDraftData) -
     false
 }
 
-/// Clamp persisted response viewer settings to supported values (RES-17).
+/// Clamp persisted response viewer settings to supported values (RES-17 / UX-02).
 fn normalized_response_view(mut view: ResponseViewData) -> ResponseViewData {
     if !(10..=18).contains(&view.font_size) {
         view.font_size = 12;
     }
     view.indent_width = if view.indent_width >= 4 { 4 } else { 2 };
+    view.vertical_split = view.vertical_split.clamp(220, 640);
+    view.horizontal_split = view.horizontal_split.clamp(360, 600);
     view
 }
 
@@ -8485,7 +8555,8 @@ mod tests {
         PostmanFormField, RequestSpec,
     };
     use apilogue_storage::{
-        AuthData, CollectionData, FormFieldData, RequestData, RequestDraftData, ResponseViewData,
+        AuthData, CollectionData, FormFieldData, RequestData, RequestDraftData, ResponseLayout,
+        ResponseViewData,
     };
     use std::collections::{BTreeMap, HashSet};
 
@@ -9680,19 +9751,30 @@ mod tests {
             wrap_lines: true,
             font_size: 14,
             indent_width: 4,
+            layout: ResponseLayout::Horizontal,
+            vertical_split: 420,
+            horizontal_split: 580,
         };
         assert_eq!(normalized_response_view(valid.clone()), valid);
         let fixed = normalized_response_view(ResponseViewData {
             wrap_lines: false,
             font_size: 99,
             indent_width: 3,
+            layout: ResponseLayout::Vertical,
+            vertical_split: 10,
+            horizontal_split: 9999,
         });
         assert_eq!(fixed.font_size, 12);
         assert_eq!(fixed.indent_width, 2);
+        assert_eq!(fixed.vertical_split, 220);
+        assert_eq!(fixed.horizontal_split, 600);
         let low = normalized_response_view(ResponseViewData {
             wrap_lines: false,
             font_size: 4,
             indent_width: 0,
+            layout: ResponseLayout::Vertical,
+            vertical_split: 640,
+            horizontal_split: 560,
         });
         assert_eq!(low.font_size, 12);
         assert_eq!(low.indent_width, 2);

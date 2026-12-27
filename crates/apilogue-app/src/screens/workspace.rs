@@ -7,7 +7,9 @@ use crate::app::{
     DragItem, MainScreen, PendingAction, RenameTarget, RequestBodyKind, RequestTab, ResponseState,
     ResponseTab, ScriptTarget, SettingsTab, SidebarTab, SyncStatus, UnsavedChoice, View,
 };
-use apilogue_storage::{CollectionData, FolderData, HistoryEntry, RequestData, ResponseViewData};
+use apilogue_storage::{
+    CollectionData, FolderData, HistoryEntry, RequestData, ResponseLayout, ResponseViewData,
+};
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
 use crate::ui::*;
@@ -1325,13 +1327,94 @@ fn request_leaf(
 
 fn main_panels(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
-    col()
-        .flex_1()
-        .min_w(px(0.))
-        .min_h(px(0.))
-        .child(request_panel(app, &t, cx))
-        .child(response_panel(app, &t, cx))
-        .into_any_element()
+    let vertical = app.response_view.layout == ResponseLayout::Vertical;
+    let size = if vertical {
+        app.response_view.vertical_split as f32
+    } else {
+        app.response_view.horizontal_split as f32
+    };
+    let dragging = app.dragging_split;
+    let divider: AnyElement = if vertical {
+        div()
+            .id("workspace-split-divider")
+            .flex_none()
+            .w_full()
+            .h(px(8.))
+            .cursor_row_resize()
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(move |s| s.bg(t.panel_2))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.begin_split_drag(cx);
+                }),
+            )
+            .child(
+                div()
+                    .w(px(48.))
+                    .h(px(3.))
+                    .rounded(px(2.))
+                    .bg(if dragging { t.accent } else { t.line_3 }),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .id("workspace-split-divider")
+            .flex_none()
+            .h_full()
+            .w(px(8.))
+            .cursor_col_resize()
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(move |s| s.bg(t.panel_2))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.begin_split_drag(cx);
+                }),
+            )
+            .child(
+                div()
+                    .h(px(48.))
+                    .w(px(3.))
+                    .rounded(px(2.))
+                    .bg(if dragging { t.accent } else { t.line_3 }),
+            )
+            .into_any_element()
+    };
+    let req = request_panel(app, &t, cx, app.response_view.layout, size);
+    if vertical {
+        col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .child(req)
+            .child(divider)
+            .child(response_panel(app, &t, cx))
+            .into_any_element()
+    } else {
+        row()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .child(req)
+            .child(divider)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .min_h(px(0.))
+                    .h_full()
+                    .flex()
+                    .child(response_panel(app, &t, cx)),
+            )
+            .into_any_element()
+    }
 }
 
 fn crumbs(app: &ApilogueApp, t: &Tokens) -> Div {
@@ -1403,7 +1486,13 @@ pub(crate) fn ui_method(m: CoreMethod) -> Method {
     }
 }
 
-fn request_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+fn request_panel(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    layout: ResponseLayout,
+    size: f32,
+) -> AnyElement {
     let t = *t;
     let method = app.method;
     let loading = matches!(app.response, ResponseState::Loading);
@@ -1603,12 +1692,16 @@ fn request_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
         RequestTab::Settings => settings_editor(app, &t, cx),
     };
 
-    col()
+    let base = col()
         .flex_none()
-        .h(px(384.))
-        .w_full()
         .pt(px(12.))
         .px(px(20.))
+        .overflow_hidden();
+    let sized = match layout {
+        ResponseLayout::Vertical => base.h(px(size)).w_full(),
+        ResponseLayout::Horizontal => base.w(px(size)).h_full(),
+    };
+    sized
         .child(crumbs(app, &t))
         .child(url_row)
         .child(tabs)
@@ -2754,9 +2847,9 @@ fn headers_editor(app: &ApilogueApp, t: &Tokens, header_count: usize) -> AnyElem
 fn response_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     match &app.response {
         ResponseState::Sample => sample_panel(app, t, cx),
-        ResponseState::Loading => loading_panel(t, cx),
+        ResponseState::Loading => loading_panel(app, t, cx),
         ResponseState::Success(data) => success_panel(app, t, data, cx),
-        ResponseState::Error(message) => error_panel(t, message, cx),
+        ResponseState::Error(message) => error_panel(app, t, message, cx),
     }
 }
 
@@ -2770,9 +2863,24 @@ fn status_tone(status: u16) -> Tone {
     }
 }
 
-fn response_actions(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+fn response_actions(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let vertical = app.response_view.layout == ResponseLayout::Vertical;
     row()
         .gap(px(1.))
+        .child(
+            div()
+                .id("response-layout-toggle")
+                .rounded(px(7.))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_response_layout(cx)))
+                .child(icon_btn(
+                    if vertical { Ic::SplitColumns } else { Ic::SplitRows },
+                    t.text_muted,
+                    13.,
+                    24.,
+                    t.panel_2,
+                )),
+        )
         .child(
             div()
                 .id("res-copy")
@@ -2793,7 +2901,7 @@ fn response_actions(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
         .into_any_element()
 }
 
-fn loading_panel(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+fn loading_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
     let head = row()
         .h(px(28.))
@@ -2802,7 +2910,7 @@ fn loading_panel(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
         .child(bold("响应", 13., t.text))
         .child(pill(&t, Tone::Neutral, Some(Ic::Refresh), "请求中…"))
         .child(div().flex_1())
-        .child(response_actions(&t, cx));
+        .child(response_actions(app, &t, cx));
     let body = div()
         .flex_1()
         .min_h(px(0.))
@@ -2836,7 +2944,7 @@ fn loading_panel(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
         .into_any_element()
 }
 
-fn error_panel(t: &Tokens, message: &str, cx: &mut Context<ApilogueApp>) -> AnyElement {
+fn error_panel(app: &ApilogueApp, t: &Tokens, message: &str, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
     let head = row()
         .h(px(28.))
@@ -2845,7 +2953,7 @@ fn error_panel(t: &Tokens, message: &str, cx: &mut Context<ApilogueApp>) -> AnyE
         .child(bold("响应", 13., t.text))
         .child(pill(&t, Tone::Danger, Some(Ic::Alert), "请求失败"))
         .child(div().flex_1())
-        .child(response_actions(&t, cx));
+        .child(response_actions(app, &t, cx));
     let body = div()
         .flex_1()
         .min_h(px(0.))
@@ -3182,7 +3290,11 @@ fn response_tools(
         )
         .child(
             row()
-                .w(px(170.))
+                .w(px(if app.response_view.layout == ResponseLayout::Horizontal {
+                    140.
+                } else {
+                    170.
+                }))
                 .h(px(26.))
                 .px(px(8.))
                 .gap(px(6.))
@@ -4269,7 +4381,7 @@ fn success_panel(
     if data.body_truncated {
         head = head.child(pill(&t, Tone::Warn, Some(Ic::Alert), "响应体已截断"));
     }
-    head = head.child(div().flex_1()).child(response_actions(&t, cx));
+    head = head.child(div().flex_1()).child(response_actions(app, &t, cx));
 
     let cookie_count = data
         .headers
@@ -4479,7 +4591,7 @@ fn sample_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
         .child(meta(&t, None, "1.24 KB", true))
         .child(meta(&t, None, "HTTP/1.1", true))
         .child(div().flex_1())
-        .child(response_actions(&t, cx));
+        .child(response_actions(app, &t, cx));
 
     let sub = row()
         .h(px(32.))

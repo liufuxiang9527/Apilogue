@@ -227,8 +227,19 @@ impl Default for AuthData {
 }
 
 /// Last-used collection runner configuration (RUN-14).
-/// Local response viewer preferences (RES-17): soft wrap, code font size and
-/// Pretty JSON indentation width.
+/// Request / response split direction (UX-02).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseLayout {
+    /// Request above response (default).
+    #[default]
+    Vertical,
+    /// Request left, response right.
+    Horizontal,
+}
+
+/// Local response viewer preferences (RES-17): soft wrap, code font size,
+/// Pretty JSON indentation width and the workspace split layout (UX-02).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ResponseViewData {
@@ -238,6 +249,12 @@ pub struct ResponseViewData {
     pub font_size: u32,
     /// Pretty JSON indentation width in spaces (2 or 4).
     pub indent_width: u32,
+    /// Request / response split direction.
+    pub layout: ResponseLayout,
+    /// Request pane height in vertical layout (pixels, 220–640).
+    pub vertical_split: u32,
+    /// Request pane width in horizontal layout (pixels, 360–820).
+    pub horizontal_split: u32,
 }
 
 impl Default for ResponseViewData {
@@ -246,6 +263,9 @@ impl Default for ResponseViewData {
             wrap_lines: false,
             font_size: 12,
             indent_width: 2,
+            layout: ResponseLayout::Vertical,
+            vertical_split: 384,
+            horizontal_split: 560,
         }
     }
 }
@@ -977,6 +997,9 @@ mod tests {
         assert!(!defaults.wrap_lines);
         assert_eq!(defaults.font_size, 12);
         assert_eq!(defaults.indent_width, 2);
+        assert_eq!(defaults.layout, ResponseLayout::Vertical);
+        assert_eq!(defaults.vertical_split, 384);
+        assert_eq!(defaults.horizontal_split, 560);
 
         let dir = temp_dir("response-view");
         let mut state = AppStateData::default();
@@ -984,6 +1007,9 @@ mod tests {
             wrap_lines: true,
             font_size: 14,
             indent_width: 4,
+            layout: ResponseLayout::Horizontal,
+            vertical_split: 420,
+            horizontal_split: 640,
         };
         save_state(&dir, &state).unwrap();
         let loaded = load_state(&dir).unwrap();
