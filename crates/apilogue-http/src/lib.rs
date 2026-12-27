@@ -15,7 +15,7 @@ use std::time::Instant;
 const MAX_REDIRECTS: usize = 10;
 
 /// Upper bound for the decompressed response body kept in memory (RES-11 /
-/// RES-18). Prevents gzip/deflate/brotli bombs and unbounded downloads from
+/// RES-18). Prevents gzip/deflate/brotli/zstd bombs and unbounded downloads from
 /// exhausting memory; bodies are streamed only up to this many bytes.
 pub const MAX_RESPONSE_BYTES: usize = 20 * 1024 * 1024;
 
@@ -116,7 +116,7 @@ fn client() -> &'static Client {
         Client::builder()
             .redirect(Policy::none())
             // RES-18: decompress manually so the wire size is measured and
-            // gzip/deflate/br bombs stay capped by `max_body_bytes`.
+            // gzip/deflate/br/zstd bombs stay capped by `max_body_bytes`.
             .no_gzip()
             .no_brotli()
             .no_deflate()
@@ -203,7 +203,7 @@ pub fn send_with_limit(
     if !headers.contains_key(reqwest::header::ACCEPT_ENCODING) {
         headers.insert(
             reqwest::header::ACCEPT_ENCODING,
-            HeaderValue::from_static("gzip, deflate, br"),
+            HeaderValue::from_static("gzip, deflate, br, zstd"),
         );
     }
     let mut current_url = req.url.clone();
@@ -304,8 +304,8 @@ pub fn send_with_limit(
             .unwrap_or_default();
         let charset_label = parse_charset(&content_type);
         // RES-18: read the encoded payload first (bounded), then decompress
-        // gzip / deflate / brotli manually with the same hard output cap so
-        // decompression bombs cannot allocate unbounded memory.
+        // gzip / deflate / brotli / zstd manually with the same hard output cap
+        // so decompression bombs cannot allocate unbounded memory.
         let mut reader = response.take(max_body_bytes as u64 + 1);
         let mut wire_bytes = Vec::new();
         reader.read_to_end(&mut wire_bytes).map_err(map_io_body_error)?;
@@ -564,6 +564,11 @@ fn decompress_bytes(
         }
         "br" => {
             let decoder = brotli::Decompressor::new(Cursor::new(input), 4096);
+            read_limited(decoder, limit)
+        }
+        "zstd" => {
+            let decoder = zstd::stream::read::Decoder::new(Cursor::new(input))
+                .map_err(|err| format!("ZSTD 解码器初始化失败：{err}"))?;
             read_limited(decoder, limit)
         }
         other => Err(format!("不支持的 Content-Encoding `{other}`")),
@@ -872,7 +877,7 @@ mod tests {
         assert_eq!(captured.header("accept"), Some("application/json"));
         assert_eq!(
             captured.header("accept-encoding"),
-            Some("gzip, deflate, br"),
+            Some("gzip, deflate, br, zstd"),
             "transport should request compressed responses by default"
         );
         assert_eq!(res.status, 200);
@@ -1041,7 +1046,7 @@ mod tests {
     }
 
     #[test]
-    fn deflate_brotli_and_unknown_encodings_are_handled_with_fallback() {
+    fn deflate_brotli_zstd_and_unknown_encodings_are_handled_with_fallback() {
         use flate2::write::{DeflateEncoder, ZlibEncoder};
         use flate2::Compression;
         use std::io::Write as _;
@@ -1100,25 +1105,62 @@ mod tests {
         assert_eq!(res.wire_bytes_len, br.len());
         assert_eq!(res.encodings, vec!["br".to_string()]);
 
-        // Unknown encoding (zstd) keeps raw bytes and reports a readable note.
-        let unsupported = b"zstd-not-supported";
+        // Zstandard (single frame).
+        let zstd_bytes = zstd::stream::encode_all(&plain[..], 3).unwrap();
         let (base, _rx, handle) = one_shot_server(raw_response(
             "HTTP/1.1 200 OK",
             &[ct, ("Content-Encoding", "zstd")],
-            unsupported,
+            &zstd_bytes,
         ));
         let res = send(&base_request(Method::Get, format!("{base}/zstd"))).unwrap();
         let _ = _rx.recv_timeout(Duration::from_secs(2));
         handle.join().unwrap();
-        assert_eq!(res.body_text, "zstd-not-supported");
-        assert_eq!(res.body_bytes, unsupported.to_vec());
+        assert_eq!(res.body_text, "compressed payload from server");
+        assert_eq!(res.wire_bytes_len, zstd_bytes.len());
+        assert_eq!(res.body_bytes_len, plain.len());
         assert_eq!(res.encodings, vec!["zstd".to_string()]);
+        assert!(res.encoding_note.is_none());
+
+        // Zstandard output is capped just like gzip / brotli (decompression bomb guard).
+        let big = vec![b'a'; 4096];
+        let big_zstd = zstd::stream::encode_all(&big[..], 3).unwrap();
+        let (capped, truncated) = decompress_bytes("zstd", &big_zstd, 512).unwrap();
+        assert_eq!(capped.len(), 512);
+        assert!(truncated);
+
+        // Unknown encoding (compress) keeps raw bytes and reports a readable note.
+        let unsupported = b"compress-not-supported";
+        let (base, _rx, handle) = one_shot_server(raw_response(
+            "HTTP/1.1 200 OK",
+            &[ct, ("Content-Encoding", "compress")],
+            unsupported,
+        ));
+        let res = send(&base_request(Method::Get, format!("{base}/compress"))).unwrap();
+        let _ = _rx.recv_timeout(Duration::from_secs(2));
+        handle.join().unwrap();
+        assert_eq!(res.body_text, "compress-not-supported");
+        assert_eq!(res.body_bytes, unsupported.to_vec());
+        assert_eq!(res.encodings, vec!["compress".to_string()]);
         assert_eq!(res.wire_bytes_len, unsupported.len());
         let note = res.encoding_note.expect("fallback note");
         assert!(
-            note.contains("ZSTD") && note.contains("回退原始字节"),
+            note.contains("COMPRESS") && note.contains("回退原始字节"),
             "{note}"
         );
+
+        // Corrupt zstd also falls back to the raw payload with a note.
+        let bad_zstd = b"not-really-zstd";
+        let (base, _rx, handle) = one_shot_server(raw_response(
+            "HTTP/1.1 200 OK",
+            &[ct, ("Content-Encoding", "zstd")],
+            bad_zstd,
+        ));
+        let res = send(&base_request(Method::Get, format!("{base}/bad-zstd"))).unwrap();
+        let _ = _rx.recv_timeout(Duration::from_secs(2));
+        handle.join().unwrap();
+        assert_eq!(res.body_bytes, bad_zstd.to_vec());
+        let note = res.encoding_note.expect("zstd failure note");
+        assert!(note.contains("ZSTD") && note.contains("回退原始字节"), "{note}");
 
         // Corrupt gzip likewise falls back to the raw payload.
         let corrupt = b"not-really-gzip";

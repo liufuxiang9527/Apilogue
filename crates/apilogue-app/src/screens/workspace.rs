@@ -2882,7 +2882,7 @@ fn settings_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>)
         .child(div().w_full().h(px(1.)).bg(t.line))
         .child(hint_text(
             &t,
-            "自动解压 gzip / deflate / br（默认开启） · TLS 证书校验始终开启 · HTTP 版本由服务器协商。",
+            "自动解压 gzip / deflate / br / zstd（默认开启） · TLS 证书校验始终开启 · HTTP 版本由服务器协商。",
         ));
 
     div()
