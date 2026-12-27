@@ -401,11 +401,7 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
                     .rounded(px(6.))
                     .cursor_pointer()
                     .hover(move |s| s.bg(t.panel_2))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.history.clear();
-                        this.persist(cx);
-                        cx.notify();
-                    }))
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_history(cx)))
                     .child(icon(Ic::Trash, t.text_faint, 11.))
                     .child(normal("清空", 11., t.text_faint))
                     .into_any_element()

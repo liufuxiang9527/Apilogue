@@ -371,6 +371,29 @@ pub fn workspace_shortcut(
     }
 }
 
+/// Destructive action waiting for confirmation in the shared confirm dialog
+/// (UX-11).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfirmAction {
+    DeleteCollection(String),
+    DeleteFolder(String),
+    DeleteRequest(String),
+    DeleteSnapshot(String),
+    ClearSnapshots,
+    ClearHistory,
+    PermanentlyDeleteTrash(String),
+    EmptyTrash,
+}
+
+/// State of the destructive-action confirmation modal (UX-11).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfirmDialogState {
+    pub title: String,
+    pub message: String,
+    pub confirm_label: String,
+    pub action: ConfirmAction,
+}
+
 /// What a right-click context menu was opened for (COL-05).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContextMenuTarget {
@@ -1036,7 +1059,10 @@ pub struct ApilogueApp {
     pub clean_request_snapshot: Option<RequestData>,
     /// Deferred action waiting for the unsaved-changes prompt (COL-08).
     pub pending_action: Option<PendingAction>,
+    /// Unsaved-changes prompt global state.
     pub show_unsaved_prompt: bool,
+    /// Active destructive-action confirmation dialog (UX-11, session only).
+    pub confirm_dialog: Option<ConfirmDialogState>,
     /// Whether the tab overflow menu is open (COL-07, session only).
     pub show_tab_menu: bool,
     /// Inline rename state for the collection tree / environments.
@@ -1894,6 +1920,7 @@ impl ApilogueApp {
             clean_request_snapshot,
             pending_action: None,
             show_unsaved_prompt: false,
+            confirm_dialog: None,
             show_tab_menu: false,
             rename_target: None,
             rename_input,
@@ -2343,7 +2370,30 @@ impl ApilogueApp {
         cx.notify();
     }
 
-    pub fn delete_collection(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn delete_collection(&mut self, id: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(collection) = self.collections.iter().find(|c| c.id == id) else {
+            return;
+        };
+        let name = collection.name.clone();
+        let requests = collection.requests.len();
+        let folders = collection.folders.len();
+        let message = if requests + folders == 0 {
+            format!("将把集合「{name}」移入回收站，可从回收站恢复。")
+        } else {
+            format!(
+                "将把集合「{name}」及其 {requests} 个请求、{folders} 个文件夹移入回收站，可从回收站恢复。"
+            )
+        };
+        self.open_confirm(
+            ConfirmAction::DeleteCollection(id.to_string()),
+            "删除集合？",
+            message,
+            "移入回收站",
+            cx,
+        );
+    }
+
+    fn delete_collection_now(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pos) = self.collections.iter().position(|c| c.id == id) else {
             return;
         };
@@ -2800,7 +2850,27 @@ impl ApilogueApp {
     }
 
     /// Delete a folder, its nested folders and every request inside them.
-    pub fn delete_folder(&mut self, folder_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn delete_folder(&mut self, folder_id: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some((name, collection_name)) = self.collections.iter().find_map(|c| {
+            c.folders
+                .iter()
+                .find(|f| f.id == folder_id)
+                .map(|f| (f.name.clone(), c.name.clone()))
+        }) else {
+            return;
+        };
+        self.open_confirm(
+            ConfirmAction::DeleteFolder(folder_id.to_string()),
+            "删除文件夹？",
+            format!(
+                "将把「{collection_name} / {name}」及其内部所有子文件夹与请求移入回收站，可从回收站恢复。"
+            ),
+            "移入回收站",
+            cx,
+        );
+    }
+
+    fn delete_folder_now(&mut self, folder_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ci) = self
             .collections
             .iter()
@@ -3182,7 +3252,25 @@ impl ApilogueApp {
         }
     }
 
-    pub fn delete_request(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn delete_request(&mut self, id: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some((name, collection_name)) = self.collections.iter().find_map(|c| {
+            c.requests
+                .iter()
+                .find(|r| r.id == id)
+                .map(|r| (r.name.clone(), c.name.clone()))
+        }) else {
+            return;
+        };
+        self.open_confirm(
+            ConfirmAction::DeleteRequest(id.to_string()),
+            "删除请求？",
+            format!("将把「{collection_name} / {name}」移入回收站，可从回收站恢复。"),
+            "移入回收站",
+            cx,
+        );
+    }
+
+    fn delete_request_now(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pos) = self
             .collections
             .iter()
@@ -3309,21 +3397,52 @@ impl ApilogueApp {
         cx.notify();
     }
 
-    /// Permanently remove one recycle-bin entry (COL-12).
+    /// Ask before permanently removing one recycle-bin entry (UX-11 / COL-12).
     pub fn permanently_delete_trash_entry(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index < self.trash.len() {
-            let entry = self.trash.remove(index);
-            self.trash_feedback = Some((
-                true,
-                format!("已永久删除{}「{}」", entry.kind.label(), entry.name),
-            ));
-            self.persist(cx);
-            cx.notify();
-        }
+        let Some(entry) = self.trash.get(index) else {
+            return;
+        };
+        let entry_id = entry.id.clone();
+        let kind = entry.kind.label();
+        let name = entry.name.clone();
+        self.open_confirm(
+            ConfirmAction::PermanentlyDeleteTrash(entry_id),
+            "永久删除？",
+            format!("将永久删除{kind}「{name}」，此操作无法撤销，也无法从回收站恢复。"),
+            "永久删除",
+            cx,
+        );
     }
 
-    /// Permanently clear the whole recycle bin (COL-12).
+    fn permanently_delete_trash_entry_now(&mut self, entry_id: &str, cx: &mut Context<Self>) {
+        let Some(index) = self.trash.iter().position(|e| e.id == entry_id) else {
+            return;
+        };
+        let entry = self.trash.remove(index);
+        self.trash_feedback = Some((
+            true,
+            format!("已永久删除{}「{}」", entry.kind.label(), entry.name),
+        ));
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Ask before permanently clearing the whole recycle bin (UX-11 / COL-12).
     pub fn empty_trash(&mut self, cx: &mut Context<Self>) {
+        let count = self.trash.len();
+        if count == 0 {
+            return;
+        }
+        self.open_confirm(
+            ConfirmAction::EmptyTrash,
+            "清空回收站？",
+            format!("将永久删除回收站中的 {count} 项内容，此操作无法撤销。"),
+            "清空回收站",
+            cx,
+        );
+    }
+
+    fn empty_trash_now(&mut self, cx: &mut Context<Self>) {
         if self.trash.is_empty() {
             return;
         }
@@ -4316,6 +4435,7 @@ impl ApilogueApp {
         self.context_menu = None;
         self.response_field_menu = None;
         self.show_response_view = false;
+        self.confirm_dialog = None;
         self.show_search = true;
         self.search_selected = 0;
         self.search_scroll_handle.scroll_to_item(0);
@@ -6885,8 +7005,22 @@ impl ApilogueApp {
         }
     }
 
-    /// Delete one saved snapshot (RES-16).
+    /// Ask before deleting one saved snapshot (UX-11 / RES-16).
     pub fn delete_snapshot(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(snap) = self.snapshots.iter().find(|s| s.id == id) else {
+            return;
+        };
+        let name = snap.name.clone();
+        self.open_confirm(
+            ConfirmAction::DeleteSnapshot(id.to_string()),
+            "删除快照？",
+            format!("将永久删除快照「{name}」（请求与响应详情），此操作无法撤销。"),
+            "删除快照",
+            cx,
+        );
+    }
+
+    fn delete_snapshot_now(&mut self, id: &str, cx: &mut Context<Self>) {
         self.snapshots.retain(|s| s.id != id);
         if self.selected_snapshot.as_deref() == Some(id) {
             self.selected_snapshot = self.snapshots.first().map(|s| s.id.clone());
@@ -6895,8 +7029,22 @@ impl ApilogueApp {
         cx.notify();
     }
 
-    /// Remove every saved snapshot (RES-16).
+    /// Ask before removing every saved snapshot (UX-11 / RES-16).
     pub fn clear_snapshots(&mut self, cx: &mut Context<Self>) {
+        let count = self.snapshots.len();
+        if count == 0 {
+            return;
+        }
+        self.open_confirm(
+            ConfirmAction::ClearSnapshots,
+            "清空全部快照？",
+            format!("将永久删除已保存的 {count} 个请求 / 响应快照，此操作无法撤销。"),
+            "清空快照",
+            cx,
+        );
+    }
+
+    fn clear_snapshots_now(&mut self, cx: &mut Context<Self>) {
         if self.snapshots.is_empty() {
             return;
         }
@@ -7078,6 +7226,7 @@ impl ApilogueApp {
         self.show_collection_scripts = false;
         self.context_menu = None;
         self.response_field_menu = None;
+        self.confirm_dialog = None;
         self.find_query_input
             .update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
@@ -7102,6 +7251,7 @@ impl ApilogueApp {
     fn workspace_shortcuts_blocked(&self) -> bool {
         self.show_update
             || self.show_unsaved_prompt
+            || self.confirm_dialog.is_some()
             || self.show_collection_scripts
             || self.show_curl_import
             || self.show_search
@@ -7127,6 +7277,76 @@ impl ApilogueApp {
     /// Save the active request + workspace state (`Ctrl+S`, UX-05). Clears the
     /// unsaved marker and marks the current auto draft obsolete.
     pub fn save_active_request(&mut self, cx: &mut Context<Self>) {
+        self.persist(cx);
+        cx.notify();
+    }
+
+    fn open_confirm(
+        &mut self,
+        action: ConfirmAction,
+        title: &str,
+        message: String,
+        confirm_label: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.show_tab_menu = false;
+        self.show_response_view = false;
+        self.response_field_menu = None;
+        self.confirm_dialog = Some(ConfirmDialogState {
+            title: title.to_string(),
+            message,
+            confirm_label: confirm_label.to_string(),
+            action,
+        });
+        cx.notify();
+    }
+
+    pub fn close_confirm(&mut self, cx: &mut Context<Self>) {
+        if self.confirm_dialog.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Execute the confirmed destructive action (UX-11).
+    pub fn confirm_accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.confirm_dialog.take() else {
+            return;
+        };
+        match dialog.action {
+            ConfirmAction::DeleteCollection(id) => {
+                self.delete_collection_now(&id, window, cx)
+            }
+            ConfirmAction::DeleteFolder(id) => self.delete_folder_now(&id, window, cx),
+            ConfirmAction::DeleteRequest(id) => self.delete_request_now(&id, window, cx),
+            ConfirmAction::DeleteSnapshot(id) => self.delete_snapshot_now(&id, cx),
+            ConfirmAction::ClearSnapshots => self.clear_snapshots_now(cx),
+            ConfirmAction::ClearHistory => self.clear_history_now(cx),
+            ConfirmAction::PermanentlyDeleteTrash(id) => {
+                self.permanently_delete_trash_entry_now(&id, cx)
+            }
+            ConfirmAction::EmptyTrash => self.empty_trash_now(cx),
+        }
+        cx.notify();
+    }
+
+    /// Ask before clearing all request history (UX-11).
+    pub fn clear_history(&mut self, cx: &mut Context<Self>) {
+        let count = self.history.len();
+        if count == 0 {
+            return;
+        }
+        self.open_confirm(
+            ConfirmAction::ClearHistory,
+            "清空请求历史？",
+            format!("将清空全部 {count} 条请求历史记录（含请求快照），此操作无法撤销。"),
+            "清空历史",
+            cx,
+        );
+    }
+
+    fn clear_history_now(&mut self, cx: &mut Context<Self>) {
+        self.history.clear();
         self.persist(cx);
         cx.notify();
     }
@@ -8007,6 +8227,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let confirm_modal = if self.confirm_dialog.is_some() {
+            Some(screens::confirm::confirm_modal(self, &t, cx))
+        } else {
+            None
+        };
 
         let mut root = div()
             .id("app-root")
@@ -8061,6 +8286,9 @@ impl Render for ApilogueApp {
                         if this.show_unsaved_prompt {
                             cx.stop_propagation();
                             this.cancel_unsaved(cx);
+                        } else if this.confirm_dialog.is_some() {
+                            cx.stop_propagation();
+                            this.close_confirm(cx);
                         } else if this.show_find_replace {
                             cx.stop_propagation();
                             this.close_find_replace(cx);
@@ -8163,6 +8391,9 @@ impl Render for ApilogueApp {
             root = root.child(modal);
         }
         if let Some(modal) = find_replace_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = confirm_modal {
             root = root.child(modal);
         }
         root
