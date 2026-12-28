@@ -1,6 +1,6 @@
 //! 05 · 导入与迁移（Postman Collection v2.0 / v2.1 真实解析、预览与导入）
 
-use crate::app::{postman_script_compat, ApilogueApp, ImportDone, ImportSource};
+use crate::app::{postman_script_compat, ApilogueApp, ImportDone, ImportJobStage, ImportSource};
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
 use crate::ui::*;
@@ -289,6 +289,39 @@ fn compat_row(
     r.into_any_element()
 }
 
+fn human_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn notice_box(msg: &str, t: &Tokens) -> AnyElement {
+    row()
+        .flex_none()
+        .items_start()
+        .mx(px(18.))
+        .mt(px(10.))
+        .px(px(10.))
+        .py(px(8.))
+        .gap(px(7.))
+        .rounded(px(8.))
+        .bg(t.panel_2)
+        .border_1()
+        .border_color(t.line)
+        .child(icon(Ic::Info, t.accent_text, 13.))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .child(paragraph(msg.to_string(), 11., t.text_muted)),
+        )
+        .into_any_element()
+}
+
 fn source_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let input = Input::new(&app.import_path_input)
         .appearance(false)
@@ -300,10 +333,30 @@ fn source_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
         .font_family(MONO_FONT)
         .text_color(t.text);
 
-    let status: AnyElement = if app.import_preview.is_some() {
+    let status: AnyElement = if let Some(job) = &app.import_job {
+        pill(
+            t,
+            Tone::Warn,
+            Some(Ic::Clock),
+            format!("解析中 {}%", job.percent),
+        )
+        .into_any_element()
+    } else if app.import_preview.is_some() {
         pill(t, Tone::Ok, Some(Ic::Check), "解析成功").into_any_element()
     } else {
         div().into_any_element()
+    };
+
+    let action_button: AnyElement = if app.import_job.is_some() {
+        button(t, BtnKind::DangerSoft, Some(Ic::Close), "取消解析", 34., true)
+            .id("import-cancel-job")
+            .on_click(cx.listener(|this, _, _, cx| this.cancel_import_job(cx)))
+            .into_any_element()
+    } else {
+        button(t, BtnKind::Primary, Some(Ic::Search), "读取并预览", 34., true)
+            .id("import-preview-btn")
+            .on_click(cx.listener(|this, _, _, cx| this.preview_postman_file(cx)))
+            .into_any_element()
     };
 
     let (file_title, file_hint) = match app.import_source {
@@ -359,15 +412,86 @@ fn source_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                             this.pick_import_file(window, cx)
                         })),
                 )
-                .child(
-                    button(t, BtnKind::Primary, Some(Ic::Search), "读取并预览", 34., true)
-                        .id("import-preview-btn")
-                        .on_click(cx.listener(|this, _, _, cx| this.preview_postman_file(cx))),
-                ),
+                .child(action_button),
         )
         .child(
             div().child(normal(file_hint, 10.5, t.text_faint)),
         );
+    if let Some(job) = &app.import_job {
+        let stage_label = job.stage.label();
+        let source_label = match job.source {
+            ImportSource::Postman => "Postman Collection",
+            ImportSource::OpenApi => "OpenAPI / Swagger",
+        };
+        let filled = ((job.percent as usize * 40 + 99) / 100).clamp(1, 40);
+        let mut bar = row().w_full().h(px(6.)).gap(px(3.));
+        for i in 0..40 {
+            bar = bar.child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .rounded(px(2.))
+                    .bg(if i < filled { t.accent } else { t.line }),
+            );
+        }
+        let detail = match job.stage {
+            ImportJobStage::Reading => {
+                if job.total_bytes > 0 {
+                    format!(
+                        "已读取 {} / {} · 后台读取中，不阻塞界面；可随时取消",
+                        human_bytes(job.bytes_read),
+                        human_bytes(job.total_bytes)
+                    )
+                } else {
+                    "正在打开文件并读取内容…".to_string()
+                }
+            }
+            ImportJobStage::Parsing => format!(
+                "已读取 {} · 正在后台解析 {}，不阻塞界面；可随时取消",
+                human_bytes(job.total_bytes),
+                source_label
+            ),
+            ImportJobStage::Building => {
+                "正在整理请求 / 文件夹 / 脚本并生成预览…".to_string()
+            }
+        };
+        card = card.child(
+            col()
+                .gap(px(6.))
+                .p(px(9.))
+                .rounded(px(8.))
+                .bg(t.panel_2)
+                .border_1()
+                .border_color(t.line)
+                .child(
+                    row()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            row()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(icon(Ic::Clock, t.accent_text, 12.))
+                                .child(semibold(stage_label, 11.5, t.text))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .child(normal(job.file_name.clone(), 10.5, t.text_muted).truncate()),
+                                ),
+                        )
+                        .child(mono(
+                            format!("{}%", job.percent),
+                            11.,
+                            t.accent_text,
+                            FontWeight::SEMIBOLD,
+                        )),
+                )
+                .child(bar)
+                .child(div().min_w(px(0.)).child(paragraph(detail, 10., t.text_muted))),
+        );
+    }
     if let Some(preview) = &app.import_preview {
         card = card.child(
             row()
@@ -919,6 +1043,9 @@ fn dialog_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
         middle = middle.child(done_view(done, t, cx));
     } else {
         middle = middle.child(source_card(app, t, cx));
+        if let Some(notice) = &app.import_notice {
+            middle = middle.child(notice_box(notice, t));
+        }
         if let Some(err) = &app.import_error {
             middle = middle.child(error_box(err, t));
         }

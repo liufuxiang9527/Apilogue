@@ -25,6 +25,8 @@ use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::Arc;
 
 /// User-facing application version shown in the status bar and `.apilogue` bundles.
 pub const APP_VERSION: &str = "0.6.2";
@@ -321,6 +323,126 @@ pub struct ImportDone {
     pub scripts: usize,
     pub warnings: Vec<String>,
     pub first_request_id: Option<String>,
+}
+
+/// Stages of a background import parse (IO-16). Progress is displayed in the
+/// import source card while the file is read and parsed off the UI thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ImportJobStage {
+    Reading = 0,
+    Parsing = 1,
+    Building = 2,
+}
+
+impl ImportJobStage {
+    pub fn label(self) -> &'static str {
+        match self {
+            ImportJobStage::Reading => "读取文件",
+            ImportJobStage::Parsing => "解析文档",
+            ImportJobStage::Building => "生成预览",
+        }
+    }
+
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => ImportJobStage::Parsing,
+            2 => ImportJobStage::Building,
+            _ => ImportJobStage::Reading,
+        }
+    }
+}
+
+/// UI snapshot of a running background import job (IO-16, session only).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportJobState {
+    pub id: u64,
+    pub source: ImportSource,
+    pub file_name: String,
+    pub path: String,
+    pub total_bytes: u64,
+    pub bytes_read: u64,
+    pub stage: ImportJobStage,
+    pub percent: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ImportJobProgress {
+    stage: ImportJobStage,
+    bytes_read: u64,
+    total_bytes: u64,
+    percent: u8,
+}
+
+/// Shared cancellation / progress state between the UI thread and the
+/// background import task. Reading is chunked so a large collection can be
+/// cancelled promptly; the parser result is also ignored after cancellation.
+struct ImportJobControl {
+    canceled: AtomicBool,
+    finished: AtomicBool,
+    stage: AtomicU8,
+    bytes_read: AtomicU64,
+    total_bytes: AtomicU64,
+    percent: AtomicU8,
+}
+
+impl ImportJobControl {
+    fn new() -> Self {
+        Self {
+            canceled: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            stage: AtomicU8::new(ImportJobStage::Reading as u8),
+            bytes_read: AtomicU64::new(0),
+            total_bytes: AtomicU64::new(0),
+            percent: AtomicU8::new(0),
+        }
+    }
+
+    fn cancel(&self) {
+        self.canceled.store(true, Ordering::Relaxed);
+    }
+
+    fn is_canceled(&self) -> bool {
+        self.canceled.load(Ordering::Relaxed)
+    }
+
+    fn finish(&self) {
+        self.percent.store(100, Ordering::Relaxed);
+        self.finished.store(true, Ordering::Relaxed);
+    }
+
+    fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Relaxed)
+    }
+
+    fn set_total(&self, total: u64) {
+        self.total_bytes.store(total, Ordering::Relaxed);
+    }
+
+    fn set_read(&self, bytes: u64) {
+        self.bytes_read.store(bytes, Ordering::Relaxed);
+        let total = self.total_bytes.load(Ordering::Relaxed);
+        let pct = if total == 0 {
+            if bytes > 0 { 5 } else { 0 }
+        } else {
+            ((bytes as u128 * 20) / total as u128).min(20) as u8
+        };
+        self.percent.store(pct, Ordering::Relaxed);
+    }
+
+    fn set_stage(&self, stage: ImportJobStage, percent: u8) {
+        self.stage.store(stage as u8, Ordering::Relaxed);
+        self.percent.store(percent, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> ImportJobProgress {
+        ImportJobProgress {
+            stage: ImportJobStage::from_u8(self.stage.load(Ordering::Relaxed)),
+            bytes_read: self.bytes_read.load(Ordering::Relaxed),
+            total_bytes: self.total_bytes.load(Ordering::Relaxed),
+            percent: self.percent.load(Ordering::Relaxed),
+        }
+    }
 }
 
 /// Parsed `.apilogue` bundle waiting for the user to choose an import mode
@@ -1373,6 +1495,11 @@ pub struct ApilogueApp {
     pub import_preview: Option<ImportPreview>,
     pub import_error: Option<String>,
     pub import_done: Option<ImportDone>,
+    /// IO-16 background parse job / cancellation state (session only).
+    pub import_job: Option<ImportJobState>,
+    pub import_notice: Option<String>,
+    import_job_id: u64,
+    import_job_cancel: Option<Arc<ImportJobControl>>,
     /// Feedback from exporting a collection as Postman v2.1 on the import page.
     pub collection_export_feedback: Option<(bool, String)>,
     /// IO-15: whether collection / environment exports include literal secret
@@ -2660,6 +2787,10 @@ impl ApilogueApp {
             import_preview: None,
             import_error: None,
             import_done: None,
+            import_job: None,
+            import_notice: None,
+            import_job_id: 0,
+            import_job_cancel: None,
             collection_export_feedback: None,
             export_include_secrets: false,
             show_bundle_export: false,
@@ -5439,14 +5570,39 @@ impl ApilogueApp {
 
     /* ----------------------------- postman import ----------------------------- */
 
+    /// Invalidate any running import job (cancelling the background reader) and
+    /// return the next job id so stale completion callbacks are ignored.
+    fn reset_import_job(&mut self) -> u64 {
+        if let Some(control) = self.import_job_cancel.take() {
+            control.cancel();
+        }
+        self.import_job = None;
+        self.import_job_id = self.import_job_id.wrapping_add(1);
+        self.import_job_id
+    }
+
+    pub fn cancel_import_job(&mut self, cx: &mut Context<Self>) {
+        if self.import_job.is_none() {
+            return;
+        }
+        self.reset_import_job();
+        self.import_preview = None;
+        self.import_error = None;
+        self.import_done = None;
+        self.import_notice = Some("已取消解析（本地数据未改动）".into());
+        cx.notify();
+    }
+
     pub fn set_import_source(&mut self, source: ImportSource, cx: &mut Context<Self>) {
         if self.import_source == source {
             return;
         }
+        self.reset_import_job();
         self.import_source = source;
         self.import_preview = None;
         self.import_error = None;
         self.import_done = None;
+        self.import_notice = None;
         cx.notify();
     }
 
@@ -5455,69 +5611,157 @@ impl ApilogueApp {
         self.preview_postman_path(&path, cx);
     }
 
+    /// Read and parse a Postman / OpenAPI document on a background thread
+    /// (IO-16): shows live progress, supports cancellation and only swaps the
+    /// preview after a successful parse, so failures never touch local data.
     pub fn preview_postman_path(&mut self, path: &str, cx: &mut Context<Self>) {
         let path = path.trim().to_string();
+        let job_id = self.reset_import_job();
+        self.import_preview = None;
+        self.import_error = None;
+        self.import_done = None;
+        self.import_notice = None;
         if path.is_empty() {
             self.import_error = Some(match self.import_source {
                 ImportSource::Postman => "请先选择或填写 Postman Collection JSON 文件路径".into(),
                 ImportSource::OpenApi => "请先选择或填写 OpenAPI / Swagger 文件路径".into(),
             });
-            self.import_preview = None;
             cx.notify();
             return;
         }
-        match std::fs::read_to_string(&path) {
-            Err(err) => {
-                self.import_error = Some(format!("无法读取文件 `{path}`：{err}"));
-                self.import_preview = None;
-                cx.notify();
-            }
-            Ok(text) => {
-                let parsed = match self.import_source {
-                    ImportSource::Postman => apilogue_core::parse_postman_collection(&text)
-                        .map_err(|err| {
-                            if looks_like_openapi(&text) {
-                                format!(
-                                    "{err}（检测到 OpenAPI / Swagger 文档，请切换到「OpenAPI」标签后再读取）"
-                                )
-                            } else {
-                                err
+        let source = self.import_source;
+        let file_name = std::path::Path::new(&path)
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.clone());
+        let control = Arc::new(ImportJobControl::new());
+        self.import_job_cancel = Some(control.clone());
+        self.import_job = Some(ImportJobState {
+            id: job_id,
+            source,
+            file_name,
+            path: path.clone(),
+            total_bytes: 0,
+            bytes_read: 0,
+            stage: ImportJobStage::Reading,
+            percent: 0,
+        });
+        cx.notify();
+
+        let bg_control = control.clone();
+        let bg_path = path.clone();
+        let task = cx.background_spawn(async move {
+            let outcome = match read_import_file_cancellable(&bg_path, &bg_control) {
+                None => ImportJobOutcome::Canceled,
+                Some(Err(err)) => ImportJobOutcome::Error(err),
+                Some(Ok(text)) => {
+                    if bg_control.is_canceled() {
+                        ImportJobOutcome::Canceled
+                    } else {
+                        bg_control.set_stage(ImportJobStage::Parsing, 28);
+                        let parsed = parse_import_document_text(source, &text);
+                        if bg_control.is_canceled() {
+                            ImportJobOutcome::Canceled
+                        } else {
+                            match parsed {
+                                Ok(collection) => {
+                                    bg_control.set_stage(ImportJobStage::Building, 88);
+                                    let source_name = std::path::Path::new(&bg_path)
+                                        .file_name()
+                                        .map(|name| name.to_string_lossy().to_string())
+                                        .unwrap_or_else(|| bg_path.clone());
+                                    ImportJobOutcome::Success {
+                                        source_name,
+                                        source_path: bg_path,
+                                        collection,
+                                    }
+                                }
+                                Err(err) => ImportJobOutcome::Error(err),
                             }
-                        }),
-                    ImportSource::OpenApi => apilogue_core::parse_openapi_document(&text)
-                        .map_err(|err| {
-                            if looks_like_postman_collection(&text) {
-                                format!(
-                                    "{err}（检测到 Postman Collection，请切换到「Postman Collection」标签后再读取）"
-                                )
-                            } else {
-                                err
-                            }
-                        }),
-                };
-                match parsed {
-                    Ok(collection) => {
-                        let source_name = std::path::Path::new(&path)
-                            .file_name()
-                            .map(|name| name.to_string_lossy().to_string())
-                            .unwrap_or_else(|| path.clone());
-                        self.import_preview = Some(ImportPreview {
-                            source_name,
-                            source_path: path,
-                            collection,
-                        });
-                        self.import_error = None;
-                        self.import_done = None;
-                        cx.notify();
-                    }
-                    Err(err) => {
-                        self.import_error = Some(err);
-                        self.import_preview = None;
-                        cx.notify();
+                        }
                     }
                 }
+            };
+            bg_control.finish();
+            outcome
+        });
+
+        let poll_control = control.clone();
+        cx.spawn(async move |this, cx| {
+            let mut tick: u32 = 0;
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(60))
+                    .await;
+                if poll_control.is_finished() {
+                    break;
+                }
+                let snap = poll_control.snapshot();
+                tick = tick.saturating_add(1);
+                let base = snap.percent as u32;
+                let percent = match snap.stage {
+                    ImportJobStage::Reading => base,
+                    ImportJobStage::Parsing => (base + (tick / 2).min(44)).min(78),
+                    ImportJobStage::Building => (base + (tick / 3).min(8)).min(96),
+                } as u8;
+                let alive = this
+                    .update(cx, |this, cx| {
+                        if this.import_job_id != job_id {
+                            return false;
+                        }
+                        let Some(job) = this.import_job.as_mut() else {
+                            return false;
+                        };
+                        job.stage = snap.stage;
+                        job.bytes_read = snap.bytes_read;
+                        job.total_bytes = snap.total_bytes;
+                        job.percent = percent;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
             }
-        }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.import_job_id != job_id {
+                    return;
+                }
+                this.import_job = None;
+                this.import_job_cancel = None;
+                match outcome {
+                    ImportJobOutcome::Success {
+                        source_name,
+                        source_path,
+                        collection,
+                    } => {
+                        this.import_preview = Some(ImportPreview {
+                            source_name,
+                            source_path,
+                            collection,
+                        });
+                        this.import_error = None;
+                        this.import_done = None;
+                        this.import_notice = None;
+                    }
+                    ImportJobOutcome::Error(err) => {
+                        this.import_error = Some(err);
+                        this.import_preview = None;
+                    }
+                    ImportJobOutcome::Canceled => {
+                        this.import_notice = Some("已取消解析（本地数据未改动）".into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn pick_import_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5549,9 +5793,11 @@ impl ApilogueApp {
     }
 
     pub fn clear_import(&mut self, cx: &mut Context<Self>) {
+        self.reset_import_job();
         self.import_preview = None;
         self.import_error = None;
         self.import_done = None;
+        self.import_notice = None;
         cx.notify();
     }
 
@@ -5865,6 +6111,7 @@ impl ApilogueApp {
 
         self.import_preview = None;
         self.import_error = None;
+        self.import_notice = None;
         self.import_done = Some(ImportDone {
             collection_name,
             requests: request_count,
@@ -20985,6 +21232,45 @@ mod tests {
         assert_eq!(toast_lifetime_ms(ToastTone::Info), 2_800);
         assert_eq!(toast_lifetime_ms(ToastTone::Error), 5_000);
     }
+
+    #[test]
+    fn import_job_control_tracks_progress_cancel_and_stages() {
+        use super::{ImportJobControl, ImportJobStage};
+        let control = ImportJobControl::new();
+        let snap = control.snapshot();
+        assert_eq!(snap.stage, ImportJobStage::Reading);
+        assert_eq!(snap.percent, 0);
+        assert_eq!((snap.bytes_read, snap.total_bytes), (0, 0));
+        assert!(!control.is_canceled());
+        assert!(!control.is_finished());
+
+        control.set_total(1_000);
+        control.set_read(500);
+        let snap = control.snapshot();
+        assert_eq!(snap.bytes_read, 500);
+        assert_eq!(snap.total_bytes, 1_000);
+        assert_eq!(snap.percent, 10);
+        control.set_read(2_000);
+        assert_eq!(control.snapshot().percent, 20);
+
+        control.set_stage(ImportJobStage::Parsing, 28);
+        let snap = control.snapshot();
+        assert_eq!(snap.stage, ImportJobStage::Parsing);
+        assert_eq!(snap.percent, 28);
+        control.set_stage(ImportJobStage::Building, 88);
+        assert_eq!(control.snapshot().stage, ImportJobStage::Building);
+        assert_eq!(control.snapshot().percent, 88);
+
+        control.finish();
+        assert!(control.is_finished());
+        assert_eq!(control.snapshot().percent, 100);
+        control.cancel();
+        assert!(control.is_canceled());
+
+        assert_eq!(ImportJobStage::Reading.label(), "读取文件");
+        assert_eq!(ImportJobStage::Parsing.label(), "解析文档");
+        assert_eq!(ImportJobStage::Building.label(), "生成预览");
+    }
 }
 
 /// Lazily create nested folders for an imported Postman folder path and return
@@ -21282,6 +21568,77 @@ fn looks_like_openapi(text: &str) -> bool {
 fn looks_like_postman_collection(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("schema.getpostman.com") || lower.contains("\"item\"")
+}
+
+enum ImportJobOutcome {
+    Success {
+        source_name: String,
+        source_path: String,
+        collection: PostmanCollection,
+    },
+    Error(String),
+    Canceled,
+}
+
+fn parse_import_document_text(
+    source: ImportSource,
+    text: &str,
+) -> Result<PostmanCollection, String> {
+    match source {
+        ImportSource::Postman => apilogue_core::parse_postman_collection(text).map_err(|err| {
+            if looks_like_openapi(text) {
+                format!("{err}（检测到 OpenAPI / Swagger 文档，请切换到「OpenAPI」标签后再读取）")
+            } else {
+                err
+            }
+        }),
+        ImportSource::OpenApi => apilogue_core::parse_openapi_document(text).map_err(|err| {
+            if looks_like_postman_collection(text) {
+                format!("{err}（检测到 Postman Collection，请切换到「Postman Collection」标签后再读取）")
+            } else {
+                err
+            }
+        }),
+    }
+}
+
+/// Read a text file in chunks so large collections report byte progress and
+/// can be cancelled while reading. `None` means the job was cancelled.
+fn read_import_file_cancellable(
+    path: &str,
+    control: &ImportJobControl,
+) -> Option<Result<String, String>> {
+    use std::io::Read;
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) => return Some(Err(format!("无法读取文件 `{path}`：{err}"))),
+    };
+    let total = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    control.set_total(total);
+    let mut bytes = Vec::with_capacity(total.min(8 * 1024 * 1024) as usize);
+    let mut buf = [0u8; 64 * 1024];
+    let mut read_total: u64 = 0;
+    loop {
+        if control.is_canceled() {
+            return None;
+        }
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                bytes.extend_from_slice(&buf[..n]);
+                read_total = read_total.saturating_add(n as u64);
+                control.set_read(read_total);
+            }
+            Err(err) => return Some(Err(format!("无法读取文件 `{path}`：{err}"))),
+        }
+    }
+    if control.is_canceled() {
+        return None;
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => Some(Ok(text)),
+        Err(_) => Some(Err(format!("无法读取文件 `{path}`：文件不是有效的 UTF-8 文本"))),
+    }
 }
 
 fn describe_bundle_summary(mode: BundleImportMode, summary: &BundleApplySummary) -> String {
