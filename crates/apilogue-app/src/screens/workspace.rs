@@ -4099,7 +4099,7 @@ fn settings_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>)
                 .child(form_input(&app.proxy_input, &t, true))
                 .child(hint_text(
                     &t,
-                    "留空使用系统环境代理；可填写 http:// 或 https:// 代理地址，支持 http://user:pass@host:port。",
+                    "留空时按环境变量 HTTPS_PROXY / HTTP_PROXY / ALL_PROXY 与 NO_PROXY 绕过规则解析，未设置则使用系统代理；自定义填写 http:// 或 https:// 代理地址（优先于环境变量，NO_PROXY 仍生效），支持 http://user:pass@host:port。",
                 )),
         )
         .child(div().w_full().h(px(1.)).bg(t.line))

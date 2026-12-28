@@ -142,9 +142,210 @@ fn client() -> &'static Client {
 
 /// Build a client honoring per-request TLS / proxy / HTTP version settings
 /// (REQ-16). Falls back to the shared default client when all are defaults.
+/// Resolved proxy mode for one request (SEC-10).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProxyChoice {
+    /// Connect directly (NO_PROXY matched the target).
+    Direct,
+    /// Use an explicit proxy URL (custom request proxy or env proxy; may embed
+    /// `user:pass@` credentials).
+    Proxy(String),
+    /// No explicit proxy; let reqwest use OS / system proxy settings.
+    System,
+}
+
+/// Proxy-related environment variables (SEC-10).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProxyEnvironment {
+    pub http: Option<String>,
+    pub https: Option<String>,
+    pub all: Option<String>,
+    pub no_proxy: Option<String>,
+}
+
+impl ProxyEnvironment {
+    pub fn from_process() -> Self {
+        fn env_any(names: &[&str]) -> Option<String> {
+            names.iter().find_map(|name| {
+                std::env::var(name)
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            })
+        }
+        Self {
+            http: env_any(&["HTTP_PROXY", "http_proxy"]),
+            https: env_any(&["HTTPS_PROXY", "https_proxy"]),
+            all: env_any(&["ALL_PROXY", "all_proxy"]),
+            no_proxy: env_any(&["NO_PROXY", "no_proxy"]),
+        }
+    }
+}
+
+fn parse_host_port(url: &str) -> Option<(String, Option<u16>, String)> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let host = parsed.host_str()?.to_string();
+    Some((
+        host,
+        parsed.port_or_known_default(),
+        parsed.scheme().to_ascii_lowercase(),
+    ))
+}
+
+fn host_without_brackets(host: &str) -> String {
+    host.trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
+}
+
+fn no_proxy_matches(host: &str, port: Option<u16>, no_proxy: &str) -> bool {
+    let host = host_without_brackets(host);
+    for raw in no_proxy.split(',') {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "*" {
+            return true;
+        }
+        let entry = entry
+            .strip_prefix("http://")
+            .or_else(|| entry.strip_prefix("https://"))
+            .unwrap_or(entry);
+        let entry = entry.trim_end_matches('/');
+        let (entry_host, entry_port) = if entry.starts_with('[') {
+            match entry.find(']') {
+                Some(end) => {
+                    let bracket_host = &entry[..=end];
+                    let rest = &entry[end + 1..];
+                    let p = rest.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+                    (bracket_host, p)
+                }
+                None => (entry, None),
+            }
+        } else {
+            match entry.rsplit_once(':') {
+                Some((h, p)) if !h.contains(':') && p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => {
+                    (h, p.parse::<u16>().ok())
+                }
+                _ => (entry, None),
+            }
+        };
+        if let Some(want_port) = entry_port {
+            if port != Some(want_port) {
+                continue;
+            }
+        }
+        let domain = entry_host
+            .trim_start_matches("*.")
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if domain.is_empty() {
+            continue;
+        }
+        let domain = host_without_brackets(&domain);
+        if host == domain || host.ends_with(&format!(".{domain}")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve which proxy mode to use for `url` (SEC-10). A non-empty custom
+/// request proxy wins over `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`; NO_PROXY
+/// bypasses both when the target host (and optional port) matches. Empty
+/// values are treated as unset.
+pub fn resolve_proxy(
+    url: &str,
+    custom_proxy: Option<&str>,
+    env: &ProxyEnvironment,
+) -> ProxyChoice {
+    let parsed = parse_host_port(url);
+    let custom = custom_proxy.map(str::trim).filter(|p| !p.is_empty());
+    let no_proxy = env.no_proxy.as_deref().map(str::trim).filter(|p| !p.is_empty());
+    if let (Some(no_proxy), Some((host, port, _))) = (no_proxy, parsed.as_ref()) {
+        if no_proxy_matches(host, *port, no_proxy) {
+            return ProxyChoice::Direct;
+        }
+    }
+    if let Some(proxy) = custom {
+        return ProxyChoice::Proxy(proxy.to_string());
+    }
+    if let Some((_, _, scheme)) = parsed.as_ref() {
+        let env_proxy = match scheme.as_str() {
+            "https" => env
+                .https
+                .as_deref()
+                .or(env.all.as_deref())
+                .or(env.http.as_deref()),
+            "http" => env.http.as_deref().or(env.all.as_deref()),
+            _ => None,
+        };
+        if let Some(proxy) = env_proxy.map(str::trim).filter(|p| !p.is_empty()) {
+            return ProxyChoice::Proxy(proxy.to_string());
+        }
+    }
+    ProxyChoice::System
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = &input[i + 1..i + 3];
+            if let Ok(value) = u8::from_str_radix(hex, 16) {
+                out.push(value);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn proxy_with_auth(raw: &str) -> Result<reqwest::Proxy, HttpError> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(HttpError::RequestBuild("代理地址为空".to_string()));
+    }
+    let normalized = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("http://{raw}")
+    };
+    let parsed = reqwest::Url::parse(&normalized).map_err(|e| {
+        HttpError::RequestBuild(format!("代理地址 `{raw}` 无效：{e}"))
+    })?;
+    let username = parsed.username().to_string();
+    let password = parsed.password().map(str::to_string);
+    let mut clean = parsed.clone();
+    if !username.is_empty() || password.is_some() {
+        let _ = clean.set_username("");
+        let _ = clean.set_password(None);
+    }
+    let proxy = reqwest::Proxy::all(clean.as_str()).map_err(|e| {
+        HttpError::RequestBuild(format!("代理地址 `{raw}` 无效：{e}"))
+    })?;
+    if !username.is_empty() {
+        let user = percent_decode(&username);
+        let pass = percent_decode(password.as_deref().unwrap_or(""));
+        Ok(proxy.basic_auth(&user, &pass))
+    } else {
+        Ok(proxy)
+    }
+}
+
 fn client_for(req: &PreparedRequest) -> Result<Client, HttpError> {
+    let env = ProxyEnvironment::from_process();
+    let choice = resolve_proxy(&req.url, req.proxy.as_deref(), &env);
     let custom_http = req.http_version == "http1" || req.http_version == "http2";
-    if req.verify_tls && req.proxy.is_none() && !custom_http {
+    if req.verify_tls && !custom_http && matches!(choice, ProxyChoice::System) {
         return Ok(client().clone());
     }
     let mut builder = Client::builder()
@@ -156,11 +357,15 @@ fn client_for(req: &PreparedRequest) -> Result<Client, HttpError> {
     if !req.verify_tls {
         builder = builder.danger_accept_invalid_certs(true);
     }
-    if let Some(proxy) = &req.proxy {
-        let parsed = reqwest::Proxy::all(proxy.as_str()).map_err(|e| {
-            HttpError::RequestBuild(format!("代理地址 `{proxy}` 无效：{e}"))
-        })?;
-        builder = builder.no_proxy().proxy(parsed);
+    match choice {
+        ProxyChoice::Direct => {
+            builder = builder.no_proxy();
+        }
+        ProxyChoice::Proxy(proxy) => {
+            let parsed = proxy_with_auth(&proxy)?;
+            builder = builder.no_proxy().proxy(parsed);
+        }
+        ProxyChoice::System => {}
     }
     match req.http_version.as_str() {
         "http1" => builder = builder.http1_only(),
@@ -1049,6 +1254,104 @@ mod tests {
         assert!(matches!(err, HttpError::Redirect(_)), "{err:?}");
         assert!(err.to_string().contains("超过最大重定向次数（1）"), "{err}");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn proxy_resolution_prefers_custom_env_and_respects_no_proxy() {
+        let env = ProxyEnvironment {
+            http: Some("http://127.0.0.1:8888".into()),
+            https: Some("http://127.0.0.1:9443".into()),
+            all: Some("socks5://127.0.0.1:1080".into()),
+            no_proxy: Some(
+                "localhost, .internal.example, api.example.com:8443, 10.0.0.1, [::1]".into(),
+            ),
+        };
+        assert_eq!(
+            resolve_proxy("https://example.org/a", None, &env),
+            ProxyChoice::Proxy("http://127.0.0.1:9443".into())
+        );
+        assert_eq!(
+            resolve_proxy("http://example.org/a", None, &env),
+            ProxyChoice::Proxy("http://127.0.0.1:8888".into())
+        );
+        assert_eq!(
+            resolve_proxy("ftp://example.org/a", None, &env),
+            ProxyChoice::System
+        );
+        let empty = ProxyEnvironment::default();
+        assert_eq!(
+            resolve_proxy("https://example.org/a", None, &empty),
+            ProxyChoice::System
+        );
+        // Custom request proxy wins over env proxies.
+        assert_eq!(
+            resolve_proxy(
+                "https://example.org/a",
+                Some(" http://127.0.0.1:7890 "),
+                &env
+            ),
+            ProxyChoice::Proxy("http://127.0.0.1:7890".into())
+        );
+        // Blank custom proxy falls back to env.
+        assert_eq!(
+            resolve_proxy("https://example.org/a", Some("   "), &env),
+            ProxyChoice::Proxy("http://127.0.0.1:9443".into())
+        );
+        // NO_PROXY bypasses both custom and env proxies.
+        assert_eq!(
+            resolve_proxy("http://svc.internal.example/a", Some("http://127.0.0.1:7890"), &env),
+            ProxyChoice::Direct
+        );
+        assert_eq!(
+            resolve_proxy("http://localhost:3000/a", Some("http://127.0.0.1:7890"), &env),
+            ProxyChoice::Direct
+        );
+        assert_eq!(
+            resolve_proxy("https://api.example.com:8443/a", None, &env),
+            ProxyChoice::Direct
+        );
+        assert_eq!(
+            resolve_proxy("https://api.example.com/a", None, &env),
+            ProxyChoice::Proxy("http://127.0.0.1:9443".into())
+        );
+        assert_eq!(
+            resolve_proxy("https://api.example.com:9443/a", None, &env),
+            ProxyChoice::Proxy("http://127.0.0.1:9443".into())
+        );
+        assert_eq!(
+            resolve_proxy("http://10.0.0.1/a", Some("http://127.0.0.1:7890"), &env),
+            ProxyChoice::Direct
+        );
+        assert_eq!(
+            resolve_proxy("http://[::1]:8080/a", None, &env),
+            ProxyChoice::Direct
+        );
+        // ALL_PROXY fallback + wildcard NO_PROXY.
+        let all_only = ProxyEnvironment {
+            http: None,
+            https: None,
+            all: Some("socks5://127.0.0.1:1080".into()),
+            no_proxy: Some("*".into()),
+        };
+        assert_eq!(
+            resolve_proxy("https://example.org/a", None, &all_only),
+            ProxyChoice::Direct
+        );
+        let all_env = ProxyEnvironment {
+            http: None,
+            https: None,
+            all: Some("socks5://127.0.0.1:1080".into()),
+            no_proxy: None,
+        };
+        assert_eq!(
+            resolve_proxy("https://example.org/a", None, &all_env),
+            ProxyChoice::Proxy("socks5://127.0.0.1:1080".into())
+        );
+        // Proxy auth / percent decoding helpers.
+        assert_eq!(percent_decode("p%40ss%3A1"), "p@ss:1");
+        assert!(proxy_with_auth("http://user:p%40ss@127.0.0.1:7890").is_ok());
+        assert!(proxy_with_auth("http://127.0.0.1:7890").is_ok());
+        assert!(proxy_with_auth("http://[bad").is_err());
     }
 
     #[test]
