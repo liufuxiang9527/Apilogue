@@ -341,8 +341,23 @@ fn proxy_with_auth(raw: &str) -> Result<reqwest::Proxy, HttpError> {
     }
 }
 
+/// Append an extra comma-separated bypass list (global network settings,
+/// SEC-02) to the process `NO_PROXY` rules without discarding them.
+fn apply_proxy_bypass(env: &mut ProxyEnvironment, extra: Option<&str>) {
+    let Some(extra) = extra.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    env.no_proxy = Some(match env.no_proxy.take() {
+        Some(existing) if !existing.trim().is_empty() => {
+            format!("{},{}", existing.trim(), extra)
+        }
+        _ => extra.to_string(),
+    });
+}
+
 fn client_for(req: &PreparedRequest) -> Result<Client, HttpError> {
-    let env = ProxyEnvironment::from_process();
+    let mut env = ProxyEnvironment::from_process();
+    apply_proxy_bypass(&mut env, req.proxy_bypass.as_deref());
     let choice = resolve_proxy(&req.url, req.proxy.as_deref(), &env);
     let custom_http = req.http_version == "http1" || req.http_version == "http2";
     if req.verify_tls && !custom_http && matches!(choice, ProxyChoice::System) {
@@ -1025,6 +1040,7 @@ mod tests {
             max_redirects: 10,
             verify_tls: true,
             proxy: None,
+            proxy_bypass: None,
             http_version: "auto".into(),
         }
     }
@@ -1352,6 +1368,39 @@ mod tests {
         assert!(proxy_with_auth("http://user:p%40ss@127.0.0.1:7890").is_ok());
         assert!(proxy_with_auth("http://127.0.0.1:7890").is_ok());
         assert!(proxy_with_auth("http://[bad").is_err());
+    }
+
+    #[test]
+    fn proxy_bypass_merges_with_env_and_forces_direct_connections() {
+        let mut env = ProxyEnvironment {
+            no_proxy: Some("existing.local".into()),
+            ..Default::default()
+        };
+        apply_proxy_bypass(&mut env, Some(" localhost, .corp.internal "));
+        assert_eq!(
+            env.no_proxy.as_deref(),
+            Some("existing.local,localhost, .corp.internal")
+        );
+        assert_eq!(
+            resolve_proxy("http://api.corp.internal/v1", None, &env),
+            ProxyChoice::Direct
+        );
+        assert_eq!(
+            resolve_proxy("http://localhost:8080/", Some("http://proxy:7890"), &env),
+            ProxyChoice::Direct
+        );
+        assert_eq!(
+            resolve_proxy("https://public.example.com/", Some("http://proxy:7890"), &env),
+            ProxyChoice::Proxy("http://proxy:7890".into())
+        );
+
+        let mut no_env = ProxyEnvironment::default();
+        apply_proxy_bypass(&mut no_env, Some(".internal"));
+        assert_eq!(no_env.no_proxy.as_deref(), Some(".internal"));
+        apply_proxy_bypass(&mut no_env, Some("   "));
+        assert_eq!(no_env.no_proxy.as_deref(), Some(".internal"));
+        apply_proxy_bypass(&mut no_env, None);
+        assert_eq!(no_env.no_proxy.as_deref(), Some(".internal"));
     }
 
     #[test]

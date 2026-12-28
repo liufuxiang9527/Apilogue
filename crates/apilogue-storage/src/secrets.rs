@@ -302,6 +302,7 @@ pub(crate) fn protect_state(state: &mut AppStateData, dir: &Path) -> Result<(), 
     let vault = platform::Vault::load_or_create(dir)?;
     protect_auth(&mut state.auth, &vault)?;
     protect_value(&mut state.webdav.password, &vault)?;
+    protect_value(&mut state.network.proxy_password, &vault)?;
     for env in &mut state.environments {
         for var in &mut env.variables {
             if var.secret {
@@ -353,6 +354,7 @@ pub(crate) fn unprotect_state(state: &mut AppStateData, dir: &Path) {
     };
     unprotect_auth(&mut state.auth, &vault);
     unprotect_value(&mut state.webdav.password, &vault);
+    unprotect_value(&mut state.network.proxy_password, &vault);
     for env in &mut state.environments {
         for var in &mut env.variables {
             if var.secret {

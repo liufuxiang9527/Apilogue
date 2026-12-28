@@ -7,6 +7,7 @@ pub mod cookies;
 pub mod environment;
 pub mod find_replace;
 pub mod import;
+pub mod network;
 pub mod runner;
 pub mod search;
 pub mod settings_common;

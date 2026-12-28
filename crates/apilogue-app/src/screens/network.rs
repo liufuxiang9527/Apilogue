@@ -1,0 +1,527 @@
+//! 代理与网络设置（SEC-02 / SEC-03）：全局 HTTP 代理、绕过列表与 TLS 校验。
+
+use crate::app::{
+    build_global_proxy_url, network_proxy_bypass, ApilogueApp, NetworkProxyMode, SettingsTab,
+};
+use crate::icons::{icon, Ic};
+use crate::screens::settings_common::{page_head, settings_page};
+use crate::theme::Tokens;
+use crate::ui::*;
+use apilogue_storage::NetworkSettingsData;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::*;
+
+pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let t = *t;
+    let network = app.network_config(cx);
+    let proxy_result = build_global_proxy_url(&network);
+    let custom = network.uses_custom_proxy();
+    let (proxy_tone, proxy_label) = match (custom, &proxy_result) {
+        (true, Ok(Some(_))) => (Tone::Ok, "自定义代理"),
+        (true, _) => (Tone::Warn, "自定义代理待修正"),
+        (false, _) => (Tone::Neutral, "系统代理"),
+    };
+    let header_right = row()
+        .gap(px(6.))
+        .child(pill(
+            &t,
+            proxy_tone,
+            Some(Ic::Wifi),
+            proxy_label,
+        ))
+        .child(pill(
+            &t,
+            if app.network_verify_tls {
+                Tone::Ok
+            } else {
+                Tone::Danger
+            },
+            Some(Ic::Shield),
+            if app.network_verify_tls {
+                "TLS 校验开启"
+            } else {
+                "TLS 校验关闭"
+            },
+        ))
+        .into_any_element();
+
+    let main = col()
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .pt(px(16.))
+        .px(px(24.))
+        .pb(px(14.))
+        .child(page_head(
+            &t,
+            "代理与网络",
+            "配置全局 HTTP 代理与 TLS 证书校验；请求级代理和单请求证书开关可覆盖全局默认值",
+            Some(header_right),
+        ))
+        .child(
+            row()
+                .flex_1()
+                .min_h(px(0.))
+                .items_start()
+                .gap(px(14.))
+                .child(
+                    col()
+                        .id("network-main-scroll")
+                        .flex_1()
+                        .min_w(px(0.))
+                        .min_h(px(0.))
+                        .h_full()
+                        .overflow_y_scroll()
+                        .child(
+                            col()
+                                .flex_none()
+                                .w_full()
+                                .gap(px(12.))
+                                .child(proxy_card(app, &t, &network, &proxy_result, cx))
+                                .child(tls_card(app, &t, cx)),
+                        ),
+                )
+                .child(
+                    col()
+                        .flex_none()
+                        .w(px(352.))
+                        .min_w(px(352.))
+                        .max_w(px(352.))
+                        .h_full()
+                        .gap(px(12.))
+                        .child(effective_card(&t, &network, &proxy_result))
+                        .child(rules_card(&t)),
+                ),
+        );
+
+    settings_page(&t, SettingsTab::Network, main.into_any_element(), cx)
+}
+
+fn card_head(t: &Tokens, ic: Ic, title: &'static str, right: impl Into<SharedString>) -> AnyElement {
+    row()
+        .justify_between()
+        .px(px(16.))
+        .pt(px(13.))
+        .child(
+            row()
+                .gap(px(7.))
+                .child(icon(ic, t.text_muted, 14.))
+                .child(bold(title, 12.5, t.text)),
+        )
+        .child(normal(right, 11., t.text_faint))
+        .into_any_element()
+}
+
+fn net_input(entity: &Entity<InputState>, t: &Tokens, mono_font: bool) -> Div {
+    let input = Input::new(entity)
+        .appearance(false)
+        .bordered(false)
+        .focus_bordered(false)
+        .h(px(32.))
+        .w_full()
+        .text_size(px(11.5))
+        .text_color(t.text);
+    let input = if mono_font {
+        input.font_family(MONO_FONT)
+    } else {
+        input
+    };
+    row()
+        .h(px(34.))
+        .px(px(10.))
+        .gap(px(8.))
+        .rounded(px(8.))
+        .bg(t.input)
+        .border_1()
+        .border_color(t.line)
+        .child(div().flex_1().min_w(px(0.)).child(input))
+}
+
+fn field(t: &Tokens, label: &'static str, content: Div) -> Div {
+    col()
+        .flex_1()
+        .min_w(px(0.))
+        .gap(px(5.))
+        .child(normal(label, 11., t.text_muted))
+        .child(content)
+}
+
+fn fixed_field(t: &Tokens, label: &'static str, width: f32, content: Div) -> Div {
+    col()
+        .flex_none()
+        .w(px(width))
+        .gap(px(5.))
+        .child(normal(label, 11., t.text_muted))
+        .child(content)
+}
+
+fn local_address(network: &NetworkSettingsData) -> String {
+    let host = network.proxy_host.trim();
+    let port = network.proxy_port.trim();
+    if host.is_empty() {
+        "未填写主机".to_string()
+    } else if port.is_empty() {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn proxy_card(
+    app: &ApilogueApp,
+    t: &Tokens,
+    network: &NetworkSettingsData,
+    proxy_result: &Result<Option<String>, String>,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let mode_chip = |mode: NetworkProxyMode, id: &'static str| -> AnyElement {
+        let active = app.network_proxy_mode == mode;
+        let base = row()
+            .id(id)
+            .h(px(30.))
+            .px(px(11.))
+            .gap(px(5.))
+            .rounded(px(7.))
+            .border_1()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.set_network_proxy_mode(mode, cx)));
+        if active {
+            base.bg(t.accent_soft)
+                .border_color(t.accent_line)
+                .child(icon(Ic::Check, t.accent_text, 11.))
+                .child(semibold(mode.label(), 11.5, t.accent_text))
+                .into_any_element()
+        } else {
+            base.bg(t.input)
+                .border_color(t.line)
+                .hover(move |s| s.bg(t.panel_2))
+                .child(normal(mode.label(), 11.5, t.text_muted))
+                .into_any_element()
+        }
+    };
+
+    let mut body = col()
+        .px(px(16.))
+        .pt(px(12.))
+        .pb(px(16.))
+        .gap(px(12.))
+        .child(
+            row()
+                .gap(px(8.))
+                .child(mode_chip(NetworkProxyMode::System, "network-mode-system"))
+                .child(mode_chip(NetworkProxyMode::Custom, "network-mode-custom")),
+        )
+        .child(paragraph(
+            app.network_proxy_mode.description().to_string(),
+            11.,
+            t.text_muted,
+        ));
+
+    if app.network_proxy_mode == NetworkProxyMode::Custom {
+        let validation: AnyElement = match proxy_result {
+            Ok(Some(_)) => row()
+                .items_start()
+                .gap(px(7.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .bg(t.ok_soft)
+                .border_1()
+                .border_color(t.accent_line)
+                .child(icon(Ic::Check, t.ok_text, 12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(paragraph(
+                            format!(
+                                "代理配置已就绪：{}（用户名 / 密码会写入代理认证并加密保存，不在摘要中回显）",
+                                local_address(network)
+                            ),
+                            10.5,
+                            t.ok_text,
+                        )),
+                )
+                .into_any_element(),
+            Ok(None) => div().into_any_element(),
+            Err(err) => row()
+                .items_start()
+                .gap(px(7.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .bg(t.warn_soft)
+                .border_1()
+                .border_color(alpha_hex(0xfbbf24, 0.26))
+                .child(icon(Ic::Alert, t.warn_text, 12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(paragraph(err.clone(), 10.5, t.warn_text)),
+                )
+                .into_any_element(),
+        };
+        body = body
+            .child(
+                row()
+                    .items_start()
+                    .gap(px(12.))
+                    .child(field(
+                        t,
+                        "代理主机（不含协议）",
+                        net_input(&app.network_proxy_host_input, t, true),
+                    ))
+                    .child(fixed_field(
+                        t,
+                        "端口",
+                        124.,
+                        net_input(&app.network_proxy_port_input, t, true),
+                    )),
+            )
+            .child(
+                row()
+                    .items_start()
+                    .gap(px(12.))
+                    .child(field(
+                        t,
+                        "代理认证用户名（可选）",
+                        net_input(&app.network_proxy_user_input, t, false),
+                    ))
+                    .child(field(
+                        t,
+                        "代理认证密码（可选）",
+                        net_input(&app.network_proxy_pass_input, t, false),
+                    )),
+            )
+            .child(validation);
+    }
+
+    body = body
+        .child(
+            col()
+                .gap(px(6.))
+                .child(field(
+                    t,
+                    "绕过列表（追加到 NO_PROXY）",
+                    net_input(&app.network_proxy_bypass_input, t, true),
+                ))
+                .child(paragraph(
+                    "用逗号分隔多个规则：localhost、.internal、host:port、IP 或 *（全部直连）；命中规则的请求不经过代理。绕过列表会与系统 NO_PROXY 环境变量合并，对全局代理、请求级代理与系统 / 环境代理均生效。",
+                    10.5,
+                    t.text_faint,
+                )),
+        );
+
+    card(t)
+        .child(card_head(
+            t,
+            Ic::Wifi,
+            "全局 HTTP 代理",
+            "SEC-02 · 本机设置",
+        ))
+        .child(body)
+        .into_any_element()
+}
+
+fn tls_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let on = app.network_verify_tls;
+    card(t)
+        .child(card_head(
+            t,
+            Ic::Shield,
+            "TLS / SSL 证书校验",
+            "SEC-03 · 全局默认开启",
+        ))
+        .child(
+            col()
+                .px(px(16.))
+                .pt(px(12.))
+                .pb(px(16.))
+                .gap(px(10.))
+                .child(
+                    row()
+                        .id("network-verify-tls")
+                        .items_start()
+                        .gap(px(10.))
+                        .p(px(10.))
+                        .rounded(px(9.))
+                        .bg(if on { t.panel_2 } else { t.danger_soft })
+                        .border_1()
+                        .border_color(if on {
+                            t.line
+                        } else {
+                            alpha_hex(0xf87171, 0.28)
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_network_verify_tls(cx)
+                        }))
+                        .child(checkbox_box(on, t))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(3.))
+                                .child(semibold(
+                                    if on {
+                                        "校验 HTTPS 证书（默认）"
+                                    } else {
+                                        "已关闭证书校验（仅限本地调试）"
+                                    },
+                                    12.,
+                                    if on { t.text } else { t.danger_text },
+                                ))
+                                .child(paragraph(
+                                    if on {
+                                        "拒绝自签名、过期或主机名不匹配的 HTTPS 证书。"
+                                    } else {
+                                        "所有主请求都会接受自签名或过期证书，存在中间人攻击风险；调试完成后请重新开启。"
+                                    },
+                                    10.5,
+                                    if on { t.text_muted } else { t.danger_text },
+                                )),
+                        )
+                        .child(icon(
+                            if on { Ic::Shield } else { Ic::Alert },
+                            if on { t.accent_text } else { t.danger_text },
+                            14.,
+                        )),
+                )
+                .child(paragraph(
+                    "生效规则：全局开启时仍可在单个请求的「设置」中关闭「校验 TLS / SSL 证书」；全局关闭时所有请求（单次发送与集合运行器）都跳过证书校验，请求级开关无法恢复。WebDAV、脚本 pm.sendRequest 与在线更新仍使用各自的默认 TLS 校验。",
+                    10.5,
+                    t.text_faint,
+                )),
+        )
+        .into_any_element()
+}
+
+fn info_row(t: &Tokens, label: &'static str, value: String, value_color: Rgba) -> AnyElement {
+    row()
+        .items_start()
+        .gap(px(10.))
+        .child(
+            div()
+                .flex_none()
+                .w(px(92.))
+                .child(normal(label, 11., t.text_muted)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .child(paragraph(value, 11.5, value_color)),
+        )
+        .into_any_element()
+}
+
+fn effective_card(
+    t: &Tokens,
+    network: &NetworkSettingsData,
+    proxy_result: &Result<Option<String>, String>,
+) -> AnyElement {
+    let custom = network.uses_custom_proxy();
+    let (proxy_value, proxy_color) = if !custom {
+        ("系统代理 / 环境变量".to_string(), t.text_2)
+    } else {
+        match proxy_result {
+            Ok(Some(_)) => (
+                format!("{}（请求级代理优先）", local_address(network)),
+                t.text_2,
+            ),
+            Ok(None) => ("未配置".to_string(), t.text_muted),
+            Err(_) => ("配置无效 · 回退系统 / 环境代理".to_string(), t.warn_text),
+        }
+    };
+    let bypass = network_proxy_bypass(network);
+    let bypass_text = match &bypass {
+        Some(list) => {
+            let count = list
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .count();
+            format!("{} 条 · 追加到 NO_PROXY", count)
+        }
+        None => "未设置（沿用 NO_PROXY）".to_string(),
+    };
+    let (tls_text, tls_color) = if network.verify_tls {
+        ("开启 · 校验证书".to_string(), t.ok_text)
+    } else {
+        ("已关闭 · 接受自签名 / 过期证书".to_string(), t.danger_text)
+    };
+    let (mode_label, mode_color) = if custom {
+        ("自定义代理", t.accent_text)
+    } else {
+        ("系统代理", t.text_2)
+    };
+
+    card(t)
+        .child(card_head(
+            t,
+            Ic::Zap,
+            "当前生效配置",
+            "本机 · 不同步",
+        ))
+        .child(
+            col()
+                .px(px(16.))
+                .pt(px(12.))
+                .pb(px(14.))
+                .gap(px(9.))
+                .child(info_row(t, "代理模式", mode_label.to_string(), mode_color))
+                .child(info_row(t, "全局代理", proxy_value, proxy_color))
+                .child(info_row(t, "绕过列表", bypass_text, t.text_2))
+                .child(info_row(t, "TLS 校验", tls_text, tls_color))
+                .child(div().h(px(1.)).w_full().bg(t.line))
+                .child(paragraph(
+                    "这些设置仅保存在本机 state.json，不随 .apilogue 数据包或 WebDAV 同步，避免把本机代理地址 / 证书策略带到其他设备。",
+                    10.5,
+                    t.text_faint,
+                )),
+        )
+        .into_any_element()
+}
+
+fn rules_card(t: &Tokens) -> AnyElement {
+    let rules: [(&str, &str); 4] = [
+        (
+            "代理优先级",
+            "请求「设置」中的 HTTP 代理 > 全局自定义代理 > HTTPS_PROXY / HTTP_PROXY / ALL_PROXY 环境变量 > 系统代理。",
+        ),
+        (
+            "绕过匹配",
+            "支持 *（全部）、localhost、.domain（含子域）、host:port、IPv4 与 [IPv6]；命中时强制直连，不使用任何代理。",
+        ),
+        (
+            "认证保护",
+            "用户名与密码按 URL userinfo 规则百分号编码后发送 Basic 代理认证；密码在 state.json 中加密保存，界面摘要不回显。",
+        ),
+        (
+            "证书校验",
+            "默认开启；仅建议本地调试时关闭。全局关闭会影响单次发送与集合运行器，且不会修改单个请求已保存的关闭状态。",
+        ),
+    ];
+    let mut list = col().px(px(16.)).pt(px(10.)).pb(px(14.)).gap(px(10.));
+    for (title, body) in rules {
+        list = list.child(
+            row()
+                .items_start()
+                .gap(px(8.))
+                .child(icon(Ic::Info, t.text_faint, 12.))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(2.))
+                        .child(semibold(title, 11.5, t.text_2))
+                        .child(paragraph(body.to_string(), 10.5, t.text_muted)),
+                ),
+        );
+    }
+    card(t)
+        .child(card_head(t, Ic::Info, "规则与限制", "SEC-02 / SEC-03"))
+        .child(list)
+        .into_any_element()
+}

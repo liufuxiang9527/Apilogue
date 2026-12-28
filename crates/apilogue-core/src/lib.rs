@@ -67,6 +67,8 @@ pub struct PreparedRequest {
     pub max_redirects: usize,
     pub verify_tls: bool,
     pub proxy: Option<String>,
+    /// Comma-separated proxy bypass rules appended to `NO_PROXY` (SEC-02).
+    pub proxy_bypass: Option<String>,
     pub http_version: String,
 }
 
@@ -291,6 +293,12 @@ pub fn prepare(
             verify_tls: request.verify_tls,
             proxy: request
                 .proxy
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string),
+            proxy_bypass: request
+                .proxy_bypass
                 .as_deref()
                 .map(str::trim)
                 .filter(|p| !p.is_empty())

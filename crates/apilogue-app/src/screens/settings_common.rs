@@ -78,7 +78,13 @@ pub fn settings_page(
                     this.go(View::Settings(SettingsTab::Appearance), cx)
                 })),
         )
-        .child(nav_item(&t, Ic::Wifi, "代理与网络", false, false))
+        .child(
+            nav_item(&t, Ic::Wifi, "代理与网络", active == SettingsTab::Network, false)
+                .id("nav-network")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.go(View::Settings(SettingsTab::Network), cx)
+                })),
+        )
         .child(div().h(px(12.)))
         .child(nav_label(&t, "数据"))
         .child(

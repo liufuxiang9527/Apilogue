@@ -139,6 +139,8 @@ pub struct RequestSpec {
     pub verify_tls: bool,
     /// Optional per-request HTTP proxy URL, e.g. `http://127.0.0.1:7890`.
     pub proxy: Option<String>,
+    /// Comma-separated extra proxy bypass rules (SEC-02), appended to `NO_PROXY`.
+    pub proxy_bypass: Option<String>,
     /// `"auto"` (default) / `"http1"` / `"http2"`.
     pub http_version: String,
 }
@@ -155,6 +157,7 @@ impl RequestSpec {
             max_redirects: 10,
             verify_tls: true,
             proxy: None,
+            proxy_bypass: None,
             http_version: "auto".to_string(),
         }
     }

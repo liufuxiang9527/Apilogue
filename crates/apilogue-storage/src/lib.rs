@@ -321,6 +321,47 @@ impl Default for WebDavData {
     }
 }
 
+/// Global proxy and TLS verification settings (SEC-02 / SEC-03).
+/// Machine-local: persisted in `state.json` only (not synced via WebDAV /
+/// bundles, because proxy hosts and certificates differ per device).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct NetworkSettingsData {
+    /// `system` (default: system proxy / env vars) or `custom`.
+    pub proxy_mode: String,
+    pub proxy_host: String,
+    /// Port as text so partial / invalid input can be validated with a message.
+    pub proxy_port: String,
+    pub proxy_username: String,
+    /// Encrypted at rest by `secrets::protect_state`.
+    pub proxy_password: String,
+    /// Comma-separated bypass list appended to `NO_PROXY`.
+    pub proxy_bypass: String,
+    /// Validate TLS certificates globally (default true); request-level toggles
+    /// can still turn verification off for a single request.
+    pub verify_tls: bool,
+}
+
+impl Default for NetworkSettingsData {
+    fn default() -> Self {
+        Self {
+            proxy_mode: "system".into(),
+            proxy_host: String::new(),
+            proxy_port: String::new(),
+            proxy_username: String::new(),
+            proxy_password: String::new(),
+            proxy_bypass: String::new(),
+            verify_tls: true,
+        }
+    }
+}
+
+impl NetworkSettingsData {
+    pub fn uses_custom_proxy(&self) -> bool {
+        self.proxy_mode.eq_ignore_ascii_case("custom")
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AuthData {
@@ -549,6 +590,8 @@ pub struct AppStateData {
     pub http_version: String,
     /// WebDAV server configuration.
     pub webdav: WebDavData,
+    /// Global proxy / TLS verification preferences (SEC-02 / SEC-03).
+    pub network: NetworkSettingsData,
     /// Collections + saved requests (sidebar tree).
     pub collections: Vec<CollectionData>,
     /// Ids of the open request tabs (in tab order).
@@ -606,6 +649,7 @@ impl Default for AppStateData {
             proxy: String::new(),
             http_version: "auto".into(),
             webdav: WebDavData::default(),
+            network: NetworkSettingsData::default(),
             collections: Vec::new(),
             open_tabs: Vec::new(),
             active_request: None,
@@ -1215,6 +1259,7 @@ mod tests {
             ..AuthData::default()
         };
         state.webdav.password = "webdav-plain-password".into();
+        state.network.proxy_password = "network-proxy-plain-password".into();
         state.environments[0].variables[1].value = "env-secret-value".into();
         state.globals.push(VariableData {
             key: "g_secret".into(),
@@ -1269,6 +1314,7 @@ mod tests {
         for secret in [
             "literal-bearer-token",
             "webdav-plain-password",
+            "network-proxy-plain-password",
             "env-secret-value",
             "global-secret-value",
             "collection-basic-pass",
@@ -1287,6 +1333,40 @@ mod tests {
         let mut expected = state.clone();
         expected.schema_version = STATE_SCHEMA_VERSION;
         assert_eq!(loaded, expected);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn network_settings_defaults_and_roundtrip_with_encrypted_proxy_password() {
+        let defaults = NetworkSettingsData::default();
+        assert_eq!(defaults.proxy_mode, "system");
+        assert!(defaults.verify_tls);
+        assert!(!defaults.uses_custom_proxy());
+        assert!(defaults.proxy_host.is_empty() && defaults.proxy_password.is_empty());
+        assert!(NetworkSettingsData {
+            proxy_mode: "custom".into(),
+            ..Default::default()
+        }
+        .uses_custom_proxy());
+
+        let dir = temp_dir("network-settings");
+        let mut state = sample_state();
+        state.network = NetworkSettingsData {
+            proxy_mode: "custom".into(),
+            proxy_host: "127.0.0.1".into(),
+            proxy_port: "7890".into(),
+            proxy_username: "alice".into(),
+            proxy_password: "network-proxy-secret-value".into(),
+            proxy_bypass: "localhost, .internal".into(),
+            verify_tls: false,
+        };
+        save_state(&dir, &state).unwrap();
+        let raw = fs::read_to_string(dir.join(STATE_FILE)).unwrap();
+        assert!(!raw.contains("network-proxy-secret-value"));
+        let loaded = load_state(&dir).unwrap();
+        assert_eq!(loaded.network, state.network);
+        assert_eq!(loaded.network.proxy_host, "127.0.0.1");
+        assert!(!loaded.network.verify_tls);
         let _ = fs::remove_dir_all(&dir);
     }
 

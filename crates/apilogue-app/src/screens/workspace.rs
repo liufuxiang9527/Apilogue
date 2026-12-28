@@ -4102,7 +4102,7 @@ fn settings_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>)
         )
         .child(hint_text(
             &t,
-            "关闭后会接受自签名或过期证书，仅建议本地调试使用；默认开启校验。",
+            "关闭后会接受自签名或过期证书，仅建议本地调试使用；默认开启校验。需同时开启「设置 → 代理与网络」中的全局 TLS 校验（默认开启）；全局关闭时本开关无法恢复校验。",
         ))
         .child(div().w_full().h(px(1.)).bg(t.line))
         .child(
@@ -4112,7 +4112,7 @@ fn settings_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>)
                 .child(form_input(&app.proxy_input, &t, true))
                 .child(hint_text(
                     &t,
-                    "留空时按环境变量 HTTPS_PROXY / HTTP_PROXY / ALL_PROXY 与 NO_PROXY 绕过规则解析，未设置则使用系统代理；自定义填写 http:// 或 https:// 代理地址（优先于环境变量，NO_PROXY 仍生效），支持 http://user:pass@host:port。",
+                    "填写后优先于「设置 → 代理与网络」的全局代理与环境变量；留空时使用全局自定义代理（若启用），否则按 HTTPS_PROXY / HTTP_PROXY / ALL_PROXY 与 NO_PROXY 绕过规则解析，未设置则使用系统代理。自定义填写 http:// 或 https:// 代理地址，支持 http://user:pass@host:port，全局绕过列表始终生效。",
                 )),
         )
         .child(div().w_full().h(px(1.)).bg(t.line))

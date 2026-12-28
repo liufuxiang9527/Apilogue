@@ -16,9 +16,10 @@ use apilogue_storage::{
     apply_bundle_with_selection, bundle_from_state, bundle_to_json, parse_bundle_json,
     AppStateData, AuthData, BundleApplySummary, BundleData, BundleExportOptions, BundleImportMode,
     BundleSelection, CollectionData, CookieData, EnvironmentData, FolderData, FormFieldData,
-    HistoryEntry, PathVarData, RequestData, RequestDraftData, ResponseLayout,
-    ResponseSnapshotData, ResponseViewData, RunnerConfigData, SnapshotResponseData, TrashEntry,
-    TrashKind, VariableData, WebDavData, WorkspaceLayoutData, MAX_COOKIES, MAX_HISTORY,
+    HistoryEntry, NetworkSettingsData, PathVarData, RequestData, RequestDraftData,
+    ResponseLayout, ResponseSnapshotData, ResponseViewData, RunnerConfigData,
+    SnapshotResponseData, TrashEntry, TrashKind, VariableData, WebDavData, WorkspaceLayoutData,
+    MAX_COOKIES, MAX_HISTORY,
 };
 use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -108,6 +109,7 @@ pub enum MainScreen {
 pub enum SettingsTab {
     WebDav,
     Appearance,
+    Network,
     About,
 }
 
@@ -1315,6 +1317,44 @@ impl RequestHttpVersion {
     }
 }
 
+/// Global proxy mode in Settings → 代理与网络 (SEC-02).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkProxyMode {
+    System,
+    Custom,
+}
+
+impl NetworkProxyMode {
+    pub fn id(self) -> &'static str {
+        match self {
+            NetworkProxyMode::System => "system",
+            NetworkProxyMode::Custom => "custom",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            NetworkProxyMode::System => "系统代理",
+            NetworkProxyMode::Custom => "自定义代理",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            NetworkProxyMode::System => "使用操作系统代理（未配置时按 HTTPS_PROXY / HTTP_PROXY / ALL_PROXY 环境变量与 NO_PROXY 绕过规则解析）。",
+            NetworkProxyMode::Custom => "所有未单独设置代理的请求都通过下方自定义 HTTP 代理发送；请求「设置」中填写的代理会覆盖这里。",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        if id.eq_ignore_ascii_case("custom") {
+            NetworkProxyMode::Custom
+        } else {
+            NetworkProxyMode::System
+        }
+    }
+}
+
 /// Parse the per-script timeout input (50–600000 ms; invalid falls back).
 pub fn parse_script_timeout_ms(raw: &str, fallback: u64) -> (u64, Option<String>) {
     let fallback = fallback.clamp(50, 600_000);
@@ -1696,6 +1736,14 @@ pub struct ApilogueApp {
     pub webdav_allow_insecure: bool,
     /// DAV-06: whether the first-sync merge wizard has been completed.
     pub webdav_initial_sync_confirmed: bool,
+    /// SEC-02 / SEC-03 global proxy + TLS settings (Settings → 代理与网络).
+    pub network_proxy_mode: NetworkProxyMode,
+    pub network_proxy_host_input: Entity<InputState>,
+    pub network_proxy_port_input: Entity<InputState>,
+    pub network_proxy_user_input: Entity<InputState>,
+    pub network_proxy_pass_input: Entity<InputState>,
+    pub network_proxy_bypass_input: Entity<InputState>,
+    pub network_verify_tls: bool,
     pub sync_direction: SyncDirection,
     /// DAV-04 WebDAV sync scope selection (persisted in `WebDavData`).
     pub sync_scope_collections: bool,
@@ -1825,6 +1873,7 @@ impl ApilogueApp {
             "runner" => View::Main(MainScreen::Runner),
             "import" => View::Main(MainScreen::Import),
             "webdav" => View::Settings(SettingsTab::WebDav),
+            "network" => View::Settings(SettingsTab::Network),
             "appearance" => View::Settings(SettingsTab::Appearance),
             "about" => View::Settings(SettingsTab::About),
             _ => View::Main(MainScreen::Workspace),
@@ -2541,6 +2590,36 @@ impl ApilogueApp {
                 .placeholder("可选：PEM 格式自签 CA 证书路径")
         });
 
+        // SEC-02 / SEC-03 global proxy + TLS inputs.
+        let saved_network = saved.network.clone();
+        let network_proxy_mode = NetworkProxyMode::from_id(&saved_network.proxy_mode);
+        let network_proxy_host_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_network.proxy_host.clone())
+                .placeholder("代理主机，例如 127.0.0.1（不含 http://）")
+        });
+        let network_proxy_port_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_network.proxy_port.clone())
+                .placeholder("端口，例如 7890")
+        });
+        let network_proxy_user_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_network.proxy_username.clone())
+                .placeholder("代理认证用户名（可选）")
+        });
+        let network_proxy_pass_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_network.proxy_password.clone())
+                .placeholder("代理认证密码（可选，保存时加密）")
+        });
+        let network_proxy_bypass_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_network.proxy_bypass.clone())
+                .placeholder("绕过列表：localhost, .internal, 127.0.0.1")
+        });
+        let network_verify_tls = saved_network.verify_tls;
+
         let mut form_subs = Vec::new();
         let auth_completion_inputs: Vec<(Entity<InputState>, CompletionTarget)> = vec![
             (auth_token_input.clone(), CompletionTarget::AuthToken),
@@ -2599,6 +2678,11 @@ impl ApilogueApp {
             &webdav_user_input,
             &webdav_pass_input,
             &webdav_ca_input,
+            &network_proxy_host_input,
+            &network_proxy_port_input,
+            &network_proxy_user_input,
+            &network_proxy_pass_input,
+            &network_proxy_bypass_input,
         ] {
             form_subs.push(cx.subscribe_in(
                 input,
@@ -2917,6 +3001,13 @@ impl ApilogueApp {
             webdav_ca_input,
             webdav_allow_insecure: saved_webdav.allow_insecure_http,
             webdav_initial_sync_confirmed: saved_webdav.initial_sync_confirmed,
+            network_proxy_mode,
+            network_proxy_host_input,
+            network_proxy_port_input,
+            network_proxy_user_input,
+            network_proxy_pass_input,
+            network_proxy_bypass_input,
+            network_verify_tls,
             sync_direction: SyncDirection::Both,
             sync_scope_collections: saved_webdav.sync_collections,
             sync_scope_environments: saved_webdav.sync_environments,
@@ -7113,6 +7204,17 @@ impl ApilogueApp {
         let job_iteration = self.runner_iteration;
         let mut request = collection.requests[req_index].clone();
         request.auth = effective_request_auth(&collection, &request);
+        // SEC-02 / SEC-03: apply global proxy / TLS defaults to runner requests;
+        // a request-level proxy still takes precedence.
+        let network = self.network_config(cx);
+        let (effective_proxy, proxy_warning) =
+            effective_proxy_for_request(&network, &request.proxy);
+        request.proxy = effective_proxy.unwrap_or_default();
+        request.verify_tls = request.verify_tls && network.verify_tls;
+        let runner_proxy_bypass = network_proxy_bypass(&network);
+        if let Some(warning) = proxy_warning {
+            self.push_runner_log(RunnerLogKind::Info, format!("代理配置提示：{warning}"));
+        }
         let request_id = request.id.clone();
         let run_id = self.runner_run_id;
         let job_delay_ms = self.runner_delay_ms;
@@ -7165,6 +7267,7 @@ impl ApilogueApp {
                 script_memory_bytes,
                 scripts_enabled,
                 save_responses,
+                runner_proxy_bypass,
             )
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -7434,6 +7537,55 @@ impl ApilogueApp {
     }
 
     /* ----------------------------- webdav sync ----------------------------- */
+
+    /// Snapshot of the global proxy / TLS settings (SEC-02 / SEC-03).
+    pub fn network_config(&self, cx: &App) -> NetworkSettingsData {
+        NetworkSettingsData {
+            proxy_mode: self.network_proxy_mode.id().to_string(),
+            proxy_host: self
+                .network_proxy_host_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
+            proxy_port: self
+                .network_proxy_port_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
+            proxy_username: self
+                .network_proxy_user_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
+            proxy_password: self.network_proxy_pass_input.read(cx).value().to_string(),
+            proxy_bypass: self
+                .network_proxy_bypass_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
+            verify_tls: self.network_verify_tls,
+        }
+    }
+
+    pub fn set_network_proxy_mode(&mut self, mode: NetworkProxyMode, cx: &mut Context<Self>) {
+        if self.network_proxy_mode == mode {
+            return;
+        }
+        self.network_proxy_mode = mode;
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// SEC-03: global TLS certificate verification switch (default on).
+    pub fn toggle_network_verify_tls(&mut self, cx: &mut Context<Self>) {
+        self.network_verify_tls = !self.network_verify_tls;
+        self.persist(cx);
+        cx.notify();
+    }
 
     pub fn webdav_config(&self, cx: &App) -> WebDavData {
         let dir = self.webdav_dir_input.read(cx).value().trim().to_string();
@@ -10315,6 +10467,7 @@ impl ApilogueApp {
             proxy: self.proxy_input.read(cx).value().trim().to_string(),
             http_version: self.http_version.id().to_string(),
             webdav: self.webdav_config(cx),
+            network: self.network_config(cx),
             collections: self.collections.clone(),
             open_tabs: self.open_tabs.clone(),
             active_request: self.active_request.clone(),
@@ -11629,12 +11782,16 @@ impl ApilogueApp {
         spec.timeout_ms = Some(timeout_ms);
         spec.follow_redirects = self.follow_redirects;
         spec.max_redirects = max_redirects as usize;
-        spec.verify_tls = self.verify_tls;
-        spec.proxy = {
-            let proxy = self.proxy_input.read(cx).value().trim().to_string();
-            if proxy.is_empty() { None } else { Some(proxy) }
-        };
+        let network = self.network_config(cx);
+        let (effective_proxy, proxy_warning) =
+            effective_proxy_for_request(&network, &self.proxy_input.read(cx).value());
+        spec.verify_tls = self.verify_tls && network.verify_tls;
+        spec.proxy = effective_proxy;
+        spec.proxy_bypass = network_proxy_bypass(&network);
         spec.http_version = self.http_version.id().to_string();
+        if let Some(w) = proxy_warning {
+            pre_warnings.push(w);
+        }
 
         let active_cid = self.active_collection().map(|c| c.id.clone());
         let mut vars = self.variable_map_for(active_cid.as_deref(), cx);
@@ -11925,11 +12082,12 @@ impl ApilogueApp {
         spec.timeout_ms = Some(timeout_ms);
         spec.follow_redirects = self.follow_redirects;
         spec.max_redirects = max_redirects as usize;
-        spec.verify_tls = self.verify_tls;
-        spec.proxy = {
-            let proxy = self.proxy_input.read(cx).value().trim().to_string();
-            if proxy.is_empty() { None } else { Some(proxy) }
-        };
+        let network = self.network_config(cx);
+        let (effective_proxy, proxy_warning) =
+            effective_proxy_for_request(&network, &self.proxy_input.read(cx).value());
+        spec.verify_tls = self.verify_tls && network.verify_tls;
+        spec.proxy = effective_proxy;
+        spec.proxy_bypass = network_proxy_bypass(&network);
         spec.http_version = self.http_version.id().to_string();
 
         let mut vars = self.variable_map_for(active_cid.as_deref(), cx);
@@ -11957,6 +12115,9 @@ impl ApilogueApp {
             pre_warnings.push(w);
         }
         if let Some(w) = max_redirects_warning {
+            pre_warnings.push(w);
+        }
+        if let Some(w) = proxy_warning {
             pre_warnings.push(w);
         }
         let path_values = self.current_path_values(cx);
@@ -12451,6 +12612,23 @@ impl ApilogueApp {
                     .child(self.status_item(Some(Ic::Globe), "简体中文", faint))
                     .child(sync_chip());
             }
+            View::Settings(SettingsTab::Network) => {
+                right = right
+                    .child(self.status_item(
+                        Some(Ic::Wifi),
+                        if self.network_verify_tls {
+                            "TLS 校验开启"
+                        } else {
+                            "TLS 校验已关闭"
+                        },
+                        if self.network_verify_tls {
+                            faint
+                        } else {
+                            t.warn_text
+                        },
+                    ))
+                    .child(sync_chip());
+            }
             View::Settings(SettingsTab::Appearance | SettingsTab::About) => {
                 right = right
                     .child(self.status_item(
@@ -12502,6 +12680,7 @@ impl ApilogueApp {
             View::Main(MainScreen::Runner) => screens::runner::render(self, &t, cx),
             View::Main(MainScreen::Import) => screens::import::render(self, &t, cx),
             View::Settings(SettingsTab::WebDav) => screens::webdav::render(self, &t, cx),
+            View::Settings(SettingsTab::Network) => screens::network::render(self, &t, cx),
             View::Settings(SettingsTab::Appearance) => screens::appearance::render(self, &t, cx),
             View::Settings(SettingsTab::About) => screens::about::render(self, &t, cx),
         }
@@ -16215,6 +16394,7 @@ fn execute_runner_request(
     script_memory_limit_bytes: usize,
     scripts_enabled: bool,
     save_responses: bool,
+    proxy_bypass: Option<String>,
 ) -> RunnerJobOutput {
     let mut mutations: Vec<apilogue_script::VariableMutation> = Vec::new();
     let mut logs: Vec<apilogue_script::ConsoleEntry> = Vec::new();
@@ -16334,6 +16514,7 @@ fn execute_runner_request(
         let p = request.proxy.trim();
         if p.is_empty() { None } else { Some(p.to_string()) }
     };
+    spec.proxy_bypass = proxy_bypass;
     spec.http_version = request.http_version.clone();
     let mut warnings = Vec::new();
     spec.url = substitute_request_path_vars(
@@ -20262,6 +20443,7 @@ mod tests {
             64 * 1024 * 1024,
             true,
             false,
+            None,
         );
         let captured = server.join().expect("mock thread");
         assert!(output.result.ok, "error={:?}", output.result.error);
@@ -20401,6 +20583,7 @@ mod tests {
             64 * 1024 * 1024,
             true,
             false,
+            None,
         );
         assert!(output.result.skipped, "error={:?}", output.result.error);
         assert!(!output.result.passed());
@@ -20452,6 +20635,7 @@ mod tests {
             64 * 1024 * 1024,
             true,
             true,
+            None,
         );
         server.join().expect("mock thread");
         assert!(output.result.ok, "error={:?}", output.result.error);
@@ -20559,6 +20743,7 @@ mod tests {
             64 * 1024 * 1024,
             true,
             false,
+            None,
         );
         let captured = server.join().expect("mock thread");
         assert!(output.result.ok, "error={:?}", output.result.error);
@@ -20753,6 +20938,7 @@ mod tests {
             64 * 1024 * 1024,
             true,
             false,
+            None,
         );
         let seen = server.join().expect("mock server");
         assert!(
@@ -21234,6 +21420,103 @@ mod tests {
     }
 
     #[test]
+    fn network_proxy_build_resolution_and_bypass_helpers() {
+        use super::{
+            build_global_proxy_url, effective_proxy_for_request, encode_proxy_userinfo,
+            network_proxy_bypass, NetworkProxyMode,
+        };
+        use apilogue_storage::NetworkSettingsData;
+
+        let system = NetworkSettingsData::default();
+        assert!(!system.uses_custom_proxy());
+        assert_eq!(build_global_proxy_url(&system), Ok(None));
+        assert_eq!(effective_proxy_for_request(&system, "  "), (None, None));
+        assert_eq!(network_proxy_bypass(&system), None);
+        assert_eq!(
+            effective_proxy_for_request(&system, " http://req:8080 "),
+            (Some("http://req:8080".to_string()), None)
+        );
+        assert_eq!(NetworkProxyMode::from_id("system"), NetworkProxyMode::System);
+        assert_eq!(NetworkProxyMode::from_id("custom"), NetworkProxyMode::Custom);
+        assert_eq!(NetworkProxyMode::from_id("unknown"), NetworkProxyMode::System);
+
+        let custom = NetworkSettingsData {
+            proxy_mode: "custom".into(),
+            proxy_host: "127.0.0.1".into(),
+            proxy_port: "7890".into(),
+            proxy_username: "alice".into(),
+            proxy_password: "p@ss word:1".into(),
+            proxy_bypass: " localhost, .internal ".into(),
+            verify_tls: false,
+        };
+        assert_eq!(encode_proxy_userinfo("user-._~"), "user-._~");
+        assert_eq!(encode_proxy_userinfo("p@ss word:1"), "p%40ss%20word%3A1");
+        assert_eq!(
+            build_global_proxy_url(&custom).unwrap().as_deref(),
+            Some("http://alice:p%40ss%20word%3A1@127.0.0.1:7890")
+        );
+        // Request-level proxy overrides the global custom proxy.
+        assert_eq!(
+            effective_proxy_for_request(&custom, "http://127.0.0.1:8888"),
+            (Some("http://127.0.0.1:8888".to_string()), None)
+        );
+        assert_eq!(
+            effective_proxy_for_request(&custom, ""),
+            (
+                Some("http://alice:p%40ss%20word%3A1@127.0.0.1:7890".to_string()),
+                None
+            )
+        );
+        assert_eq!(
+            network_proxy_bypass(&custom),
+            Some("localhost, .internal".to_string())
+        );
+
+        let host_only = NetworkSettingsData {
+            proxy_username: String::new(),
+            proxy_password: String::new(),
+            proxy_port: String::new(),
+            ..custom.clone()
+        };
+        assert_eq!(
+            build_global_proxy_url(&host_only),
+            Ok(Some("http://127.0.0.1".to_string()))
+        );
+        let ipv6 = NetworkSettingsData {
+            proxy_host: "::1".into(),
+            proxy_username: String::new(),
+            proxy_password: String::new(),
+            ..custom.clone()
+        };
+        assert_eq!(
+            build_global_proxy_url(&ipv6),
+            Ok(Some("http://[::1]:7890".to_string()))
+        );
+
+        let missing = NetworkSettingsData {
+            proxy_host: "  ".into(),
+            ..custom.clone()
+        };
+        let (proxy, warning) = effective_proxy_for_request(&missing, "");
+        assert_eq!(proxy, None);
+        assert!(warning.unwrap().contains("未填写代理主机"));
+        let bad_port = NetworkSettingsData {
+            proxy_port: "99999".into(),
+            ..custom.clone()
+        };
+        assert!(build_global_proxy_url(&bad_port)
+            .unwrap_err()
+            .contains("端口"));
+        let bad_host = NetworkSettingsData {
+            proxy_host: "http://127.0.0.1".into(),
+            ..custom.clone()
+        };
+        assert!(build_global_proxy_url(&bad_host)
+            .unwrap_err()
+            .contains("主机"));
+    }
+
+    #[test]
     fn import_job_control_tracks_progress_cancel_and_stages() {
         use super::{ImportJobControl, ImportJobStage};
         let control = ImportJobControl::new();
@@ -21638,6 +21921,102 @@ fn read_import_file_cancellable(
     match String::from_utf8(bytes) {
         Ok(text) => Some(Ok(text)),
         Err(_) => Some(Err(format!("无法读取文件 `{path}`：文件不是有效的 UTF-8 文本"))),
+    }
+}
+
+/// Percent-encode userinfo for a proxy URL (keeps RFC 3986 unreserved chars).
+pub fn encode_proxy_userinfo(raw: &str) -> String {
+    let mut out = String::new();
+    for byte in raw.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(*byte as char);
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// Build the global custom proxy URL from structured settings (SEC-02).
+/// `Ok(None)` means system proxy mode; `Err` reports an invalid custom
+/// configuration so callers can fall back to system / env proxy with a warning.
+pub fn build_global_proxy_url(network: &NetworkSettingsData) -> Result<Option<String>, String> {
+    if !network.uses_custom_proxy() {
+        return Ok(None);
+    }
+    let host = network.proxy_host.trim();
+    if host.is_empty() {
+        return Err("已启用全局自定义代理但未填写代理主机，本次按系统 / 环境代理处理".into());
+    }
+    if host.contains("://")
+        || host.contains('/')
+        || host.contains('?')
+        || host.contains('#')
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!(
+            "全局代理主机 `{host}` 无效：请只填写主机名或 IP（不要包含协议 / 路径 / 空格），本次按系统 / 环境代理处理"
+        ));
+    }
+    let host_part = if host.contains(':') && !host.starts_with('[') && !host.ends_with(']') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let port = network.proxy_port.trim();
+    let port_part = if port.is_empty() {
+        String::new()
+    } else {
+        match port.parse::<u16>() {
+            Ok(p) if p > 0 => format!(":{p}"),
+            _ => {
+                return Err(format!(
+                    "全局代理端口 `{port}` 无效（应为 1–65535），本次按系统 / 环境代理处理"
+                ))
+            }
+        }
+    };
+    let username = network.proxy_username.trim();
+    let auth = if username.is_empty() {
+        String::new()
+    } else {
+        let mut value = encode_proxy_userinfo(username);
+        if !network.proxy_password.is_empty() {
+            value.push(':');
+            value.push_str(&encode_proxy_userinfo(&network.proxy_password));
+        }
+        value.push('@');
+        value
+    };
+    Ok(Some(format!("http://{auth}{host_part}{port_part}")))
+}
+
+/// Resolve the effective proxy for one request: a literal request-level proxy
+/// always wins; otherwise global custom proxy applies (with validation).
+pub fn effective_proxy_for_request(
+    network: &NetworkSettingsData,
+    request_proxy: &str,
+) -> (Option<String>, Option<String>) {
+    let trimmed = request_proxy.trim();
+    if !trimmed.is_empty() {
+        return (Some(trimmed.to_string()), None);
+    }
+    match build_global_proxy_url(network) {
+        Ok(url) => (url, None),
+        Err(err) => (None, Some(err)),
+    }
+}
+
+/// Global bypass list to append to `NO_PROXY` (SEC-02); empty means none.
+pub fn network_proxy_bypass(network: &NetworkSettingsData) -> Option<String> {
+    let bypass = network.proxy_bypass.trim();
+    if bypass.is_empty() {
+        None
+    } else {
+        Some(bypass.to_string())
     }
 }
 
