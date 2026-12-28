@@ -92,7 +92,13 @@ pub fn settings_page(
         .child(nav_item(&t, Ic::Database, "数据与备份", false, false))
         .child(div().h(px(12.)))
         .child(nav_label(&t, "其他"))
-        .child(nav_item(&t, Ic::Info, "关于 Apilogue", false, false))
+        .child(
+            nav_item(&t, Ic::Info, "关于 Apilogue", active == SettingsTab::About, false)
+                .id("nav-about")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.go(View::Settings(SettingsTab::About), cx)
+                })),
+        )
         .child(div().flex_1())
         .child(
             row()

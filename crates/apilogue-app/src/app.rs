@@ -26,6 +26,71 @@ use std::path::PathBuf;
 
 /// User-facing application version shown in the status bar and `.apilogue` bundles.
 pub const APP_VERSION: &str = "0.6.2";
+/// Build metadata embedded by `build.rs` (UX-16).
+pub const APP_COMMIT: &str = match option_env!("APILOGUE_GIT_COMMIT") {
+    Some(v) => v,
+    None => "unknown",
+};
+pub const APP_BRANCH: &str = match option_env!("APILOGUE_GIT_BRANCH") {
+    Some(v) => v,
+    None => "unknown",
+};
+pub const APP_BUILD_NUMBER: &str = match option_env!("APILOGUE_BUILD_NUMBER") {
+    Some(v) => v,
+    None => "0",
+};
+pub const APP_BUILT_AT_RAW: &str = match option_env!("APILOGUE_BUILT_AT") {
+    Some(v) => v,
+    None => "0",
+};
+
+/// Update channel preference shown on the About page (UX-16).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UpdateChannel {
+    Stable,
+    Beta,
+    Nightly,
+}
+
+impl UpdateChannel {
+    pub const ALL: [UpdateChannel; 3] = [
+        UpdateChannel::Stable,
+        UpdateChannel::Beta,
+        UpdateChannel::Nightly,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            UpdateChannel::Stable => "stable",
+            UpdateChannel::Beta => "beta",
+            UpdateChannel::Nightly => "nightly",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UpdateChannel::Stable => "稳定版",
+            UpdateChannel::Beta => "测试版",
+            UpdateChannel::Nightly => "夜间版",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            UpdateChannel::Stable => "仅接收经过验证的正式版本，推荐日常使用",
+            UpdateChannel::Beta => "提前体验候选版本（RC / Beta），可能包含未稳定改动",
+            UpdateChannel::Nightly => "追踪最新开发构建，变化最频繁、稳定性最低",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "beta" => UpdateChannel::Beta,
+            "nightly" => UpdateChannel::Nightly,
+            _ => UpdateChannel::Stable,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MainScreen {
@@ -39,6 +104,7 @@ pub enum MainScreen {
 pub enum SettingsTab {
     WebDav,
     Appearance,
+    About,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1434,6 +1500,8 @@ pub struct ApilogueApp {
     pub verify_tls: bool,
     pub proxy_input: Entity<InputState>,
     pub http_version: RequestHttpVersion,
+    /// Selected update channel on the About page (UX-16).
+    pub update_channel: UpdateChannel,
     /// Script runtime constraints (SCR-16).
     pub script_timeout_ms: u64,
     pub script_timeout_input: Entity<InputState>,
@@ -1576,6 +1644,7 @@ impl ApilogueApp {
             "import" => View::Main(MainScreen::Import),
             "webdav" => View::Settings(SettingsTab::WebDav),
             "appearance" => View::Settings(SettingsTab::Appearance),
+            "about" => View::Settings(SettingsTab::About),
             _ => View::Main(MainScreen::Workspace),
         };
         let data_dir = apilogue_storage::default_data_dir();
@@ -2624,6 +2693,7 @@ impl ApilogueApp {
             verify_tls: saved_verify_tls,
             proxy_input,
             http_version: saved_http_version,
+            update_channel: UpdateChannel::from_id(&saved.update_channel),
             script_timeout_ms: saved.script_timeout_ms.clamp(50, 600_000),
             script_timeout_input,
             script_memory_limit_mb: saved.script_memory_limit_mb.min(4096),
@@ -9179,6 +9249,7 @@ impl ApilogueApp {
             script_memory_limit_mb: self.script_memory_limit_setting(cx).0,
             scripts_enabled: self.scripts_enabled,
             runner_stop_on_script_error: self.runner_stop_on_script_error,
+            update_channel: self.update_channel.id().to_string(),
         }
     }
 
@@ -10993,6 +11064,20 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    pub fn set_update_channel(&mut self, channel: UpdateChannel, cx: &mut Context<Self>) {
+        if self.update_channel == channel {
+            return;
+        }
+        self.update_channel = channel;
+        self.persist(cx);
+        self.push_toast(
+            ToastTone::Info,
+            format!("更新通道已切换为{}", channel.label()),
+            cx,
+        );
+        cx.notify();
+    }
+
     pub fn is_settings(&self) -> bool {
         matches!(self.view, View::Settings(_))
     }
@@ -11231,7 +11316,7 @@ impl ApilogueApp {
                     .child(self.status_item(Some(Ic::Globe), "简体中文", faint))
                     .child(sync_chip());
             }
-            View::Settings(SettingsTab::Appearance) => {
+            View::Settings(SettingsTab::Appearance | SettingsTab::About) => {
                 right = right
                     .child(self.status_item(
                         Some(Ic::Sun),
@@ -11283,6 +11368,7 @@ impl ApilogueApp {
             View::Main(MainScreen::Import) => screens::import::render(self, &t, cx),
             View::Settings(SettingsTab::WebDav) => screens::webdav::render(self, &t, cx),
             View::Settings(SettingsTab::Appearance) => screens::appearance::render(self, &t, cx),
+            View::Settings(SettingsTab::About) => screens::about::render(self, &t, cx),
         }
     }
 }
@@ -15489,7 +15575,8 @@ mod tests {
         curl_request_contains_credentials, parse_script_memory_limit_mb, parse_script_timeout_ms,
         postman_script_compat, redact_sensitive_url, request_variable_names, resolve_runner_next,
         resolve_scope_precedence, runner_script_error, saved_runner_response,
-        template_variable_names, variable_counts, RequestPreview,
+        template_variable_names, variable_counts, RequestPreview, UpdateChannel, APP_BUILD_NUMBER,
+        APP_COMMIT, APP_VERSION,
         RunnerAdvance, RunnerVarBaseline, RUNNER_SAVED_BODY_LIMIT, VariableCompletionItem,
         find_replace_matches, find_replace_matches_checked, apply_find_replace,
         apply_find_replace_checked, FindCategory,
@@ -16149,6 +16236,24 @@ mod tests {
             ..failed.clone()
         };
         assert!(!runner_should_retry(&skipped, 1, 2));
+    }
+
+    #[test]
+    fn update_channel_roundtrips_and_build_info_is_populated() {
+        assert_eq!(UpdateChannel::from_id("stable"), UpdateChannel::Stable);
+        assert_eq!(UpdateChannel::from_id("beta"), UpdateChannel::Beta);
+        assert_eq!(UpdateChannel::from_id(" BETA "), UpdateChannel::Beta);
+        assert_eq!(UpdateChannel::from_id("nightly"), UpdateChannel::Nightly);
+        assert_eq!(UpdateChannel::from_id("unknown"), UpdateChannel::Stable);
+        assert_eq!(UpdateChannel::from_id(""), UpdateChannel::Stable);
+        for channel in UpdateChannel::ALL {
+            assert_eq!(UpdateChannel::from_id(channel.id()), channel);
+            assert!(!channel.label().is_empty());
+            assert!(!channel.description().is_empty());
+        }
+        assert!(!APP_VERSION.is_empty());
+        assert!(!APP_COMMIT.is_empty());
+        assert!(!APP_BUILD_NUMBER.is_empty());
     }
 
     #[test]

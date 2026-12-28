@@ -5,8 +5,50 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+fn git_output(repo: &PathBuf, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let repo = manifest
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.to_path_buf());
+    if let Some(repo) = &repo {
+        let git_dir = repo.join(".git");
+        if git_dir.exists() {
+            println!("cargo:rerun-if-changed={}", git_dir.join("HEAD").display());
+            println!("cargo:rerun-if-changed={}", git_dir.join("refs").display());
+        }
+        let commit = git_output(repo, &["rev-parse", "--short", "HEAD"])
+            .unwrap_or_else(|| "unknown".into());
+        let branch = git_output(repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap_or_else(|| "unknown".into());
+        let number = git_output(repo, &["rev-list", "--count", "HEAD"])
+            .unwrap_or_else(|| "0".into());
+        let built_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        println!("cargo:rustc-env=APILOGUE_GIT_COMMIT={commit}");
+        println!("cargo:rustc-env=APILOGUE_GIT_BRANCH={branch}");
+        println!("cargo:rustc-env=APILOGUE_BUILD_NUMBER={number}");
+        println!("cargo:rustc-env=APILOGUE_BUILT_AT={built_at}");
+    }
     let themes_dir = manifest.join("themes");
     println!("cargo:rerun-if-changed={}", themes_dir.display());
 

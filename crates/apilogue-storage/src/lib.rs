@@ -543,6 +543,8 @@ pub struct AppStateData {
     pub scripts_enabled: bool,
     /// Stop the collection runner on a script error instead of continuing (SCR-16).
     pub runner_stop_on_script_error: bool,
+    /// Update channel preference (`stable` / `beta` / `nightly`, UX-16).
+    pub update_channel: String,
 }
 
 impl Default for AppStateData {
@@ -584,6 +586,7 @@ impl Default for AppStateData {
             script_memory_limit_mb: 64,
             scripts_enabled: true,
             runner_stop_on_script_error: false,
+            update_channel: "stable".into(),
         }
     }
 }
@@ -948,6 +951,7 @@ mod tests {
                 reset_variables_each_iteration: true,
                 keep_session_variables: false,
             },
+            update_channel: "beta".into(),
             ..Default::default()
         }
     }

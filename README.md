@@ -19,7 +19,7 @@
 # $env:CARGO_HTTP_PROXY = "http://127.0.0.1:7890"
 cargo run -p apilogue-app
 
-# 单元测试（核心模型 / 请求体构建 / cURL 解析导出 / Postman v2.1 解析与导出 / Postman Environment 导入导出 / 运行器数据文件 / 动态变量 / .env 解析导出 / JS 脚本沙箱（含异步、require 内置模块与旧语法）/ OpenAPI 与 Swagger 解析 / HTTP 传输 / 本地存储与 .apilogue 数据包 / WebDAV 同步 / 授权与设置辅助 / 集合与文件夹辅助 / 集合变量与授权继承 / OpenAPI 安全方案映射 / 全局搜索 / 运行器数据文件与报告 / 响应预览、原始头、重定向记录、Hex 视图与视图设置 / 响应搜索（大小写、正则、计数与循环跳转） / 响应解压上限、gzip/deflate/br/zstd 解压与手工字符集切换 / 请求响应快照采集与大响应裁剪 / 响应字段级对比（JSON 增删改与文本行回退） / JSONPath 字段提取元数据与路径构造 / 跨集合查找替换（字面量 / 正则模式、捕获组与大小写开关） / 工作区快捷键映射 / Pretty JSON 折叠（按 JSONPath 隐藏子行与搜索临时展开） / XML 与 HTML Pretty 格式化、语法高亮与元素折叠 / 大响应分页窗口与原始行号映射 / Toast 通知延迟映射 / URL 路径变量提取 / 编码 / 替换与模板解析 / Cookie 解析、Cookie Jar 匹配与合并、Set-Cookie 捕获与加密持久化 / 脚本 `pm.sendRequest` 复用 Cookie Jar 与超时、`pm.cookies` 响应 Cookie API / 脚本代码片段库（唯一 id、API 引用与合并逻辑）/ JSON / XML 请求体格式化、JSON 压缩与错误行列定位 / 请求描述 Markdown 块与行内解析 / 变量递归解析、循环引用检测与 URL 替换后编码时机 / 代码片段生成（六种语言、表单/文件/URL 编码、转义与选项）/ 二进制检测 / 凭据加密存储 / 草稿与未保存保护 / 收藏排序与集合树筛选 / 回收站软删除与恢复 / 工作区布局（折叠状态、侧栏宽度与标签持久化） / 全局搜索选中索引循环 / 历史辅助 / 环境与全局变量快速查看器计数与 Secret 掩码 / 环境批量编辑文本格式化、解析与应用（保留元数据与 Secret 掩码）/ 未使用变量全量扫描与传递依赖展开 / 请求变量引用提取 / 变量补全 `{{` 触发检测与候选过滤 / 作用域优先级解析（环境 > 集合 > 全局与覆盖来源） / 最终请求预览文本格式化 / 请求网络设置（最大重定向 / TLS 校验 / 代理 / HTTP 版本）传递与重定向上限 / 脚本约束超时与内存解析 / Runner 脚本错误识别 / 运行器流程控制（setNextRequest 跳转/按 id 跳转/停止/未知目标、skipRequest 跳过与 Tests 阶段覆盖）与跳过结果报告 / 运行器选项（保存响应截断与报告输出、变量基线恢复）/ `require()` 兼容模块（cheerio HTML 解析与 CSS 选择器、xml2js 解析/构建与错误、ajv 与 tv4 JSON Schema 校验）/ 脚本兼容性扫描（require 模块支持清单、注释与字符串忽略、未兼容 API 定位、干净/空脚本）与 Postman 集合脚本收集 / 运行器失败重试（重试次数解析与钳制、失败/通过/跳过结果的 should_retry 判定）/ 重定向安全（本地/内网地址识别与提示、危险重定向协议拒绝）/ 代理自动配置（自定义/环境变量优先级、NO_PROXY 域名·端口·通配·IPv6 匹配、代理凭据百分号解码）/ 敏感信息脱敏与凭据提醒（URL 敏感 Query 与 userinfo 脱敏、cURL 与集合凭据检测）/ Runner local 变量隔离（local 优先级与回退、模板解析、Tests 可见且不写入环境变量）/ 测试结果统计（`pm.test.skip` 跳过项、失败断言脚本行号与堆栈行号归一化），共 259 个）
+# 单元测试（核心模型 / 请求体构建 / cURL 解析导出 / Postman v2.1 解析与导出 / Postman Environment 导入导出 / 运行器数据文件 / 动态变量 / .env 解析导出 / JS 脚本沙箱（含异步、require 内置模块与旧语法）/ OpenAPI 与 Swagger 解析 / HTTP 传输 / 本地存储与 .apilogue 数据包 / WebDAV 同步 / 授权与设置辅助 / 集合与文件夹辅助 / 集合变量与授权继承 / OpenAPI 安全方案映射 / 全局搜索 / 运行器数据文件与报告 / 响应预览、原始头、重定向记录、Hex 视图与视图设置 / 响应搜索（大小写、正则、计数与循环跳转） / 响应解压上限、gzip/deflate/br/zstd 解压与手工字符集切换 / 请求响应快照采集与大响应裁剪 / 响应字段级对比（JSON 增删改与文本行回退） / JSONPath 字段提取元数据与路径构造 / 跨集合查找替换（字面量 / 正则模式、捕获组与大小写开关） / 工作区快捷键映射 / Pretty JSON 折叠（按 JSONPath 隐藏子行与搜索临时展开） / XML 与 HTML Pretty 格式化、语法高亮与元素折叠 / 大响应分页窗口与原始行号映射 / Toast 通知延迟映射 / URL 路径变量提取 / 编码 / 替换与模板解析 / Cookie 解析、Cookie Jar 匹配与合并、Set-Cookie 捕获与加密持久化 / 脚本 `pm.sendRequest` 复用 Cookie Jar 与超时、`pm.cookies` 响应 Cookie API / 脚本代码片段库（唯一 id、API 引用与合并逻辑）/ JSON / XML 请求体格式化、JSON 压缩与错误行列定位 / 请求描述 Markdown 块与行内解析 / 变量递归解析、循环引用检测与 URL 替换后编码时机 / 代码片段生成（六种语言、表单/文件/URL 编码、转义与选项）/ 二进制检测 / 凭据加密存储 / 草稿与未保存保护 / 收藏排序与集合树筛选 / 回收站软删除与恢复 / 工作区布局（折叠状态、侧栏宽度与标签持久化） / 全局搜索选中索引循环 / 历史辅助 / 环境与全局变量快速查看器计数与 Secret 掩码 / 环境批量编辑文本格式化、解析与应用（保留元数据与 Secret 掩码）/ 未使用变量全量扫描与传递依赖展开 / 请求变量引用提取 / 变量补全 `{{` 触发检测与候选过滤 / 作用域优先级解析（环境 > 集合 > 全局与覆盖来源） / 最终请求预览文本格式化 / 请求网络设置（最大重定向 / TLS 校验 / 代理 / HTTP 版本）传递与重定向上限 / 脚本约束超时与内存解析 / Runner 脚本错误识别 / 运行器流程控制（setNextRequest 跳转/按 id 跳转/停止/未知目标、skipRequest 跳过与 Tests 阶段覆盖）与跳过结果报告 / 运行器选项（保存响应截断与报告输出、变量基线恢复）/ `require()` 兼容模块（cheerio HTML 解析与 CSS 选择器、xml2js 解析/构建与错误、ajv 与 tv4 JSON Schema 校验）/ 脚本兼容性扫描（require 模块支持清单、注释与字符串忽略、未兼容 API 定位、干净/空脚本）与 Postman 集合脚本收集 / 运行器失败重试（重试次数解析与钳制、失败/通过/跳过结果的 should_retry 判定）/ 重定向安全（本地/内网地址识别与提示、危险重定向协议拒绝）/ 代理自动配置（自定义/环境变量优先级、NO_PROXY 域名·端口·通配·IPv6 匹配、代理凭据百分号解码）/ 敏感信息脱敏与凭据提醒（URL 敏感 Query 与 userinfo 脱敏、cURL 与集合凭据检测）/ Runner local 变量隔离（local 优先级与回退、模板解析、Tests 可见且不写入环境变量）/ 测试结果统计（`pm.test.skip` 跳过项、失败断言脚本行号与堆栈行号归一化）/ 关于页与更新通道（`UpdateChannel` id / label / description / from_id 往返、构建元数据常量非空），共 260 个）
 cargo test --workspace
 ```
 
@@ -442,6 +442,13 @@ cargo run -p apilogue-app
 
 - 默认的 `https://api.apilogue.dev` 是设计稿里的示例域名，若未修改 URL 直接发送会得到真实的连接失败提示（这是预期行为）。
 
+### 关于 Apilogue（UX-16）
+
+- 入口：设置侧栏「关于 Apilogue」（`nav-about`，高亮当前页）或 `APILOGUE_START=about` 直达关于页（`screens/about.rs`，使用共享 `settings_page` 侧栏与 `page_head`，主区 `about-scroll` 可纵向滚动）。
+- **版本与构建信息**：左侧 hero 卡显示图标、`Apilogue`、`v0.6.2` 与「本地优先 · 离线可用」，并以中性胶囊显示构建号 / commit / 分支 / 构建时间；右侧构建信息卡逐行列出 `版本号`、`构建号 #N`、`Commit`、`分支`、`构建时间（UTC）`、`运行平台（OS / ARCH / 位数）` 与技术栈。构建元数据由 `build.rs` 在编译时读取 `git rev-parse --short HEAD`、`--abbrev-ref HEAD`、`rev-list --count HEAD` 与当前 Unix 时间，注入 `APILOGUE_GIT_COMMIT` / `APILOGUE_GIT_BRANCH` / `APILOGUE_BUILD_NUMBER` / `APILOGUE_BUILT_AT`（git 不可用时回退 `unknown` / `0`）；`.git/HEAD` 与 refs 路径变化触发重新运行构建脚本。
+- **更新通道**：稳定版 / 测试版 / 夜间版 chips（`about-channel-{id}`），当前选中为 `accent_soft` + Check；点击调用 `set_update_channel` 持久化到 `state.json` 的 `update_channel`（默认 `stable`，未知值回退稳定版）并 Toast「更新通道已切换为…」；「检查更新」（`about-check-update`）打开现有在线更新弹窗（当前为手动检查入口演示，不执行后台下载 / 自动更新）。
+- **开源许可与本地数据**：列出主要第三方组件许可摘要（gpui / gpui-kit、reqwest / hyper / tokio、rquickjs / QuickJS、serde 系列、flate2 / brotli / zstd、ring、time / regex / url / base64、encoding_rs）；本地数据卡以等宽自动换行路径显示当前 `data_dir` 并说明 `state.json`、`draft.json` 与 `layout.json` 的作用；页面同时注明 Apilogue 项目自身 License 尚未在仓库中声明。
+
 ### 回收站（COL-12）
 
 - **软删除**：在集合树中删除请求、文件夹（连同子树与所属请求）或集合（连同文件夹与请求）时，先弹出统一二次确认弹窗，确认后才把完整快照移入回收站（`AppStateData.trash`，最新在前，最多保留 50 项），同时沿用原有的标签关闭 / 相邻标签切换 / 编辑器草稿行为。
@@ -491,6 +498,7 @@ cargo run -p apilogue-app
 | 运行器标签「创建用户」 | 返回工作区 |
 | 侧栏底部「WebDAV 已同步」卡片 / 标题栏设置图标 | 打开「03 WebDAV 同步设置」 |
 | 设置侧栏「外观与语言」 | 打开「07 外观与语言」 |
+| 设置侧栏「关于 Apilogue」 | 打开「关于」页（版本 / 构建号 / commit / 更新通道 / 开源许可，UX-16） |
 | 主题卡片「深邃午夜 / 晨光白」 | **实时切换深色 / 亮色主题**（全局生效） |
 | 状态栏版本号 `v0.6.2` | 打开「06 在线更新弹窗」（点关闭 / 跳过 / 取消返回） |
 
@@ -499,7 +507,7 @@ cargo run -p apilogue-app
 启动时可通过环境变量直达指定界面或主题（仅静态原型阶段使用）：
 
 ```powershell
-$env:APILOGUE_START  = "workspace|env|runner|import|webdav|appearance|update"
+$env:APILOGUE_START  = "workspace|env|runner|import|webdav|appearance|about|update"
 $env:APILOGUE_THEME  = "dark|light"
 cargo run -p apilogue-app
 ```
@@ -552,8 +560,8 @@ apilogue/
 │     ├─ ui.rs                  # 共享 UI 原语（按钮、标签、方法徽章、卡片…）
 │     ├─ icons.rs               # 内联 SVG 图标（与设计稿一致）
 │     ├─ script_snippets.rs     # Script 代码片段库（11 个片段枚举、合并逻辑与单测）
-│     ├─ screens/               # 7 个页面 + 共用设置侧栏
-│     └─ (app.rs 内含授权注入 / Headers 解析 / 集合种子数据 / cURL 辅助 / 运行报告 / 历史辅助 / .env 合并 / 脚本层级拼接 / 文件夹链与导入路径 / 集合导出映射 / 文件名清洗 / 数据包摘要 / 全局搜索排序与脱敏 / 运行器 HTML 与 JUnit 报告 / 运行器间隔解析 / 原始 Headers、HTML 安全预览与 Hex dump 、响应搜索辅助、响应视图设置归一化与侧栏宽度钳制、草稿恢复、收藏排序、集合树筛选、回收站恢复、全局搜索选中索引循环、请求/响应快照构建与大响应裁剪、响应 JSON 字段级对比、JSONPath 路径构造与特殊 key 转义、跨集合查找匹配与字面量替换 / 大小写处理、正则查找替换（捕获组 / 无效正则 / 零长度忽略）、工作区快捷键映射、Pretty JSON 折叠隐藏行计算、XML/HTML 格式化与元素折叠、大响应分页窗口与原始行号映射、Toast 通知延迟映射、Path Variables 模板解析与编码替换、Cookie Jar 匹配 / 手动 Cookie 头合并、Set-Cookie 捕获与表单域名校验、代码片段请求构建（变量 / 路径变量 / 授权 / 请求体解析）、脚本 Cookie Jar 选项与运行器预脚本 Cookie 联动、脚本代码片段合并、请求描述草稿恢复、变量循环引用警告、环境 / 全局变量快速查看器变量计数与 Secret 掩码、环境批量编辑文本解析与合并（元数据 / Secret 掩码保留）、未使用变量扫描与传递依赖展开、变量补全触发检测与过滤、作用域优先级解析与覆盖来源、最终请求预览文本格式化、脚本超时 / 内存解析与 Runner 脚本错误识别、Runner 流程控制解析（线性推进 / 名称或 id 跳转 / 停止 / 未知目标）与跳过结果报告、RUN-04 运行选项（保存响应截断与 JSON/HTML/JUnit 报告输出、环境/全局/集合变量基线恢复）、Postman 集合脚本兼容性收集（集合级 + 请求级 Pre-request / Tests、未兼容模块与 API 警告）、运行器重试解析与 should_retry 判定、敏感 URL 脱敏与 cURL/集合凭据提醒检测、Runner local 变量隔离（模板替换与 Tests 读取、不写入环境变量）等 74 个单元测试；core 100 + http 20 含请求网络设置传递、最大重定向限制、重定向安全提示/危险协议拒绝与代理自动配置解析)
+│     ├─ screens/               # 7 个页面 + 共用设置侧栏 + about.rs（关于页：构建信息 / 更新通道 / 开源许可）
+│     └─ (app.rs 内含授权注入 / Headers 解析 / 集合种子数据 / cURL 辅助 / 运行报告 / 历史辅助 / .env 合并 / 脚本层级拼接 / 文件夹链与导入路径 / 集合导出映射 / 文件名清洗 / 数据包摘要 / 全局搜索排序与脱敏 / 运行器 HTML 与 JUnit 报告 / 运行器间隔解析 / 原始 Headers、HTML 安全预览与 Hex dump 、响应搜索辅助、响应视图设置归一化与侧栏宽度钳制、草稿恢复、收藏排序、集合树筛选、回收站恢复、全局搜索选中索引循环、请求/响应快照构建与大响应裁剪、响应 JSON 字段级对比、JSONPath 路径构造与特殊 key 转义、跨集合查找匹配与字面量替换 / 大小写处理、正则查找替换（捕获组 / 无效正则 / 零长度忽略）、工作区快捷键映射、Pretty JSON 折叠隐藏行计算、XML/HTML 格式化与元素折叠、大响应分页窗口与原始行号映射、Toast 通知延迟映射、Path Variables 模板解析与编码替换、Cookie Jar 匹配 / 手动 Cookie 头合并、Set-Cookie 捕获与表单域名校验、代码片段请求构建（变量 / 路径变量 / 授权 / 请求体解析）、脚本 Cookie Jar 选项与运行器预脚本 Cookie 联动、脚本代码片段合并、请求描述草稿恢复、变量循环引用警告、环境 / 全局变量快速查看器变量计数与 Secret 掩码、环境批量编辑文本解析与合并（元数据 / Secret 掩码保留）、未使用变量扫描与传递依赖展开、变量补全触发检测与过滤、作用域优先级解析与覆盖来源、最终请求预览文本格式化、脚本超时 / 内存解析与 Runner 脚本错误识别、Runner 流程控制解析（线性推进 / 名称或 id 跳转 / 停止 / 未知目标）与跳过结果报告、RUN-04 运行选项（保存响应截断与 JSON/HTML/JUnit 报告输出、环境/全局/集合变量基线恢复）、Postman 集合脚本兼容性收集（集合级 + 请求级 Pre-request / Tests、未兼容模块与 API 警告）、运行器重试解析与 should_retry 判定、敏感 URL 脱敏与 cURL/集合凭据提醒检测、Runner local 变量隔离（模板替换与 Tests 读取、不写入环境变量）、关于页更新通道往返与构建元数据常量等 75 个单元测试；core 100 + http 20 含请求网络设置传递、最大重定向限制、重定向安全提示/危险协议拒绝与代理自动配置解析)
 ├─ scripts/shot.ps1             # 启动指定界面并抓图（Windows）
 └─ docs/                        # 需求、设计规范、设计稿源文件与导出图
 ```
