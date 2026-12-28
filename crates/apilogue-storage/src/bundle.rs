@@ -705,6 +705,7 @@ mod tests {
                 folders: vec![crate::FolderData {
                     id: "fld-1".into(),
                     name: "用户管理".into(),
+                    description: "文件夹说明".into(),
                     parent_id: None,
                     pre_request_script: "fpre();".into(),
                     test_script: "ftest();".into(),

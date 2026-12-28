@@ -3188,7 +3188,7 @@ fn markdown_inline_text(
         .into_any_element()
 }
 
-fn markdown_preview(t: &Tokens, blocks: &[MarkdownBlock]) -> AnyElement {
+pub(crate) fn markdown_preview(t: &Tokens, blocks: &[MarkdownBlock]) -> AnyElement {
     let mut body = col().w_full().gap(px(9.));
     for block in blocks {
         let el: AnyElement = match block {
@@ -8171,14 +8171,10 @@ pub fn collection_scripts_modal(
     let t = *t;
     let name = app.script_target_title();
     let is_folder = matches!(app.script_target, Some(ScriptTarget::Folder(_)));
-    let active_tab = if is_folder {
-        CollectionModalTab::Scripts
-    } else {
-        app.collection_modal_tab
-    };
-    let modal_title = if is_folder { "文件夹脚本" } else { "集合配置" };
+    let active_tab = app.collection_modal_tab;
+    let modal_title = if is_folder { "文件夹配置" } else { "集合配置" };
     let subtitle = if is_folder {
-        format!("{name} · 执行顺序：集合 → 文件夹 → 请求")
+        format!("{name} · 脚本 / 描述 · 执行顺序：集合 → 文件夹 → 请求")
     } else {
         format!("{name} · 脚本 / 变量 / 授权 / 描述")
     };
@@ -8191,7 +8187,7 @@ pub fn collection_scripts_modal(
             row()
                 .gap(px(10.))
                 .child(icon_box(
-                    if is_folder { Ic::Terminal } else { Ic::Layers },
+                    if is_folder { Ic::Folder } else { Ic::Layers },
                     t.accent_text,
                     16.,
                     32.,
@@ -8213,16 +8209,22 @@ pub fn collection_scripts_modal(
                 .child(icon_btn(Ic::Close, t.text_muted, 12., 24., t.panel_2)),
         );
 
-    let tabs_el: Option<AnyElement> = if is_folder {
-        None
-    } else {
+    let tabs_el: Option<AnyElement> = {
         let mut tabs = row().px(px(16.)).pb(px(10.)).gap(px(6.));
-        for tab in [
-            CollectionModalTab::Scripts,
-            CollectionModalTab::Variables,
-            CollectionModalTab::Auth,
-            CollectionModalTab::Description,
-        ] {
+        let tab_list: Vec<CollectionModalTab> = if is_folder {
+            vec![
+                CollectionModalTab::Scripts,
+                CollectionModalTab::Description,
+            ]
+        } else {
+            vec![
+                CollectionModalTab::Scripts,
+                CollectionModalTab::Variables,
+                CollectionModalTab::Auth,
+                CollectionModalTab::Description,
+            ]
+        };
+        for tab in tab_list {
             let active = active_tab == tab;
             let label = match tab {
                 CollectionModalTab::Variables if !app.collection_var_rows.is_empty() => {
@@ -8348,7 +8350,11 @@ pub fn collection_scripts_modal(
             "集合授权供授权方式为「继承集合」的请求使用（可在请求授权标签中覆盖）；支持 {{变量}}，发送时自动注入。"
         }
         CollectionModalTab::Description => {
-            "集合描述保存在本地 state.json 中，随 WebDAV 同步与 .apilogue 数据包迁移，也可随 Postman 集合导出。"
+            if is_folder {
+                "文件夹描述保存在本地 state.json 中，随 WebDAV 同步与 .apilogue 数据包迁移，并会汇总到集合文档预览 / Markdown / HTML 导出中。"
+            } else {
+                "集合描述保存在本地 state.json 中，随 WebDAV 同步与 .apilogue 数据包迁移，也可随 Postman 集合导出，并会汇总到集合文档预览 / Markdown / HTML 导出中。"
+            }
         }
     };
     let note = row()
@@ -8364,7 +8370,11 @@ pub fn collection_scripts_modal(
                 .child(paragraph(note_text, 10.5, t.text_faint)),
         );
 
-    let save_label = if is_folder { "保存脚本" } else { "保存配置" };
+    let save_label = if is_folder && active_tab == CollectionModalTab::Scripts {
+        "保存脚本"
+    } else {
+        "保存配置"
+    };
     let footer = row()
         .justify_end()
         .gap(px(8.))

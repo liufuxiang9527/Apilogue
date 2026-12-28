@@ -17,6 +17,7 @@ enum MenuAction {
         parent_id: Option<String>,
     },
     OpenCollectionScripts(String),
+    OpenCollectionDocs(String),
     OpenFolderScripts(String),
     ToggleFavorite(ContextMenuTarget),
     ExportCollection(String),
@@ -78,6 +79,12 @@ fn build_items(target: &ContextMenuTarget, app: &ApilogueApp) -> Vec<MenuItem> {
                 false,
             ),
             item(
+                Ic::File,
+                "查看集合文档",
+                MenuAction::OpenCollectionDocs(cid.clone()),
+                false,
+            ),
+            item(
                 Ic::Star,
                 favorite_label,
                 MenuAction::ToggleFavorite(context_target.clone()),
@@ -132,7 +139,7 @@ fn build_items(target: &ContextMenuTarget, app: &ApilogueApp) -> Vec<MenuItem> {
                 ),
                 item(
                     Ic::Terminal,
-                    "文件夹脚本",
+                    "文件夹配置",
                     MenuAction::OpenFolderScripts(fid.clone()),
                     false,
                 ),
@@ -218,6 +225,7 @@ fn perform_action(
         MenuAction::OpenCollectionScripts(cid) => {
             app.open_collection_scripts(&cid, window, cx)
         }
+        MenuAction::OpenCollectionDocs(cid) => app.open_collection_docs(&cid, cx),
         MenuAction::OpenFolderScripts(fid) => app.open_folder_scripts(&fid, window, cx),
         MenuAction::ToggleFavorite(target) => app.toggle_favorite(target, cx),
         MenuAction::ExportCollection(cid) => app.export_collection_postman(&cid, window, cx),

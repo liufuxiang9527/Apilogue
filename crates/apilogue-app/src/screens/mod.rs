@@ -4,6 +4,7 @@ pub mod compare;
 pub mod confirm;
 pub mod context_menu;
 pub mod cookies;
+pub mod docs;
 pub mod environment;
 pub mod find_replace;
 pub mod import;

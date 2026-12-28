@@ -240,6 +240,8 @@ impl Default for RequestData {
 pub struct FolderData {
     pub id: String,
     pub name: String,
+    /// Markdown documentation for folder docs (MOCK-04 / MOCK-05).
+    pub description: String,
     /// Parent folder id inside the same collection (`None` = collection root).
     pub parent_id: Option<String>,
     /// Folder-level Pre-request Script (runs after collection, before request).
@@ -1012,6 +1014,7 @@ mod tests {
                 folders: vec![FolderData {
                     id: "fld-users".into(),
                     name: "用户管理".into(),
+                    description: "文件夹说明".into(),
                     parent_id: None,
                     pre_request_script: "console.log('folder pre');".into(),
                     test_script: "console.log('folder test');".into(),
@@ -1103,6 +1106,7 @@ mod tests {
         assert_eq!(loaded.collections[0].folders.len(), 1);
         assert_eq!(loaded.collections[0].folders[0].id, "fld-users");
         assert_eq!(loaded.collections[0].folders[0].name, "用户管理");
+        assert_eq!(loaded.collections[0].folders[0].description, "文件夹说明");
         assert_eq!(
             loaded.collections[0].folders[0].pre_request_script,
             "console.log('folder pre');"

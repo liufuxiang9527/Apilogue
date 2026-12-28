@@ -1,4 +1,5 @@
 mod app;
+mod docs;
 mod icons;
 mod screens;
 mod script_snippets;

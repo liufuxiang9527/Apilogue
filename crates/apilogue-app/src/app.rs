@@ -1529,6 +1529,10 @@ pub struct ApilogueApp {
     pub collection_auth_key_value_input: Entity<InputState>,
     /// Editable collection variable rows inside the config modal (COL-06).
     pub collection_var_rows: Vec<EnvVarRow>,
+    /// MOCK-04 / MOCK-05: collection documentation preview modal + feedback.
+    pub show_collection_docs: bool,
+    pub docs_collection_id: Option<String>,
+    pub docs_feedback: Option<(bool, String)>,
     /// Import workflow state (Postman Collection or OpenAPI/Swagger source).
     pub import_source: ImportSource,
     pub import_path_input: Entity<InputState>,
@@ -2858,6 +2862,9 @@ impl ApilogueApp {
             test_script_input,
             show_collection_scripts: false,
             script_target: None,
+            show_collection_docs: false,
+            docs_collection_id: None,
+            docs_feedback: None,
             collection_modal_tab: CollectionModalTab::Scripts,
             collection_pre_script_input,
             collection_test_script_input,
@@ -3950,7 +3957,7 @@ impl ApilogueApp {
         self.rebuild_collection_var_rows(&col.variables, window, cx);
     }
 
-    /// Open the folder-level script editor modal for `folder_id`.
+    /// Open the folder-level config modal (scripts + description) for `folder_id`.
     pub fn open_folder_scripts(
         &mut self,
         folder_id: &str,
@@ -3962,13 +3969,21 @@ impl ApilogueApp {
             .iter()
             .flat_map(|c| c.folders.iter())
             .find(|f| f.id == folder_id)
-            .map(|f| (f.pre_request_script.clone(), f.test_script.clone()));
-        let Some((pre, test)) = found else {
+            .map(|f| {
+                (
+                    f.pre_request_script.clone(),
+                    f.test_script.clone(),
+                    f.description.clone(),
+                )
+            });
+        let Some((pre, test, description)) = found else {
             return;
         };
         self.collection_modal_tab = CollectionModalTab::Scripts;
         let target = ScriptTarget::Folder(folder_id.to_string());
         self.load_script_modal(target, pre, test, window, cx);
+        self.collection_description_input
+            .update(cx, |s, cx| s.set_value(description, window, cx));
     }
 
     pub fn close_collection_scripts(&mut self, cx: &mut Context<Self>) {
@@ -3980,11 +3995,135 @@ impl ApilogueApp {
     }
 
     pub fn set_collection_modal_tab(&mut self, tab: CollectionModalTab, cx: &mut Context<Self>) {
-        if matches!(self.script_target, Some(ScriptTarget::Folder(_))) {
+        if matches!(self.script_target, Some(ScriptTarget::Folder(_)))
+            && !matches!(
+                tab,
+                CollectionModalTab::Scripts | CollectionModalTab::Description
+            )
+        {
             return;
         }
         self.collection_modal_tab = tab;
         cx.notify();
+    }
+
+    /// MOCK-04: open the aggregated collection documentation preview modal.
+    pub fn open_collection_docs(&mut self, collection_id: &str, cx: &mut Context<Self>) {
+        if !self.collections.iter().any(|c| c.id == collection_id) {
+            return;
+        }
+        self.context_menu = None;
+        self.response_field_menu = None;
+        self.show_collection_scripts = false;
+        self.script_target = None;
+        self.show_curl_import = false;
+        self.show_bundle_export = false;
+        self.pending_bundle = None;
+        self.show_tab_menu = false;
+        self.show_env_menu = false;
+        self.show_env_batch = false;
+        self.var_completion = None;
+        self.show_request_preview = false;
+        self.request_preview = None;
+        self.show_response_view = false;
+        self.show_snapshots = false;
+        self.show_compare = false;
+        self.show_trash = false;
+        self.show_cookies = false;
+        self.show_snippets = false;
+        self.show_merge_wizard = false;
+        self.pending_remote_sync = None;
+        self.show_find_replace = false;
+        self.show_search = false;
+        self.confirm_dialog = None;
+        self.docs_collection_id = Some(collection_id.to_string());
+        self.docs_feedback = None;
+        self.show_collection_docs = true;
+        cx.notify();
+    }
+
+    pub fn close_collection_docs(&mut self, cx: &mut Context<Self>) {
+        self.show_collection_docs = false;
+        self.docs_collection_id = None;
+        self.docs_feedback = None;
+        cx.notify();
+    }
+
+    fn docs_target_collection(&self) -> Option<&CollectionData> {
+        let id = self.docs_collection_id.as_deref()?;
+        self.collections.iter().find(|c| c.id == id)
+    }
+
+    pub fn copy_collection_docs_markdown(&mut self, cx: &mut Context<Self>) {
+        let Some(markdown) = self
+            .docs_target_collection()
+            .map(crate::docs::build_collection_doc_markdown)
+        else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(markdown));
+        self.docs_feedback = Some((true, "已复制集合文档 Markdown 到剪贴板".into()));
+        self.push_toast(ToastTone::Success, "已复制集合文档 Markdown", cx);
+        cx.notify();
+    }
+
+    fn export_collection_docs_as(
+        &mut self,
+        html: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(collection) = self.docs_target_collection().cloned() else {
+            return;
+        };
+        let content = if html {
+            crate::docs::build_collection_doc_html(&collection)
+        } else {
+            crate::docs::build_collection_doc_markdown(&collection)
+        };
+        let stem = sanitize_file_stem(&collection.name, "apilogue-collection");
+        let default_name = format!("{stem}-docs.{}", if html { "html" } else { "md" });
+        let label = if html { "HTML" } else { "Markdown" };
+        let directory = std::env::current_dir().unwrap_or_else(|_| self.data_dir.clone());
+        let rx = cx.prompt_for_new_path(&directory, Some(default_name.as_str()));
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    match std::fs::write(&path, content.as_bytes()) {
+                        Ok(_) => {
+                            this.docs_feedback = Some((
+                                true,
+                                format!("已导出 {label} 文档到 {}", path.display()),
+                            ));
+                            this.push_toast(
+                                ToastTone::Success,
+                                format!("集合文档 {label} 已导出"),
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            let message = format!("导出集合文档 {label} 失败：{err}");
+                            this.docs_feedback = Some((false, message));
+                            this.push_toast(ToastTone::Error, "导出集合文档失败", cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn export_collection_docs_markdown(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.export_collection_docs_as(false, window, cx);
+    }
+
+    pub fn export_collection_docs_html(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.export_collection_docs_as(true, window, cx);
     }
 
     pub fn set_collection_auth_kind(&mut self, kind: AuthKind, cx: &mut Context<Self>) {
@@ -4131,10 +4270,16 @@ impl ApilogueApp {
                 }
             }
             ScriptTarget::Folder(fid) => {
+                let description = self
+                    .collection_description_input
+                    .read(cx)
+                    .value()
+                    .to_string();
                 'outer: for col in &mut self.collections {
                     if let Some(folder) = col.folders.iter_mut().find(|f| f.id == fid) {
                         folder.pre_request_script = pre;
                         folder.test_script = test;
+                        folder.description = description;
                         break 'outer;
                     }
                 }
@@ -4203,6 +4348,7 @@ impl ApilogueApp {
         col.folders.push(FolderData {
             id,
             name,
+            description: String::new(),
             parent_id: parent_id.map(str::to_string),
             pre_request_script: String::new(),
             test_script: String::new(),
@@ -6580,6 +6726,9 @@ impl ApilogueApp {
         self.pending_remote_sync = None;
         self.show_cookies = false;
         self.show_snippets = false;
+        self.show_collection_docs = false;
+        self.docs_collection_id = None;
+        self.docs_feedback = None;
         self.confirm_dialog = None;
         self.show_search = true;
         self.search_selected = 0;
@@ -11380,6 +11529,9 @@ impl ApilogueApp {
         self.show_trash = false;
         self.show_curl_import = false;
         self.show_collection_scripts = false;
+        self.show_collection_docs = false;
+        self.docs_collection_id = None;
+        self.docs_feedback = None;
         self.context_menu = None;
         self.response_field_menu = None;
         self.confirm_dialog = None;
@@ -11415,6 +11567,7 @@ impl ApilogueApp {
             || self.show_unsaved_prompt
             || self.confirm_dialog.is_some()
             || self.show_collection_scripts
+            || self.show_collection_docs
             || self.show_curl_import
             || self.show_search
             || self.show_find_replace
@@ -12392,6 +12545,9 @@ impl ApilogueApp {
         self.request_preview = None;
         self.show_merge_wizard = false;
         self.pending_remote_sync = None;
+        self.show_collection_docs = false;
+        self.docs_collection_id = None;
+        self.docs_feedback = None;
         cx.notify();
     }
 
@@ -12776,6 +12932,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let collection_docs_modal = if self.show_collection_docs {
+            Some(screens::docs::collection_docs_modal(self, &t, cx))
+        } else {
+            None
+        };
         let bundle_export = if self.show_bundle_export {
             Some(screens::import::bundle_export_modal(self, &t, cx))
         } else {
@@ -12962,6 +13123,9 @@ impl Render for ApilogueApp {
                         } else if this.confirm_dialog.is_some() {
                             cx.stop_propagation();
                             this.close_confirm(cx);
+                        } else if this.show_collection_docs {
+                            cx.stop_propagation();
+                            this.close_collection_docs(cx);
                         } else if this.show_merge_wizard {
                             cx.stop_propagation();
                             this.cancel_merge_wizard(cx);
@@ -13052,6 +13216,9 @@ impl Render for ApilogueApp {
             root = root.child(modal);
         }
         if let Some(modal) = collection_scripts {
+            root = root.child(modal);
+        }
+        if let Some(modal) = collection_docs_modal {
             root = root.child(modal);
         }
         if let Some(modal) = bundle_export {
@@ -18706,6 +18873,7 @@ mod tests {
             folders: vec![FolderData {
                 id: "fld-upload".into(),
                 name: "上传".into(),
+                description: String::new(),
                 parent_id: None,
                 pre_request_script: String::new(),
                 test_script: String::new(),
@@ -18873,6 +19041,7 @@ mod tests {
         let folder = |id: &str, name: &str, parent: Option<&str>, pre: &str, test: &str| FolderData {
             id: id.into(),
             name: name.into(),
+            description: String::new(),
             parent_id: parent.map(str::to_string),
             pre_request_script: pre.into(),
             test_script: test.into(),
@@ -18969,6 +19138,7 @@ mod tests {
             folders: vec![FolderData {
                 id: "fld-user".into(),
                 name: "用户".into(),
+                description: String::new(),
                 parent_id: None,
                 pre_request_script: String::new(),
                 test_script: String::new(),
@@ -19435,6 +19605,7 @@ mod tests {
         users.folders.push(FolderData {
             id: "fld-admin".into(),
             name: "管理员".into(),
+            description: String::new(),
             parent_id: None,
             pre_request_script: String::new(),
             test_script: String::new(),
@@ -21641,6 +21812,7 @@ fn ensure_import_folder(
             folders.push(FolderData {
                 id: id.clone(),
                 name: path[depth].clone(),
+                description: String::new(),
                 parent_id: parent.clone(),
                 pre_request_script: String::new(),
                 test_script: String::new(),
