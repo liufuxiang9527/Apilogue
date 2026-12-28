@@ -8,7 +8,7 @@
 
 use crate::{
     AppStateData, AuthData, CollectionData, EnvironmentData, FormFieldData, HistoryEntry,
-    VariableData, WebDavData, MAX_HISTORY,
+    VariableData, WebDavData,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -440,7 +440,8 @@ pub fn apply_bundle_with_selection(
                 state.history.push(entry.clone());
                 summary.history_added += 1;
             }
-            state.history.truncate(MAX_HISTORY);
+            let history_max = state.cleanup.normalized().history_max as usize;
+            state.history.truncate(history_max);
         }
         BundleImportMode::Replace => {
             if selection.selects_all(bundle) {
@@ -732,6 +733,7 @@ mod tests {
                 status: Some(201),
                 elapsed_ms: Some(12),
                 time: "2026-12-26T08:00:00Z".into(),
+                timestamp_ms: 0,
                 ok: true,
                 request: None,
             }],
@@ -854,6 +856,7 @@ mod tests {
             status: Some(200),
             elapsed_ms: Some(3),
             time: "2026-12-26T08:01:00Z".into(),
+            timestamp_ms: 0,
             ok: true,
             request: None,
         });
@@ -910,6 +913,7 @@ mod tests {
             status: Some(200),
             elapsed_ms: Some(1),
             time: "local".into(),
+            timestamp_ms: 0,
             ok: true,
             request: None,
         }];
@@ -996,6 +1000,7 @@ mod tests {
                 status: Some(200),
                 elapsed_ms: Some(1),
                 time: "t".into(),
+                timestamp_ms: 0,
                 ok: true,
                 request: None,
             })
@@ -1007,6 +1012,7 @@ mod tests {
             status: Some(200),
             elapsed_ms: Some(1),
             time: "t".into(),
+            timestamp_ms: 0,
             ok: true,
             request: None,
         }];

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 mod bundle;
 mod diagnostics;
@@ -55,6 +56,10 @@ pub struct HistoryEntry {
     pub ok: bool,
     /// Pre-formatted display time, e.g. `12-26 16:40`.
     pub time: String,
+    /// Unix epoch milliseconds when the entry was recorded (0 for legacy
+    /// entries that predate DATA-12 retention by age).
+    #[serde(default)]
+    pub timestamp_ms: u64,
     /// Snapshot of the request as sent (headers / body / auth / scripts /
     /// settings) so history can restore the full request or save it as a new
     /// request. Old history entries stay readable via `serde(default)`.
@@ -577,6 +582,9 @@ pub struct ResponseSnapshotData {
     pub name: String,
     /// Timestamp string when the snapshot was taken.
     pub saved_at: String,
+    /// Unix epoch milliseconds when the snapshot was taken (0 for legacy data).
+    #[serde(default)]
+    pub saved_at_ms: u64,
     /// Full request configuration snapshot (Auth encrypted at rest).
     pub request: RequestData,
     pub response: SnapshotResponseData,
@@ -654,6 +662,8 @@ pub struct AppStateData {
     pub runner_stop_on_script_error: bool,
     /// Update channel preference (`stable` / `beta` / `nightly`, UX-16).
     pub update_channel: String,
+    /// DATA-12 storage cleanup policy (limits / retention days / log caps).
+    pub cleanup: CleanupPolicyData,
     /// AUTO-04: mirror collections / environments / globals into the
     /// Git-friendly `<data_dir>/git/` directory on every save (local only).
     pub git_friendly_store: bool,
@@ -700,8 +710,105 @@ impl Default for AppStateData {
             scripts_enabled: true,
             runner_stop_on_script_error: false,
             update_channel: "stable".into(),
+            cleanup: CleanupPolicyData::default(),
             git_friendly_store: false,
         }
+    }
+}
+
+/// Storage capacity / retention policy (DATA-12). Limits default to the
+/// historical constants; retention days `0` means no age-based cleanup.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CleanupPolicyData {
+    pub history_max: u32,
+    pub snapshot_max: u32,
+    pub trash_max: u32,
+    pub history_retention_days: u32,
+    pub snapshot_retention_days: u32,
+    pub runner_log_max: u32,
+    pub sync_log_max: u32,
+}
+
+impl Default for CleanupPolicyData {
+    fn default() -> Self {
+        Self {
+            history_max: MAX_HISTORY as u32,
+            snapshot_max: MAX_SNAPSHOTS as u32,
+            trash_max: MAX_TRASH as u32,
+            history_retention_days: 0,
+            snapshot_retention_days: 0,
+            runner_log_max: 200,
+            sync_log_max: 50,
+        }
+    }
+}
+
+impl CleanupPolicyData {
+    pub fn normalized(&self) -> Self {
+        Self {
+            history_max: self.history_max.clamp(1, 500),
+            snapshot_max: self.snapshot_max.clamp(1, 100),
+            trash_max: self.trash_max.clamp(1, 100),
+            history_retention_days: self.history_retention_days.min(3650),
+            snapshot_retention_days: self.snapshot_retention_days.min(3650),
+            runner_log_max: self.runner_log_max.clamp(20, 2000),
+            sync_log_max: self.sync_log_max.clamp(10, 500),
+        }
+    }
+}
+
+/// Counts of persisted records removed by [`enforce_retention`] (DATA-12).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RetentionCleanup {
+    pub history_removed: usize,
+    pub snapshots_removed: usize,
+    pub trash_removed: usize,
+}
+
+impl RetentionCleanup {
+    pub fn total(&self) -> usize {
+        self.history_removed + self.snapshots_removed + self.trash_removed
+    }
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Apply the state's cleanup policy in place (DATA-12): drop records older
+/// than the configured retention days (legacy entries with timestamp 0 are
+/// kept) and truncate newest-first lists to their max item counts.
+pub fn enforce_retention(state: &mut AppStateData, now_ms: u64) -> RetentionCleanup {
+    let policy = state.cleanup.normalized();
+    let before_history = state.history.len();
+    if policy.history_retention_days > 0 {
+        let cutoff = now_ms.saturating_sub(policy.history_retention_days as u64 * 86_400_000);
+        state
+            .history
+            .retain(|entry| entry.timestamp_ms == 0 || entry.timestamp_ms >= cutoff);
+    }
+    state.history.truncate(policy.history_max as usize);
+
+    let before_snapshots = state.snapshots.len();
+    if policy.snapshot_retention_days > 0 {
+        let cutoff = now_ms.saturating_sub(policy.snapshot_retention_days as u64 * 86_400_000);
+        state
+            .snapshots
+            .retain(|snapshot| snapshot.saved_at_ms == 0 || snapshot.saved_at_ms >= cutoff);
+    }
+    state.snapshots.truncate(policy.snapshot_max as usize);
+
+    let before_trash = state.trash.len();
+    state.trash.truncate(policy.trash_max as usize);
+
+    RetentionCleanup {
+        history_removed: before_history.saturating_sub(state.history.len()),
+        snapshots_removed: before_snapshots.saturating_sub(state.snapshots.len()),
+        trash_removed: before_trash.saturating_sub(state.trash.len()),
     }
 }
 
@@ -749,15 +856,7 @@ pub fn load_state(dir: &Path) -> Option<AppStateData> {
     let text = fs::read_to_string(&path).ok()?;
     match serde_json::from_str::<AppStateData>(&text) {
         Ok(mut state) => {
-            if state.history.len() > MAX_HISTORY {
-                state.history.truncate(MAX_HISTORY);
-            }
-            if state.trash.len() > MAX_TRASH {
-                state.trash.truncate(MAX_TRASH);
-            }
-            if state.snapshots.len() > MAX_SNAPSHOTS {
-                state.snapshots.truncate(MAX_SNAPSHOTS);
-            }
+            enforce_retention(&mut state, current_unix_ms());
             if state.cookies.len() > MAX_COOKIES {
                 state.cookies.truncate(MAX_COOKIES);
             }
@@ -776,15 +875,8 @@ pub fn save_state(dir: &Path, state: &AppStateData) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     let mut data = state.clone();
     data.schema_version = STATE_SCHEMA_VERSION;
-    if data.history.len() > MAX_HISTORY {
-        data.history.truncate(MAX_HISTORY);
-    }
-    if data.trash.len() > MAX_TRASH {
-        data.trash.truncate(MAX_TRASH);
-    }
-    if data.snapshots.len() > MAX_SNAPSHOTS {
-        data.snapshots.truncate(MAX_SNAPSHOTS);
-    }
+    // DATA-12: persist only records allowed by the cleanup policy.
+    enforce_retention(&mut data, current_unix_ms());
     // REQ-15: session cookies live in memory only; never write them to disk.
     data.cookies.retain(|cookie| cookie.expires_at.is_some());
     if data.cookies.len() > MAX_COOKIES {
@@ -944,6 +1036,7 @@ mod tests {
                 elapsed_ms: Some(12),
                 ok: true,
                 time: "12-26 16:40".into(),
+                timestamp_ms: 0,
                 request: Some(RequestData {
                     id: "hist-req".into(),
                     name: "历史请求".into(),
@@ -1292,6 +1385,7 @@ mod tests {
                 elapsed_ms: Some(1),
                 ok: true,
                 time: "01-01 00:00".into(),
+                timestamp_ms: 0,
                 request: None,
             })
             .collect();
@@ -1567,6 +1661,113 @@ mod tests {
     }
 
     #[test]
+    fn retention_policy_prunes_by_age_and_max_and_keeps_legacy_timestamps() {
+        let now = 1_800_000_000_000u64;
+        let day = 86_400_000u64;
+        let mut state = sample_state();
+        state.cleanup = CleanupPolicyData {
+            history_max: 2,
+            snapshot_max: 1,
+            trash_max: 1,
+            history_retention_days: 1,
+            snapshot_retention_days: 1,
+            runner_log_max: 200,
+            sync_log_max: 50,
+        };
+        let history = |url: &str, timestamp_ms: u64| HistoryEntry {
+            method: "GET".into(),
+            url: url.into(),
+            status: Some(200),
+            elapsed_ms: Some(1),
+            ok: true,
+            time: "now".into(),
+            timestamp_ms,
+            request: None,
+        };
+        state.history = vec![
+            history("recent-3", now - 100),
+            history("recent-2", now - 200),
+            history("expired", now - 2 * day),
+            history("legacy", 0),
+        ];
+        let snapshot = |id: &str, saved_at_ms: u64| ResponseSnapshotData {
+            id: id.into(),
+            name: id.into(),
+            saved_at: "now".into(),
+            saved_at_ms,
+            request: RequestData::default(),
+            response: SnapshotResponseData::default(),
+        };
+        state.snapshots = vec![
+            snapshot("snap-recent", now - 100),
+            snapshot("snap-expired", now - 2 * day),
+            snapshot("snap-legacy", 0),
+        ];
+        let trash = |id: &str| TrashEntry {
+            id: id.into(),
+            kind: TrashKind::Request,
+            name: id.into(),
+            origin: "集合".into(),
+            deleted_at: "now".into(),
+            collection_id: "col-users".into(),
+            collection: None,
+            folders: Vec::new(),
+            requests: Vec::new(),
+        };
+        state.trash = vec![trash("t1"), trash("t2"), trash("t3")];
+
+        assert_eq!(
+            state.cleanup.normalized(),
+            state.cleanup,
+            "valid policy should be unchanged by normalization"
+        );
+        let report = enforce_retention(&mut state, now);
+        assert_eq!(report.history_removed, 2);
+        assert_eq!(report.snapshots_removed, 2);
+        assert_eq!(report.trash_removed, 2);
+        assert_eq!(report.total(), 6);
+        assert_eq!(
+            state.history.iter().map(|h| h.url.as_str()).collect::<Vec<_>>(),
+            vec!["recent-3", "recent-2"]
+        );
+        assert_eq!(
+            state.snapshots.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["snap-recent"]
+        );
+        assert_eq!(state.trash.len(), 1);
+        assert_eq!(state.trash[0].id, "t1");
+
+        // Without age limits, legacy timestamps are kept and only max counts apply.
+        state.cleanup.history_retention_days = 0;
+        state.cleanup.snapshot_retention_days = 0;
+        state.history.push(history("legacy-2", 0));
+        let report = enforce_retention(&mut state, now);
+        assert_eq!(report.history_removed, 1);
+        assert_eq!(state.history.len(), 2);
+        assert_eq!(state.history[1].url, "recent-2");
+        assert_eq!(report.snapshots_removed, 0);
+        assert_eq!(report.trash_removed, 0);
+
+        // Normalization clamps out-of-range policy values.
+        let normalized = CleanupPolicyData {
+            history_max: 0,
+            snapshot_max: 999,
+            trash_max: 0,
+            history_retention_days: 999_999,
+            snapshot_retention_days: 1,
+            runner_log_max: 1,
+            sync_log_max: 9,
+        }
+        .normalized();
+        assert_eq!(normalized.history_max, 1);
+        assert_eq!(normalized.snapshot_max, 100);
+        assert_eq!(normalized.trash_max, 1);
+        assert_eq!(normalized.history_retention_days, 3650);
+        assert_eq!(normalized.runner_log_max, 20);
+        assert_eq!(normalized.sync_log_max, 10);
+    }
+
+    #[test]
     fn request_draft_roundtrip_encrypts_auth_and_clears() {
         let dir = temp_dir("draft");
         let draft = RequestDraftData {
@@ -1810,6 +2011,7 @@ mod tests {
         };
         state.snapshots.push(ResponseSnapshotData {
             id: "snap-1".into(),
+            saved_at_ms: 0,
             name: request.name.clone(),
             saved_at: "2026-12-27 10:00".into(),
             request: request.clone(),

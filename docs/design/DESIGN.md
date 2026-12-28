@@ -208,6 +208,13 @@
 - 右列：**当前生效配置**卡（键值行：代理模式 / 全局代理 / 绕过列表 / TLS 校验，以及本机不同步说明）与 **规则与限制**卡（4 条 Info 图标规则说明）。状态栏在 Network 页显示 Wifi 图标 +「TLS 校验开启 / 已关闭」（关闭时 `warn_text`）与 WebDAV 同步状态。
 - 取色全部来自 `Tokens`（`accent_soft / accent_line / ok_soft / warn_soft / danger_soft / panel_2 / panel` 等），不使用硬编码颜色。
 
+### 03c 数据与备份（深色 / 亮色 token）
+
+- 设置侧栏「数据与备份」激活（`nav-data`，Database 图标高亮 + 左侧 2px 薄荷绿标）；页面标题「数据与备份」+ 说明 + 右上「数据仅存本机」Ok 胶囊。
+- 左列 `data-main-scroll`：**存储概览**卡（6 个 `bg_2` 等宽统计卡：集合/请求、请求历史、响应快照、回收站、Cookie、状态文件大小；数据目录路径块；Secondary「前往导入与迁移（.apilogue 数据包）」按钮）；**清理策略与容量上限**卡（3 + 2 + 2 列的等宽输入框，标签 11px、说明 10px、输入框 32px 高 `input` 底 + `line` 边框；绿色/红色反馈条；Primary Check「应用并立即清理」+ Secondary Refresh「恢复默认」+ 范围说明）；**手动清空**卡（四枚 `DangerSoft` Trash 按钮显示当前计数，点击走统一确认弹窗）。
+- 右列（352px）：**当前用量与上限**卡（历史 / 响应快照 / 回收站 / Runner 日志 / 同步日志 / Cookie Jar 六条 20 段进度条，正常填充 `accent`、满额 `warn_text`；保留天数说明）；**文件与目录**卡（state.json / draft.json / layout.json / Git 镜像 / crash.log 大小）；**清理规则**卡（4 条 Info 图标说明：自动裁剪 / 旧数据保护 / 手动清空 / 备份建议）。
+- 状态栏在 Data 页显示 Database 图标 +「历史 N / max · 快照 M / max」与 WebDAV 同步状态。
+
 ### 04 集合运行器与测试结果（深色）
 
 - 顶部：进度「迭代 3 / 5」+ 62% 进度条 + 暂停/停止；配置行依次为「迭代」「间隔 ms」「重试 次」（0–10，RUN-08）与状态胶囊；指标卡：通过请求 9、失败 1、断言 18/20、平均耗时 86 ms。

@@ -13,13 +13,14 @@ use apilogue_core::{
     SnippetBody, SnippetLanguage, SnippetRequest,
 };
 use apilogue_storage::{
-    apply_bundle_with_selection, bundle_from_state, bundle_to_json, parse_bundle_json,
-    AppStateData, AuthData, BundleApplySummary, BundleData, BundleExportOptions, BundleImportMode,
-    BundleSelection, CollectionData, CookieData, EnvironmentData, FolderData, FormFieldData,
-    HistoryEntry, NetworkSettingsData, PathVarData, RequestData, RequestDraftData,
-    ResponseExampleData, ResponseLayout, ResponseSnapshotData, ResponseViewData,
-    RunnerConfigData, SnapshotResponseData, TrashEntry, TrashKind, VariableData, WebDavData,
-    WorkspaceLayoutData, MAX_COOKIES, MAX_HISTORY, MAX_RESPONSE_EXAMPLES,
+    apply_bundle_with_selection, bundle_from_state, bundle_to_json, enforce_retention,
+    parse_bundle_json, AppStateData, AuthData, BundleApplySummary, BundleData,
+    BundleExportOptions, BundleImportMode, BundleSelection, CleanupPolicyData, CollectionData,
+    CookieData, EnvironmentData, FolderData, FormFieldData, HistoryEntry, NetworkSettingsData,
+    PathVarData, RequestData, RequestDraftData, ResponseExampleData, ResponseLayout,
+    ResponseSnapshotData, ResponseViewData, RunnerConfigData, SnapshotResponseData, TrashEntry,
+    TrashKind, VariableData, WebDavData, WorkspaceLayoutData, MAX_COOKIES, MAX_HISTORY,
+    MAX_RESPONSE_EXAMPLES, MAX_SNAPSHOTS, MAX_TRASH,
 };
 use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -110,6 +111,7 @@ pub enum SettingsTab {
     WebDav,
     Appearance,
     Network,
+    Data,
     About,
 }
 
@@ -1753,6 +1755,16 @@ pub struct ApilogueApp {
     pub network_proxy_pass_input: Entity<InputState>,
     pub network_proxy_bypass_input: Entity<InputState>,
     pub network_verify_tls: bool,
+    /// DATA-12 cleanup / retention policy and editable inputs.
+    pub cleanup_policy: CleanupPolicyData,
+    pub cleanup_history_max_input: Entity<InputState>,
+    pub cleanup_snapshot_max_input: Entity<InputState>,
+    pub cleanup_trash_max_input: Entity<InputState>,
+    pub cleanup_history_days_input: Entity<InputState>,
+    pub cleanup_snapshot_days_input: Entity<InputState>,
+    pub cleanup_runner_log_input: Entity<InputState>,
+    pub cleanup_sync_log_input: Entity<InputState>,
+    pub cleanup_feedback: Option<(bool, String)>,
     pub sync_direction: SyncDirection,
     /// DAV-04 WebDAV sync scope selection (persisted in `WebDavData`).
     pub sync_scope_collections: bool,
@@ -1888,6 +1900,7 @@ impl ApilogueApp {
             "import" => View::Main(MainScreen::Import),
             "webdav" => View::Settings(SettingsTab::WebDav),
             "network" => View::Settings(SettingsTab::Network),
+            "data" => View::Settings(SettingsTab::Data),
             "appearance" => View::Settings(SettingsTab::Appearance),
             "about" => View::Settings(SettingsTab::About),
             _ => View::Main(MainScreen::Workspace),
@@ -2648,6 +2661,45 @@ impl ApilogueApp {
         });
         let network_verify_tls = saved_network.verify_tls;
 
+        // DATA-12 storage cleanup policy inputs.
+        let saved_cleanup = saved.cleanup.normalized();
+        let cleanup_policy = saved_cleanup.clone();
+        let cleanup_history_max_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_cleanup.history_max.to_string())
+                .placeholder("50")
+        });
+        let cleanup_snapshot_max_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_cleanup.snapshot_max.to_string())
+                .placeholder("20")
+        });
+        let cleanup_trash_max_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_cleanup.trash_max.to_string())
+                .placeholder("50")
+        });
+        let cleanup_history_days_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_cleanup.history_retention_days.to_string())
+                .placeholder("0 = 不限")
+        });
+        let cleanup_snapshot_days_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_cleanup.snapshot_retention_days.to_string())
+                .placeholder("0 = 不限")
+        });
+        let cleanup_runner_log_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_cleanup.runner_log_max.to_string())
+                .placeholder("200")
+        });
+        let cleanup_sync_log_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_cleanup.sync_log_max.to_string())
+                .placeholder("50")
+        });
+
         let mut form_subs = Vec::new();
         let auth_completion_inputs: Vec<(Entity<InputState>, CompletionTarget)> = vec![
             (auth_token_input.clone(), CompletionTarget::AuthToken),
@@ -2711,6 +2763,13 @@ impl ApilogueApp {
             &network_proxy_user_input,
             &network_proxy_pass_input,
             &network_proxy_bypass_input,
+            &cleanup_history_max_input,
+            &cleanup_snapshot_max_input,
+            &cleanup_trash_max_input,
+            &cleanup_history_days_input,
+            &cleanup_snapshot_days_input,
+            &cleanup_runner_log_input,
+            &cleanup_sync_log_input,
         ] {
             form_subs.push(cx.subscribe_in(
                 input,
@@ -3042,6 +3101,15 @@ impl ApilogueApp {
             network_proxy_pass_input,
             network_proxy_bypass_input,
             network_verify_tls,
+            cleanup_policy,
+            cleanup_history_max_input,
+            cleanup_snapshot_max_input,
+            cleanup_trash_max_input,
+            cleanup_history_days_input,
+            cleanup_snapshot_days_input,
+            cleanup_runner_log_input,
+            cleanup_sync_log_input,
+            cleanup_feedback: None,
             sync_direction: SyncDirection::Both,
             sync_scope_collections: saved_webdav.sync_collections,
             sync_scope_environments: saved_webdav.sync_environments,
@@ -4897,9 +4965,8 @@ impl ApilogueApp {
     /// Push a recycle-bin entry (newest first) and cap the list (COL-12).
     fn push_trash(&mut self, entry: TrashEntry) {
         self.trash.insert(0, entry);
-        if self.trash.len() > apilogue_storage::MAX_TRASH {
-            self.trash.truncate(apilogue_storage::MAX_TRASH);
-        }
+        let limit = self.cleanup_policy.normalized().trash_max as usize;
+        self.trash.truncate(limit);
     }
 
     /// Open the recycle bin modal (COL-12).
@@ -6901,7 +6968,8 @@ impl ApilogueApp {
                 message: message.into(),
             },
         );
-        self.runner_logs.truncate(200);
+        let limit = self.cleanup_policy.normalized().runner_log_max as usize;
+        self.runner_logs.truncate(limit);
     }
 
     fn load_runner_data_file(&mut self, path: &str) {
@@ -7775,6 +7843,132 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    /// Parse the cleanup policy inputs (DATA-12), returning normalized values
+    /// and any clamping / invalid-input warnings.
+    pub fn cleanup_policy_setting(&self, cx: &App) -> (CleanupPolicyData, Vec<String>) {
+        let read = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
+        let mut warnings = Vec::new();
+        let (history_max, w) = parse_cleanup_limit(&read(&self.cleanup_history_max_input), 1, 500, MAX_HISTORY as u32, "历史记录最大条数");
+        warnings.extend(w);
+        let (snapshot_max, w) = parse_cleanup_limit(&read(&self.cleanup_snapshot_max_input), 1, 100, MAX_SNAPSHOTS as u32, "响应快照最大条数");
+        warnings.extend(w);
+        let (trash_max, w) = parse_cleanup_limit(&read(&self.cleanup_trash_max_input), 1, 100, MAX_TRASH as u32, "回收站最大条数");
+        warnings.extend(w);
+        let (history_retention_days, w) = parse_cleanup_limit(&read(&self.cleanup_history_days_input), 0, 3650, 0, "历史记录保留天数");
+        warnings.extend(w);
+        let (snapshot_retention_days, w) = parse_cleanup_limit(&read(&self.cleanup_snapshot_days_input), 0, 3650, 0, "响应快照保留天数");
+        warnings.extend(w);
+        let (runner_log_max, w) = parse_cleanup_limit(&read(&self.cleanup_runner_log_input), 20, 2000, 200, "Runner 日志最大条数");
+        warnings.extend(w);
+        let (sync_log_max, w) = parse_cleanup_limit(&read(&self.cleanup_sync_log_input), 10, 500, 50, "同步日志最大条数");
+        warnings.extend(w);
+        (
+            CleanupPolicyData {
+                history_max,
+                snapshot_max,
+                trash_max,
+                history_retention_days,
+                snapshot_retention_days,
+                runner_log_max,
+                sync_log_max,
+            }
+            .normalized(),
+            warnings,
+        )
+    }
+
+    fn write_cleanup_inputs(
+        &self,
+        policy: &CleanupPolicyData,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for (input, value) in [
+            (&self.cleanup_history_max_input, policy.history_max.to_string()),
+            (&self.cleanup_snapshot_max_input, policy.snapshot_max.to_string()),
+            (&self.cleanup_trash_max_input, policy.trash_max.to_string()),
+            (
+                &self.cleanup_history_days_input,
+                policy.history_retention_days.to_string(),
+            ),
+            (
+                &self.cleanup_snapshot_days_input,
+                policy.snapshot_retention_days.to_string(),
+            ),
+            (&self.cleanup_runner_log_input, policy.runner_log_max.to_string()),
+            (&self.cleanup_sync_log_input, policy.sync_log_max.to_string()),
+        ] {
+            input.update(cx, |state, cx| state.set_value(value, window, cx));
+        }
+    }
+
+    /// DATA-12: apply the edited cleanup policy immediately to persisted data
+    /// and session logs, normalize the inputs and report removed counts.
+    pub fn apply_cleanup_policy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (policy, warnings) = self.cleanup_policy_setting(cx);
+        self.cleanup_policy = policy.clone();
+        self.write_cleanup_inputs(&policy, window, cx);
+        let mut state = self.current_state_data(cx);
+        let report = enforce_retention(&mut state, now_unix_ms() as u64);
+        self.history = state.history;
+        self.snapshots = state.snapshots;
+        self.trash = state.trash;
+        let runner_before = self.runner_logs.len();
+        self.runner_logs.truncate(policy.runner_log_max as usize);
+        let sync_before = self.sync_logs.len();
+        self.sync_logs.truncate(policy.sync_log_max as usize);
+        let logs_removed =
+            runner_before.saturating_sub(self.runner_logs.len()) + sync_before.saturating_sub(self.sync_logs.len());
+        self.persist(cx);
+        let total = report.total() + logs_removed;
+        let mut message = if total == 0 {
+            format!(
+                "已应用清理策略；当前没有需要清理的记录（历史 {} / {}，快照 {} / {}，回收站 {} / {}）",
+                self.history.len(),
+                policy.history_max,
+                self.snapshots.len(),
+                policy.snapshot_max,
+                self.trash.len(),
+                policy.trash_max
+            )
+        } else {
+            format!(
+                "已清理：历史 -{}、响应快照 -{}、回收站 -{}、日志 -{}；当前历史 {} / {}，快照 {} / {}，回收站 {} / {}",
+                report.history_removed,
+                report.snapshots_removed,
+                report.trash_removed,
+                logs_removed,
+                self.history.len(),
+                policy.history_max,
+                self.snapshots.len(),
+                policy.snapshot_max,
+                self.trash.len(),
+                policy.trash_max
+            )
+        };
+        if !warnings.is_empty() {
+            message.push_str("；已规范化输入：");
+            message.push_str(&warnings.join("；"));
+        }
+        self.cleanup_feedback = Some((true, message));
+        self.push_toast(ToastTone::Success, "清理策略已应用", cx);
+        cx.notify();
+    }
+
+    pub fn reset_cleanup_policy_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let policy = CleanupPolicyData::default().normalized();
+        self.cleanup_policy = policy.clone();
+        self.write_cleanup_inputs(&policy, window, cx);
+        self.persist(cx);
+        self.cleanup_feedback = Some((
+            true,
+            "已恢复默认清理策略：历史 50 / 快照 20 / 回收站 50，保留天数不限，Runner 日志 200 / 同步日志 50。"
+                .into(),
+        ));
+        self.push_toast(ToastTone::Info, "已恢复默认清理策略", cx);
+        cx.notify();
+    }
+
     pub fn webdav_config(&self, cx: &App) -> WebDavData {
         let dir = self.webdav_dir_input.read(cx).value().trim().to_string();
         WebDavData {
@@ -7882,7 +8076,8 @@ impl ApilogueApp {
                 message: message.into(),
             },
         );
-        self.sync_logs.truncate(50);
+        let limit = self.cleanup_policy.normalized().sync_log_max as usize;
+        self.sync_logs.truncate(limit);
     }
 
     fn build_sync_snapshot(&mut self, cx: &App) -> apilogue_sync::SyncSnapshot {
@@ -10610,6 +10805,8 @@ impl ApilogueApp {
     fn current_state_data(&mut self, cx: &App) -> AppStateData {
         self.sync_active_request_from_editor(cx);
         self.dirty = false;
+        let (cleanup_policy, _) = self.cleanup_policy_setting(cx);
+        self.cleanup_policy = cleanup_policy.clone();
         let mut environments = self.environments.clone();
         let mut globals = self.globals.clone();
         if self.viewing_global {
@@ -10694,6 +10891,7 @@ impl ApilogueApp {
             scripts_enabled: self.scripts_enabled,
             runner_stop_on_script_error: self.runner_stop_on_script_error,
             update_channel: self.update_channel.id().to_string(),
+            cleanup: cleanup_policy,
             git_friendly_store: self.git_friendly_store,
         }
     }
@@ -10862,10 +11060,12 @@ impl ApilogueApp {
                 elapsed_ms,
                 ok,
                 time: now_display(),
+                timestamp_ms: now_unix_ms() as u64,
                 request,
             },
         );
-        self.history.truncate(MAX_HISTORY);
+        let limit = self.cleanup_policy.normalized().history_max as usize;
+        self.history.truncate(limit);
     }
 
     /// Restore a history entry into the request editor (full snapshot when
@@ -11287,9 +11487,8 @@ impl ApilogueApp {
         let request = self.editor_request_snapshot(cx);
         let snapshot = make_response_snapshot(new_id("snap"), now_display(), request, data);
         self.snapshots.insert(0, snapshot);
-        if self.snapshots.len() > apilogue_storage::MAX_SNAPSHOTS {
-            self.snapshots.truncate(apilogue_storage::MAX_SNAPSHOTS);
-        }
+        let limit = self.cleanup_policy.normalized().snapshot_max as usize;
+        self.snapshots.truncate(limit);
         self.selected_snapshot = self.snapshots.first().map(|s| s.id.clone());
         self.snapshot_saved = true;
         self.response_field_notice = None;
@@ -13115,6 +13314,22 @@ impl ApilogueApp {
                     ))
                     .child(sync_chip());
             }
+            View::Settings(SettingsTab::Data) => {
+                let policy = self.cleanup_policy.normalized();
+                right = right
+                    .child(self.status_item(
+                        Some(Ic::Database),
+                        format!(
+                            "历史 {} / {} · 快照 {} / {}",
+                            self.history.len(),
+                            policy.history_max,
+                            self.snapshots.len(),
+                            policy.snapshot_max
+                        ),
+                        faint,
+                    ))
+                    .child(sync_chip());
+            }
             View::Settings(SettingsTab::Appearance | SettingsTab::About) => {
                 right = right
                     .child(self.status_item(
@@ -13167,6 +13382,7 @@ impl ApilogueApp {
             View::Main(MainScreen::Import) => screens::import::render(self, &t, cx),
             View::Settings(SettingsTab::WebDav) => screens::webdav::render(self, &t, cx),
             View::Settings(SettingsTab::Network) => screens::network::render(self, &t, cx),
+            View::Settings(SettingsTab::Data) => screens::data::render(self, &t, cx),
             View::Settings(SettingsTab::Appearance) => screens::appearance::render(self, &t, cx),
             View::Settings(SettingsTab::About) => screens::about::render(self, &t, cx),
         }
@@ -14529,6 +14745,7 @@ pub fn make_response_snapshot(
         id: id.into(),
         name: request.name.clone(),
         saved_at: saved_at.into(),
+        saved_at_ms: now_unix_ms() as u64,
         request,
         response: SnapshotResponseData {
             status: data.status,
@@ -18147,6 +18364,7 @@ mod tests {
             elapsed_ms: Some(12),
             ok,
             time: "12-26 16:40".into(),
+            timestamp_ms: 0,
             request: None,
         }
     }
@@ -22073,6 +22291,28 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_limit_parser_clamps_and_falls_back_with_warnings() {
+        use super::parse_cleanup_limit;
+        assert_eq!(
+            parse_cleanup_limit(" 50 ", 1, 500, 50, "历史记录最大条数"),
+            (50, None)
+        );
+        let (value, warning) = parse_cleanup_limit("999", 1, 500, 50, "历史记录最大条数");
+        assert_eq!(value, 500);
+        assert!(warning.unwrap().contains("超出有效范围 1–500"));
+        let (value, warning) = parse_cleanup_limit("-3", 0, 3650, 0, "保留天数");
+        assert_eq!(value, 0);
+        assert!(warning.unwrap().contains("不是有效数字"));
+        let (value, warning) = parse_cleanup_limit("abc", 20, 2000, 200, "Runner 日志最大条数");
+        assert_eq!(value, 200);
+        assert!(warning.unwrap().contains("回退为 200"));
+        assert_eq!(parse_cleanup_limit("0", 0, 3650, 0, "保留天数"), (0, None));
+        let (value, warning) = parse_cleanup_limit("5", 20, 2000, 200, "Runner 日志最大条数");
+        assert_eq!(value, 20);
+        assert!(warning.unwrap().contains("已按 20 处理"));
+    }
+
+    #[test]
     fn import_job_control_tracks_progress_cancel_and_stages() {
         use super::{ImportJobControl, ImportJobStage};
         let control = ImportJobControl::new();
@@ -22574,6 +22814,38 @@ pub fn network_proxy_bypass(network: &NetworkSettingsData) -> Option<String> {
         None
     } else {
         Some(bypass.to_string())
+    }
+}
+
+/// Parse a DATA-12 cleanup numeric input, clamping to `[min, max]` and
+/// falling back to `fallback` when not a valid unsigned integer. Returns the
+/// effective value plus an optional Chinese warning when normalization changed
+/// the input.
+pub fn parse_cleanup_limit(
+    text: &str,
+    min: u32,
+    max: u32,
+    fallback: u32,
+    label: &str,
+) -> (u32, Option<String>) {
+    let raw = text.trim();
+    match raw.parse::<u64>() {
+        Ok(value) => {
+            let clamped = value.clamp(min as u64, max as u64) as u32;
+            let warning = if clamped as u64 != value {
+                Some(format!("{label} `{raw}` 超出有效范围 {min}–{max}，已按 {clamped} 处理"))
+            } else {
+                None
+            };
+            (clamped, warning)
+        }
+        Err(_) => {
+            let shown = if raw.is_empty() { "空值" } else { raw };
+            (
+                fallback,
+                Some(format!("{label} `{shown}` 不是有效数字，已回退为 {fallback}")),
+            )
+        }
     }
 }
 

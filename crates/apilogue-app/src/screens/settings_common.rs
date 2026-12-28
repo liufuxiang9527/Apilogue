@@ -95,7 +95,13 @@ pub fn settings_page(
                 })),
         )
         .child(nav_item(&t, Ic::Download, "在线更新", false, false))
-        .child(nav_item(&t, Ic::Database, "数据与备份", false, false))
+        .child(
+            nav_item(&t, Ic::Database, "数据与备份", active == SettingsTab::Data, false)
+                .id("nav-data")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.go(View::Settings(SettingsTab::Data), cx)
+                })),
+        )
         .child(div().h(px(12.)))
         .child(nav_label(&t, "其他"))
         .child(

@@ -1,4 +1,4 @@
-﻿//! WebDAV sync core (MVP): connection test, upload, download and time-based
+//! WebDAV sync core (MVP): connection test, upload, download and time-based
 //! bidirectional sync with SHA-256 integrity checks.
 //!
 //! Remote layout (under `<base>/<remote_dir>/`):
@@ -1893,6 +1893,7 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
             elapsed_ms: Some(12),
             ok: true,
             time: "12-28 10:00".into(),
+            timestamp_ms: 0,
             request: None,
         }
     }
