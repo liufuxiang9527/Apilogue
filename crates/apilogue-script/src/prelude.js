@@ -1,7 +1,16 @@
 'use strict';
 
 const __apilogue = (() => {
-  const state = { tests: [], logs: [], mutations: [], error: null, _completed: false };
+  const state = {
+    tests: [],
+    logs: [],
+    mutations: [],
+    error: null,
+    _completed: false,
+    nextRequestSet: false,
+    nextRequest: null,
+    skipRequest: false,
+  };
   const pendingTests = [];
   const timers = [];
   let timerSeq = 1;
@@ -530,6 +539,20 @@ const __apilogue = (() => {
     toObject: () => Object.assign({}, responseCookies),
   };
 
+  /* ----------------------------- flow control (SCR-09 / RUN-05) ----------------------------- */
+
+  const executionApi = {
+    setNextRequest: (name) => {
+      state.nextRequestSet = true;
+      state.nextRequest = name === null || name === undefined ? null : String(name);
+      return undefined;
+    },
+    skipRequest: () => {
+      state.skipRequest = true;
+      return undefined;
+    },
+  };
+
   const pmApi = {
     environment: envApi,
     globals: globalsApi,
@@ -546,6 +569,7 @@ const __apilogue = (() => {
     test: runTest,
     expect: expect,
     sendRequest: pmSendRequest,
+    execution: executionApi,
     info: { eventName: input.phase === 'tests' ? 'test' : 'prerequest', iteration: 0, iterationCount: 1 },
   };
 
@@ -617,7 +641,7 @@ const __apilogue = (() => {
       }
       return undefined;
     },
-    setNextRequest: () => undefined,
+    setNextRequest: (name) => executionApi.setNextRequest(name),
   };
 
   /* ----------------------------- base64 / require() shims (SCR-18) ----------------------------- */
@@ -1439,6 +1463,9 @@ const __apilogue = (() => {
       logs: state.logs,
       mutations: state.mutations,
       error: state.error,
+      next_request_set: state.nextRequestSet,
+      next_request: state.nextRequest,
+      skip_request: state.skipRequest,
     });
   };
   return state;

@@ -2,7 +2,7 @@
 
 对标 Postman 的本地优先、离线可用的桌面端 API 调试工具，使用 **Rust + GPUI** 构建。
 
-> 当前阶段：**静态 UI 原型 + 集合与多标签页 + 核心请求链路 + 环境变量管理 + WebDAV 同步核心 + 本地持久化**。7 个界面已按 `docs/design/` 设计稿实现；主工作区已可管理集合树（新增 / 复制 / 重命名 / 删除集合与请求、可嵌套文件夹、拖拽排序与跨层级移动、右键菜单、**集合配置（脚本 / 变量 / 授权 / 描述）**）、多标签页打开与切换、导入 / 导出 cURL 命令、生成多语言代码片段（REQ-20）、请求体 JSON/XML 格式化 / JSON 压缩与语法错误行列提示、请求描述 Markdown 编辑与实时预览、在各自请求中编辑 URL / Query 参数表 / Headers / 请求体（无 / raw / form-data / x-www-form-urlencoded / binary）/ 授权（支持继承集合授权）/ 请求设置 / Pre-request 与 Tests 脚本并真实发送 HTTP 请求（脚本由内置 QuickJS 沙箱真实执行：变量读写、断言、Console、`pm.sendRequest`）、切换响应 Body/Headers/Cookies/测试与 Pretty/Raw/Preview/Hex（含重定向历史、Header/Body/总计大小分解、首字节/下载耗时与复制原始响应头、**响应体流式读取 20 MB 解压上限防 gzip 炸弹 + 二进制内容检测**）、**自动 Cookie Jar 与 Cookie 管理器（REQ-15）**（响应 Set-Cookie 捕获、按域名 / 路径 / Secure 自动携带 Cookie、会话 / 持久区分、Cookie 管理器增删改 / 清空 / 开关）、响应视图设置（自动换行 / 字体大小 / Pretty 缩进宽度，持久化）、**请求 / 响应上下或左右分栏切换与分隔条拖拽调宽**、**响应搜索（匹配高亮 / 上一处下一处跳转 / 大小写与正则开关 / 结果计数）**、记录请求历史；「环境与变量」页已可新建 / 复制 / 重命名 / 删除 / 切换环境，编辑多环境与全局变量并驱动 `{{变量}}` 替换；「导入与迁移」页已可真实读取 **Postman Collection v2.0 / v2.1 JSON** 与 **OpenAPI 3.x / Swagger 2.0（YAML / JSON）**，先预览兼容性再导入集合、请求、集合变量与集合授权；WebDAV 设置页可配置服务器、测试连接并执行上传 / 下载 / 双向同步（含集合同步）；「集合运行器」页可按集合顺序运行请求（多迭代、实时队列、断言与 Console、可停止）；数据持久化到本地。脚本沙箱已支持异步 `await` / 定时器、`require()` 内置模块（crypto-js / lodash / moment / uuid）与 Postman 旧语法，`pm.sendRequest` 复用 Cookie Jar 与超时配置、`pm.cookies` 可读取响应 Cookie，Script 标签右侧提供 11 个可一键插入的代码片段（SCR-11）；集合变量 / 集合授权继承 / 三层脚本继承与数据文件驱动运行器均已接入。
+> 当前阶段：**静态 UI 原型 + 集合与多标签页 + 核心请求链路 + 环境变量管理 + WebDAV 同步核心 + 本地持久化**。7 个界面已按 `docs/design/` 设计稿实现；主工作区已可管理集合树（新增 / 复制 / 重命名 / 删除集合与请求、可嵌套文件夹、拖拽排序与跨层级移动、右键菜单、**集合配置（脚本 / 变量 / 授权 / 描述）**）、多标签页打开与切换、导入 / 导出 cURL 命令、生成多语言代码片段（REQ-20）、请求体 JSON/XML 格式化 / JSON 压缩与语法错误行列提示、请求描述 Markdown 编辑与实时预览、在各自请求中编辑 URL / Query 参数表 / Headers / 请求体（无 / raw / form-data / x-www-form-urlencoded / binary）/ 授权（支持继承集合授权）/ 请求设置 / Pre-request 与 Tests 脚本并真实发送 HTTP 请求（脚本由内置 QuickJS 沙箱真实执行：变量读写、断言、Console、`pm.sendRequest`）、切换响应 Body/Headers/Cookies/测试与 Pretty/Raw/Preview/Hex（含重定向历史、Header/Body/总计大小分解、首字节/下载耗时与复制原始响应头、**响应体流式读取 20 MB 解压上限防 gzip 炸弹 + 二进制内容检测**）、**自动 Cookie Jar 与 Cookie 管理器（REQ-15）**（响应 Set-Cookie 捕获、按域名 / 路径 / Secure 自动携带 Cookie、会话 / 持久区分、Cookie 管理器增删改 / 清空 / 开关）、响应视图设置（自动换行 / 字体大小 / Pretty 缩进宽度，持久化）、**请求 / 响应上下或左右分栏切换与分隔条拖拽调宽**、**响应搜索（匹配高亮 / 上一处下一处跳转 / 大小写与正则开关 / 结果计数）**、记录请求历史；「环境与变量」页已可新建 / 复制 / 重命名 / 删除 / 切换环境，编辑多环境与全局变量并驱动 `{{变量}}` 替换；「导入与迁移」页已可真实读取 **Postman Collection v2.0 / v2.1 JSON** 与 **OpenAPI 3.x / Swagger 2.0（YAML / JSON）**，先预览兼容性再导入集合、请求、集合变量与集合授权；WebDAV 设置页可配置服务器、测试连接并执行上传 / 下载 / 双向同步（含集合同步）；「集合运行器」页可按集合顺序运行请求（多迭代、实时队列、断言与 Console、可停止）；数据持久化到本地。脚本沙箱已支持异步 `await` / 定时器、`require()` 内置模块（crypto-js / lodash / moment / uuid）与 Postman 旧语法，`pm.sendRequest` 复用 Cookie Jar 与超时配置、`pm.cookies` 可读取响应 Cookie，Script 标签右侧提供 11 个可一键插入的代码片段（SCR-11）；集合变量 / 集合授权继承 / 三层脚本继承与数据文件驱动运行器均已接入；集合运行器支持 `pm.execution.setNextRequest` / `skipRequest`（跳转 / 跳过 / 停止，SCR-09 / RUN-05）。
 
 ## 文档
 
@@ -19,7 +19,7 @@
 # $env:CARGO_HTTP_PROXY = "http://127.0.0.1:7890"
 cargo run -p apilogue-app
 
-# 单元测试（核心模型 / 请求体构建 / cURL 解析导出 / Postman v2.1 解析与导出 / Postman Environment 导入导出 / 运行器数据文件 / 动态变量 / .env 解析导出 / JS 脚本沙箱（含异步、require 内置模块与旧语法）/ OpenAPI 与 Swagger 解析 / HTTP 传输 / 本地存储与 .apilogue 数据包 / WebDAV 同步 / 授权与设置辅助 / 集合与文件夹辅助 / 集合变量与授权继承 / OpenAPI 安全方案映射 / 全局搜索 / 运行器数据文件与报告 / 响应预览、原始头、重定向记录、Hex 视图与视图设置 / 响应搜索（大小写、正则、计数与循环跳转） / 响应解压上限、gzip/deflate/br/zstd 解压与手工字符集切换 / 请求响应快照采集与大响应裁剪 / 响应字段级对比（JSON 增删改与文本行回退） / JSONPath 字段提取元数据与路径构造 / 跨集合查找替换（字面量 / 正则模式、捕获组与大小写开关） / 工作区快捷键映射 / Pretty JSON 折叠（按 JSONPath 隐藏子行与搜索临时展开） / XML 与 HTML Pretty 格式化、语法高亮与元素折叠 / 大响应分页窗口与原始行号映射 / Toast 通知延迟映射 / URL 路径变量提取 / 编码 / 替换与模板解析 / Cookie 解析、Cookie Jar 匹配与合并、Set-Cookie 捕获与加密持久化 / 脚本 `pm.sendRequest` 复用 Cookie Jar 与超时、`pm.cookies` 响应 Cookie API / 脚本代码片段库（唯一 id、API 引用与合并逻辑）/ JSON / XML 请求体格式化、JSON 压缩与错误行列定位 / 请求描述 Markdown 块与行内解析 / 变量递归解析、循环引用检测与 URL 替换后编码时机 / 代码片段生成（六种语言、表单/文件/URL 编码、转义与选项）/ 二进制检测 / 凭据加密存储 / 草稿与未保存保护 / 收藏排序与集合树筛选 / 回收站软删除与恢复 / 工作区布局（折叠状态、侧栏宽度与标签持久化） / 全局搜索选中索引循环 / 历史辅助 / 环境与全局变量快速查看器计数与 Secret 掩码 / 环境批量编辑文本格式化、解析与应用（保留元数据与 Secret 掩码）/ 未使用变量全量扫描与传递依赖展开 / 请求变量引用提取 / 变量补全 `{{` 触发检测与候选过滤 / 作用域优先级解析（环境 > 集合 > 全局与覆盖来源） / 最终请求预览文本格式化 / 请求网络设置（最大重定向 / TLS 校验 / 代理 / HTTP 版本）传递与重定向上限 / 脚本约束超时与内存解析 / Runner 脚本错误识别，共 241 个）
+# 单元测试（核心模型 / 请求体构建 / cURL 解析导出 / Postman v2.1 解析与导出 / Postman Environment 导入导出 / 运行器数据文件 / 动态变量 / .env 解析导出 / JS 脚本沙箱（含异步、require 内置模块与旧语法）/ OpenAPI 与 Swagger 解析 / HTTP 传输 / 本地存储与 .apilogue 数据包 / WebDAV 同步 / 授权与设置辅助 / 集合与文件夹辅助 / 集合变量与授权继承 / OpenAPI 安全方案映射 / 全局搜索 / 运行器数据文件与报告 / 响应预览、原始头、重定向记录、Hex 视图与视图设置 / 响应搜索（大小写、正则、计数与循环跳转） / 响应解压上限、gzip/deflate/br/zstd 解压与手工字符集切换 / 请求响应快照采集与大响应裁剪 / 响应字段级对比（JSON 增删改与文本行回退） / JSONPath 字段提取元数据与路径构造 / 跨集合查找替换（字面量 / 正则模式、捕获组与大小写开关） / 工作区快捷键映射 / Pretty JSON 折叠（按 JSONPath 隐藏子行与搜索临时展开） / XML 与 HTML Pretty 格式化、语法高亮与元素折叠 / 大响应分页窗口与原始行号映射 / Toast 通知延迟映射 / URL 路径变量提取 / 编码 / 替换与模板解析 / Cookie 解析、Cookie Jar 匹配与合并、Set-Cookie 捕获与加密持久化 / 脚本 `pm.sendRequest` 复用 Cookie Jar 与超时、`pm.cookies` 响应 Cookie API / 脚本代码片段库（唯一 id、API 引用与合并逻辑）/ JSON / XML 请求体格式化、JSON 压缩与错误行列定位 / 请求描述 Markdown 块与行内解析 / 变量递归解析、循环引用检测与 URL 替换后编码时机 / 代码片段生成（六种语言、表单/文件/URL 编码、转义与选项）/ 二进制检测 / 凭据加密存储 / 草稿与未保存保护 / 收藏排序与集合树筛选 / 回收站软删除与恢复 / 工作区布局（折叠状态、侧栏宽度与标签持久化） / 全局搜索选中索引循环 / 历史辅助 / 环境与全局变量快速查看器计数与 Secret 掩码 / 环境批量编辑文本格式化、解析与应用（保留元数据与 Secret 掩码）/ 未使用变量全量扫描与传递依赖展开 / 请求变量引用提取 / 变量补全 `{{` 触发检测与候选过滤 / 作用域优先级解析（环境 > 集合 > 全局与覆盖来源） / 最终请求预览文本格式化 / 请求网络设置（最大重定向 / TLS 校验 / 代理 / HTTP 版本）传递与重定向上限 / 脚本约束超时与内存解析 / Runner 脚本错误识别 / 运行器流程控制（setNextRequest 跳转/按 id 跳转/停止/未知目标、skipRequest 跳过与 Tests 阶段覆盖）与跳过结果报告，共 245 个）
 cargo test --workspace
 ```
 
@@ -60,7 +60,7 @@ cargo test --workspace
   - 底部添加 / 编辑表单：名称、值、域名（前导点如 `.example.com` 表示匹配子域名，否则 host-only）、路径（默认 `/`）；手动添加的为会话 Cookie，同键（名称 + 域名 + 路径）覆盖已有 Cookie 的值并保留其过期时间与属性；编辑保留原有过期时间 / Secure / HttpOnly / SameSite；校验非法名称 / 控制字符 / 域名（含端口）/ 路径并给出中文错误；
   - 新增 / 编辑 / 删除 / 清空 / 开关立即持久化；`Esc`、遮罩点击、右上角 `×` 或「关闭」退出；打开时屏蔽工作区快捷键。
 - **响应 Cookies 标签**：顶部显示响应 `Set-Cookie` 数量与「Cookie 管理器（N）」入口，下方逐条展示解析的名称 / 值与属性。
-- **已知限制**：重定向链中段返回的 `Set-Cookie` 会全部进入 Cookie Jar，但在同一次重定向的下一跳不会立即携带（下一次请求生效）；脚本 `pm.sendRequest` 已复用 Cookie Jar 与超时配置、`pm.cookies` 可读取响应 Cookie（SCR-19 / SCR-09 部分），但 `pm.execution.setNextRequest` / `skipRequest` 流程控制尚未实现。
+- **已知限制**：重定向链中段返回的 `Set-Cookie` 会全部进入 Cookie Jar，但在同一次重定向的下一跳不会立即携带（下一次请求生效）；脚本 `pm.sendRequest` 已复用 Cookie Jar 与超时配置、`pm.cookies` 可读取响应 Cookie（SCR-19），`pm.execution.setNextRequest` / `skipRequest` 流程控制在集合运行器中生效（SCR-09 / RUN-05）。
 
 ### 集合树与多标签页已可交互
 
@@ -189,6 +189,11 @@ cargo test --workspace
   - **暂停**：运行中点击「暂停」进入已暂停状态并记录日志；若当前有请求在途，会等待该请求完成并记录结果，但不再调度下一条；暂停在间隔等待期间则立即冻结调度。
   - **继续**：已暂停时按钮变为「继续」，恢复调度（在途请求未完成时等待其完成后再继续，否则立即执行下一条）。
   - **停止**：运行中或已暂停时点击「停止」会立刻标记停止、使在途结果失效并停止后续请求。
+- **流程控制（SCR-09 / RUN-05）**：
+  - `pm.execution.setNextRequest(nameOrId)` 或旧语法 `postman.setNextRequest(...)` 在 Pre-request 与 Tests 中均可设置下一请求（同一请求两阶段都设置时 Tests 覆盖 Pre-request）；目标可为集合内请求名称或 id，在当前迭代内跳转（不改变当前迭代号，可跳到任意位置、支持回跳循环）；`setNextRequest(null)`（或空字符串）立即停止本次运行、置为「已停止」并写入 Console 日志与汇总；目标不存在时停止并提示「`setNextRequest` 未找到请求「X」，已停止运行」。
+  - `pm.execution.skipRequest()` 在 Pre-request 中跳过当前请求：不发送 HTTP、不执行 Tests、不消耗迭代推进；结果标记为「已跳过」（可通过 `setNextRequest` 指定后续请求）。
+  - 每个集合运行最多执行 10,000 步（`RUNNER_MAX_JOBS`）防止 `setNextRequest` 无限循环；跳转 / 跳过 / 停止均写入 Console。单次普通发送中调用 `setNextRequest` / `skipRequest` 只记录指令、不调度其他请求。
+  - 界面：执行队列与结果明细以中性色显示「已跳过」状态；统计卡在存在跳过时追加「· 跳过 N」；结果筛选栏在存在跳过时显示「跳过 N」chip；当前迭代号按实际跳转 / 迭代跟踪。
 - **实时界面**：
   - 顶部状态胶囊（未运行 / 运行中 n/N / 已暂停 n/N / 已完成 / 已停止）与底部状态栏同步更新；
   - 统计卡：通过请求、失败请求（含最后失败请求名）、断言通过 / 总数、平均耗时；
@@ -196,9 +201,9 @@ cargo test --workspace
   - 右侧结果明细：按最新在前列出每次执行，展示迭代号、HTTP 状态、耗时、断言统计、错误原因与失败断言详情；
   - Console：按时间倒序显示运行事件、请求 URL、脚本 `console.*` 输出与断言汇总，可一键清空（最多 200 条）。
 - **导出报告（RUN-09，JSON / HTML / JUnit XML）**：存在运行结果时，结果明细标题栏提供「JSON」「HTML」「JUnit」三个导出按钮（无结果时显示禁用态「导出报告」），分别弹出保存对话框：
-  - **JSON**（默认 `apilogue-runner-report.json`）：结构化报告 `app / version / exported_at / collection / environment / iterations / summary { total, passed, failed, assertions_total, assertions_passed, avg_elapsed_ms } / results[]`（按执行顺序，含每次迭代的请求、方法、URL、状态码、耗时、是否通过、错误、断言明细与 Console 日志）；
-  - **HTML**（默认 `apilogue-runner-report.html`）：自包含离线报告（内联样式、无外部资源），含集合 / 环境 / 迭代 / 时间、请求总数 / 通过 / 失败 / 断言通过数 / 平均耗时统计卡，以及按执行顺序的结果表（迭代、请求、方法、URL、状态、耗时、断言、结果），失败请求下方展开错误与失败断言详情；所有动态文本做 HTML 转义；
-  - **JUnit XML**（默认 `apilogue-runner-report.junit.xml`）：`<testsuites>` / `<testsuite>` 汇总 tests / failures / errors / time，每次迭代请求为 `<testcase classname="集合.请求" name="请求 [迭代 N]" time="秒">`，失败请求写入 `<failure message type="AssertionError">` 详情；属性与文本做 XML 转义；
+  - **JSON**（默认 `apilogue-runner-report.json`）：结构化报告 `app / version / exported_at / collection / environment / iterations / summary { total, passed, skipped, failed, assertions_total, assertions_passed, avg_elapsed_ms } / results[]`（按执行顺序，含每次迭代的请求、方法、URL、状态码、耗时、是否通过、是否跳过、错误、断言明细与 Console 日志）；
+  - **HTML**（默认 `apilogue-runner-report.html`）：自包含离线报告（内联样式、无外部资源），含集合 / 环境 / 迭代 / 时间、请求总数 / 通过 / 失败 / 断言通过数 / 平均耗时统计卡（存在跳过时额外显示「跳过」卡），以及按执行顺序的结果表（迭代、请求、方法、URL、状态、耗时、断言、结果），跳过行以中性样式显示「跳过」，失败请求下方展开错误与失败断言详情；所有动态文本做 HTML 转义；
+  - **JUnit XML**（默认 `apilogue-runner-report.junit.xml`）：`<testsuites>` / `<testsuite>` 汇总 tests / failures / skipped / errors / time，每次迭代请求为 `<testcase classname="集合.请求" name="请求 [迭代 N]" time="秒">`，失败请求写入 `<failure message type="AssertionError">` 详情，跳过请求写入 `<skipped message="pm.execution.skipRequest"/>`；属性与文本做 XML 转义；
   - 导出成功/失败在 Console 记录格式与路径；三种报告均按执行时间正序输出（界面结果列表为最新在前）。
 - 当前限制：运行中不可修改集合 / 迭代 / 间隔 / 数据文件配置；运行结果不写入 `state.json` 与工作区历史。
 
@@ -220,6 +225,7 @@ cargo test --workspace
   - `console.log/info/warn/error/debug` 捕获为 Console 日志；未捕获异常与语法错误记录完整错误信息（含位置/堆栈）。
   - `pm.sendRequest(urlOrReq, callback?)`：执行辅助 HTTP 请求（支持字符串 URL 或 `{ method, url, header/headers, body }` 对象）；传回调时按 `(err, res)` 调用，不传回调时返回 **Promise** 可 `await`（失败 reject）；`res` 提供 `code/status/headers/text()/json()/responseTime/responseSize`。**SCR-19**：复用应用 Cookie Jar（按最终 URL 的域名 / 路径 / Secure / 过期匹配自动附加 Cookie，手动 `Cookie` 同名优先；响应 `Set-Cookie` 解析写回 Jar 并同步回 Cookie 管理器，会话 Cookie 仅内存、持久 Cookie 加密持久化；自动 Cookie Jar 关闭时不读写），并遵循当前请求的超时设置（`send_request_timeout_ms`，默认 30s）；脚本内多次 `pm.sendRequest` 会使用前一次写入的 Cookie，且辅助请求不计入主请求历史 / 测试结果。
   - `pm.cookies`：读取当前响应 `Set-Cookie` 解析出的 Cookie，提供 `get(name)`（返回 Cookie 值字符串）、`has(name)`、`toObject()`（名称 → 值对象）；Pre-request 阶段无响应时为空对象，可用于断言响应 Cookie 或写回环境变量。
+  - `pm.execution`（SCR-09 / RUN-05）：`pm.execution.setNextRequest(nameOrId | null)` 设置下一请求或停止运行，`pm.execution.skipRequest()` 在运行器 Pre-request 阶段跳过当前请求；指令随 `ScriptOutcome.next_request / skip_request` 返回，由集合运行器消费（详见上方集合运行器「流程控制」）。
   - **代码片段库（SCR-11）**：`Script` 标签右侧新增「代码片段」面板（`script-snippets-scroll`，宽 190px，11 个片段分 Pre-request / Tests 两组，可滚动）：
     - **Pre-request**（5 个）：设置环境变量、读取环境变量、设置集合变量、读取请求体 JSON、发送辅助请求；
     - **Tests**（6 个）：断言状态码 200、断言 JSON 字段、断言响应头存在、断言响应耗时、保存响应字段到变量、断言响应 Cookie；
@@ -235,11 +241,11 @@ cargo test --workspace
   - `require('uuid')`（`v4/validate/version`）与 `require('uuid/v4')`；
   - 其他模块（`cheerio`、`xml2js`、`ajv`、`tv4` 等）会抛出包含「暂不兼容」与已支持模块清单的可读错误。
 - **Postman 旧语法兼容（SCR-13）**：
-  - 全局 `postman.setEnvironmentVariable/getEnvironmentVariable/clearEnvironmentVariable/setGlobalVariable/getGlobalVariable/clearGlobalVariable`、`postman.getResponseHeader/getResponseCookie`（`setNextRequest` 接受但暂不调度请求）；
+  - 全局 `postman.setEnvironmentVariable/getEnvironmentVariable/clearEnvironmentVariable/setGlobalVariable/getGlobalVariable/clearGlobalVariable`、`postman.getResponseHeader/getResponseCookie`；`postman.setNextRequest(nameOrId | null)` 与 `pm.execution.setNextRequest` 等价，在集合运行器中生效；
   - `environment` / `globals` 作用域对象（属性读写、`delete` 与 `toObject()`，读写同样记录变量变更并写回）；`responseBody`、`responseCode.code/name`、`responseHeaders`、`responseTime`、`request`、`data`；
   - `tests["名称"] = 布尔值或函数` 旧式断言，在脚本结束时统一收集为测试结果（返回 `false` 记为失败，抛错记录原因；异步断言提示改用 `pm.test`）；可与 `pm.test` / `pm.expect` 混用。
 - **脚本层级与顺序（SCR-02 完整三层：集合 → 文件夹链 → 请求）**：集合行终端图标打开「集合配置」的脚本标签，文件夹行终端图标打开「文件夹脚本」弹窗，分别编辑该层级的 `Pre-request` 与 `Tests`（独立保存、随 `state.json` 持久化与 WebDAV 同步）；单次发送与集合运行器均按 **集合 Pre-request → 外层文件夹 → … → 内层文件夹 → 请求 Pre-request**、**集合 Tests → 文件夹 Tests → 请求 Tests** 的顺序拼接执行（空层自动跳过、循环父子引用安全终止），Pre-request 任一层失败都会中止发送。集合级脚本同样可从 Postman Collection 根级 `event` 导入。
-- 当前限制：暂未兼容 `cheerio / xml2js / ajv / tv4` 与 `CryptoJS.AES`，以及 `pm.execution.setNextRequest`，这些属于后续 P1 兼容性迭代。
+- 当前限制：暂未兼容 `cheerio / xml2js / ajv / tv4` 与 `CryptoJS.AES`，这些属于后续 P1 兼容性迭代。
 
 ### Postman Collection 与 OpenAPI 导入 / 导出（IO-01 / IO-03 / IO-04 / IO-07）
 
@@ -509,8 +515,8 @@ apilogue/
 ├─ crates/apilogue-sync/        # WebDAV 同步核心（reqwest blocking + sha2）
 │  └─ src/lib.rs                # PROPFIND/MKCOL/PUT/GET、manifest+SHA-256、上传/下载/双向同步（8 个单测，内置 Mock WebDAV）
 ├─ crates/apilogue-script/      # JavaScript 脚本沙箱（rquickjs 0.15 / QuickJS）
-│  ├─ src/lib.rs                # run_script / run_script_with_options、异步 job/定时器驱动、超时中断、pm.sendRequest（Cookie Jar / 超时）与摘要原生桥、iterationData、collectionVariables、结果收集（26 个单测）
-│  └─ src/prelude.js            # pm / expect / console / 定时器 / btoa·atob / require 内置模块 / Postman 旧语法（postman.*、tests[]、responseBody）
+│  ├─ src/lib.rs                # run_script / run_script_with_options、异步 job/定时器驱动、超时中断、pm.sendRequest（Cookie Jar / 超时）与摘要原生桥、iterationData、collectionVariables、结果收集、`pm.execution` 流程指令（27 个单测）
+│  └─ src/prelude.js            # pm / pm.execution 流程指令 / expect / console / 定时器 / btoa·atob / require 内置模块 / Postman 旧语法（postman.*、tests[]、responseBody）
 ├─ crates/apilogue-app/         # GPUI 桌面应用
 │  ├─ build.rs                  # 扫描 themes/*.json 生成主题注册表（新增主题只加 JSON）
 │  ├─ themes/midnight.json      # 深邃午夜（默认，深色）
@@ -523,7 +529,7 @@ apilogue/
 │     ├─ icons.rs               # 内联 SVG 图标（与设计稿一致）
 │     ├─ script_snippets.rs     # Script 代码片段库（11 个片段枚举、合并逻辑与单测）
 │     ├─ screens/               # 7 个页面 + 共用设置侧栏
-│     └─ (app.rs 内含授权注入 / Headers 解析 / 集合种子数据 / cURL 辅助 / 运行报告 / 历史辅助 / .env 合并 / 脚本层级拼接 / 文件夹链与导入路径 / 集合导出映射 / 文件名清洗 / 数据包摘要 / 全局搜索排序与脱敏 / 运行器 HTML 与 JUnit 报告 / 运行器间隔解析 / 原始 Headers、HTML 安全预览与 Hex dump 、响应搜索辅助、响应视图设置归一化与侧栏宽度钳制、草稿恢复、收藏排序、集合树筛选、回收站恢复、全局搜索选中索引循环、请求/响应快照构建与大响应裁剪、响应 JSON 字段级对比、JSONPath 路径构造与特殊 key 转义、跨集合查找匹配与字面量替换 / 大小写处理、正则查找替换（捕获组 / 无效正则 / 零长度忽略）、工作区快捷键映射、Pretty JSON 折叠隐藏行计算、XML/HTML 格式化与元素折叠、大响应分页窗口与原始行号映射、Toast 通知延迟映射、Path Variables 模板解析与编码替换、Cookie Jar 匹配 / 手动 Cookie 头合并、Set-Cookie 捕获与表单域名校验、代码片段请求构建（变量 / 路径变量 / 授权 / 请求体解析）、脚本 Cookie Jar 选项与运行器预脚本 Cookie 联动、脚本代码片段合并、请求描述草稿恢复、变量循环引用警告、环境 / 全局变量快速查看器变量计数与 Secret 掩码、环境批量编辑文本解析与合并（元数据 / Secret 掩码保留）、未使用变量扫描与传递依赖展开、变量补全触发检测与过滤、作用域优先级解析与覆盖来源、最终请求预览文本格式化、脚本超时 / 内存解析与 Runner 脚本错误识别等 65 个单元测试；core 100 + http 18 含请求网络设置传递与最大重定向限制)
+│     └─ (app.rs 内含授权注入 / Headers 解析 / 集合种子数据 / cURL 辅助 / 运行报告 / 历史辅助 / .env 合并 / 脚本层级拼接 / 文件夹链与导入路径 / 集合导出映射 / 文件名清洗 / 数据包摘要 / 全局搜索排序与脱敏 / 运行器 HTML 与 JUnit 报告 / 运行器间隔解析 / 原始 Headers、HTML 安全预览与 Hex dump 、响应搜索辅助、响应视图设置归一化与侧栏宽度钳制、草稿恢复、收藏排序、集合树筛选、回收站恢复、全局搜索选中索引循环、请求/响应快照构建与大响应裁剪、响应 JSON 字段级对比、JSONPath 路径构造与特殊 key 转义、跨集合查找匹配与字面量替换 / 大小写处理、正则查找替换（捕获组 / 无效正则 / 零长度忽略）、工作区快捷键映射、Pretty JSON 折叠隐藏行计算、XML/HTML 格式化与元素折叠、大响应分页窗口与原始行号映射、Toast 通知延迟映射、Path Variables 模板解析与编码替换、Cookie Jar 匹配 / 手动 Cookie 头合并、Set-Cookie 捕获与表单域名校验、代码片段请求构建（变量 / 路径变量 / 授权 / 请求体解析）、脚本 Cookie Jar 选项与运行器预脚本 Cookie 联动、脚本代码片段合并、请求描述草稿恢复、变量循环引用警告、环境 / 全局变量快速查看器变量计数与 Secret 掩码、环境批量编辑文本解析与合并（元数据 / Secret 掩码保留）、未使用变量扫描与传递依赖展开、变量补全触发检测与过滤、作用域优先级解析与覆盖来源、最终请求预览文本格式化、脚本超时 / 内存解析与 Runner 脚本错误识别、Runner 流程控制解析（线性推进 / 名称或 id 跳转 / 停止 / 未知目标）与跳过结果报告等 68 个单元测试；core 100 + http 18 含请求网络设置传递与最大重定向限制)
 ├─ scripts/shot.ps1             # 启动指定界面并抓图（Windows）
 └─ docs/                        # 需求、设计规范、设计稿源文件与导出图
 ```

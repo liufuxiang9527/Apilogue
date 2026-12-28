@@ -488,7 +488,11 @@ fn metric(
 
 fn stat_cards(app: &ApilogueApp, t: &Tokens) -> AnyElement {
     let passed = app.runner_results.iter().filter(|r| r.passed()).count();
-    let failed = app.runner_results.len().saturating_sub(passed);
+    let skipped = app.runner_results.iter().filter(|r| r.skipped).count();
+    let failed = app
+        .runner_results
+        .len()
+        .saturating_sub(passed + skipped);
     let tests_total: usize = app.runner_results.iter().map(|r| r.tests.len()).sum();
     let tests_passed: usize = app
         .runner_results
@@ -508,9 +512,14 @@ fn stat_cards(app: &ApilogueApp, t: &Tokens) -> AnyElement {
     let last_failed = app
         .runner_results
         .iter()
-        .find(|r| !r.passed())
+        .find(|r| !r.passed() && !r.skipped)
         .map(|r| r.request_name.clone())
         .unwrap_or_else(|| "无".to_string());
+    let executed_text = if skipped > 0 {
+        format!("已执行 {} · 跳过 {skipped}", app.runner_results.len())
+    } else {
+        format!("已执行 {}", app.runner_results.len())
+    };
     row()
         .flex_none()
         .gap(px(12.))
@@ -519,7 +528,7 @@ fn stat_cards(app: &ApilogueApp, t: &Tokens) -> AnyElement {
             Ic::Check,
             "通过请求",
             passed.to_string(),
-            format!("已执行 {}", app.runner_results.len()),
+            executed_text,
             t.ok_text,
         ))
         .child(metric(
@@ -573,6 +582,15 @@ fn st_icon(t: &Tokens, kind: u8) -> Div {
             .items_center()
             .justify_center()
             .child(icon(Ic::Refresh, t.on_accent, 10.)),
+        4 => div()
+            .flex_none()
+            .size(px(18.))
+            .rounded(px(9.))
+            .bg(t.panel_2)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon(Ic::ChevRight, t.text_muted, 10.)),
         _ => div()
             .flex_none()
             .size(px(18.))
@@ -596,14 +614,10 @@ fn queue_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
     );
     let paused = app.runner_status == RunnerStatus::Paused;
     let iterations = app.runner_iterations;
-    let current_iteration = if req_count == 0 {
+    let current_iteration = if req_count == 0 || (app.runner_done == 0 && !running) {
         0
-    } else if running {
-        (app.runner_done / req_count + 1).min(iterations.max(1))
-    } else if app.runner_done > 0 {
-        ((app.runner_done - 1) / req_count + 1).min(iterations.max(1))
     } else {
-        0
+        app.runner_iteration.clamp(1, iterations.max(1))
     };
 
     let mut list = col().px(px(8.)).pt(px(4.)).pb(px(6.)).gap(px(1.));
@@ -642,28 +656,35 @@ fn queue_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
                 let (kind, sub) = if let Some(result) = latest {
                     let tp = result.tests.iter().filter(|x| x.passed).count();
                     let tt = result.tests.len();
-                    let sub = if let Some(err) = &result.error {
-                        format!(
-                            "迭代 {} · {}",
-                            result.iteration,
-                            err.lines().next().unwrap_or(err)
+                    if result.skipped {
+                        (
+                            4,
+                            format!("迭代 {} · 已跳过（skipRequest）", result.iteration),
                         )
                     } else {
-                        format!(
-                            "迭代 {} · HTTP {} · 断言 {}/{} · {} ms",
-                            result.iteration,
-                            result.status
-                                .map(|c| c.to_string())
-                                .unwrap_or_else(|| "—".into()),
-                            tp,
-                            tt,
-                            result
-                                .elapsed_ms
-                                .map(|ms| ms.to_string())
-                                .unwrap_or_else(|| "—".into())
-                        )
-                    };
-                    (if result.passed() { 0 } else { 1 }, sub)
+                        let sub = if let Some(err) = &result.error {
+                            format!(
+                                "迭代 {} · {}",
+                                result.iteration,
+                                err.lines().next().unwrap_or(err)
+                            )
+                        } else {
+                            format!(
+                                "迭代 {} · HTTP {} · 断言 {}/{} · {} ms",
+                                result.iteration,
+                                result.status
+                                    .map(|c| c.to_string())
+                                    .unwrap_or_else(|| "—".into()),
+                                tp,
+                                tt,
+                                result
+                                    .elapsed_ms
+                                    .map(|ms| ms.to_string())
+                                    .unwrap_or_else(|| "—".into())
+                            )
+                        };
+                        (if result.passed() { 0 } else { 1 }, sub)
+                    }
                 } else if is_running {
                     (2, format!("迭代 {current_iteration} · 运行中…"))
                 } else {
@@ -704,7 +725,7 @@ fn queue_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
     let progress_width = if app.runner_total == 0 {
         0.0
     } else {
-        150.0 * app.runner_done as f32 / app.runner_total as f32
+        (150.0 * app.runner_done as f32 / app.runner_total as f32).min(150.0)
     };
     let progress_text = if running && paused {
         format!("已暂停 · 迭代 {current_iteration} / {iterations}")
@@ -852,6 +873,7 @@ fn fchip(t: &Tokens, label: &'static str, count: String, dot_color: Option<Rgba>
 }
 
 fn result_row(t: &Tokens, result: &RunResult) -> AnyElement {
+    let skipped = result.skipped;
     let pass = result.passed();
     let tp = result.tests.iter().filter(|x| x.passed).count();
     let tt = result.tests.len();
@@ -859,17 +881,24 @@ fn result_row(t: &Tokens, result: &RunResult) -> AnyElement {
         .elapsed_ms
         .map(|ms| format!("{ms} ms"))
         .unwrap_or_else(|| "—".to_string());
-    let sub = format!(
-        "迭代 {} · HTTP {} · 断言 {}/{} · {}",
-        result.iteration,
-        result
-            .status
-            .map(|c| format!("{} {}", c, result.status_text.trim()))
-            .unwrap_or_else(|| "未发送".to_string()),
-        tp,
-        tt,
-        elapsed_text
-    );
+    let sub = if skipped {
+        format!(
+            "迭代 {} · 已跳过（pm.execution.skipRequest）",
+            result.iteration
+        )
+    } else {
+        format!(
+            "迭代 {} · HTTP {} · 断言 {}/{} · {}",
+            result.iteration,
+            result
+                .status
+                .map(|c| format!("{} {}", c, result.status_text.trim()))
+                .unwrap_or_else(|| "未发送".to_string()),
+            tp,
+            tt,
+            elapsed_text
+        )
+    };
     let mut info = col()
         .flex_1()
         .min_w(px(0.))
@@ -884,7 +913,13 @@ fn result_row(t: &Tokens, result: &RunResult) -> AnyElement {
                         .child(txt(
                             result.request_name.clone(),
                             12.,
-                            if pass { t.text } else { t.danger_text },
+                            if skipped {
+                                t.text_muted
+                            } else if pass {
+                                t.text
+                            } else {
+                                t.danger_text
+                            },
                             FontWeight::MEDIUM,
                         ).truncate()),
                 )
@@ -922,10 +957,12 @@ fn result_row(t: &Tokens, result: &RunResult) -> AnyElement {
         );
     }
     let mut r = row().items_start().px(px(8.)).py(px(8.)).gap(px(9.)).rounded(px(7.));
-    if !pass {
+    if skipped {
+        r = r.bg(t.panel_2);
+    } else if !pass {
         r = r.bg(t.danger_soft);
     }
-    r.child(st_icon(t, if pass { 0 } else { 1 }))
+    r.child(st_icon(t, if skipped { 4 } else if pass { 0 } else { 1 }))
         .child(info)
         .child(mono(elapsed_text, 10.5, t.text_faint, FontWeight::MEDIUM))
         .into_any_element()
@@ -935,7 +972,8 @@ fn results_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
     let t = *t;
     let total = app.runner_results.len();
     let passed = app.runner_results.iter().filter(|r| r.passed()).count();
-    let failed = total.saturating_sub(passed);
+    let skipped = app.runner_results.iter().filter(|r| r.skipped).count();
+    let failed = total.saturating_sub(passed + skipped);
     let export_actions: AnyElement = if total == 0 {
         row()
             .h(px(24.))
@@ -1058,7 +1096,12 @@ fn results_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
                         .child(export_actions)
                         .child(fchip(&t, "全部", total.to_string(), Some(t.text_faint), true))
                         .child(fchip(&t, "通过", passed.to_string(), Some(t.ok), false))
-                        .child(fchip(&t, "失败", failed.to_string(), Some(t.danger), false)),
+                        .child(fchip(&t, "失败", failed.to_string(), Some(t.danger), false))
+                        .child(if skipped > 0 {
+                            fchip(&t, "跳过", skipped.to_string(), Some(t.text_muted), false).into_any_element()
+                        } else {
+                            div().into_any_element()
+                        }),
                 ),
         )
         .child(body)

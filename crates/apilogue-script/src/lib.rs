@@ -79,6 +79,16 @@ pub struct VariableMutation {
     pub value: Option<String>,
 }
 
+/// Flow-control directive set by `pm.execution.setNextRequest` / legacy
+/// `postman.setNextRequest` (SCR-09 / RUN-05).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NextRequestDirective {
+    /// Jump to the request with this name or id (trimmed, must not be empty).
+    Name(String),
+    /// `setNextRequest(null)` — stop the collection run.
+    Stop,
+}
+
 /// Runtime options for `pm.sendRequest` (SCR-19).
 #[derive(Clone, Debug, Default)]
 pub struct ScriptOptions {
@@ -102,6 +112,12 @@ pub struct ScriptOutcome {
     /// Resulting Cookie Jar when [`ScriptOptions::cookie_jar`] was provided
     /// (SCR-19); includes cookies set / deleted by `pm.sendRequest`.
     pub cookie_jar: Option<Vec<apilogue_core::Cookie>>,
+    /// Last flow directive set by `pm.execution.setNextRequest` /
+    /// `postman.setNextRequest` (SCR-09 / RUN-05); `None` when not called.
+    pub next_request: Option<NextRequestDirective>,
+    /// Whether `pm.execution.skipRequest()` was called (SCR-09); honored by
+    /// the collection runner's pre-request phase only.
+    pub skip_request: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -114,6 +130,12 @@ struct RawState {
     mutations: Vec<VariableMutation>,
     #[serde(default)]
     error: Option<String>,
+    #[serde(default)]
+    next_request_set: bool,
+    #[serde(default)]
+    next_request: Option<String>,
+    #[serde(default)]
+    skip_request: bool,
 }
 
 /// Execute a pre-request or test script with default options (no Cookie Jar,
@@ -326,6 +348,15 @@ pub fn run_script_with_options(
             outcome.logs = raw.logs;
             outcome.mutations = raw.mutations;
             outcome.error = raw.error.filter(|e| !e.trim().is_empty()).or(async_error);
+            if raw.next_request_set {
+                outcome.next_request = Some(match raw.next_request {
+                    Some(name) if !name.trim().is_empty() => {
+                        NextRequestDirective::Name(name.trim().to_string())
+                    }
+                    _ => NextRequestDirective::Stop,
+                });
+            }
+            outcome.skip_request = raw.skip_request;
         } else if let Some(err) = async_error {
             outcome.error = Some(err);
         }
@@ -1250,6 +1281,71 @@ mod tests {
         assert!(out.mutations.iter().any(|m| {
             m.scope == "globals" && m.key == "region" && m.value.as_deref() == Some("us-west")
         }));
+    }
+
+    #[test]
+    fn execution_flow_control_records_next_request_and_skip() {
+        let out = run_script(
+            r#"pm.execution.setNextRequest("  登录  ");"#,
+            ScriptPhase::PreRequest,
+            &req(),
+            None,
+            &vars(),
+            3000,
+        );
+        assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
+        assert_eq!(
+            out.next_request,
+            Some(NextRequestDirective::Name("登录".into()))
+        );
+        assert!(!out.skip_request);
+
+        let out = run_script(
+            r#"pm.execution.setNextRequest(null);"#,
+            ScriptPhase::Tests,
+            &req(),
+            None,
+            &vars(),
+            3000,
+        );
+        assert_eq!(out.next_request, Some(NextRequestDirective::Stop));
+        assert!(!out.skip_request);
+
+        let out = run_script(
+            r#"postman.setNextRequest("按ID的请求");"#,
+            ScriptPhase::PreRequest,
+            &req(),
+            None,
+            &vars(),
+            3000,
+        );
+        assert_eq!(
+            out.next_request,
+            Some(NextRequestDirective::Name("按ID的请求".into()))
+        );
+
+        let out = run_script(
+            r#"pm.execution.skipRequest();"#,
+            ScriptPhase::PreRequest,
+            &req(),
+            None,
+            &vars(),
+            3000,
+        );
+        assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
+        assert!(out.skip_request);
+        assert_eq!(out.next_request, None);
+
+        let out = run_script(
+            r#"pm.test("no flow", () => { pm.expect(1).to.equal(1); });"#,
+            ScriptPhase::Tests,
+            &req(),
+            None,
+            &vars(),
+            3000,
+        );
+        assert_eq!(out.next_request, None);
+        assert!(!out.skip_request);
     }
 
     #[test]

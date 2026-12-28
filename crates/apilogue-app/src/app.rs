@@ -280,6 +280,9 @@ pub struct RunResult {
     pub status_text: String,
     pub elapsed_ms: Option<u64>,
     pub ok: bool,
+    /// Skipped by `pm.execution.skipRequest()` in a pre-request script
+    /// (SCR-09); no HTTP request was sent.
+    pub skipped: bool,
     pub error: Option<String>,
     pub tests: Vec<apilogue_script::TestResult>,
     pub logs: Vec<apilogue_script::ConsoleEntry>,
@@ -287,8 +290,22 @@ pub struct RunResult {
 
 impl RunResult {
     pub fn passed(&self) -> bool {
-        self.ok && self.error.is_none() && self.tests.iter().all(|t| t.passed)
+        !self.skipped && self.ok && self.error.is_none() && self.tests.iter().all(|t| t.passed)
     }
+}
+
+/// How the collection runner should proceed after one executed request
+/// (SCR-09 / RUN-05).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunnerAdvance {
+    /// Execute the request at `index` during `iteration` (1-based).
+    Next { index: usize, iteration: usize },
+    /// `setNextRequest(null)` requested stopping the run.
+    StopByScript,
+    /// `setNextRequest(name)` referenced a request that does not exist.
+    UnknownTarget(String),
+    /// All iterations finished naturally.
+    Finished,
 }
 
 struct RunnerJobOutput {
@@ -299,6 +316,9 @@ struct RunnerJobOutput {
     /// Cookie Jar after the pre-script, main response and tests script
     /// (SCR-19); `None` when the automatic Cookie Jar is disabled.
     cookie_jar: Option<Vec<apilogue_core::Cookie>>,
+    /// Flow directive from `pm.execution.setNextRequest` / legacy
+    /// `postman.setNextRequest` (SCR-09 / RUN-05); tests override pre-request.
+    next_request: Option<apilogue_script::NextRequestDirective>,
 }
 
 /// Parsed runner data-file summary shown in the runner header.
@@ -1184,6 +1204,10 @@ pub struct ApilogueApp {
     pub runner_total: usize,
     pub runner_done: usize,
     pub runner_iterations: usize,
+    /// Next request index to execute (0-based) and current iteration (1-based)
+    /// for flow control (SCR-09 / RUN-05).
+    pub runner_current_index: usize,
+    pub runner_iteration: usize,
     pub runner_run_id: u64,
     pub runner_running_request: Option<String>,
     pub runner_results: Vec<RunResult>,
@@ -2389,6 +2413,8 @@ impl ApilogueApp {
             runner_total: 0,
             runner_done: 0,
             runner_iterations: 1,
+            runner_current_index: 0,
+            runner_iteration: 0,
             runner_run_id: 0,
             runner_running_request: None,
             runner_results: Vec::new(),
@@ -6008,6 +6034,8 @@ impl ApilogueApp {
             self.runner_status = RunnerStatus::Idle;
             self.runner_total = 0;
             self.runner_done = 0;
+            self.runner_current_index = 0;
+            self.runner_iteration = 0;
             self.push_runner_log(
                 RunnerLogKind::Info,
                 format!("集合「{}」中没有可运行的请求", collection.name),
@@ -6030,6 +6058,8 @@ impl ApilogueApp {
             self.runner_status = RunnerStatus::Idle;
             self.runner_total = 0;
             self.runner_done = 0;
+            self.runner_current_index = 0;
+            self.runner_iteration = 0;
             self.push_runner_log(RunnerLogKind::Fail, format!("数据文件错误：{err}"));
             cx.notify();
             return;
@@ -6062,6 +6092,8 @@ impl ApilogueApp {
         self.runner_iterations = iterations;
         self.runner_total = iterations * collection.requests.len();
         self.runner_done = 0;
+        self.runner_current_index = 0;
+        self.runner_iteration = 1;
         self.runner_running_request = None;
         self.runner_status = RunnerStatus::Running;
         self.persist(cx);
@@ -6131,6 +6163,37 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    fn push_runner_summary_log(&mut self) {
+        let passed = self.runner_results.iter().filter(|r| r.passed()).count();
+        let skipped = self.runner_results.iter().filter(|r| r.skipped).count();
+        let failed = self
+            .runner_results
+            .len()
+            .saturating_sub(passed + skipped);
+        let total_tests: usize = self.runner_results.iter().map(|r| r.tests.len()).sum();
+        let passed_asserts: usize = self
+            .runner_results
+            .iter()
+            .map(|r| r.tests.iter().filter(|t| t.passed).count())
+            .sum();
+        let skipped_part = if skipped > 0 {
+            format!(" / {skipped} 跳过")
+        } else {
+            String::new()
+        };
+        self.push_runner_log(
+            if failed == 0 {
+                RunnerLogKind::Ok
+            } else {
+                RunnerLogKind::Fail
+            },
+            format!(
+                "运行完成：{} 通过 / {} 失败{} · 断言 {}/{}",
+                passed, failed, skipped_part, passed_asserts, total_tests
+            ),
+        );
+    }
+
     fn schedule_next_runner_job(
         &mut self,
         window: &mut Window,
@@ -6172,7 +6235,11 @@ impl ApilogueApp {
         else {
             return;
         };
-        if collection.requests.is_empty() || self.runner_done >= self.runner_total {
+        if collection.requests.is_empty()
+            || self.runner_iteration == 0
+            || self.runner_iteration > self.runner_iterations
+            || self.runner_done >= RUNNER_MAX_JOBS
+        {
             self.runner_status = RunnerStatus::Finished;
             self.runner_running_request = None;
             cx.notify();
@@ -6182,9 +6249,8 @@ impl ApilogueApp {
             self.runner_status = RunnerStatus::Stopped;
             return;
         }
-        let job_index = self.runner_done;
-        let req_index = job_index % collection.requests.len();
-        let iteration = job_index / collection.requests.len() + 1;
+        let req_index = self.runner_current_index.min(collection.requests.len() - 1);
+        let job_iteration = self.runner_iteration;
         let mut request = collection.requests[req_index].clone();
         request.auth = effective_request_auth(&collection, &request);
         let request_id = request.id.clone();
@@ -6194,7 +6260,7 @@ impl ApilogueApp {
         let iteration_data = self
             .runner_data
             .as_ref()
-            .and_then(|data| data.rows.get(iteration.saturating_sub(1)).cloned())
+            .and_then(|data| data.rows.get(job_iteration.saturating_sub(1)).cloned())
             .unwrap_or_default();
         let mut vars = self.variable_map_for(Some(&collection.id), cx);
         for (key, value) in &iteration_data {
@@ -6223,7 +6289,7 @@ impl ApilogueApp {
                 request,
                 collection_pre_script,
                 collection_test_script,
-                iteration,
+                job_iteration,
                 vars,
                 script_vars,
                 jar_cookies,
@@ -6265,15 +6331,30 @@ impl ApilogueApp {
                 }
                 this.runner_done += 1;
                 let result = output.result;
+                let next_request = output.next_request;
                 let time = now_hms();
-                this.runner_logs.insert(
-                    0,
-                    RunnerLog {
-                        time: time.clone(),
-                        kind: RunnerLogKind::Request,
-                        message: format!("{} {}", result.method, result.url),
-                    },
-                );
+                if result.skipped {
+                    this.runner_logs.insert(
+                        0,
+                        RunnerLog {
+                            time: time.clone(),
+                            kind: RunnerLogKind::Info,
+                            message: format!(
+                                "↷ {} · 迭代 {} · 已跳过（pm.execution.skipRequest）",
+                                result.request_name, result.iteration
+                            ),
+                        },
+                    );
+                } else {
+                    this.runner_logs.insert(
+                        0,
+                        RunnerLog {
+                            time: time.clone(),
+                            kind: RunnerLogKind::Request,
+                            message: format!("{} {}", result.method, result.url),
+                        },
+                    );
+                }
                 for entry in &result.logs {
                     this.runner_logs.insert(
                         0,
@@ -6285,55 +6366,57 @@ impl ApilogueApp {
                     );
                 }
                 this.runner_logs.truncate(200);
-                let passed_tests = result.tests.iter().filter(|t| t.passed).count();
-                let total_tests = result.tests.len();
-                let elapsed_text = result
-                    .elapsed_ms
-                    .map(|ms| format!("{ms} ms"))
-                    .unwrap_or_else(|| "—".to_string());
-                let status_text = result
-                    .status
-                    .map(|code| code.to_string())
-                    .unwrap_or_else(|| "—".to_string());
-                if let Some(err) = &result.error {
-                    this.push_runner_log(
-                        RunnerLogKind::Fail,
-                        format!(
-                            "✗ {} · 迭代 {} · {}",
-                            result.request_name,
-                            result.iteration,
-                            err.lines().next().unwrap_or(err)
-                        ),
-                    );
-                }
-                if result.passed() {
-                    this.push_runner_log(
-                        RunnerLogKind::Ok,
-                        format!(
-                            "✓ {} · 迭代 {} · HTTP {} · {} · 断言 {}/{}",
-                            result.request_name,
-                            result.iteration,
-                            status_text,
-                            elapsed_text,
-                            passed_tests,
-                            total_tests
-                        ),
-                    );
-                } else {
-                    this.push_runner_log(
-                        RunnerLogKind::Fail,
-                        format!(
-                            "✗ {} · 迭代 {} · HTTP {} · 断言 {}/{}",
-                            result.request_name,
-                            result.iteration,
-                            status_text,
-                            passed_tests,
-                            total_tests
-                        ),
-                    );
+                if !result.skipped {
+                    let passed_tests = result.tests.iter().filter(|t| t.passed).count();
+                    let total_tests = result.tests.len();
+                    let elapsed_text = result
+                        .elapsed_ms
+                        .map(|ms| format!("{ms} ms"))
+                        .unwrap_or_else(|| "—".to_string());
+                    let status_text = result
+                        .status
+                        .map(|code| code.to_string())
+                        .unwrap_or_else(|| "—".to_string());
+                    if let Some(err) = &result.error {
+                        this.push_runner_log(
+                            RunnerLogKind::Fail,
+                            format!(
+                                "✗ {} · 迭代 {} · {}",
+                                result.request_name,
+                                result.iteration,
+                                err.lines().next().unwrap_or(err)
+                            ),
+                        );
+                    }
+                    if result.passed() {
+                        this.push_runner_log(
+                            RunnerLogKind::Ok,
+                            format!(
+                                "✓ {} · 迭代 {} · HTTP {} · {} · 断言 {}/{}",
+                                result.request_name,
+                                result.iteration,
+                                status_text,
+                                elapsed_text,
+                                passed_tests,
+                                total_tests
+                            ),
+                        );
+                    } else {
+                        this.push_runner_log(
+                            RunnerLogKind::Fail,
+                            format!(
+                                "✗ {} · 迭代 {} · HTTP {} · 断言 {}/{}",
+                                result.request_name,
+                                result.iteration,
+                                status_text,
+                                passed_tests,
+                                total_tests
+                            ),
+                        );
+                    }
                 }
                 let script_error = runner_script_error(&result);
-                let stop_now = this.runner_stop_on_script_error && script_error;
+                let stop_now = this.runner_stop_on_script_error && script_error && !result.skipped;
                 this.runner_results.insert(0, result);
                 this.runner_running_request = None;
                 this.persist(cx);
@@ -6347,34 +6430,65 @@ impl ApilogueApp {
                     cx.notify();
                     return;
                 }
-                if this.runner_done >= this.runner_total {
-                    this.runner_status = RunnerStatus::Finished;
-                    let passed = this.runner_results.iter().filter(|r| r.passed()).count();
-                    let failed = this.runner_results.len() - passed;
-                    let total_tests: usize = this.runner_results.iter().map(|r| r.tests.len()).sum();
-                    let passed_asserts: usize = this
-                        .runner_results
-                        .iter()
-                        .map(|r| r.tests.iter().filter(|t| t.passed).count())
-                        .sum();
+                if this.runner_done >= RUNNER_MAX_JOBS {
+                    this.runner_status = RunnerStatus::Stopped;
+                    this.runner_run_id = this.runner_run_id.wrapping_add(1);
                     this.push_runner_log(
-                        if failed == 0 {
-                            RunnerLogKind::Ok
-                        } else {
-                            RunnerLogKind::Fail
-                        },
-                        format!(
-                            "运行完成：{} 通过 / {} 失败 · 断言 {}/{}",
-                            passed, failed, passed_asserts, total_tests
-                        ),
+                        RunnerLogKind::Fail,
+                        format!("已达到最大执行步数（{RUNNER_MAX_JOBS}），已停止运行"),
                     );
                     cx.notify();
-                } else if this.runner_status == RunnerStatus::Running {
-                    cx.notify();
-                    this.schedule_next_runner_job(window, job_delay_ms, run_id, cx);
-                } else {
-                    // Paused: the result is recorded; resume_runner schedules the next job.
-                    cx.notify();
+                    return;
+                }
+                let requests: Vec<RequestData> = this
+                    .collections
+                    .iter()
+                    .find(|c| c.id == mutation_cid)
+                    .map(|c| c.requests.clone())
+                    .unwrap_or_default();
+                match resolve_runner_next(
+                    &requests,
+                    req_index,
+                    job_iteration,
+                    this.runner_iterations,
+                    next_request.as_ref(),
+                ) {
+                    RunnerAdvance::Next { index, iteration } => {
+                        this.runner_current_index = index;
+                        this.runner_iteration = iteration;
+                        if this.runner_status == RunnerStatus::Running {
+                            cx.notify();
+                            this.schedule_next_runner_job(window, job_delay_ms, run_id, cx);
+                        } else {
+                            // Paused: the result is recorded; resume_runner schedules the next job.
+                            cx.notify();
+                        }
+                    }
+                    RunnerAdvance::Finished => {
+                        this.runner_status = RunnerStatus::Finished;
+                        this.push_runner_summary_log();
+                        cx.notify();
+                    }
+                    RunnerAdvance::StopByScript => {
+                        this.runner_status = RunnerStatus::Stopped;
+                        this.runner_run_id = this.runner_run_id.wrapping_add(1);
+                        this.push_runner_log(
+                            RunnerLogKind::Info,
+                            "脚本请求停止运行（setNextRequest(null)）".to_string(),
+                        );
+                        this.push_runner_summary_log();
+                        cx.notify();
+                    }
+                    RunnerAdvance::UnknownTarget(target) => {
+                        this.runner_status = RunnerStatus::Stopped;
+                        this.runner_run_id = this.runner_run_id.wrapping_add(1);
+                        this.push_runner_log(
+                            RunnerLogKind::Fail,
+                            format!("setNextRequest 未找到请求「{target}」，已停止运行"),
+                        );
+                        this.push_runner_summary_log();
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -11166,6 +11280,51 @@ fn curl_name_from_url(url: &str) -> String {
     "cURL 导入".to_string()
 }
 
+/// Maximum executed jobs per collection run (protects against infinite loops
+/// created with `setNextRequest`).
+pub const RUNNER_MAX_JOBS: usize = 10_000;
+
+/// Resolve the next runner step after one request completes (SCR-09 / RUN-05).
+pub fn resolve_runner_next(
+    requests: &[RequestData],
+    current_index: usize,
+    iteration: usize,
+    iterations: usize,
+    directive: Option<&apilogue_script::NextRequestDirective>,
+) -> RunnerAdvance {
+    if requests.is_empty() {
+        return RunnerAdvance::Finished;
+    }
+    match directive {
+        Some(apilogue_script::NextRequestDirective::Stop) => RunnerAdvance::StopByScript,
+        Some(apilogue_script::NextRequestDirective::Name(target)) => {
+            let target = target.trim();
+            let by_id = requests.iter().position(|r| r.id == target);
+            let by_name = requests.iter().position(|r| r.name.trim() == target);
+            match by_id.or(by_name) {
+                Some(index) => RunnerAdvance::Next { index, iteration },
+                None => RunnerAdvance::UnknownTarget(target.to_string()),
+            }
+        }
+        None => {
+            let next_index = current_index + 1;
+            if next_index < requests.len() {
+                RunnerAdvance::Next {
+                    index: next_index,
+                    iteration,
+                }
+            } else if iteration + 1 <= iterations {
+                RunnerAdvance::Next {
+                    index: 0,
+                    iteration: iteration + 1,
+                }
+            } else {
+                RunnerAdvance::Finished
+            }
+        }
+    }
+}
+
 fn runner_script_error(result: &RunResult) -> bool {
     result
         .error
@@ -11319,6 +11478,7 @@ fn build_runner_report(
 ) -> String {
     let total = results.len();
     let passed = results.iter().filter(|r| r.passed()).count();
+    let skipped = results.iter().filter(|r| r.skipped).count();
     let tests_total: usize = results.iter().map(|r| r.tests.len()).sum();
     let tests_passed: usize = results
         .iter()
@@ -11349,6 +11509,7 @@ fn build_runner_report(
                 "status_text": r.status_text,
                 "elapsed_ms": r.elapsed_ms,
                 "passed": r.passed(),
+                "skipped": r.skipped,
                 "error": r.error,
                 "assertions": r.tests.iter().map(|t| serde_json::json!({
                     "name": t.name,
@@ -11372,7 +11533,8 @@ fn build_runner_report(
         "summary": {
             "total": total,
             "passed": passed,
-            "failed": total.saturating_sub(passed),
+            "skipped": skipped,
+            "failed": total.saturating_sub(passed + skipped),
             "assertions_total": tests_total,
             "assertions_passed": tests_passed,
             "avg_elapsed_ms": avg_elapsed,
@@ -11622,7 +11784,8 @@ fn build_runner_junit_report(
     results: &[RunResult],
 ) -> String {
     let total = results.len();
-    let failed = results.iter().filter(|r| !r.passed()).count();
+    let skipped = results.iter().filter(|r| r.skipped).count();
+    let failed = results.iter().filter(|r| !r.passed() && !r.skipped).count();
     let total_ms: u64 = results
         .iter()
         .filter_map(|r| r.elapsed_ms)
@@ -11639,7 +11802,7 @@ fn build_runner_junit_report(
         seconds_text(total_ms)
     ));
     out.push_str(&format!(
-        "  <testsuite name=\"{}\" tests=\"{total}\" failures=\"{failed}\" skipped=\"0\" errors=\"0\" time=\"{}\" package=\"Apilogue\">\n",
+        "  <testsuite name=\"{}\" tests=\"{total}\" failures=\"{failed}\" skipped=\"{skipped}\" errors=\"0\" time=\"{}\" package=\"Apilogue\">\n",
         xml_escape(&suite_name),
         seconds_text(total_ms)
     ));
@@ -11647,7 +11810,13 @@ fn build_runner_junit_report(
         let classname = format!("{collection_name}.{}", result.request_name);
         let name = format!("{} [迭代 {}]", result.request_name, result.iteration);
         let time = seconds_text(result.elapsed_ms.unwrap_or(0));
-        if result.passed() {
+        if result.skipped {
+            out.push_str(&format!(
+                "    <testcase classname=\"{}\" name=\"{}\" time=\"{time}\">\n      <skipped message=\"pm.execution.skipRequest\"/>\n    </testcase>\n",
+                xml_escape(&classname),
+                xml_escape(&name)
+            ));
+        } else if result.passed() {
             out.push_str(&format!(
                 "    <testcase classname=\"{}\" name=\"{}\" time=\"{time}\"/>\n",
                 xml_escape(&classname),
@@ -11686,7 +11855,8 @@ fn build_runner_html_report(
 ) -> String {
     let total = results.len();
     let passed = results.iter().filter(|r| r.passed()).count();
-    let failed = total.saturating_sub(passed);
+    let skipped = results.iter().filter(|r| r.skipped).count();
+    let failed = total.saturating_sub(passed + skipped);
     let tests_total: usize = results.iter().map(|r| r.tests.len()).sum();
     let tests_passed: usize = results
         .iter()
@@ -11724,6 +11894,7 @@ tr:last-child td { border-bottom: none; }
 .method { font-family: Consolas, monospace; font-weight: 700; font-size: 12px; }
 .url { font-family: Consolas, monospace; font-size: 12px; color: #cbd5e1; word-break: break-all; }
 tr.fail-row td { background: rgba(248, 113, 113, 0.06); }
+tr.skip-row td { background: rgba(148, 163, 184, 0.06); color: #94a3b8; }
 tr.detail td { background: rgba(248, 113, 113, 0.04); padding-top: 0; }
 pre { margin: 0; white-space: pre-wrap; word-break: break-word; color: #fca5a5; font-family: Consolas, monospace; font-size: 12px; }
 footer { color: #64748b; font-size: 12px; margin-top: 18px; }
@@ -11753,6 +11924,9 @@ footer { color: #64748b; font-size: 12px; margin-top: 18px; }
     html.push_str(&card("请求总数", total.to_string(), ""));
     html.push_str(&card("通过", passed.to_string(), "pass"));
     html.push_str(&card("失败", failed.to_string(), "fail"));
+    if skipped > 0 {
+        html.push_str(&card("跳过", skipped.to_string(), "muted"));
+    }
     html.push_str(&card(
         "断言通过 / 总数",
         format!("{tests_passed}/{tests_total}"),
@@ -11763,6 +11937,7 @@ footer { color: #64748b; font-size: 12px; margin-top: 18px; }
     html.push_str("<table>\n<thead><tr><th>#</th><th>迭代</th><th>请求</th><th>方法</th><th>URL</th><th>状态</th><th>耗时</th><th>断言</th><th>结果</th></tr></thead>\n<tbody>\n");
     for (idx, result) in results.iter().rev().enumerate() {
         let ok = result.passed();
+        let skipped = result.skipped;
         let tests_passed = result.tests.iter().filter(|t| t.passed).count();
         let status = match (result.status, result.status_text.as_str()) {
             (Some(code), text) if !text.is_empty() => format!("{code} {text}"),
@@ -11773,9 +11948,16 @@ footer { color: #64748b; font-size: 12px; margin-top: 18px; }
             .elapsed_ms
             .map(|ms| format!("{ms} ms"))
             .unwrap_or_else(|| "—".to_string());
+        let (row_class, verdict_class, verdict_text) = if skipped {
+            ("skip-row", "muted", "跳过")
+        } else if ok {
+            ("pass-row", "pass", "通过")
+        } else {
+            ("fail-row", "fail", "失败")
+        };
         html.push_str(&format!(
             "<tr class=\"{}\"><td>{}</td><td>{}</td><td><strong>{}</strong></td><td><span class=\"method\">{}</span></td><td class=\"url\">{}</td><td>{}</td><td>{}</td><td>{}/{}</td><td class=\"{}\">{}</td></tr>\n",
-            if ok { "pass-row" } else { "fail-row" },
+            row_class,
             idx + 1,
             result.iteration,
             html_escape(&result.request_name),
@@ -11785,10 +11967,10 @@ footer { color: #64748b; font-size: 12px; margin-top: 18px; }
             elapsed,
             tests_passed,
             result.tests.len(),
-            if ok { "pass" } else { "fail" },
-            if ok { "通过" } else { "失败" }
+            verdict_class,
+            verdict_text
         ));
-        if !ok {
+        if !ok && !skipped {
             let lines = runner_failure_lines(result);
             html.push_str(&format!(
                 "<tr class=\"detail\"><td></td><td colspan=\"8\"><pre>{}</pre></td></tr>\n",
@@ -14196,6 +14378,7 @@ fn execute_runner_request(
     let mut mutations: Vec<apilogue_script::VariableMutation> = Vec::new();
     let mut logs: Vec<apilogue_script::ConsoleEntry> = Vec::new();
     let mut tests: Vec<apilogue_script::TestResult> = Vec::new();
+    let mut next_request: Option<apilogue_script::NextRequestDirective> = None;
     let mut jar: Vec<apilogue_core::Cookie> = if cookie_jar_enabled {
         jar_cookies.iter().map(cookie_from_data).collect()
     } else {
@@ -14244,6 +14427,7 @@ fn execute_runner_request(
         tests.extend(outcome.tests);
         mutations.extend(outcome.mutations.clone());
         apply_mutations_to_maps(&outcome.mutations, &mut vars, &mut script_vars);
+        next_request = outcome.next_request.clone();
         if let Some(err) = outcome.error {
             let first = err.lines().next().unwrap_or(&err).to_string();
             return RunnerJobOutput {
@@ -14257,6 +14441,7 @@ fn execute_runner_request(
                     status_text: String::new(),
                     elapsed_ms: None,
                     ok: false,
+                    skipped: false,
                     error: Some(format!("Pre-request 脚本执行失败：{first}")),
                     tests,
                     logs,
@@ -14264,6 +14449,30 @@ fn execute_runner_request(
                 mutations,
                 set_cookies: Vec::new(),
                 cookie_jar: if cookie_jar_enabled { Some(jar) } else { None },
+                next_request,
+            };
+        }
+        if outcome.skip_request {
+            return RunnerJobOutput {
+                result: RunResult {
+                    iteration,
+                    request_id: request.id.clone(),
+                    request_name: request.name.clone(),
+                    method: request.method.clone(),
+                    url: request.url.clone(),
+                    status: None,
+                    status_text: "已跳过".to_string(),
+                    elapsed_ms: None,
+                    ok: true,
+                    skipped: true,
+                    error: None,
+                    tests,
+                    logs,
+                },
+                mutations,
+                set_cookies: Vec::new(),
+                cookie_jar: if cookie_jar_enabled { Some(jar) } else { None },
+                next_request,
             };
         }
     }
@@ -14326,6 +14535,7 @@ fn execute_runner_request(
                     status_text: String::new(),
                     elapsed_ms: None,
                     ok: false,
+                    skipped: false,
                     error: Some(err.to_string()),
                     tests,
                     logs,
@@ -14333,6 +14543,7 @@ fn execute_runner_request(
                 mutations,
                 set_cookies: Vec::new(),
                 cookie_jar: if cookie_jar_enabled { Some(jar) } else { None },
+                next_request,
             }
         }
     };
@@ -14358,6 +14569,7 @@ fn execute_runner_request(
                 status_text: String::new(),
                 elapsed_ms: None,
                 ok: false,
+                skipped: false,
                 error: Some(err.to_string()),
                 tests,
                 logs,
@@ -14365,6 +14577,7 @@ fn execute_runner_request(
             mutations,
             set_cookies: Vec::new(),
             cookie_jar: if cookie_jar_enabled { Some(jar) } else { None },
+            next_request,
         },
         Ok(data) => {
             if cookie_jar_enabled && !data.set_cookies.is_empty() {
@@ -14380,6 +14593,7 @@ fn execute_runner_request(
                 status_text: data.status_text.clone(),
                 elapsed_ms: Some(data.elapsed_ms as u64),
                 ok: true,
+                skipped: false,
                 error: None,
                 tests: Vec::new(),
                 logs: Vec::new(),
@@ -14414,6 +14628,9 @@ fn execute_runner_request(
                 logs.extend(outcome.logs);
                 tests.extend(outcome.tests);
                 mutations.extend(outcome.mutations);
+                if let Some(directive) = outcome.next_request {
+                    next_request = Some(directive);
+                }
                 if let Some(err) = outcome.error {
                     tests.push(apilogue_script::TestResult {
                         name: "Tests 脚本执行错误".into(),
@@ -14438,6 +14655,7 @@ fn execute_runner_request(
                 mutations,
                 set_cookies,
                 cookie_jar: if cookie_jar_enabled { Some(jar) } else { None },
+                next_request,
             }
         }
     }
@@ -14567,8 +14785,9 @@ mod tests {
         execute_runner_request, expand_variable_references, favorite_first_order,
         detect_variable_completion, filter_variable_completions, format_request_preview_text,
         parse_script_memory_limit_mb, parse_script_timeout_ms, request_variable_names,
-        resolve_scope_precedence, runner_script_error, template_variable_names, variable_counts,
-        RequestPreview, VariableCompletionItem,
+        resolve_runner_next, resolve_scope_precedence, runner_script_error,
+        template_variable_names, variable_counts, RequestPreview, RunnerAdvance,
+        VariableCompletionItem,
         find_replace_matches, find_replace_matches_checked, apply_find_replace,
         apply_find_replace_checked, FindCategory,
         folder_matches_filter, folder_path_names, format_raw_headers, header_exists, hex_dump,
@@ -14906,6 +15125,7 @@ mod tests {
             status_text: "OK".into(),
             elapsed_ms: Some(40),
             ok: true,
+            skipped: false,
             error: None,
             tests: vec![apilogue_script::TestResult {
                 name: "status 200".into(),
@@ -14927,6 +15147,7 @@ mod tests {
             status_text: "OK".into(),
             elapsed_ms: Some(80),
             ok: true,
+            skipped: false,
             error: None,
             tests: vec![apilogue_script::TestResult {
                 name: "status 201".into(),
@@ -15022,6 +15243,7 @@ mod tests {
             status_text: "OK".into(),
             elapsed_ms: Some(40),
             ok: true,
+            skipped: false,
             error: None,
             tests: vec![apilogue_script::TestResult {
                 name: "status".into(),
@@ -15040,6 +15262,7 @@ mod tests {
             status_text: "OK".into(),
             elapsed_ms: Some(80),
             ok: true,
+            skipped: false,
             error: None,
             tests: vec![apilogue_script::TestResult {
                 name: "status 201".into(),
@@ -15081,6 +15304,43 @@ mod tests {
         assert!(!html.contains("<script>"));
         assert_eq!(html.matches("class=\"pass-row\"").count(), 1);
         assert_eq!(html.matches("class=\"fail-row\"").count(), 1);
+    }
+
+    #[test]
+    fn runner_reports_mark_skipped_results() {
+        let skipped = RunResult {
+            iteration: 1,
+            request_id: "r1".into(),
+            request_name: "跳过 <请求>".into(),
+            method: "GET".into(),
+            url: "https://example.com/skip".into(),
+            status: None,
+            status_text: "已跳过".into(),
+            elapsed_ms: None,
+            ok: true,
+            skipped: true,
+            error: None,
+            tests: Vec::new(),
+            logs: Vec::new(),
+        };
+        assert!(!skipped.passed());
+        let report = build_runner_report("集合", "环境", 1, std::slice::from_ref(&skipped));
+        let value: serde_json::Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(value["summary"]["skipped"], 1);
+        assert_eq!(value["summary"]["failed"], 0);
+        assert_eq!(value["summary"]["passed"], 0);
+        assert_eq!(value["results"][0]["skipped"], true);
+
+        let junit = build_runner_junit_report("集合", "环境", 1, std::slice::from_ref(&skipped));
+        assert!(junit.contains("failures=\"0\""));
+        assert!(junit.contains("skipped=\"1\""));
+        assert!(junit.contains("<skipped message=\"pm.execution.skipRequest\"/>"));
+        assert!(junit.contains("跳过 &lt;请求&gt; [迭代 1]"));
+
+        let html = build_runner_html_report("集合", "环境", 1, std::slice::from_ref(&skipped));
+        assert!(html.contains("class=\"skip-row\""));
+        assert!(html.contains(">跳过<"));
+        assert!(html.contains("跳过 &lt;请求&gt;"));
     }
 
     #[test]
@@ -16968,6 +17228,189 @@ mod tests {
     }
 
     #[test]
+    fn runner_flow_control_resolves_linear_jumps_and_stops() {
+        let requests = vec![
+            RequestData {
+                id: "r1".into(),
+                name: "登录".into(),
+                ..RequestData::default()
+            },
+            RequestData {
+                id: "r2".into(),
+                name: "查询".into(),
+                ..RequestData::default()
+            },
+        ];
+        // Linear order advances within the iteration, then wraps to the next.
+        assert_eq!(
+            resolve_runner_next(&requests, 0, 1, 2, None),
+            RunnerAdvance::Next {
+                index: 1,
+                iteration: 1
+            }
+        );
+        assert_eq!(
+            resolve_runner_next(&requests, 1, 1, 2, None),
+            RunnerAdvance::Next {
+                index: 0,
+                iteration: 2
+            }
+        );
+        assert_eq!(
+            resolve_runner_next(&requests, 1, 2, 2, None),
+            RunnerAdvance::Finished
+        );
+        // Jump by request name or id stays in the same iteration.
+        assert_eq!(
+            resolve_runner_next(
+                &requests,
+                1,
+                2,
+                2,
+                Some(&apilogue_script::NextRequestDirective::Name("  登录 ".into()))
+            ),
+            RunnerAdvance::Next {
+                index: 0,
+                iteration: 2
+            }
+        );
+        assert_eq!(
+            resolve_runner_next(
+                &requests,
+                0,
+                1,
+                2,
+                Some(&apilogue_script::NextRequestDirective::Name("r2".into()))
+            ),
+            RunnerAdvance::Next {
+                index: 1,
+                iteration: 1
+            }
+        );
+        // null stops the run; unknown targets stop with a readable error.
+        assert_eq!(
+            resolve_runner_next(
+                &requests,
+                0,
+                1,
+                2,
+                Some(&apilogue_script::NextRequestDirective::Stop)
+            ),
+            RunnerAdvance::StopByScript
+        );
+        assert_eq!(
+            resolve_runner_next(
+                &requests,
+                0,
+                1,
+                2,
+                Some(&apilogue_script::NextRequestDirective::Name("不存在".into()))
+            ),
+            RunnerAdvance::UnknownTarget("不存在".into())
+        );
+        assert_eq!(
+            resolve_runner_next(&[], 0, 1, 1, None),
+            RunnerAdvance::Finished
+        );
+    }
+
+    #[test]
+    fn runner_flow_control_pre_script_skip_and_next_request() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let script_vars = apilogue_script::ScriptVariables {
+            environment: BTreeMap::new(),
+            globals: BTreeMap::new(),
+            collection: BTreeMap::new(),
+            iteration_data: BTreeMap::new(),
+            local: BTreeMap::new(),
+        };
+        // skipRequest aborts before the HTTP request (invalid URL never used).
+        let skipped_request = RequestData {
+            id: "r-skip".into(),
+            name: "跳过请求".into(),
+            method: "GET".into(),
+            url: "http://127.0.0.1:1/never".into(),
+            pre_request_script:
+                r#"pm.execution.skipRequest(); pm.execution.setNextRequest("下一步");"#.into(),
+            ..RequestData::default()
+        };
+        let output = execute_runner_request(
+            skipped_request,
+            String::new(),
+            String::new(),
+            1,
+            BTreeMap::new(),
+            script_vars.clone(),
+            Vec::new(),
+            false,
+            5_000,
+            64 * 1024 * 1024,
+            true,
+        );
+        assert!(output.result.skipped, "error={:?}", output.result.error);
+        assert!(!output.result.passed());
+        assert!(output.result.error.is_none());
+        assert_eq!(output.result.status_text, "已跳过");
+        assert_eq!(
+            output.next_request,
+            Some(apilogue_script::NextRequestDirective::Name("下一步".into()))
+        );
+
+        // Tests-phase setNextRequest overrides the pre-request directive.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .ok();
+            let mut buf = vec![0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = b"ok";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).ok();
+            stream.write_all(body).ok();
+            stream.flush().ok();
+        });
+        let request = RequestData {
+            id: "r-tests".into(),
+            name: "测试阶段".into(),
+            method: "GET".into(),
+            url: format!("http://{addr}/flow"),
+            pre_request_script: r#"pm.execution.setNextRequest("登录");"#.into(),
+            test_script: r#"pm.test("ok", () => pm.expect(pm.response.code).to.equal(200)); pm.execution.setNextRequest("查询");"#.into(),
+            ..RequestData::default()
+        };
+        let output = execute_runner_request(
+            request,
+            String::new(),
+            String::new(),
+            2,
+            BTreeMap::new(),
+            script_vars,
+            Vec::new(),
+            false,
+            5_000,
+            64 * 1024 * 1024,
+            true,
+        );
+        server.join().expect("mock thread");
+        assert!(output.result.ok, "error={:?}", output.result.error);
+        assert!(!output.result.skipped);
+        assert_eq!(output.result.tests.len(), 1);
+        assert!(output.result.tests[0].passed);
+        assert_eq!(
+            output.next_request,
+            Some(apilogue_script::NextRequestDirective::Name("查询".into()))
+        );
+    }
+
+    #[test]
     fn script_options_share_cookie_jar_and_normalise_script_results() {
         let jar = vec![
             CookieData {
@@ -17583,6 +18026,7 @@ mod tests {
             status_text: "OK".into(),
             elapsed_ms: Some(1),
             ok: true,
+            skipped: false,
             error: None,
             tests: Vec::new(),
             logs: Vec::new(),
