@@ -1,4 +1,4 @@
-﻿//! Application state + shared chrome (titlebar, status bar, overlay host).
+//! Application state + shared chrome (titlebar, status bar, overlay host).
 
 use crate::icons::{icon, Ic};
 use crate::screens;
@@ -17,9 +17,9 @@ use apilogue_storage::{
     AppStateData, AuthData, BundleApplySummary, BundleData, BundleExportOptions, BundleImportMode,
     BundleSelection, CollectionData, CookieData, EnvironmentData, FolderData, FormFieldData,
     HistoryEntry, NetworkSettingsData, PathVarData, RequestData, RequestDraftData,
-    ResponseLayout, ResponseSnapshotData, ResponseViewData, RunnerConfigData,
-    SnapshotResponseData, TrashEntry, TrashKind, VariableData, WebDavData, WorkspaceLayoutData,
-    MAX_COOKIES, MAX_HISTORY,
+    ResponseExampleData, ResponseLayout, ResponseSnapshotData, ResponseViewData,
+    RunnerConfigData, SnapshotResponseData, TrashEntry, TrashKind, VariableData, WebDavData,
+    WorkspaceLayoutData, MAX_COOKIES, MAX_HISTORY, MAX_RESPONSE_EXAMPLES,
 };
 use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -1012,6 +1012,7 @@ fn seed_request(
         proxy: String::new(),
         http_version: "auto".into(),
         favorite: false,
+        examples: Vec::new(),
     }
 }
 
@@ -1783,6 +1784,11 @@ pub struct ApilogueApp {
     pub selected_snapshot: Option<String>,
     /// Whether the current response was just saved as a snapshot (strip hint).
     pub snapshot_saved: bool,
+    /// MOCK-01 / MOCK-09: response examples modal for the active request.
+    pub show_examples: bool,
+    pub selected_example: Option<String>,
+    pub example_name_input: Entity<InputState>,
+    pub example_saved: Option<String>,
     /// Whether the response comparison modal is open (RES-20, session only).
     pub show_compare: bool,
     /// Which comparison side is picking a source (None = not picking).
@@ -2360,6 +2366,20 @@ impl ApilogueApp {
                 _ => {}
             },
         );
+        let example_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("响应示例名称")
+        });
+        let example_name_sub = cx.subscribe_in(
+            &example_name_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { secondary, shift } if !*secondary && !*shift => {
+                    this.rename_example(cx);
+                }
+                _ => {}
+            },
+        );
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("搜索请求、文件夹、URL、环境变量或命令…")
@@ -2823,6 +2843,7 @@ impl ApilogueApp {
             runner_data_sub,
             history_search_sub,
             response_search_sub,
+            example_name_sub,
             search_sub,
             find_query_sub,
             find_replace_sub,
@@ -3042,6 +3063,10 @@ impl ApilogueApp {
             show_snapshots: false,
             selected_snapshot: None,
             snapshot_saved: false,
+            show_examples: false,
+            selected_example: None,
+            example_name_input,
+            example_saved: None,
             show_compare: false,
             compare_picking: None,
             compare_left: None,
@@ -3496,6 +3521,8 @@ impl ApilogueApp {
         self.body_format_feedback = None;
         self.dirty = false;
         self.curl_copied = false;
+        self.example_saved = None;
+        self.selected_example = None;
         self.clean_request_snapshot = Some(req.clone());
     }
 
@@ -4016,6 +4043,8 @@ impl ApilogueApp {
         self.response_field_menu = None;
         self.show_collection_scripts = false;
         self.script_target = None;
+        self.show_examples = false;
+        self.selected_example = None;
         self.show_curl_import = false;
         self.show_bundle_export = false;
         self.pending_bundle = None;
@@ -4716,6 +4745,7 @@ impl ApilogueApp {
             proxy: String::new(),
             http_version: "auto".into(),
             favorite: false,
+            examples: Vec::new(),
         });
         self.collapsed_collections.retain(|c| c != collection_id);
         if let Some(fid) = &folder_id {
@@ -6311,6 +6341,7 @@ impl ApilogueApp {
                 proxy: String::new(),
                 http_version: "auto".into(),
                 favorite: false,
+                examples: Vec::new(),
             });
         }
 
@@ -6729,6 +6760,8 @@ impl ApilogueApp {
         self.show_collection_docs = false;
         self.docs_collection_id = None;
         self.docs_feedback = None;
+        self.show_examples = false;
+        self.selected_example = None;
         self.confirm_dialog = None;
         self.show_search = true;
         self.search_selected = 0;
@@ -10807,6 +10840,7 @@ impl ApilogueApp {
             proxy: self.proxy_input.read(cx).value().to_string(),
             http_version: self.http_version.id().to_string(),
             favorite,
+            examples: Vec::new(),
         }
     }
 
@@ -10915,6 +10949,7 @@ impl ApilogueApp {
             proxy: String::new(),
             http_version: "auto".into(),
             favorite: false,
+            examples: Vec::new(),
         });
         let id = new_id("req");
         request.id = id.clone();
@@ -11264,8 +11299,229 @@ impl ApilogueApp {
     }
 
     /// Open the saved snapshots modal (RES-16).
+    /* ----------------------------- response examples (MOCK-01 / MOCK-09) ----------------------------- */
+
+    /// Saved response examples of the currently opened request.
+    pub fn active_request_examples(&self) -> &[ResponseExampleData] {
+        self.active_request
+            .as_deref()
+            .and_then(|id| request_in(&self.collections, id))
+            .map(|request| request.examples.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Save the current successful response as an example on the active request.
+    pub fn save_response_example(&mut self, cx: &mut Context<Self>) {
+        let ResponseState::Success(data) = &self.response else {
+            self.push_toast(ToastTone::Info, "仅成功的响应可以保存为示例", cx);
+            cx.notify();
+            return;
+        };
+        let Some(request_id) = self.active_request.clone() else {
+            self.push_toast(
+                ToastTone::Error,
+                "请先打开或保存一个请求，再保存响应示例",
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+        let status = data.status;
+        let status_text = data.status_text.clone();
+        let headers = data.headers.clone();
+        let body_text = data.body_text.clone();
+        let elapsed_ms = data.elapsed_ms as u64;
+        let Some(request) = request_in_mut(&mut self.collections, &request_id) else {
+            return;
+        };
+        let base_name = |n: usize| {
+            let suffix = format!("{status} {}", status_text.trim()).trim().to_string();
+            format!("示例 {n} · {suffix}")
+        };
+        let mut n = request.examples.len() + 1;
+        let mut name = base_name(n);
+        while request.examples.iter().any(|example| example.name == name) {
+            n += 1;
+            name = base_name(n);
+        }
+        let example = make_response_example(
+            new_id("ex"),
+            name.clone(),
+            status,
+            status_text,
+            headers,
+            &body_text,
+            elapsed_ms,
+            now_display(),
+        );
+        request.examples.insert(0, example);
+        request.examples.truncate(MAX_RESPONSE_EXAMPLES);
+        self.example_saved = Some(name.clone());
+        self.persist(cx);
+        self.push_toast(
+            ToastTone::Success,
+            format!("已保存响应示例「{name}」"),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn open_examples(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_examples = true;
+        self.show_snapshots = false;
+        self.show_compare = false;
+        self.compare_picking = None;
+        self.show_cookies = false;
+        self.show_snippets = false;
+        self.show_response_view = false;
+        self.show_charset_menu = false;
+        self.show_collection_docs = false;
+        self.docs_collection_id = None;
+        self.context_menu = None;
+        self.show_tab_menu = false;
+        let chosen = {
+            let examples = self.active_request_examples();
+            let selected_valid = self
+                .selected_example
+                .as_deref()
+                .is_some_and(|id| examples.iter().any(|example| example.id == id));
+            if selected_valid {
+                self.selected_example
+                    .as_deref()
+                    .and_then(|id| examples.iter().find(|example| example.id == id))
+            } else {
+                examples.first()
+            }
+            .map(|example| (example.id.clone(), example.name.clone()))
+        };
+        self.selected_example = chosen.as_ref().map(|(id, _)| id.clone());
+        let name = chosen.map(|(_, name)| name).unwrap_or_default();
+        self.example_name_input
+            .update(cx, |state, cx| state.set_value(name, window, cx));
+        cx.notify();
+    }
+
+    pub fn close_examples(&mut self, cx: &mut Context<Self>) {
+        if self.show_examples {
+            self.show_examples = false;
+            self.selected_example = None;
+            cx.notify();
+        }
+    }
+
+    pub fn select_example(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(name) = self
+            .active_request_examples()
+            .iter()
+            .find(|example| example.id == id)
+            .map(|example| example.name.clone())
+        else {
+            return;
+        };
+        self.selected_example = Some(id.to_string());
+        self.example_name_input.update(cx, |state, cx| {
+            state.set_value(name, window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Rename the selected response example from `example_name_input`.
+    pub fn rename_example(&mut self, cx: &mut Context<Self>) {
+        let Some(example_id) = self.selected_example.clone() else {
+            return;
+        };
+        let name = self
+            .example_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            self.push_toast(ToastTone::Error, "示例名称不能为空", cx);
+            cx.notify();
+            return;
+        }
+        let Some(request_id) = self.active_request.clone() else {
+            return;
+        };
+        let mut updated = false;
+        let mut duplicate = false;
+        if let Some(request) = request_in_mut(&mut self.collections, &request_id) {
+            if request
+                .examples
+                .iter()
+                .any(|example| example.id != example_id && example.name == name)
+            {
+                duplicate = true;
+            } else if let Some(example) = request
+                .examples
+                .iter_mut()
+                .find(|example| example.id == example_id)
+            {
+                example.name = name.clone();
+                updated = true;
+            }
+        }
+        if duplicate {
+            self.push_toast(ToastTone::Error, "已存在同名响应示例", cx);
+            cx.notify();
+            return;
+        }
+        if updated {
+            self.persist(cx);
+            self.push_toast(ToastTone::Success, "已重命名响应示例", cx);
+            cx.notify();
+        }
+    }
+
+    /// Delete one response example from the active request.
+    pub fn delete_example(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(request_id) = self.active_request.clone() else {
+            return;
+        };
+        let mut removed_name: Option<String> = None;
+        if let Some(request) = request_in_mut(&mut self.collections, &request_id) {
+            if let Some(pos) = request.examples.iter().position(|example| example.id == id) {
+                removed_name = Some(request.examples.remove(pos).name);
+            }
+        }
+        let Some(name) = removed_name else {
+            return;
+        };
+        if self.selected_example.as_deref() == Some(id) {
+            let examples = self.active_request_examples();
+            let next = examples.first().map(|example| {
+                (example.id.clone(), example.name.clone())
+            });
+            self.selected_example = next.as_ref().map(|(eid, _)| eid.clone());
+            let next_name = next.map(|(_, name)| name).unwrap_or_default();
+            self.example_name_input
+                .update(cx, |state, cx| state.set_value(next_name, window, cx));
+        }
+        self.persist(cx);
+        self.push_toast(
+            ToastTone::Info,
+            format!("已删除响应示例「{name}」"),
+            cx,
+        );
+        cx.notify();
+    }
+
     pub fn open_snapshots(&mut self, cx: &mut Context<Self>) {
         self.show_snapshots = true;
+        self.show_examples = false;
+        self.selected_example = None;
         self.show_cookies = false;
         self.show_snippets = false;
         self.show_compare = false;
@@ -11532,6 +11788,8 @@ impl ApilogueApp {
         self.show_collection_docs = false;
         self.docs_collection_id = None;
         self.docs_feedback = None;
+        self.show_examples = false;
+        self.selected_example = None;
         self.context_menu = None;
         self.response_field_menu = None;
         self.confirm_dialog = None;
@@ -11568,6 +11826,7 @@ impl ApilogueApp {
             || self.confirm_dialog.is_some()
             || self.show_collection_scripts
             || self.show_collection_docs
+            || self.show_examples
             || self.show_curl_import
             || self.show_search
             || self.show_find_replace
@@ -12164,6 +12423,7 @@ impl ApilogueApp {
         self.response_field_menu = None;
         self.response_field_notice = None;
         self.snapshot_saved = false;
+        self.example_saved = None;
         self.test_results.clear();
         self.script_logs.clear();
         self.script_error = None;
@@ -12548,6 +12808,8 @@ impl ApilogueApp {
         self.show_collection_docs = false;
         self.docs_collection_id = None;
         self.docs_feedback = None;
+        self.show_examples = false;
+        self.selected_example = None;
         cx.notify();
     }
 
@@ -12937,6 +13199,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let examples_modal = if self.show_examples {
+            Some(screens::examples::examples_modal(self, &t, cx))
+        } else {
+            None
+        };
         let bundle_export = if self.show_bundle_export {
             Some(screens::import::bundle_export_modal(self, &t, cx))
         } else {
@@ -13126,6 +13393,9 @@ impl Render for ApilogueApp {
                         } else if this.show_collection_docs {
                             cx.stop_propagation();
                             this.close_collection_docs(cx);
+                        } else if this.show_examples {
+                            cx.stop_propagation();
+                            this.close_examples(cx);
                         } else if this.show_merge_wizard {
                             cx.stop_propagation();
                             this.cancel_merge_wizard(cx);
@@ -13219,6 +13489,9 @@ impl Render for ApilogueApp {
             root = root.child(modal);
         }
         if let Some(modal) = collection_docs_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = examples_modal {
             root = root.child(modal);
         }
         if let Some(modal) = bundle_export {
@@ -13405,6 +13678,7 @@ fn request_data_from_pasted(parsed: &PastedRequest, id: String) -> RequestData {
         proxy: String::new(),
         http_version: "auto".into(),
         favorite: false,
+        examples: Vec::new(),
     }
 }
 
@@ -18908,6 +19182,7 @@ mod tests {
                     proxy: String::new(),
                     http_version: "auto".into(),
                     favorite: false,
+                    examples: Vec::new(),
                 },
                 RequestData {
                     id: "req-2".into(),
@@ -18941,6 +19216,7 @@ mod tests {
                     proxy: String::new(),
                     http_version: "auto".into(),
                     favorite: false,
+                    examples: Vec::new(),
                 },
             ],
         };
@@ -21756,6 +22032,47 @@ mod tests {
     }
 
     #[test]
+    fn response_example_clips_long_body_and_keeps_metadata() {
+        use super::{make_response_example, RESPONSE_EXAMPLE_BODY_LIMIT};
+
+        let short = make_response_example(
+            "ex-1".into(),
+            "示例 1 · 200 OK".into(),
+            200,
+            "OK".into(),
+            vec![("Content-Type".into(), "application/json".into())],
+            "{\"ok\":true}",
+            37,
+            "12-28 16:00".into(),
+        );
+        assert_eq!(short.id, "ex-1");
+        assert_eq!(short.name, "示例 1 · 200 OK");
+        assert_eq!(short.status, 200);
+        assert_eq!(short.status_text, "OK");
+        assert_eq!(short.headers, vec![("Content-Type".to_string(), "application/json".to_string())]);
+        assert_eq!(short.body_text, "{\"ok\":true}");
+        assert!(!short.body_clipped);
+        assert_eq!(short.elapsed_ms, 37);
+        assert_eq!(short.saved_at, "12-28 16:00");
+
+        let long = "林".repeat(RESPONSE_EXAMPLE_BODY_LIMIT + 100);
+        let clipped = make_response_example(
+            "ex-2".into(),
+            "长响应".into(),
+            201,
+            "Created".into(),
+            Vec::new(),
+            &long,
+            88,
+            "12-28 16:01".into(),
+        );
+        assert!(clipped.body_clipped);
+        assert_eq!(clipped.body_text.chars().count(), RESPONSE_EXAMPLE_BODY_LIMIT);
+        assert!(clipped.body_text.chars().all(|c| c == '林'));
+        assert!(!clipped.body_text.contains('…'));
+    }
+
+    #[test]
     fn import_job_control_tracks_progress_cancel_and_stages() {
         use super::{ImportJobControl, ImportJobStage};
         let control = ImportJobControl::new();
@@ -22257,6 +22574,40 @@ pub fn network_proxy_bypass(network: &NetworkSettingsData) -> Option<String> {
         None
     } else {
         Some(bypass.to_string())
+    }
+}
+
+/// Maximum response-body characters stored in one saved example (MOCK-01).
+pub const RESPONSE_EXAMPLE_BODY_LIMIT: usize = 20_000;
+
+/// Build a stored response example, clipping the body to
+/// `RESPONSE_EXAMPLE_BODY_LIMIT` characters and marking `body_clipped`.
+pub fn make_response_example(
+    id: String,
+    name: String,
+    status: u16,
+    status_text: String,
+    headers: Vec<(String, String)>,
+    body_text: &str,
+    elapsed_ms: u64,
+    saved_at: String,
+) -> ResponseExampleData {
+    let clipped = body_text.chars().count() > RESPONSE_EXAMPLE_BODY_LIMIT;
+    let body = if clipped {
+        body_text.chars().take(RESPONSE_EXAMPLE_BODY_LIMIT).collect()
+    } else {
+        body_text.to_string()
+    };
+    ResponseExampleData {
+        id,
+        name,
+        status,
+        status_text,
+        headers,
+        body_text: body,
+        body_clipped: clipped,
+        elapsed_ms,
+        saved_at,
     }
 }
 

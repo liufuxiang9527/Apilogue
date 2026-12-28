@@ -42,6 +42,8 @@ pub const MAX_TRASH: usize = 50;
 pub const MAX_SNAPSHOTS: usize = 20;
 /// Maximum number of persistent cookies kept in the Cookie Jar (REQ-15).
 pub const MAX_COOKIES: usize = 300;
+/// Maximum saved response examples per request (MOCK-01 / MOCK-09).
+pub const MAX_RESPONSE_EXAMPLES: usize = 20;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HistoryEntry {
@@ -165,6 +167,27 @@ impl CookieData {
     }
 }
 
+/// A saved response example for a request (MOCK-01 / MOCK-09): multiple
+/// examples per request, switchable / renameable / removable in the response
+/// examples modal.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ResponseExampleData {
+    pub id: String,
+    pub name: String,
+    pub status: u16,
+    pub status_text: String,
+    /// Response headers (name, value) in wire order.
+    pub headers: Vec<(String, String)>,
+    /// Decoded response body captured at save time (clipped for storage).
+    pub body_text: String,
+    /// True when `body_text` was clipped to `EXAMPLE_BODY_LIMIT` characters.
+    pub body_clipped: bool,
+    pub elapsed_ms: u64,
+    /// Display timestamp when the example was saved.
+    pub saved_at: String,
+}
+
 /// A saved request inside a collection (id + name + editable request config).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -203,6 +226,8 @@ pub struct RequestData {
     pub http_version: String,
     /// Pinned to the top of its folder / collection (COL-03 收藏置顶).
     pub favorite: bool,
+    /// Saved response examples, newest first (MOCK-01 / MOCK-09, max 20).
+    pub examples: Vec<ResponseExampleData>,
 }
 
 impl Default for RequestData {
@@ -230,6 +255,7 @@ impl Default for RequestData {
             proxy: String::new(),
             http_version: "auto".into(),
             favorite: false,
+            examples: Vec::new(),
         }
     }
 }
@@ -941,6 +967,7 @@ mod tests {
                     proxy: "http://127.0.0.1:7890".into(),
                     http_version: "http1".into(),
                     favorite: false,
+                    examples: Vec::new(),
                 }),
             }],
             active_environment: "dev".into(),
@@ -1044,6 +1071,17 @@ mod tests {
                     proxy: String::new(),
                     http_version: "auto".into(),
                     favorite: false,
+                    examples: vec![ResponseExampleData {
+                        id: "ex-1".into(),
+                        name: "示例 1 · 201 Created".into(),
+                        status: 201,
+                        status_text: "Created".into(),
+                        headers: vec![("Content-Type".into(), "application/json".into())],
+                        body_text: "{\"id\":\"usr_1\"}".into(),
+                        body_clipped: false,
+                        elapsed_ms: 42,
+                        saved_at: "12-26 16:40".into(),
+                    }],
                 }],
             }],
             open_tabs: vec!["req-create-user".into()],
@@ -1107,6 +1145,13 @@ mod tests {
         assert_eq!(loaded.collections[0].folders[0].id, "fld-users");
         assert_eq!(loaded.collections[0].folders[0].name, "用户管理");
         assert_eq!(loaded.collections[0].folders[0].description, "文件夹说明");
+        let example = &loaded.collections[0].requests[0].examples[0];
+        assert_eq!(example.id, "ex-1");
+        assert_eq!(example.status, 201);
+        assert_eq!(example.status_text, "Created");
+        assert_eq!(example.headers[0].0, "Content-Type");
+        assert_eq!(example.body_text, "{\"id\":\"usr_1\"}");
+        assert!(!example.body_clipped);
         assert_eq!(
             loaded.collections[0].folders[0].pre_request_script,
             "console.log('folder pre');"

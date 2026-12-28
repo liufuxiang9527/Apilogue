@@ -209,6 +209,16 @@ fn redact_collection(collection: &CollectionData) -> CollectionData {
         scrub_auth(&mut request.auth);
         request.headers_text = scrub_headers_text_for_git(&request.headers_text);
         request.url = scrub_url_for_git(&request.url);
+        for example in &mut request.examples {
+            for (name, value) in &mut example.headers {
+                if header_name_is_sensitive(name)
+                    && !value.trim().is_empty()
+                    && !is_template_value(value)
+                {
+                    *value = "***".to_string();
+                }
+            }
+        }
     }
     copy
 }

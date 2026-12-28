@@ -1498,6 +1498,7 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
                     proxy: String::new(),
                     http_version: "auto".into(),
                     favorite: false,
+                    examples: Vec::new(),
                 }],
             }],
             ..Default::default()

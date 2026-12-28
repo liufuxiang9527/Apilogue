@@ -4291,6 +4291,42 @@ fn response_actions(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
         )
         .child(
             div()
+                .id("res-example-save")
+                .rounded(px(7.))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.save_response_example(cx)))
+                .child(icon_btn(
+                    Ic::Package,
+                    if matches!(app.response, ResponseState::Success(_)) {
+                        t.text_muted
+                    } else {
+                        t.text_faint
+                    },
+                    13.,
+                    24.,
+                    t.panel_2,
+                )),
+        )
+        .child(
+            div()
+                .id("res-examples-open")
+                .rounded(px(7.))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| this.open_examples(window, cx)))
+                .child(icon_btn(
+                    Ic::File,
+                    if app.active_request_examples().is_empty() {
+                        t.text_muted
+                    } else {
+                        t.accent_text
+                    },
+                    13.,
+                    24.,
+                    t.panel_2,
+                )),
+        )
+        .child(
+            div()
                 .id("res-compare")
                 .rounded(px(7.))
                 .cursor_pointer()
@@ -7390,6 +7426,24 @@ fn success_panel(
                     .max_w(px(260.))
                     .overflow_hidden()
                     .child(txt(format!("已保存到 {name}"), 11., t.ok_text, FontWeight::SEMIBOLD).truncate()),
+            )
+    } else if let Some(name) = &app.example_saved {
+        row()
+            .gap(px(5.))
+            .child(icon(Ic::Package, t.ok, 13.))
+            .child(
+                div()
+                    .max_w(px(280.))
+                    .overflow_hidden()
+                    .child(
+                        txt(
+                            format!("已保存响应示例「{name}」"),
+                            11.,
+                            t.ok_text,
+                            FontWeight::SEMIBOLD,
+                        )
+                        .truncate(),
+                    ),
             )
     } else if app.snapshot_saved {
         row()
