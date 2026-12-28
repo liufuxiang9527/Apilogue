@@ -821,7 +821,11 @@ pub fn export_postman_collection(collection: &PostmanCollection) -> String {
     }
     let items: Vec<Value> = collection.requests.iter().map(export_request_item).collect();
     root.insert("item".into(), Value::Array(items));
-    serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_default()
+    // AUTO-06: stable pretty JSON with one trailing newline (Git-friendly diff).
+    format!(
+        "{}\n",
+        serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_default()
+    )
 }
 
 fn export_events(pre: &str, test: &str) -> Vec<Value> {

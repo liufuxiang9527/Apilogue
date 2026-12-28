@@ -1702,6 +1702,10 @@ pub struct ApilogueApp {
     pub http_version: RequestHttpVersion,
     /// Selected update channel on the About page (UX-16).
     pub update_channel: UpdateChannel,
+    /// AUTO-04: keep a Git-friendly mirror under `<data_dir>/git/` on persist.
+    pub git_friendly_store: bool,
+    /// Last Git-friendly mirror write result (session only).
+    pub git_store_feedback: Option<(bool, String)>,
     /// Script runtime constraints (SCR-16).
     pub script_timeout_ms: u64,
     pub script_timeout_input: Entity<InputState>,
@@ -2976,6 +2980,8 @@ impl ApilogueApp {
             proxy_input,
             http_version: saved_http_version,
             update_channel: UpdateChannel::from_id(&saved.update_channel),
+            git_friendly_store: saved.git_friendly_store,
+            git_store_feedback: None,
             script_timeout_ms: saved.script_timeout_ms.clamp(50, 600_000),
             script_timeout_input,
             script_memory_limit_mb: saved.script_memory_limit_mb.min(4096),
@@ -10506,6 +10512,7 @@ impl ApilogueApp {
             scripts_enabled: self.scripts_enabled,
             runner_stop_on_script_error: self.runner_stop_on_script_error,
             update_channel: self.update_channel.id().to_string(),
+            git_friendly_store: self.git_friendly_store,
         }
     }
 
@@ -10531,6 +10538,37 @@ impl ApilogueApp {
         if let Err(err) = apilogue_storage::save_state(&self.data_dir, &state) {
             eprintln!("apilogue: failed to save local state: {err}");
         }
+        // AUTO-04 / AUTO-06: optional Git-friendly mirror of collections /
+        // environments / globals (redacted, deterministic pretty JSON).
+        if self.git_friendly_store {
+            match apilogue_storage::write_git_friendly_store(&self.data_dir, &state) {
+                Ok(summary) => {
+                    let stale = if summary.removed_stale > 0 {
+                        format!("，清理 {} 个过期文件", summary.removed_stale)
+                    } else {
+                        String::new()
+                    };
+                    self.git_store_feedback = Some((
+                        true,
+                        format!(
+                            "已更新 Git 友好存储：集合 {} · 环境 {} · 全局变量 {}（{} 个文件{}）",
+                            summary.collections,
+                            summary.environments,
+                            summary.globals,
+                            summary.files,
+                            stale
+                        ),
+                    ));
+                }
+                Err(err) => {
+                    self.git_store_feedback =
+                        Some((false, format!("写入 Git 友好存储失败：{err}")));
+                    eprintln!("apilogue: failed to write git-friendly store: {err}");
+                }
+            }
+        } else {
+            self.git_store_feedback = None;
+        }
         self.persist_layout();
         if let Some(id) = self.active_request.as_deref() {
             if let Some(req) = request_in(&self.collections, id) {
@@ -10539,6 +10577,36 @@ impl ApilogueApp {
         }
         // Explicit save makes any auto-saved draft obsolete (COL-08).
         apilogue_storage::clear_draft(&self.data_dir);
+    }
+
+    /// AUTO-04: toggle the Git-friendly workspace mirror (About → 本地数据).
+    pub fn toggle_git_friendly_store(&mut self, cx: &mut Context<Self>) {
+        self.git_friendly_store = !self.git_friendly_store;
+        self.persist(cx);
+        if self.git_friendly_store {
+            self.push_toast(ToastTone::Success, "已启用 Git 友好存储并写出镜像", cx);
+        } else {
+            self.git_store_feedback =
+                Some((true, "已关闭自动写入；已有 git/ 目录文件保留".into()));
+            self.push_toast(ToastTone::Info, "已关闭 Git 友好存储", cx);
+        }
+        cx.notify();
+    }
+
+    /// Manually write / refresh the Git-friendly mirror even without new edits.
+    pub fn write_git_store_now(&mut self, cx: &mut Context<Self>) {
+        self.persist(cx);
+        let ok = self
+            .git_store_feedback
+            .as_ref()
+            .map(|(ok, _)| *ok)
+            .unwrap_or(false);
+        if ok {
+            self.push_toast(ToastTone::Success, "已写入 Git 友好存储镜像", cx);
+        } else {
+            self.push_toast(ToastTone::Error, "写入 Git 友好存储失败", cx);
+        }
+        cx.notify();
     }
 
     /// Snapshot of the current editor as a `RequestData` (used for history and

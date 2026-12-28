@@ -147,7 +147,11 @@ pub fn export_postman_environment(environment: &PostmanEnvironment) -> String {
         "_postman_variable_scope": scope,
         "_postman_exported_using": "Apilogue"
     });
-    serde_json::to_string_pretty(&root).unwrap_or_default()
+    // AUTO-06: stable pretty JSON with one trailing newline (Git-friendly diff).
+    format!(
+        "{}\n",
+        serde_json::to_string_pretty(&root).unwrap_or_default()
+    )
 }
 
 #[cfg(test)]

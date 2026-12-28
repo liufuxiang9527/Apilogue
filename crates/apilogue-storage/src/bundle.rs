@@ -304,7 +304,7 @@ fn scrub_bundle_credentials(bundle: &mut BundleData) {
 
 /// Serialize a bundle as pretty JSON (`.apilogue` file content).
 pub fn bundle_to_json(bundle: &BundleData) -> Result<String, String> {
-    serde_json::to_string_pretty(bundle).map_err(|e| format!("序列化数据包失败：{e}"))
+    crate::stable_pretty_json(bundle).map_err(|e| format!("序列化数据包失败：{e}"))
 }
 
 /// Parse and validate an `.apilogue` JSON document.

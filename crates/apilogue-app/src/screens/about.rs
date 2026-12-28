@@ -266,8 +266,9 @@ fn licenses_card(t: &Tokens) -> AnyElement {
         .into_any_element()
 }
 
-fn local_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
-    card(t)
+fn local_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let enabled = app.git_friendly_store;
+    let mut content = card(t)
         .flex_none()
         .px(px(16.))
         .py(px(14.))
@@ -299,11 +300,101 @@ fn local_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
                 ),
         )
         .child(paragraph(
-            "状态 state.json、草稿 draft.json 与布局 layout.json 均保存在该目录；可通过 APILOGUE_DATA_DIR 覆盖。",
+            "状态 state.json、草稿 draft.json、布局 layout.json 与可选的 git/ 镜像均保存在该目录；可通过 APILOGUE_DATA_DIR 覆盖。",
             10.5,
             t.text_faint,
         ))
-        .into_any_element()
+        .child(div().w_full().h(px(1.)).bg(t.line))
+        .child(
+            row()
+                .id("about-git-store-toggle")
+                .items_start()
+                .gap(px(9.))
+                .p(px(9.))
+                .rounded(px(9.))
+                .bg(if enabled { t.accent_soft } else { t.panel_2 })
+                .border_1()
+                .border_color(if enabled { t.accent_line } else { t.line })
+                .cursor_pointer()
+                .hover(move |s| s.border_color(t.accent_line))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_git_friendly_store(cx)))
+                .child(checkbox_box(enabled, t))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(3.))
+                        .child(semibold(
+                            "Git 友好存储（分文件 JSON 镜像）",
+                            11.5,
+                            if enabled { t.accent_text } else { t.text },
+                        ))
+                        .child(paragraph(
+                            "开启后每次保存会把集合、环境与全局变量写入 git/ 目录：collections/<id>.json、environments/<id>.json、globals.json 与 manifest.json。输出使用固定 2 空格缩进、字段顺序与结尾换行，便于 git diff；Auth 字面量、Secret 变量、敏感请求头与 URL 查询参数会脱敏，模板保留。",
+                            10.,
+                            t.text_muted,
+                        )),
+                ),
+        );
+    if enabled {
+        let git_dir = app.data_dir.join(apilogue_storage::GIT_STORE_DIR);
+        content = content
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .p(px(8.))
+                    .rounded(px(7.))
+                    .bg(t.bg_2)
+                    .border_1()
+                    .border_color(t.line)
+                    .child(
+                        paragraph(git_dir.display().to_string(), 10.5, t.text_2)
+                            .font_family(MONO_FONT)
+                            .line_height(relative(1.45)),
+                    ),
+            );
+        if let Some((ok, msg)) = &app.git_store_feedback {
+            let (ic, fg, bg) = if *ok {
+                (Ic::Check, t.ok_text, t.ok_soft)
+            } else {
+                (Ic::Alert, t.danger_text, t.danger_soft)
+            };
+            content = content.child(
+                row()
+                    .items_start()
+                    .gap(px(6.))
+                    .p(px(8.))
+                    .rounded(px(7.))
+                    .bg(bg)
+                    .child(icon(ic, fg, 11.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(paragraph(msg.clone(), 10., fg)),
+                    ),
+            );
+        }
+        content = content.child(
+            row()
+                .gap(px(8.))
+                .child(
+                    button(
+                        t,
+                        BtnKind::Secondary,
+                        Some(Ic::Download),
+                        "立即写入镜像",
+                        28.,
+                        true,
+                    )
+                    .id("about-git-store-now")
+                    .on_click(cx.listener(|this, _, _, cx| this.write_git_store_now(cx))),
+                )
+                .child(normal("修改集合 / 环境后保存会自动更新", 10., t.text_faint)),
+        );
+    }
+    content.into_any_element()
 }
 
 fn diagnostics_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
@@ -408,7 +499,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                                 .w(px(330.))
                                 .gap(px(12.))
                                 .child(build_card(&t))
-                                .child(local_card(app, &t))
+                                .child(local_card(app, &t, cx))
                                 .child(diagnostics_card(app, &t, cx)),
                         ),
                 ),

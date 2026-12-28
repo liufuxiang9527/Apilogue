@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 mod bundle;
 mod diagnostics;
+mod git_store;
 mod secrets;
 
 pub use diagnostics::{
@@ -22,6 +23,10 @@ pub use bundle::{
     apply_bundle, apply_bundle_with_selection, bundle_from_state, bundle_to_json,
     parse_bundle_json, BundleApplySummary, BundleData, BundleExportOptions, BundleImportMode,
     BundleSelection, BundleSettings, BUNDLE_FORMAT, BUNDLE_VERSION,
+};
+pub use git_store::{
+    write_git_friendly_store, GitStoreSummary, GIT_STORE_DIR, GIT_STORE_FORMAT,
+    GIT_STORE_VERSION,
 };
 
 pub const STATE_FILE: &str = "state.json";
@@ -621,6 +626,9 @@ pub struct AppStateData {
     pub runner_stop_on_script_error: bool,
     /// Update channel preference (`stable` / `beta` / `nightly`, UX-16).
     pub update_channel: String,
+    /// AUTO-04: mirror collections / environments / globals into the
+    /// Git-friendly `<data_dir>/git/` directory on every save (local only).
+    pub git_friendly_store: bool,
 }
 
 impl Default for AppStateData {
@@ -664,8 +672,19 @@ impl Default for AppStateData {
             scripts_enabled: true,
             runner_stop_on_script_error: false,
             update_channel: "stable".into(),
+            git_friendly_store: false,
         }
     }
+}
+
+/// Stable pretty JSON for version-control friendly output (AUTO-06): 2-space
+/// indentation, deterministic struct/map key order, `\n` line endings and a
+/// single trailing newline.
+pub fn stable_pretty_json<T: Serialize>(value: &T) -> Result<String, String> {
+    let mut text = serde_json::to_string_pretty(value)
+        .map_err(|err| format!("序列化 JSON 失败：{err}"))?;
+    text.push('\n');
+    Ok(text)
 }
 
 /// Resolve the directory that stores Apilogue's local state.
@@ -745,8 +764,8 @@ pub fn save_state(dir: &Path, state: &AppStateData) -> io::Result<()> {
     }
     // SEC-01 / DAV-03: never write literal credentials in plaintext.
     secrets::protect_state(&mut data, dir).map_err(io::Error::other)?;
-    let bytes = serde_json::to_vec_pretty(&data).map_err(io::Error::other)?;
-    atomic_write(&state_path(dir), &bytes)
+    let bytes = stable_pretty_json(&data).map_err(io::Error::other)?;
+    atomic_write(&state_path(dir), bytes.as_bytes())
 }
 
 /// Auto-saved draft of a dirty request editor (COL-08).
@@ -831,8 +850,8 @@ pub fn load_layout(dir: &Path) -> Option<WorkspaceLayoutData> {
 /// Atomically write `layout.json` (COL-11).
 pub fn save_layout(dir: &Path, layout: &WorkspaceLayoutData) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    let bytes = serde_json::to_vec_pretty(layout).map_err(io::Error::other)?;
-    atomic_write(&dir.join(LAYOUT_FILE), &bytes)
+    let bytes = stable_pretty_json(layout).map_err(io::Error::other)?;
+    atomic_write(&dir.join(LAYOUT_FILE), bytes.as_bytes())
 }
 
 /// Atomically replace `path` with `bytes` (DATA-09).
@@ -1367,6 +1386,134 @@ mod tests {
         assert_eq!(loaded.network, state.network);
         assert_eq!(loaded.network.proxy_host, "127.0.0.1");
         assert!(!loaded.network.verify_tls);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stable_pretty_json_is_deterministic_and_newline_terminated() {
+        let state = sample_state();
+        let first = stable_pretty_json(&state).unwrap();
+        let second = stable_pretty_json(&state).unwrap();
+        assert_eq!(first, second);
+        assert!(first.ends_with("}\n"));
+        assert!(!first.ends_with("\n\n"));
+        assert!(!first.contains("\r\n"));
+        assert!(first.starts_with("{\n  \"schema_version\": "));
+        assert!(first.contains("\n  \"theme\": \"daylight\""));
+
+        let bundle = bundle_from_state(&state, BundleExportOptions::default());
+        let bundle_json = bundle_to_json(&bundle).unwrap();
+        assert_eq!(bundle_json, bundle_to_json(&bundle).unwrap());
+        assert!(bundle_json.ends_with("}\n"));
+    }
+
+    #[test]
+    fn git_store_writes_redacted_stable_files_and_cleans_stale_items() {
+        let dir = temp_dir("git-store");
+        let mut state = sample_state();
+        state.collections[0].variables.push(VariableData {
+            key: "collection_secret".into(),
+            value: "collection-secret-value".into(),
+            description: String::new(),
+            secret: true,
+            enabled: true,
+        });
+        let request = &mut state.collections[0].requests[0];
+        request.url =
+            "https://alice:supersecret@api.example.com/v1/users?token=query-secret&page=1#frag"
+                .into();
+        request.headers_text = "Accept: application/json\nAuthorization: Bearer literal-header-token\nX-Api-Key: {{api_key}}\nCookie: session=literal-cookie".into();
+        request.auth = AuthData {
+            kind: "basic".into(),
+            username: "bob".into(),
+            password: "request-password".into(),
+            ..AuthData::default()
+        };
+        state.environments.push(EnvironmentData {
+            id: "qa".into(),
+            name: "QA 环境".into(),
+            variables: vec![VariableData {
+                key: "qa_secret".into(),
+                value: "qa-secret-value".into(),
+                description: String::new(),
+                secret: true,
+                enabled: true,
+            }],
+        });
+        state.globals.push(VariableData {
+            key: "g_secret".into(),
+            value: "global-secret-value".into(),
+            description: String::new(),
+            secret: true,
+            enabled: true,
+        });
+
+        let summary = write_git_friendly_store(&dir, &state).unwrap();
+        assert_eq!(summary.directory, dir.join(GIT_STORE_DIR));
+        assert_eq!(summary.collections, 1);
+        assert_eq!(summary.environments, 2);
+        assert_eq!(summary.globals, 2);
+        assert_eq!(summary.files, 3 + 1 + 2);
+        assert_eq!(summary.removed_stale, 0);
+
+        let root = dir.join(GIT_STORE_DIR);
+        assert!(root.join("collections").join("col-users.json").is_file());
+        assert!(root.join("environments").join("dev.json").is_file());
+        assert!(root.join("environments").join("qa.json").is_file());
+        assert!(root.join("globals.json").is_file());
+        assert!(root.join("README.md").is_file());
+        let manifest = fs::read_to_string(root.join("manifest.json")).unwrap();
+        assert!(manifest.contains("\"format\": \"apilogue-git-store\""));
+        assert!(manifest.contains("\"collections/col-users.json\""));
+        assert!(manifest.contains("\"environments/dev.json\""));
+        assert!(manifest.contains("\"environments/qa.json\""));
+        assert!(!manifest.contains("exported_at"));
+
+        let collection = fs::read_to_string(root.join("collections").join("col-users.json")).unwrap();
+        assert!(collection.ends_with("}\n"));
+        assert!(collection.contains("\"token\": \"{{token}}\""));
+        assert!(collection.contains("https://alice:***@api.example.com/v1/users?token=***&page=1#frag"));
+        assert!(collection.contains("Accept: application/json"));
+        assert!(collection.contains("Authorization: ***"));
+        assert!(collection.contains("X-Api-Key: {{api_key}}"));
+        assert!(collection.contains("Cookie: ***"));
+        let environment = fs::read_to_string(root.join("environments").join("dev.json")).unwrap();
+        let globals = fs::read_to_string(root.join("globals.json")).unwrap();
+        let all = format!("{collection}\n{environment}\n{globals}");
+        for secret in [
+            "collection-secret-value",
+            "supersecret",
+            "query-secret",
+            "literal-header-token",
+            "literal-cookie",
+            "request-password",
+            "secret-token",
+            "qa-secret-value",
+            "global-secret-value",
+        ] {
+            assert!(!all.contains(secret), "secret leaked into git store: {secret}");
+        }
+        assert!(all.contains("{{token}}"));
+        assert!(all.contains("{{api_key}}"));
+
+        // Rewriting identical data keeps every file byte-identical.
+        let before_collection = fs::read(root.join("collections").join("col-users.json")).unwrap();
+        let before_manifest = fs::read(root.join("manifest.json")).unwrap();
+        let summary_again = write_git_friendly_store(&dir, &state).unwrap();
+        assert_eq!(summary_again.removed_stale, 0);
+        assert_eq!(
+            before_collection,
+            fs::read(root.join("collections").join("col-users.json")).unwrap()
+        );
+        assert_eq!(before_manifest, fs::read(root.join("manifest.json")).unwrap());
+
+        // Removing an environment cleans up its stale file and updates manifest.
+        state.environments.retain(|env| env.id != "qa");
+        let summary_removed = write_git_friendly_store(&dir, &state).unwrap();
+        assert_eq!(summary_removed.removed_stale, 1);
+        assert!(!root.join("environments").join("qa.json").exists());
+        let manifest = fs::read_to_string(root.join("manifest.json")).unwrap();
+        assert!(!manifest.contains("qa.json"));
         let _ = fs::remove_dir_all(&dir);
     }
 
