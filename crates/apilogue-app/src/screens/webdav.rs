@@ -24,7 +24,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
         .child(page_head(
             &t,
             "WebDAV 同步",
-            "按勾选范围将集合、环境、全局变量等同步到自托管 WebDAV 服务器，不依赖任何云端账号",
+            "按勾选范围将集合、环境、全局变量等同步到自托管 WebDAV 服务器（默认强制 HTTPS，可导入自签 CA）",
             Some(status_pill(&t, app)),
         ))
         .child(
@@ -35,8 +35,12 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 .gap(px(14.))
                 .child(
                     col()
+                        .id("webdav-main-scroll")
                         .flex_1()
                         .min_w(px(0.))
+                        .min_h(px(0.))
+                        .h_full()
+                        .overflow_y_scroll()
                         .gap(px(12.))
                         .child(connection_card(app, &t, cx))
                         .child(scope_card(app, &t, cx))
@@ -166,6 +170,39 @@ fn connection_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>)
             )
     };
 
+    let allowed = app.webdav_allow_insecure;
+    let insecure_toggle = row()
+        .id("webdav-allow-insecure")
+        .h(px(34.))
+        .px(px(10.))
+        .gap(px(8.))
+        .rounded(px(8.))
+        .bg(if allowed { t.danger_soft } else { t.input })
+        .border_1()
+        .border_color(if allowed { t.danger_text } else { t.line })
+        .cursor_pointer()
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_webdav_allow_insecure(cx)))
+        .child(checkbox_box(allowed, t))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .child(normal(
+                    if allowed {
+                        "已允许非 HTTPS（不推荐）"
+                    } else {
+                        "强制 HTTPS · 证书校验开启"
+                    },
+                    11.,
+                    if allowed { t.danger_text } else { t.text_2 },
+                )),
+        )
+        .child(icon(
+            if allowed { Ic::Alert } else { Ic::Shield },
+            if allowed { t.danger_text } else { t.accent_text },
+            13.,
+        ));
+
     card(t)
         .child(card_head(
             t,
@@ -209,6 +246,38 @@ fn connection_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>)
                 .child(
                     row()
                         .items_start()
+                        .gap(px(12.))
+                        .child(field(
+                            t,
+                            "自签 CA 证书（PEM，可选）",
+                            row()
+                                .gap(px(6.))
+                                .child(
+                                    col()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .child(wd_input(&app.webdav_ca_input, t, true)),
+                                )
+                                .child(
+                                    button(
+                                        t,
+                                        BtnKind::Secondary,
+                                        Some(Ic::Folder),
+                                        "选择文件…",
+                                        34.,
+                                        true,
+                                    )
+                                    .id("webdav-ca-pick")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.pick_webdav_ca_file(window, cx)
+                                    })),
+                                ),
+                        ))
+                        .child(field(t, "HTTPS 安全传输", div().child(insecure_toggle))),
+                )
+                .child(
+                    row()
+                        .items_start()
                         .gap(px(6.))
                         .child(icon(Ic::Lock, t.text_faint, 11.))
                         .child(normal(
@@ -216,6 +285,19 @@ fn connection_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>)
                             10.5,
                             t.text_faint,
                         )),
+                )
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(6.))
+                        .child(icon(Ic::Shield, t.text_faint, 11.))
+                        .child(
+                            div().flex_1().min_w(px(0.)).child(paragraph(
+                                "默认强制 HTTPS 并校验服务器证书；自签或内网证书可通过上方 PEM 根证书导入。仅当服务器不支持 HTTPS 时才勾选「允许非 HTTPS」，此时密码与同步数据会明文传输。",
+                                10.5,
+                                t.text_faint,
+                            )),
+                        ),
                 )
                 .child(status_row),
         )

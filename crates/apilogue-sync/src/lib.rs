@@ -453,6 +453,44 @@ fn snapshot_bytes(snapshot: &SyncSnapshot) -> Result<Vec<u8>, SyncError> {
 
 /* ----------------------------- client ----------------------------- */
 
+/// Parse one or more PEM `CERTIFICATE` blocks from `pem_bytes` and convert
+/// them into reqwest root certificates (DAV-16).
+fn load_ca_certificates(pem_bytes: &[u8]) -> Result<Vec<reqwest::Certificate>, SyncError> {
+    let text = std::str::from_utf8(pem_bytes)
+        .map_err(|_| SyncError::Config("自签 CA 证书文件不是有效的 PEM 文本".into()))?;
+    let mut certs = Vec::new();
+    let mut current = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if current.is_empty() {
+            if trimmed.starts_with("-----BEGIN CERTIFICATE-----") {
+                current.push_str(trimmed);
+                current.push('\n');
+            }
+            continue;
+        }
+        current.push_str(trimmed);
+        current.push('\n');
+        if trimmed.starts_with("-----END CERTIFICATE-----") {
+            let cert = reqwest::Certificate::from_pem(current.as_bytes())
+                .map_err(|e| SyncError::Config(format!("自签 CA 证书解析失败：{e}")))?;
+            certs.push(cert);
+            current.clear();
+        }
+    }
+    if !current.is_empty() {
+        return Err(SyncError::Config(
+            "自签 CA 证书不完整（缺少 END CERTIFICATE）".into(),
+        ));
+    }
+    if certs.is_empty() {
+        return Err(SyncError::Config(
+            "自签 CA 证书文件未包含有效的 CERTIFICATE 块（仅支持 PEM）".into(),
+        ));
+    }
+    Ok(certs)
+}
+
 pub struct WebDavClient {
     client: Client,
     base: Url,
@@ -471,11 +509,21 @@ impl WebDavClient {
         if base.scheme() != "http" && base.scheme() != "https" {
             return Err(SyncError::Config("服务器地址必须以 http:// 或 https:// 开头".into()));
         }
+        if base.scheme() == "http" && !cfg.allow_insecure_http {
+            return Err(SyncError::Config(
+                "服务器地址必须使用 HTTPS（默认拒绝 HTTP 明文传输凭据）；如确需 HTTP，请在连接配置中显式勾选「允许非 HTTPS（不推荐）」".into(),
+            ));
+        }
         base.set_query(None);
         base.set_fragment(None);
         if !base.path().ends_with('/') {
             let p = format!("{}/", base.path());
             base.set_path(&p);
+        }
+        if cfg.remote_dir.chars().any(|c| c == '\\' || c.is_control()) {
+            return Err(SyncError::Config(
+                "远程目录不能包含反斜杠或控制字符".into(),
+            ));
         }
         let dir_segments: Vec<String> = cfg
             .remote_dir
@@ -488,12 +536,20 @@ impl WebDavClient {
         if dir_segments.iter().any(|s| s == "." || s == "..") {
             return Err(SyncError::Config("远程目录不能包含 . 或 ..".into()));
         }
-        let client = Client::builder()
+        let mut builder = Client::builder()
             .redirect(reqwest::redirect::Policy::limited(5))
             .timeout(Duration::from_secs(30))
-            .user_agent(concat!("Apilogue/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(map_transport)?;
+            .user_agent(concat!("Apilogue/", env!("CARGO_PKG_VERSION")));
+        let ca_path = cfg.ca_cert_path.trim();
+        if !ca_path.is_empty() {
+            let pem = std::fs::read(ca_path).map_err(|e| {
+                SyncError::Config(format!("无法读取自签 CA 证书「{ca_path}」：{e}"))
+            })?;
+            for cert in load_ca_certificates(&pem)? {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        let client = builder.build().map_err(map_transport)?;
         let auth = if cfg.username.trim().is_empty() {
             None
         } else {
@@ -522,6 +578,9 @@ impl WebDavClient {
             for r in rel {
                 if !r.is_empty() {
                     for part in r.split('/') {
+                        if part == "." || part == ".." {
+                            return Err(SyncError::Config("同步文件路径无效".into()));
+                        }
                         segs.push(part);
                     }
                 }
@@ -960,9 +1019,32 @@ mod tests {
             remote_dir: "Apilogue".into(),
             username: user.into(),
             password: pass.into(),
+            allow_insecure_http: true,
             ..WebDavData::default()
         }
     }
+
+    const TEST_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIDIzCCAgugAwIBAgIUX2HNB5f0oRVwZ7z7FhxoZ7zHhkkwDQYJKoZIhvcNAQEL
+BQAwIDEeMBwGA1UEAwwVQXBpbG9ndWUgVGVzdCBSb290IENBMCAXDTI2MTIyODEz
+MjAwNVoYDzIxMjYxMjA0MTMyMDA1WjAgMR4wHAYDVQQDDBVBcGlsb2d1ZSBUZXN0
+IFJvb3QgQ0EwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDXV5MWzuJM
+hkf8BvK6bobtx9UFq7D8lTTvOZXnGoI+1KXzvDYfeNh51CuLv+emFeTkGKLEB1j5
+Swu+NlTunoYiIxm46CIKYc8lAvVX6a8za9YwPKKoExBd4PdCTN14AhtwhR12IwFa
+WEeFBPwYgN+bh0N5lw4MJy+Qbau/PK7VVmWDzHvuodzeDYjHFtv4fOmYFi9WykVp
+b1QHNnbkBNVKiLFCZnWDDKkxVJ5v89lSc6AOUTvMl8Hqihs8YNzosIVSx+/Sm7Hu
+gSzk6kqF2nkAYRKwb93GbyNemMhkXIs2SEPwUGAkMPGLADaf63gkX2/8oqnTZRrM
+Vht8iAxlwr/9AgMBAAGjUzBRMB0GA1UdDgQWBBTvKdhZAG0kW840Hu5LvsAcshYY
+4zAfBgNVHSMEGDAWgBTvKdhZAG0kW840Hu5LvsAcshYY4zAPBgNVHRMBAf8EBTAD
+AQH/MA0GCSqGSIb3DQEBCwUAA4IBAQCRZnLDev720t+pC62+/YejsNewNVWW/S6k
+mQ5bRibP0MXF/+hL0DV0qr47Y8fb7oyzNfB4ebHEnivM0vAJCFOyGDfWPMPjTljN
+k9L0TLgv28SX9UH7aUnNZUJljGuHX/lfa/aH15Hh3CCHCkTrB7T4q3ty5yDOik5/
+njE8YCcKb+O8yZHfwR2vjKON/PbPMDVkMMjzfLmhAgF429BO0fXDU0tlm95GAAtt
+RzLkMlco0puCNPMQmSrlQwYNaQoYmOW/8uwnRg6RQak3c8BXuDE05oWmYmhkbSjf
+ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
+-----END CERTIFICATE-----
+";
 
     fn sample_snapshot(tag: &str) -> SyncSnapshot {
         SyncSnapshot {
@@ -1064,6 +1146,106 @@ mod tests {
             WebDavClient::new(&config("file:///tmp/dav", "a", "b")).err(),
             Some(SyncError::Config(_))
         ));
+    }
+
+    #[test]
+    fn https_is_required_by_default_and_remote_dir_is_sanitized() {
+        let http_cfg = WebDavData {
+            base_url: "http://dav.example.com/dav/".into(),
+            remote_dir: "Apilogue".into(),
+            ..WebDavData::default()
+        };
+        assert!(!http_cfg.allow_insecure_http);
+        let err = WebDavClient::new(&http_cfg)
+            .err()
+            .expect("plain http must be rejected by default");
+        assert!(matches!(err, SyncError::Config(_)), "{err}");
+        assert!(err.to_string().contains("HTTPS"), "{err}");
+
+        let https_cfg = WebDavData {
+            base_url: "https://dav.example.com/dav/".into(),
+            ..WebDavData::default()
+        };
+        assert!(WebDavClient::new(&https_cfg).is_ok());
+
+        let allowed_http = WebDavData {
+            allow_insecure_http: true,
+            ..http_cfg
+        };
+        assert!(WebDavClient::new(&allowed_http).is_ok());
+
+        for bad_dir in ["a/../b", "a/./b", "a\\b", "bad\nname"] {
+            let cfg = WebDavData {
+                remote_dir: bad_dir.into(),
+                allow_insecure_http: true,
+                ..WebDavData::default()
+            };
+            assert!(
+                WebDavClient::new(&cfg).is_err(),
+                "expected remote_dir to be rejected: {bad_dir:?}"
+            );
+        }
+        let normalized = WebDavData {
+            base_url: "http://127.0.0.1:9/dav/".into(),
+            remote_dir: " ///团队//Apilogue/ ".into(),
+            allow_insecure_http: true,
+            ..WebDavData::default()
+        };
+        assert!(WebDavClient::new(&normalized).is_ok());
+    }
+
+    #[test]
+    fn ca_certificate_path_is_loaded_and_validated() {
+        let base = WebDavData {
+            base_url: "https://dav.example.com/dav/".into(),
+            remote_dir: "Apilogue".into(),
+            ..WebDavData::default()
+        };
+        assert!(WebDavClient::new(&base).is_ok());
+
+        let dir = std::env::temp_dir().join(format!(
+            "apilogue-sync-ca-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = WebDavData {
+            ca_cert_path: dir.join("missing.pem").to_string_lossy().to_string(),
+            ..base.clone()
+        };
+        let err = WebDavClient::new(&missing).err().unwrap();
+        assert!(err.to_string().contains("无法读取自签 CA 证书"), "{err}");
+
+        let bogus = dir.join("bogus.pem");
+        std::fs::write(&bogus, b"not a certificate").unwrap();
+        let cfg = WebDavData {
+            ca_cert_path: bogus.to_string_lossy().to_string(),
+            ..base.clone()
+        };
+        let err = WebDavClient::new(&cfg).err().unwrap();
+        assert!(err.to_string().contains("未包含有效的 CERTIFICATE"), "{err}");
+
+        let truncated = dir.join("truncated.pem");
+        std::fs::write(&truncated, b"-----BEGIN CERTIFICATE-----\nAAAA\n").unwrap();
+        let cfg = WebDavData {
+            ca_cert_path: truncated.to_string_lossy().to_string(),
+            ..base.clone()
+        };
+        let err = WebDavClient::new(&cfg).err().unwrap();
+        assert!(err.to_string().contains("不完整"), "{err}");
+
+        let valid = dir.join("root-ca.pem");
+        std::fs::write(&valid, TEST_CA_PEM).unwrap();
+        let valid_cfg = WebDavData {
+            ca_cert_path: valid.to_string_lossy().to_string(),
+            ..base
+        };
+        assert!(WebDavClient::new(&valid_cfg).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

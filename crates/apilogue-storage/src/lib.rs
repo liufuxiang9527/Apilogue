@@ -290,6 +290,12 @@ pub struct WebDavData {
     /// DAV-09 bidirectional conflict policy: `newer` (default) | `local` |
     /// `remote` | `both`.
     pub conflict_policy: String,
+    /// DAV-16: explicitly allow plain `http://` (rejected by default; may leak
+    /// Basic auth credentials in cleartext).
+    pub allow_insecure_http: bool,
+    /// DAV-16: optional path to a PEM root CA certificate used to verify
+    /// self-signed / private WebDAV servers.
+    pub ca_cert_path: String,
 }
 
 impl Default for WebDavData {
@@ -305,6 +311,8 @@ impl Default for WebDavData {
             sync_settings: false,
             sync_history: false,
             conflict_policy: "newer".into(),
+            allow_insecure_http: false,
+            ca_cert_path: String::new(),
         }
     }
 }
@@ -912,6 +920,8 @@ mod tests {
                 sync_settings: true,
                 sync_history: true,
                 conflict_policy: "newer".into(),
+                allow_insecure_http: false,
+                ca_cert_path: String::new(),
             },
             collections: vec![CollectionData {
                 id: "col-users".into(),
@@ -1656,6 +1666,8 @@ mod tests {
         assert!(!defaults.sync_settings);
         assert!(!defaults.sync_history);
         assert_eq!(defaults.conflict_policy, "newer");
+        assert!(!defaults.allow_insecure_http);
+        assert!(defaults.ca_cert_path.is_empty());
 
         // Legacy state files without the new fields keep the default scope.
         let legacy: WebDavData = serde_json::from_str(
@@ -1665,12 +1677,16 @@ mod tests {
         assert!(legacy.sync_collections && legacy.sync_environments && legacy.sync_globals);
         assert!(!legacy.sync_settings && !legacy.sync_history);
         assert_eq!(legacy.conflict_policy, "newer");
+        assert!(!legacy.allow_insecure_http);
+        assert!(legacy.ca_cert_path.is_empty());
 
         let custom = WebDavData {
             sync_settings: true,
             sync_history: true,
             sync_globals: false,
             conflict_policy: "local".into(),
+            allow_insecure_http: true,
+            ca_cert_path: "C:/certs/root-ca.pem".into(),
             ..WebDavData::default()
         };
         let json = serde_json::to_string(&custom).unwrap();

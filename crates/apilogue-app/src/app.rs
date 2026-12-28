@@ -1546,6 +1546,10 @@ pub struct ApilogueApp {
     pub webdav_dir_input: Entity<InputState>,
     pub webdav_user_input: Entity<InputState>,
     pub webdav_pass_input: Entity<InputState>,
+    /// DAV-16: optional path to a PEM root CA certificate for self-signed servers.
+    pub webdav_ca_input: Entity<InputState>,
+    /// DAV-16: explicit opt-in for plain `http://` (default false = HTTPS only).
+    pub webdav_allow_insecure: bool,
     pub sync_direction: SyncDirection,
     /// DAV-04 WebDAV sync scope selection (persisted in `WebDavData`).
     pub sync_scope_collections: bool,
@@ -2377,6 +2381,11 @@ impl ApilogueApp {
                 .default_value(saved_webdav.password.clone())
                 .placeholder("密码 / 应用专用密码")
         });
+        let webdav_ca_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_webdav.ca_cert_path.clone())
+                .placeholder("可选：PEM 格式自签 CA 证书路径")
+        });
 
         let mut form_subs = Vec::new();
         let auth_completion_inputs: Vec<(Entity<InputState>, CompletionTarget)> = vec![
@@ -2435,6 +2444,7 @@ impl ApilogueApp {
             &webdav_dir_input,
             &webdav_user_input,
             &webdav_pass_input,
+            &webdav_ca_input,
         ] {
             form_subs.push(cx.subscribe_in(
                 input,
@@ -2746,6 +2756,8 @@ impl ApilogueApp {
             webdav_dir_input,
             webdav_user_input,
             webdav_pass_input,
+            webdav_ca_input,
+            webdav_allow_insecure: saved_webdav.allow_insecure_http,
             sync_direction: SyncDirection::Both,
             sync_scope_collections: saved_webdav.sync_collections,
             sync_scope_environments: saved_webdav.sync_environments,
@@ -6046,6 +6058,10 @@ impl ApilogueApp {
                     .update(cx, |s, cx| s.set_value(webdav.username, window, cx));
                 self.webdav_pass_input
                     .update(cx, |s, cx| s.set_value(webdav.password, window, cx));
+                self.webdav_ca_input.update(cx, |s, cx| {
+                    s.set_value(webdav.ca_cert_path.clone(), window, cx)
+                });
+                self.webdav_allow_insecure = webdav.allow_insecure_http;
                 self.sync_scope_collections = webdav.sync_collections;
                 self.sync_scope_environments = webdav.sync_environments;
                 self.sync_scope_globals = webdav.sync_globals;
@@ -7082,7 +7098,41 @@ impl ApilogueApp {
             sync_settings: self.sync_scope_settings,
             sync_history: self.sync_scope_history,
             conflict_policy: self.conflict_policy.id().to_string(),
+            allow_insecure_http: self.webdav_allow_insecure,
+            ca_cert_path: self.webdav_ca_input.read(cx).value().trim().to_string(),
         }
+    }
+
+    /// DAV-16: toggle the explicit opt-in for plain HTTP WebDAV connections.
+    pub fn toggle_webdav_allow_insecure(&mut self, cx: &mut Context<Self>) {
+        self.webdav_allow_insecure = !self.webdav_allow_insecure;
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Pick a PEM root CA certificate file for self-signed WebDAV servers.
+    pub fn pick_webdav_ca_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择 CA 证书（PEM）".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let text = path.to_string_lossy().to_string();
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.webdav_ca_input
+                        .update(cx, |state, cx| state.set_value(text, window, cx));
+                    this.persist(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn set_conflict_policy(
