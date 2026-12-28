@@ -7,9 +7,9 @@ use crate::app::{
     locate_response_match, request_matches_filter, response_search_analysis, ApilogueApp,
     AuthKind, AuthLocation, BodyMode, CollectionModalTab, ContextMenuTarget, DragItem,
     MainScreen, RESPONSE_CHARSET_OPTIONS, PendingAction, RenameTarget, RequestBodyKind,
-    RequestTab, ResponseFieldCopy, ResponseState, ResponseTab, SNAPSHOT_MAX_BODY_CHARS,
-    ScriptTarget, SettingsTab, SidebarTab, SyncStatus, UnsavedChoice, VariableReferenceInfo,
-    View, variable_counts,
+    RequestHttpVersion, RequestTab, ResponseFieldCopy, ResponseState, ResponseTab,
+    SNAPSHOT_MAX_BODY_CHARS, ScriptTarget, SettingsTab, SidebarTab, SyncStatus, UnsavedChoice,
+    VariableReferenceInfo, View, variable_counts,
 };
 use apilogue_storage::{
     CollectionData, FolderData, HistoryEntry, RequestData, ResponseLayout, ResponseViewData,
@@ -3884,24 +3884,51 @@ fn auth_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
 
 fn settings_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
-    let follow_check = if app.follow_redirects {
-        div()
-            .flex_none()
-            .size(px(15.))
-            .rounded(px(4.))
-            .bg(t.accent)
-            .flex()
+    let check_box = |checked: bool| -> Div {
+        if checked {
+            div()
+                .flex_none()
+                .size(px(15.))
+                .rounded(px(4.))
+                .bg(t.accent)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(Ic::Check, t.on_accent, 10.))
+        } else {
+            div()
+                .flex_none()
+                .size(px(15.))
+                .rounded(px(4.))
+                .bg(t.input)
+                .border_1()
+                .border_color(t.line_3)
+        }
+    };
+    let version_chip = |version: RequestHttpVersion, id: &'static str| -> AnyElement {
+        let active = app.http_version == version;
+        let base = row()
+            .id(id)
+            .h(px(26.))
+            .px(px(10.))
+            .gap(px(4.))
             .items_center()
-            .justify_center()
-            .child(icon(Ic::Check, t.on_accent, 10.))
-    } else {
-        div()
-            .flex_none()
-            .size(px(15.))
-            .rounded(px(4.))
-            .bg(t.input)
+            .rounded(px(6.))
             .border_1()
-            .border_color(t.line_3)
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.set_http_version(version, cx)));
+        let el = if active {
+            base.bg(t.accent_soft)
+                .border_color(t.accent_line)
+                .child(icon(Ic::Check, t.accent_text, 10.))
+                .child(semibold(version.label(), 11., t.accent_text))
+        } else {
+            base.bg(t.input)
+                .border_color(t.line)
+                .hover(move |s| s.bg(t.panel_2))
+                .child(normal(version.label(), 11., t.text_muted))
+        };
+        el.into_any_element()
     };
 
     let form = col()
@@ -3925,6 +3952,16 @@ fn settings_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>)
                     "默认 30000 ms；请求总耗时超过该值判定为超时；非法值或 0 会回退上次有效值并提示。",
                 )),
         )
+        .child(
+            col()
+                .gap(px(6.))
+                .child(field_label(&t, "最大重定向次数"))
+                .child(div().w(px(140.)).child(form_input(&app.max_redirects_input, &t, true)))
+                .child(hint_text(
+                    &t,
+                    "跟随 3xx 重定向时最多跳转次数（1–50，默认 10）；非法值回退上次有效值；关闭重定向时忽略。",
+                )),
+        )
         .child(div().w_full().h(px(1.)).bg(t.line))
         .child(
             row()
@@ -3932,17 +3969,59 @@ fn settings_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>)
                 .gap(px(8.))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_follow_redirects(cx)))
-                .child(follow_check)
-                .child(normal("跟随 3xx 重定向（最多 10 次）", 12., t.text)),
+                .child(check_box(app.follow_redirects))
+                .child(normal("跟随 3xx 重定向", 12., t.text)),
         )
         .child(hint_text(
             &t,
             "关闭后 3xx 响应将直接返回、不再自动跳转；开启时会跟随 Location 并返回最终响应。",
         ))
         .child(div().w_full().h(px(1.)).bg(t.line))
+        .child(
+            row()
+                .id("setting-verify-tls")
+                .gap(px(8.))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_verify_tls(cx)))
+                .child(check_box(app.verify_tls))
+                .child(normal("校验 TLS / SSL 证书", 12., t.text)),
+        )
         .child(hint_text(
             &t,
-            "自动解压 gzip / deflate / br / zstd（默认开启） · TLS 证书校验始终开启 · HTTP 版本由服务器协商。",
+            "关闭后会接受自签名或过期证书，仅建议本地调试使用；默认开启校验。",
+        ))
+        .child(div().w_full().h(px(1.)).bg(t.line))
+        .child(
+            col()
+                .gap(px(6.))
+                .child(field_label(&t, "HTTP 代理"))
+                .child(form_input(&app.proxy_input, &t, true))
+                .child(hint_text(
+                    &t,
+                    "留空使用系统环境代理；可填写 http:// 或 https:// 代理地址，支持 http://user:pass@host:port。",
+                )),
+        )
+        .child(div().w_full().h(px(1.)).bg(t.line))
+        .child(
+            col()
+                .gap(px(6.))
+                .child(field_label(&t, "HTTP 版本"))
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .child(version_chip(RequestHttpVersion::Auto, "setting-http-auto"))
+                        .child(version_chip(RequestHttpVersion::Http1, "setting-http-http1"))
+                        .child(version_chip(RequestHttpVersion::Http2, "setting-http-http2")),
+                )
+                .child(hint_text(
+                    &t,
+                    "自动由服务器协商；HTTP/1.1 强制 HTTP/1；HTTP/2 使用 h2 先验知识。",
+                )),
+        )
+        .child(div().w_full().h(px(1.)).bg(t.line))
+        .child(hint_text(
+            &t,
+            "自动解压 gzip / deflate / br / zstd（默认开启）。以上设置均按请求独立保存并随集合同步。",
         ));
 
     div()

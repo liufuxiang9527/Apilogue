@@ -183,6 +183,14 @@ pub struct RequestData {
     pub auth: AuthData,
     pub timeout_ms: u64,
     pub follow_redirects: bool,
+    /// Maximum redirect hops (1–50, default 10; REQ-16).
+    pub max_redirects: u32,
+    /// Validate TLS certificates (default true; REQ-16).
+    pub verify_tls: bool,
+    /// Optional per-request HTTP proxy URL (empty = default/system; REQ-16).
+    pub proxy: String,
+    /// `"auto"` (default) / `"http1"` / `"http2"` (REQ-16).
+    pub http_version: String,
     /// Pinned to the top of its folder / collection (COL-03 收藏置顶).
     pub favorite: bool,
 }
@@ -207,6 +215,10 @@ impl Default for RequestData {
             auth: AuthData::default(),
             timeout_ms: 30_000,
             follow_redirects: true,
+            max_redirects: 10,
+            verify_tls: true,
+            proxy: String::new(),
+            http_version: "auto".into(),
             favorite: false,
         }
     }
@@ -479,6 +491,14 @@ pub struct AppStateData {
     pub timeout_ms: u64,
     /// Whether 3xx redirects are followed (default true).
     pub follow_redirects: bool,
+    /// Maximum redirect hops (1–50, default 10; REQ-16).
+    pub max_redirects: u32,
+    /// Validate TLS certificates (default true; REQ-16).
+    pub verify_tls: bool,
+    /// Optional per-request HTTP proxy URL (empty = default/system; REQ-16).
+    pub proxy: String,
+    /// `"auto"` (default) / `"http1"` / `"http2"` (REQ-16).
+    pub http_version: String,
     /// WebDAV server configuration.
     pub webdav: WebDavData,
     /// Collections + saved requests (sidebar tree).
@@ -523,6 +543,10 @@ impl Default for AppStateData {
             auth: AuthData::default(),
             timeout_ms: 30_000,
             follow_redirects: true,
+            max_redirects: 10,
+            verify_tls: true,
+            proxy: String::new(),
+            http_version: "auto".into(),
             webdav: WebDavData::default(),
             collections: Vec::new(),
             open_tabs: Vec::new(),
@@ -784,6 +808,10 @@ mod tests {
                     auth: AuthData::default(),
                     timeout_ms: 12_345,
                     follow_redirects: false,
+                    max_redirects: 5,
+                    verify_tls: false,
+                    proxy: "http://127.0.0.1:7890".into(),
+                    http_version: "http1".into(),
                     favorite: false,
                 }),
             }],
@@ -873,6 +901,10 @@ mod tests {
                     auth: AuthData::default(),
                     timeout_ms: 15_000,
                     follow_redirects: false,
+                    max_redirects: 10,
+                    verify_tls: true,
+                    proxy: String::new(),
+                    http_version: "auto".into(),
                     favorite: false,
                 }],
             }],

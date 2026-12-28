@@ -12,8 +12,6 @@ use std::io::{Cursor, Read};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-const MAX_REDIRECTS: usize = 10;
-
 /// Upper bound for the decompressed response body kept in memory (RES-11 /
 /// RES-18). Prevents gzip/deflate/brotli/zstd bombs and unbounded downloads from
 /// exhausting memory; bodies are streamed only up to this many bytes.
@@ -120,8 +118,8 @@ impl fmt::Display for HttpError {
 
 impl std::error::Error for HttpError {}
 
-/// Single shared client with automatic redirects disabled: redirects are
-/// followed manually so every hop can be recorded (RES-14) and timed.
+/// Single shared default client with automatic redirects disabled: redirects
+/// are followed manually so every hop can be recorded (RES-14) and timed.
 fn client() -> &'static Client {
     static CLIENT: OnceLock<Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -136,6 +134,38 @@ fn client() -> &'static Client {
             .build()
             .expect("failed to build HTTP client")
     })
+}
+
+/// Build a client honoring per-request TLS / proxy / HTTP version settings
+/// (REQ-16). Falls back to the shared default client when all are defaults.
+fn client_for(req: &PreparedRequest) -> Result<Client, HttpError> {
+    let custom_http = req.http_version == "http1" || req.http_version == "http2";
+    if req.verify_tls && req.proxy.is_none() && !custom_http {
+        return Ok(client().clone());
+    }
+    let mut builder = Client::builder()
+        .redirect(Policy::none())
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .user_agent(concat!("Apilogue/", env!("CARGO_PKG_VERSION")));
+    if !req.verify_tls {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    if let Some(proxy) = &req.proxy {
+        let parsed = reqwest::Proxy::all(proxy.as_str()).map_err(|e| {
+            HttpError::RequestBuild(format!("代理地址 `{proxy}` 无效：{e}"))
+        })?;
+        builder = builder.no_proxy().proxy(parsed);
+    }
+    match req.http_version.as_str() {
+        "http1" => builder = builder.http1_only(),
+        "http2" => builder = builder.http2_prior_knowledge(),
+        _ => {}
+    }
+    builder
+        .build()
+        .map_err(|e| HttpError::RequestBuild(format!("无法初始化 HTTP 客户端：{e}")))
 }
 
 fn header_map(headers: &[(String, String)]) -> Result<HeaderMap, HttpError> {
@@ -222,6 +252,8 @@ pub fn send_with_limit(
     let mut body = req.body.clone();
     let mut redirects: Vec<RedirectHop> = Vec::new();
     let mut set_cookies: Vec<SetCookieRecord> = Vec::new();
+    let http_client = client_for(req)?;
+    let max_redirects = req.max_redirects.max(1);
     let started = Instant::now();
 
     loop {
@@ -233,7 +265,7 @@ pub fn send_with_limit(
             )));
         }
         let remaining = req.timeout.saturating_sub(elapsed);
-        let mut builder = client()
+        let mut builder = http_client
             .request(method.clone(), &current_url)
             .headers(headers.clone())
             .timeout(remaining);
@@ -272,9 +304,9 @@ pub fn send_with_limit(
 
         if req.follow_redirects && is_redirect_status(status_code) {
             if let Some(location) = location {
-                if redirects.len() >= MAX_REDIRECTS {
+                if redirects.len() >= max_redirects {
                     return Err(HttpError::Redirect(format!(
-                        "超过最大重定向次数（{MAX_REDIRECTS}）"
+                        "超过最大重定向次数（{max_redirects}）"
                     )));
                 }
                 let base = reqwest::Url::parse(&current_url).map_err(|e| {
@@ -719,6 +751,10 @@ mod tests {
             body: None,
             timeout: Duration::from_secs(5),
             follow_redirects: true,
+            max_redirects: 10,
+            verify_tls: true,
+            proxy: None,
+            http_version: "auto".into(),
         }
     }
 
@@ -921,6 +957,32 @@ mod tests {
             .headers
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("location") && v == "/final"));
+    }
+
+    #[test]
+    fn max_redirects_limit_is_respected() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = read_request(&mut stream);
+                let _ = stream.write_all(&raw_response(
+                    "HTTP/1.1 302 Found",
+                    &[("Location", "/loop")],
+                    b"",
+                ));
+                let _ = stream.flush();
+            }
+        });
+        let mut req = base_request(Method::Get, format!("http://{addr}/start"));
+        req.max_redirects = 1;
+        let err = send(&req).unwrap_err();
+        assert!(matches!(err, HttpError::Redirect(_)), "{err:?}");
+        assert!(err.to_string().contains("超过最大重定向次数（1）"), "{err}");
+        handle.join().unwrap();
     }
 
     #[test]

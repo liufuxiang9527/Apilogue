@@ -59,6 +59,10 @@ pub struct PreparedRequest {
     pub body: Option<Vec<u8>>,
     pub timeout: Duration,
     pub follow_redirects: bool,
+    pub max_redirects: usize,
+    pub verify_tls: bool,
+    pub proxy: Option<String>,
+    pub http_version: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -278,6 +282,19 @@ pub fn prepare(
             body,
             timeout: Duration::from_millis(timeout_ms),
             follow_redirects: request.follow_redirects,
+            max_redirects: request.max_redirects.clamp(1, 50),
+            verify_tls: request.verify_tls,
+            proxy: request
+                .proxy
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string),
+            http_version: match request.http_version.as_str() {
+                "http1" => "http1".to_string(),
+                "http2" => "http2".to_string(),
+                _ => "auto".to_string(),
+            },
         },
         warnings,
     ))
@@ -525,6 +542,30 @@ mod tests {
         assert!(warnings.is_empty());
         assert_eq!(prepared.timeout, Duration::from_millis(1500));
         assert!(!prepared.follow_redirects);
+    }
+
+    #[test]
+    fn prepare_propagates_network_settings_and_clamps_redirects() {
+        let mut req = RequestSpec::new(Method::Get, "https://example.com/");
+        req.max_redirects = 0;
+        req.verify_tls = false;
+        req.proxy = Some("  http://127.0.0.1:7890  ".into());
+        req.http_version = "http2".into();
+        let (prepared, _) = prepare(&req, &BTreeMap::new()).unwrap();
+        assert_eq!(prepared.max_redirects, 1);
+        assert!(!prepared.verify_tls);
+        assert_eq!(prepared.proxy.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(prepared.http_version, "http2");
+
+        let mut high = RequestSpec::new(Method::Get, "https://example.com/");
+        high.max_redirects = 99;
+        high.proxy = Some("   ".into());
+        high.http_version = "bogus".into();
+        let (prepared, _) = prepare(&high, &BTreeMap::new()).unwrap();
+        assert_eq!(prepared.max_redirects, 50);
+        assert!(prepared.verify_tls);
+        assert_eq!(prepared.proxy, None);
+        assert_eq!(prepared.http_version, "auto");
     }
 
     #[test]

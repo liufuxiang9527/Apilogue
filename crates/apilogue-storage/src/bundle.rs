@@ -34,6 +34,10 @@ pub struct BundleSettings {
     pub auth: AuthData,
     pub timeout_ms: u64,
     pub follow_redirects: bool,
+    pub max_redirects: u32,
+    pub verify_tls: bool,
+    pub proxy: String,
+    pub http_version: String,
     pub webdav: WebDavData,
     pub open_tabs: Vec<String>,
     pub active_request: Option<String>,
@@ -56,6 +60,10 @@ impl Default for BundleSettings {
             auth: AuthData::default(),
             timeout_ms: 30_000,
             follow_redirects: true,
+            max_redirects: 10,
+            verify_tls: true,
+            proxy: String::new(),
+            http_version: "auto".into(),
             webdav: WebDavData::default(),
             open_tabs: Vec::new(),
             active_request: None,
@@ -158,6 +166,10 @@ pub fn bundle_from_state(state: &AppStateData, options: BundleExportOptions) -> 
             auth: state.auth.clone(),
             timeout_ms: state.timeout_ms,
             follow_redirects: state.follow_redirects,
+            max_redirects: state.max_redirects,
+            verify_tls: state.verify_tls,
+            proxy: state.proxy.clone(),
+            http_version: state.http_version.clone(),
             webdav: state.webdav.clone(),
             open_tabs: state.open_tabs.clone(),
             active_request: state.active_request.clone(),
@@ -354,6 +366,10 @@ pub fn apply_bundle(
             state.auth = s.auth.clone();
             state.timeout_ms = s.timeout_ms.max(1);
             state.follow_redirects = s.follow_redirects;
+            state.max_redirects = s.max_redirects.clamp(1, 50);
+            state.verify_tls = s.verify_tls;
+            state.proxy = s.proxy.clone();
+            state.http_version = s.http_version.clone();
             state.webdav = s.webdav.clone();
             state.open_tabs = s.open_tabs.clone();
             state.active_request = s.active_request.clone();

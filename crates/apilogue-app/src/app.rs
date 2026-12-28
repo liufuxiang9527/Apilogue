@@ -673,6 +673,10 @@ fn seed_request(
         },
         timeout_ms: 30_000,
         follow_redirects: true,
+        max_redirects: 10,
+        verify_tls: true,
+        proxy: String::new(),
+        http_version: "auto".into(),
         favorite: false,
     }
 }
@@ -943,6 +947,40 @@ pub fn format_request_preview_text(preview: &RequestPreview) -> String {
         }
     }
     out
+}
+
+/// Per-request HTTP protocol preference (REQ-16).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestHttpVersion {
+    Auto,
+    Http1,
+    Http2,
+}
+
+impl RequestHttpVersion {
+    pub fn id(self) -> &'static str {
+        match self {
+            RequestHttpVersion::Auto => "auto",
+            RequestHttpVersion::Http1 => "http1",
+            RequestHttpVersion::Http2 => "http2",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RequestHttpVersion::Auto => "自动",
+            RequestHttpVersion::Http1 => "HTTP/1.1",
+            RequestHttpVersion::Http2 => "HTTP/2",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "http1" => RequestHttpVersion::Http1,
+            "http2" => RequestHttpVersion::Http2,
+            _ => RequestHttpVersion::Auto,
+        }
+    }
 }
 
 /// Built-in Postman-style dynamic variable names offered by autocomplete (ENV-06).
@@ -1229,6 +1267,12 @@ pub struct ApilogueApp {
     /// Final request preview modal (REQ-21, session only).
     pub show_request_preview: bool,
     pub request_preview: Option<RequestPreview>,
+    /// Request settings extension (REQ-16): max redirects / TLS / proxy / HTTP version.
+    pub max_redirects: u32,
+    pub max_redirects_input: Entity<InputState>,
+    pub verify_tls: bool,
+    pub proxy_input: Entity<InputState>,
+    pub http_version: RequestHttpVersion,
     /// Editable Path Variables rows (derived from `:name` in the URL path, REQ-04).
     pub path_rows: Vec<PathRow>,
     /// Editable Query Params rows (two-way synced with `url_input`).
@@ -1398,6 +1442,10 @@ impl ApilogueApp {
                 }
                 req.timeout_ms = saved.timeout_ms.max(1);
                 req.follow_redirects = saved.follow_redirects;
+                req.max_redirects = saved.max_redirects.clamp(1, 50);
+                req.verify_tls = saved.verify_tls;
+                req.proxy = saved.proxy.clone();
+                req.http_version = saved.http_version.clone();
             }
         }
         let mut open_tabs: Vec<String> = if legacy_collections {
@@ -1950,6 +1998,24 @@ impl ApilogueApp {
             .as_ref()
             .map(|r| r.follow_redirects)
             .unwrap_or(saved.follow_redirects);
+        let saved_max_redirects = initial_request
+            .as_ref()
+            .map(|r| r.max_redirects.clamp(1, 50))
+            .unwrap_or_else(|| saved.max_redirects.clamp(1, 50));
+        let saved_verify_tls = initial_request
+            .as_ref()
+            .map(|r| r.verify_tls)
+            .unwrap_or(saved.verify_tls);
+        let saved_proxy = initial_request
+            .as_ref()
+            .map(|r| r.proxy.clone())
+            .unwrap_or_else(|| saved.proxy.clone());
+        let saved_http_version = RequestHttpVersion::from_id(
+            initial_request
+                .as_ref()
+                .map(|r| r.http_version.as_str())
+                .unwrap_or(saved.http_version.as_str()),
+        );
         let auth_kind = AuthKind::from_id(&saved_auth.kind);
         let auth_location = AuthLocation::from_id(&saved_auth.api_key_in);
         let auth_token_input = cx.new(|cx| {
@@ -1981,6 +2047,16 @@ impl ApilogueApp {
             InputState::new(window, cx)
                 .default_value(saved_timeout.to_string())
                 .placeholder("30000")
+        });
+        let max_redirects_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_max_redirects.to_string())
+                .placeholder("1–50，默认 10")
+        });
+        let proxy_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_proxy.clone())
+                .placeholder("HTTP 代理，例如 http://127.0.0.1:7890（留空使用系统代理）")
         });
 
         // WebDAV configuration inputs.
@@ -2039,17 +2115,19 @@ impl ApilogueApp {
                 },
             ));
         }
-        form_subs.push(cx.subscribe_in(
-            &timeout_input,
-            window,
-            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
-                InputEvent::Change => {
-                    this.mark_dirty(cx);
-                    cx.notify();
-                }
-                _ => {}
-            },
-        ));
+        for input in [&timeout_input, &max_redirects_input, &proxy_input] {
+            form_subs.push(cx.subscribe_in(
+                input,
+                window,
+                |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                    InputEvent::Change => {
+                        this.mark_dirty(cx);
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            ));
+        }
         for input in [
             &webdav_url_input,
             &webdav_dir_input,
@@ -2323,6 +2401,11 @@ impl ApilogueApp {
             scope_probe_input,
             show_request_preview: false,
             request_preview: None,
+            max_redirects: saved_max_redirects,
+            max_redirects_input,
+            verify_tls: saved_verify_tls,
+            proxy_input,
+            http_version: saved_http_version,
             path_rows: Vec::new(),
             param_rows: Vec::new(),
             auth_kind,
@@ -2433,6 +2516,34 @@ impl ApilogueApp {
         self.follow_redirects = !self.follow_redirects;
         self.mark_dirty(cx);
         cx.notify();
+    }
+
+    pub fn max_redirects_setting(&self, cx: &App) -> (u32, Option<String>) {
+        let raw = self.max_redirects_input.read(cx).value().to_string();
+        match raw.trim().parse::<u32>() {
+            Ok(n) if (1..=50).contains(&n) => (n, None),
+            _ => (
+                self.max_redirects.clamp(1, 50),
+                Some(format!(
+                    "最大重定向次数无效（需 1–50），使用 {}",
+                    self.max_redirects.clamp(1, 50)
+                )),
+            ),
+        }
+    }
+
+    pub fn toggle_verify_tls(&mut self, cx: &mut Context<Self>) {
+        self.verify_tls = !self.verify_tls;
+        self.mark_dirty(cx);
+        cx.notify();
+    }
+
+    pub fn set_http_version(&mut self, version: RequestHttpVersion, cx: &mut Context<Self>) {
+        if self.http_version != version {
+            self.http_version = version;
+            self.mark_dirty(cx);
+            cx.notify();
+        }
     }
 
     pub fn cycle_method(&mut self, cx: &mut Context<Self>) {
@@ -2605,6 +2716,10 @@ impl ApilogueApp {
         let description = self.description_input.read(cx).value().to_string();
         let timeout_ms = self.timeout_setting(cx).0;
         let follow_redirects = self.follow_redirects;
+        let max_redirects = self.max_redirects_setting(cx).0;
+        let verify_tls = self.verify_tls;
+        let proxy = self.proxy_input.read(cx).value().to_string();
+        let http_version = self.http_version.id().to_string();
         let path_vars = self.current_path_values(cx);
         let Some(req) = request_in_mut(&mut self.collections, &id) else {
             return false;
@@ -2623,6 +2738,10 @@ impl ApilogueApp {
         req.auth = auth;
         req.timeout_ms = timeout_ms;
         req.follow_redirects = follow_redirects;
+        req.max_redirects = max_redirects;
+        req.verify_tls = verify_tls;
+        req.proxy = proxy;
+        req.http_version = http_version;
         true
     }
 
@@ -2669,6 +2788,14 @@ impl ApilogueApp {
         self.timeout_input
             .update(cx, |s, cx| s.set_value(timeout_ms.to_string(), window, cx));
         self.follow_redirects = req.follow_redirects;
+        let max_redirects = req.max_redirects.clamp(1, 50);
+        self.max_redirects = max_redirects;
+        self.max_redirects_input
+            .update(cx, |s, cx| s.set_value(max_redirects.to_string(), window, cx));
+        self.verify_tls = req.verify_tls;
+        self.proxy_input
+            .update(cx, |s, cx| s.set_value(req.proxy.clone(), window, cx));
+        self.http_version = RequestHttpVersion::from_id(&req.http_version);
         self.rebuild_param_rows_from_url(window, cx);
         self.rebuild_path_rows(&req.path_vars, window, cx);
         self.warnings.clear();
@@ -3752,6 +3879,10 @@ impl ApilogueApp {
             },
             timeout_ms: 30_000,
             follow_redirects: true,
+            max_redirects: 10,
+            verify_tls: true,
+            proxy: String::new(),
+            http_version: "auto".into(),
             favorite: false,
         });
         self.collapsed_collections.retain(|c| c != collection_id);
@@ -4747,6 +4878,10 @@ impl ApilogueApp {
             auth,
             timeout_ms: parsed.timeout_ms.unwrap_or(30_000).max(1),
             follow_redirects: parsed.follow_redirects,
+            max_redirects: 10,
+            verify_tls: true,
+            proxy: String::new(),
+            http_version: "auto".into(),
             favorite: false,
         };
 
@@ -5129,6 +5264,10 @@ impl ApilogueApp {
                 auth,
                 timeout_ms: r.timeout_ms.unwrap_or(30_000).max(1),
                 follow_redirects: r.follow_redirects,
+                max_redirects: 10,
+                verify_tls: true,
+                proxy: String::new(),
+                http_version: "auto".into(),
                 favorite: false,
             });
         }
@@ -5404,6 +5543,10 @@ impl ApilogueApp {
                     auth: state.auth.clone(),
                     timeout_ms: state.timeout_ms,
                     follow_redirects: state.follow_redirects,
+                    max_redirects: state.max_redirects.clamp(1, 50),
+                    verify_tls: state.verify_tls,
+                    proxy: state.proxy.clone(),
+                    http_version: state.http_version.clone(),
                     active_environment: state.active_environment.clone(),
                     environments: state.environments.clone(),
                     globals: state.globals.clone(),
@@ -6188,6 +6331,10 @@ impl ApilogueApp {
             },
             timeout_ms,
             follow_redirects: self.follow_redirects,
+            max_redirects: self.max_redirects_setting(cx).0,
+            verify_tls: self.verify_tls,
+            proxy: self.proxy_input.read(cx).value().trim().to_string(),
+            http_version: self.http_version.id().to_string(),
             active_environment: self.active_environment.clone(),
             environments,
             globals,
@@ -6239,6 +6386,14 @@ impl ApilogueApp {
         self.timeout_input
             .update(cx, |s, cx| s.set_value(timeout_text, window, cx));
         self.follow_redirects = snapshot.follow_redirects;
+        let max_redirects = snapshot.max_redirects.clamp(1, 50);
+        self.max_redirects = max_redirects;
+        self.max_redirects_input
+            .update(cx, |s, cx| s.set_value(max_redirects.to_string(), window, cx));
+        self.verify_tls = snapshot.verify_tls;
+        self.proxy_input
+            .update(cx, |s, cx| s.set_value(snapshot.proxy.clone(), window, cx));
+        self.http_version = RequestHttpVersion::from_id(&snapshot.http_version);
         self.environments = if snapshot.environments.is_empty() {
             default_environments()
         } else {
@@ -8367,6 +8522,10 @@ impl ApilogueApp {
             },
             timeout_ms: self.timeout_setting(cx).0,
             follow_redirects: self.follow_redirects,
+            max_redirects: self.max_redirects_setting(cx).0,
+            verify_tls: self.verify_tls,
+            proxy: self.proxy_input.read(cx).value().trim().to_string(),
+            http_version: self.http_version.id().to_string(),
             webdav: self.webdav_config(cx),
             collections: self.collections.clone(),
             open_tabs: self.open_tabs.clone(),
@@ -8475,6 +8634,10 @@ impl ApilogueApp {
             },
             timeout_ms: self.timeout_setting(cx).0,
             follow_redirects: self.follow_redirects,
+            max_redirects: self.max_redirects_setting(cx).0,
+            verify_tls: self.verify_tls,
+            proxy: self.proxy_input.read(cx).value().to_string(),
+            http_version: self.http_version.id().to_string(),
             favorite,
         }
     }
@@ -8579,6 +8742,10 @@ impl ApilogueApp {
             auth: AuthData::default(),
             timeout_ms: 30_000,
             follow_redirects: true,
+            max_redirects: 10,
+            verify_tls: true,
+            proxy: String::new(),
+            http_version: "auto".into(),
             favorite: false,
         });
         let id = new_id("req");
@@ -9657,8 +9824,16 @@ impl ApilogueApp {
             }),
         };
         let (timeout_ms, timeout_warning) = self.timeout_setting(cx);
+        let (max_redirects, max_redirects_warning) = self.max_redirects_setting(cx);
         spec.timeout_ms = Some(timeout_ms);
         spec.follow_redirects = self.follow_redirects;
+        spec.max_redirects = max_redirects as usize;
+        spec.verify_tls = self.verify_tls;
+        spec.proxy = {
+            let proxy = self.proxy_input.read(cx).value().trim().to_string();
+            if proxy.is_empty() { None } else { Some(proxy) }
+        };
+        spec.http_version = self.http_version.id().to_string();
 
         let active_cid = self.active_collection().map(|c| c.id.clone());
         let mut vars = self.variable_map_for(active_cid.as_deref(), cx);
@@ -9669,6 +9844,9 @@ impl ApilogueApp {
             }
         }
         if let Some(w) = timeout_warning {
+            pre_warnings.push(w);
+        }
+        if let Some(w) = max_redirects_warning {
             pre_warnings.push(w);
         }
         let path_values = self.current_path_values(cx);
@@ -9912,8 +10090,16 @@ impl ApilogueApp {
             }),
         };
         let (timeout_ms, timeout_warning) = self.timeout_setting(cx);
+        let (max_redirects, max_redirects_warning) = self.max_redirects_setting(cx);
         spec.timeout_ms = Some(timeout_ms);
         spec.follow_redirects = self.follow_redirects;
+        spec.max_redirects = max_redirects as usize;
+        spec.verify_tls = self.verify_tls;
+        spec.proxy = {
+            let proxy = self.proxy_input.read(cx).value().trim().to_string();
+            if proxy.is_empty() { None } else { Some(proxy) }
+        };
+        spec.http_version = self.http_version.id().to_string();
 
         let mut vars = self.variable_map_for(active_cid.as_deref(), cx);
         // Developer/demo override, e.g. point {{base_url}} at a local test server.
@@ -9926,6 +10112,9 @@ impl ApilogueApp {
 
         let mut pre_warnings = header_notes;
         if let Some(w) = timeout_warning {
+            pre_warnings.push(w);
+        }
+        if let Some(w) = max_redirects_warning {
             pre_warnings.push(w);
         }
         let path_values = self.current_path_values(cx);
@@ -13913,6 +14102,13 @@ fn execute_runner_request(
     spec.body = runner_body_from_request(&request);
     spec.timeout_ms = Some(request.timeout_ms.max(1));
     spec.follow_redirects = request.follow_redirects;
+    spec.max_redirects = request.max_redirects.clamp(1, 50) as usize;
+    spec.verify_tls = request.verify_tls;
+    spec.proxy = {
+        let p = request.proxy.trim();
+        if p.is_empty() { None } else { Some(p.to_string()) }
+    };
+    spec.http_version = request.http_version.clone();
     let mut warnings = Vec::new();
     spec.url = substitute_request_path_vars(
         &request.url,
@@ -14815,6 +15011,10 @@ mod tests {
                     },
                     timeout_ms: 12_000,
                     follow_redirects: false,
+                    max_redirects: 10,
+                    verify_tls: true,
+                    proxy: String::new(),
+                    http_version: "auto".into(),
                     favorite: false,
                 },
                 RequestData {
@@ -14844,6 +15044,10 @@ mod tests {
                     },
                     timeout_ms: 30_000,
                     follow_redirects: true,
+                    max_redirects: 10,
+                    verify_tls: true,
+                    proxy: String::new(),
+                    http_version: "auto".into(),
                     favorite: false,
                 },
             ],

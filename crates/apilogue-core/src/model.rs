@@ -133,6 +133,14 @@ pub struct RequestSpec {
     pub timeout_ms: Option<u64>,
     /// Whether 3xx redirects are followed (default `true`).
     pub follow_redirects: bool,
+    /// Maximum redirect hops followed when `follow_redirects` is true (1–50).
+    pub max_redirects: usize,
+    /// Validate TLS certificates (default `true`; REQ-16).
+    pub verify_tls: bool,
+    /// Optional per-request HTTP proxy URL, e.g. `http://127.0.0.1:7890`.
+    pub proxy: Option<String>,
+    /// `"auto"` (default) / `"http1"` / `"http2"`.
+    pub http_version: String,
 }
 
 impl RequestSpec {
@@ -144,6 +152,10 @@ impl RequestSpec {
             body: None,
             timeout_ms: None,
             follow_redirects: true,
+            max_redirects: 10,
+            verify_tls: true,
+            proxy: None,
+            http_version: "auto".to_string(),
         }
     }
 
