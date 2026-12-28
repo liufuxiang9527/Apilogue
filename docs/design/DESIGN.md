@@ -205,8 +205,8 @@
 ### 03b 代理与网络（深色 / 亮色 token）
 
 - 设置侧栏新增「代理与网络」选中项（`nav-network`，Wifi 图标）；页面标题「代理与网络」+ 说明 + 右上「系统代理 / 自定义代理」与「TLS 校验开启 / 关闭」胶囊（关闭用 Danger 样式）。
-- 左列可滚动：**全局 HTTP 代理**卡（模式 chips 选中为 `accent_soft` + Check，自定义时展开主机 / 端口 / 用户名 / 密码输入，下方状态条成功 `ok_soft` + Check 或校验失败 `warn_soft` + Alert；绕过列表输入与 10px 提示始终可见）与 **TLS / SSL 证书校验**卡（开关行默认 `panel_2` + Check + Shield；关闭后 `danger_soft` 底 + Alert 图标 + `danger_text` 警告，底部说明生效规则）。
-- 右列：**当前生效配置**卡（键值行：代理模式 / 全局代理 / 绕过列表 / TLS 校验，以及本机不同步说明）与 **规则与限制**卡（4 条 Info 图标规则说明）。状态栏在 Network 页显示 Wifi 图标 +「TLS 校验开启 / 已关闭」（关闭时 `warn_text`）与 WebDAV 同步状态。
+- 左列可滚动：**全局 HTTP 代理**卡（模式 chips 选中为 `accent_soft` + Check，自定义时展开主机 / 端口 / 用户名 / 密码输入，下方状态条成功 `ok_soft` + Check 或校验失败 `warn_soft` + Alert；绕过列表输入与 10px 提示始终可见）、**TLS / SSL 证书校验**卡（开关行默认 `panel_2` + Check + Shield；关闭后 `danger_soft` 底 + Alert 图标 + `danger_text` 警告，底部说明生效规则）与 **自定义 CA 与客户端证书（SEC-04）**卡（Lock 图标 +「SEC-04 · 本机设置」：自定义根 CA PEM 路径输入 + Secondary Folder「选择文件…」`network-ca-pick`；客户端证书（PKCS#12/PEM）路径输入 + `network-cert-pick`；客户端证书密码输入（保存时加密）；每项 10.5px 提示；底部 `panel` 信息条说明生效范围与错误不回退）。
+- 右列：**当前生效配置**卡（键值行：代理模式 / 全局代理 / 绕过列表 / TLS 校验 / 自定义 CA / 客户端证书（带密码标记），以及本机不同步说明）与 **规则与限制**卡（5 条 Info 图标规则说明，含自定义证书）。状态栏在 Network 页显示 Wifi 图标 +「TLS 校验开启 / 已关闭」（关闭时 `warn_text`）与 WebDAV 同步状态。
 - 取色全部来自 `Tokens`（`accent_soft / accent_line / ok_soft / warn_soft / danger_soft / panel_2 / panel` 等），不使用硬编码颜色。
 
 ### 03c 数据与备份（深色 / 亮色 token）

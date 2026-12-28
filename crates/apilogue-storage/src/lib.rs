@@ -380,6 +380,12 @@ pub struct NetworkSettingsData {
     /// Validate TLS certificates globally (default true); request-level toggles
     /// can still turn verification off for a single request.
     pub verify_tls: bool,
+    /// SEC-04: optional PEM bundle with custom root CA certificate(s).
+    pub ca_cert_path: String,
+    /// SEC-04: optional client certificate (PKCS#12 or combined PEM file).
+    pub client_cert_path: String,
+    /// SEC-04: password for the PKCS#12 client certificate (encrypted at rest).
+    pub client_cert_password: String,
 }
 
 impl Default for NetworkSettingsData {
@@ -392,6 +398,9 @@ impl Default for NetworkSettingsData {
             proxy_password: String::new(),
             proxy_bypass: String::new(),
             verify_tls: true,
+            ca_cert_path: String::new(),
+            client_cert_path: String::new(),
+            client_cert_password: String::new(),
         }
     }
 }
@@ -2131,14 +2140,21 @@ mod tests {
             proxy_password: "network-proxy-secret-value".into(),
             proxy_bypass: "localhost, .internal".into(),
             verify_tls: false,
+            ca_cert_path: "C:\\certs\\corp-ca.pem".into(),
+            client_cert_path: "C:\\certs\\client.p12".into(),
+            client_cert_password: "network-client-cert-secret".into(),
         };
         save_state(&dir, &state).unwrap();
         let raw = fs::read_to_string(dir.join(STATE_FILE)).unwrap();
         assert!(!raw.contains("network-proxy-secret-value"));
+        assert!(!raw.contains("network-client-cert-secret"));
         let loaded = load_state(&dir).unwrap();
         assert_eq!(loaded.network, state.network);
         assert_eq!(loaded.network.proxy_host, "127.0.0.1");
         assert!(!loaded.network.verify_tls);
+        assert_eq!(loaded.network.ca_cert_path, "C:\\certs\\corp-ca.pem");
+        assert_eq!(loaded.network.client_cert_path, "C:\\certs\\client.p12");
+        assert_eq!(loaded.network.client_cert_password, "network-client-cert-secret");
         let _ = fs::remove_dir_all(&dir);
     }
 

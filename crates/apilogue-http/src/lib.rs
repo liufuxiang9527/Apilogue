@@ -355,12 +355,129 @@ fn apply_proxy_bypass(env: &mut ProxyEnvironment, extra: Option<&str>) {
     });
 }
 
+fn non_empty_trimmed(value: &Option<String>) -> Option<&str> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+/// Whether custom TLS certificate material (SEC-04) is configured.
+fn has_custom_tls(req: &PreparedRequest) -> bool {
+    non_empty_trimmed(&req.ca_cert_path).is_some()
+        || non_empty_trimmed(&req.client_cert_path).is_some()
+}
+
+/// Load one or more root CA certificates from a PEM file (SEC-04). Every
+/// `CERTIFICATE` block is validated individually.
+fn load_ca_certificates(path: &str) -> Result<Vec<reqwest::Certificate>, HttpError> {
+    let text = std::fs::read_to_string(path).map_err(|err| {
+        HttpError::RequestBuild(format!("无法读取自定义 CA 证书文件 `{path}`：{err}"))
+    })?;
+    let start_marker = "-----BEGIN CERTIFICATE-----";
+    let end_marker = "-----END CERTIFICATE-----";
+    let mut certs = Vec::new();
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find(start_marker) {
+        let after = &rest[start..];
+        let Some(end_rel) = after.find(end_marker) else {
+            return Err(HttpError::RequestBuild(format!(
+                "自定义 CA 证书文件 `{path}` 中的 CERTIFICATE 块未闭合"
+            )));
+        };
+        let block = &after[..end_rel + end_marker.len()];
+        let cert = reqwest::Certificate::from_pem(block.as_bytes()).map_err(|err| {
+            HttpError::RequestBuild(format!("自定义 CA 证书解析失败（`{path}`）：{err}"))
+        })?;
+        certs.push(cert);
+        rest = &after[end_rel + end_marker.len()..];
+    }
+    if certs.is_empty() {
+        return Err(HttpError::RequestBuild(format!(
+            "自定义 CA 证书文件 `{path}` 中未找到 CERTIFICATE PEM 块"
+        )));
+    }
+    Ok(certs)
+}
+
+/// Split a combined PEM client bundle into certificate blocks and one PKCS#8
+/// private key block (SEC-04). Other private key formats are rejected with a
+/// helpful message because the TLS backend requires PKCS#8 here.
+fn split_client_pem(text: &str) -> Result<(String, String), String> {
+    let cert_start = "-----BEGIN CERTIFICATE-----";
+    let cert_end = "-----END CERTIFICATE-----";
+    let mut certs = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(cert_start) {
+        let after = &rest[start..];
+        let Some(end_rel) = after.find(cert_end) else {
+            return Err("客户端 PEM 中 CERTIFICATE 块未闭合".into());
+        };
+        certs.push_str(&after[..end_rel + cert_end.len()]);
+        certs.push('\n');
+        rest = &after[end_rel + cert_end.len()..];
+    }
+    if certs.is_empty() {
+        return Err("客户端 PEM 中未找到 CERTIFICATE 块".into());
+    }
+    let key_start = "-----BEGIN PRIVATE KEY-----";
+    let key_end = "-----END PRIVATE KEY-----";
+    let Some(start) = text.find(key_start) else {
+        if text.contains("-----BEGIN RSA PRIVATE KEY-----")
+            || text.contains("-----BEGIN EC PRIVATE KEY-----")
+        {
+            return Err(
+                "客户端 PEM 私钥需为 PKCS#8 格式（-----BEGIN PRIVATE KEY-----），请先转换密钥格式".into(),
+            );
+        }
+        return Err("客户端 PEM 中未找到 PKCS#8 私钥块（-----BEGIN PRIVATE KEY-----）".into());
+    };
+    let after = &text[start..];
+    let Some(end_rel) = after.find(key_end) else {
+        return Err("客户端 PEM 中 PRIVATE KEY 块未闭合".into());
+    };
+    Ok((certs, format!("{}\n", &after[..end_rel + key_end.len()])))
+}
+
+/// Load a client certificate: PKCS#12 (`.p12` / `.pfx`) with password, or a
+/// single PEM file combining certificate blocks + a PKCS#8 private key.
+fn load_client_identity(path: &str, password: &str) -> Result<reqwest::Identity, HttpError> {
+    let bytes = std::fs::read(path).map_err(|err| {
+        HttpError::RequestBuild(format!("无法读取客户端证书文件 `{path}`：{err}"))
+    })?;
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "p12" || ext == "pfx" {
+        return reqwest::Identity::from_pkcs12_der(&bytes, password).map_err(|err| {
+            HttpError::RequestBuild(format!(
+                "客户端 PKCS#12 证书加载失败（`{path}`）：{err}（请检查文件与密码）"
+            ))
+        });
+    }
+    let text = String::from_utf8(bytes).map_err(|_| {
+        HttpError::RequestBuild(format!("客户端 PEM 证书文件 `{path}` 不是有效 UTF-8 文本"))
+    })?;
+    let (cert_pem, key_pem) = split_client_pem(&text)
+        .map_err(|err| HttpError::RequestBuild(format!("客户端 PEM 证书无效（`{path}`）：{err}")))?;
+    reqwest::Identity::from_pkcs8_pem(cert_pem.as_bytes(), key_pem.as_bytes()).map_err(|err| {
+        HttpError::RequestBuild(format!("客户端 PEM 证书加载失败（`{path}`）：{err}"))
+    })
+}
+
 fn client_for(req: &PreparedRequest) -> Result<Client, HttpError> {
     let mut env = ProxyEnvironment::from_process();
     apply_proxy_bypass(&mut env, req.proxy_bypass.as_deref());
     let choice = resolve_proxy(&req.url, req.proxy.as_deref(), &env);
     let custom_http = req.http_version == "http1" || req.http_version == "http2";
-    if req.verify_tls && !custom_http && matches!(choice, ProxyChoice::System) {
+    let custom_tls = has_custom_tls(req);
+    if req.verify_tls
+        && !custom_http
+        && !custom_tls
+        && matches!(choice, ProxyChoice::System)
+    {
         return Ok(client().clone());
     }
     let mut builder = Client::builder()
@@ -371,6 +488,17 @@ fn client_for(req: &PreparedRequest) -> Result<Client, HttpError> {
         .user_agent(concat!("Apilogue/", env!("CARGO_PKG_VERSION")));
     if !req.verify_tls {
         builder = builder.danger_accept_invalid_certs(true);
+    }
+    // SEC-04: custom root CA bundle and client certificate (PKCS#12 / PEM).
+    if let Some(path) = non_empty_trimmed(&req.ca_cert_path) {
+        for cert in load_ca_certificates(path)? {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    if let Some(path) = non_empty_trimmed(&req.client_cert_path) {
+        let password = req.client_cert_password.as_deref().unwrap_or("");
+        let identity = load_client_identity(path, password)?;
+        builder = builder.identity(identity);
     }
     match choice {
         ProxyChoice::Direct => {
@@ -1042,6 +1170,9 @@ mod tests {
             proxy: None,
             proxy_bypass: None,
             http_version: "auto".into(),
+            ca_cert_path: None,
+            client_cert_path: None,
+            client_cert_password: None,
         }
     }
 
@@ -1843,6 +1974,77 @@ mod tests {
         assert_eq!(text, "ok");
         assert!(used.eq_ignore_ascii_case("utf-8"));
         assert!(!err);
+    }
+
+    #[test]
+    fn custom_tls_certificate_helpers_split_pem_and_report_errors() {
+        // PEM splitting: certificate blocks + PKCS#8 key.
+        let pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n\
+-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n";
+        let (certs, key) = split_client_pem(pem).unwrap();
+        assert!(certs.contains("BEGIN CERTIFICATE"));
+        assert!(certs.ends_with('\n'));
+        assert!(key.starts_with("-----BEGIN PRIVATE KEY-----"));
+        assert!(key.ends_with("-----END PRIVATE KEY-----\n"));
+
+        assert!(split_client_pem("no pem here").unwrap_err().contains("CERTIFICATE"));
+        let legacy_key = "-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n\
+-----BEGIN RSA PRIVATE KEY-----\nB\n-----END RSA PRIVATE KEY-----\n";
+        assert!(split_client_pem(legacy_key).unwrap_err().contains("PKCS#8"));
+        let missing_end = "-----BEGIN CERTIFICATE-----\nA\n";
+        assert!(split_client_pem(missing_end).unwrap_err().contains("未闭合"));
+        let missing_key = "-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n";
+        assert!(split_client_pem(missing_key).unwrap_err().contains("PRIVATE KEY"));
+
+        // CA loading errors.
+        let missing_ca = std::env::temp_dir().join(format!(
+            "apilogue-missing-ca-{}.pem",
+            std::process::id()
+        ));
+        let err = load_ca_certificates(missing_ca.to_string_lossy().as_ref()).unwrap_err();
+        assert!(err.to_string().contains("无法读取自定义 CA 证书文件"));
+
+        let dir = std::env::temp_dir().join(format!("apilogue-tls-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty_ca = dir.join("empty-ca.pem");
+        std::fs::write(&empty_ca, "not a cert").unwrap();
+        let err = load_ca_certificates(empty_ca.to_string_lossy().as_ref()).unwrap_err();
+        assert!(err.to_string().contains("未找到 CERTIFICATE PEM 块"));
+        let broken_ca = dir.join("broken-ca.pem");
+        std::fs::write(&broken_ca, "-----BEGIN CERTIFICATE-----\nAAAA\n").unwrap();
+        let err = load_ca_certificates(broken_ca.to_string_lossy().as_ref()).unwrap_err();
+        assert!(err.to_string().contains("未闭合"));
+
+        // Client certificate errors (PKCS#12 + PEM).
+        let p12 = dir.join("client.p12");
+        std::fs::write(&p12, b"not-a-real-p12").unwrap();
+        let err = load_client_identity(p12.to_string_lossy().as_ref(), "pw").unwrap_err();
+        assert!(err.to_string().contains("PKCS#12"));
+        let bad_pem = dir.join("client.pem");
+        std::fs::write(&bad_pem, "-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n").unwrap();
+        let err = load_client_identity(bad_pem.to_string_lossy().as_ref(), "").unwrap_err();
+        assert!(err.to_string().contains("客户端 PEM 证书无效"));
+        let err = load_client_identity(
+            dir.join("missing.p12").to_string_lossy().as_ref(),
+            "",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("无法读取客户端证书文件"));
+
+        // client_for surfaces TLS errors through HttpError::RequestBuild.
+        let mut req = base_request(Method::Get, "http://127.0.0.1:1/x".into());
+        req.ca_cert_path = Some(missing_ca.to_string_lossy().to_string());
+        assert!(has_custom_tls(&req));
+        let err = client_for(&req).unwrap_err();
+        assert!(err.to_string().contains("无法读取自定义 CA 证书文件"));
+        req.ca_cert_path = Some("   ".into());
+        assert!(!has_custom_tls(&req));
+        req.client_cert_path = Some(p12.to_string_lossy().to_string());
+        assert!(has_custom_tls(&req));
+        let err = client_for(&req).unwrap_err();
+        assert!(err.to_string().contains("PKCS#12"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

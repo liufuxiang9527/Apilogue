@@ -75,6 +75,13 @@ pub struct PreparedRequest {
     /// Comma-separated proxy bypass rules appended to `NO_PROXY` (SEC-02).
     pub proxy_bypass: Option<String>,
     pub http_version: String,
+    /// Path to a custom root CA bundle in PEM format (SEC-04).
+    pub ca_cert_path: Option<String>,
+    /// Path to a client certificate: PKCS#12 (`.p12` / `.pfx`) or a combined
+    /// PEM file with certificate blocks + one PKCS#8 private key (SEC-04).
+    pub client_cert_path: Option<String>,
+    /// Password for the PKCS#12 client certificate (SEC-04).
+    pub client_cert_password: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -313,6 +320,9 @@ pub fn prepare(
                 "http2" => "http2".to_string(),
                 _ => "auto".to_string(),
             },
+            ca_cert_path: None,
+            client_cert_path: None,
+            client_cert_password: None,
         },
         warnings,
     ))

@@ -1791,6 +1791,10 @@ pub struct ApilogueApp {
     pub network_proxy_pass_input: Entity<InputState>,
     pub network_proxy_bypass_input: Entity<InputState>,
     pub network_verify_tls: bool,
+    /// SEC-04 custom CA bundle + client certificate inputs.
+    pub network_ca_cert_input: Entity<InputState>,
+    pub network_client_cert_input: Entity<InputState>,
+    pub network_client_cert_pass_input: Entity<InputState>,
     /// DATA-12 cleanup / retention policy and editable inputs.
     pub cleanup_policy: CleanupPolicyData,
     pub cleanup_history_max_input: Entity<InputState>,
@@ -2746,6 +2750,21 @@ impl ApilogueApp {
                 .placeholder("绕过列表：localhost, .internal, 127.0.0.1")
         });
         let network_verify_tls = saved_network.verify_tls;
+        let network_ca_cert_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_network.ca_cert_path.clone())
+                .placeholder("自定义 CA 证书（PEM，可包含多个 CERTIFICATE 块）")
+        });
+        let network_client_cert_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_network.client_cert_path.clone())
+                .placeholder("客户端证书：PKCS#12（.p12/.pfx）或 PEM（证书 + PKCS#8 私钥）")
+        });
+        let network_client_cert_pass_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_network.client_cert_password.clone())
+                .placeholder("客户端证书密码（PKCS#12 可选，保存时加密）")
+        });
 
         // DATA-12 storage cleanup policy inputs.
         let saved_cleanup = saved.cleanup.normalized();
@@ -2880,6 +2899,9 @@ impl ApilogueApp {
             &network_proxy_user_input,
             &network_proxy_pass_input,
             &network_proxy_bypass_input,
+            &network_ca_cert_input,
+            &network_client_cert_input,
+            &network_client_cert_pass_input,
             &cleanup_history_max_input,
             &cleanup_snapshot_max_input,
             &cleanup_trash_max_input,
@@ -3241,6 +3263,9 @@ impl ApilogueApp {
             network_proxy_pass_input,
             network_proxy_bypass_input,
             network_verify_tls,
+            network_ca_cert_input,
+            network_client_cert_input,
+            network_client_cert_pass_input,
             cleanup_policy,
             cleanup_history_max_input,
             cleanup_snapshot_max_input,
@@ -7884,6 +7909,18 @@ impl ApilogueApp {
         request.proxy = effective_proxy.unwrap_or_default();
         request.verify_tls = request.verify_tls && network.verify_tls;
         let runner_proxy_bypass = network_proxy_bypass(&network);
+        let runner_ca_cert = {
+            let v = network.ca_cert_path.trim();
+            if v.is_empty() { None } else { Some(v.to_string()) }
+        };
+        let runner_client_cert = {
+            let v = network.client_cert_path.trim();
+            if v.is_empty() { None } else { Some(v.to_string()) }
+        };
+        let runner_client_cert_password = {
+            let v = network.client_cert_password.trim();
+            if v.is_empty() { None } else { Some(v.to_string()) }
+        };
         if let Some(warning) = proxy_warning {
             self.push_runner_log(RunnerLogKind::Info, format!("代理配置提示：{warning}"));
         }
@@ -7940,6 +7977,9 @@ impl ApilogueApp {
                 scripts_enabled,
                 save_responses,
                 runner_proxy_bypass,
+                runner_ca_cert,
+                runner_client_cert,
+                runner_client_cert_password,
             )
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -8240,7 +8280,69 @@ impl ApilogueApp {
                 .trim()
                 .to_string(),
             verify_tls: self.network_verify_tls,
+            ca_cert_path: self.network_ca_cert_input.read(cx).value().trim().to_string(),
+            client_cert_path: self
+                .network_client_cert_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
+            client_cert_password: self
+                .network_client_cert_pass_input
+                .read(cx)
+                .value()
+                .to_string(),
         }
+    }
+
+    /// SEC-04: pick a custom root CA PEM bundle for the global network settings.
+    pub fn pick_network_ca_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择自定义 CA 证书（PEM）".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let text = path.to_string_lossy().to_string();
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.network_ca_cert_input
+                        .update(cx, |state, cx| state.set_value(text, window, cx));
+                    this.persist(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// SEC-04: pick a client certificate (PKCS#12 / PEM) for network settings.
+    pub fn pick_network_client_cert_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择客户端证书（.p12 / .pfx / .pem）".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let text = path.to_string_lossy().to_string();
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.network_client_cert_input
+                        .update(cx, |state, cx| state.set_value(text, window, cx));
+                    this.persist(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn set_network_proxy_mode(&mut self, mode: NetworkProxyMode, cx: &mut Context<Self>) {
@@ -13368,6 +13470,7 @@ impl ApilogueApp {
         match apilogue_core::prepare(&spec, &vars) {
             Ok((mut prepared, mut warnings)) => {
                 warnings.extend(pre_warnings);
+                apply_network_tls(&mut prepared, &network);
                 if self.cookie_jar_enabled {
                     apply_cookie_jar_to_headers(
                         &mut prepared.headers,
@@ -13720,6 +13823,7 @@ impl ApilogueApp {
             Ok((mut prepared, mut warnings)) => {
                 warnings.extend(pre_warnings);
                 self.warnings = warnings;
+                apply_network_tls(&mut prepared, &network);
                 if self.cookie_jar_enabled {
                     apply_cookie_jar_to_headers(
                         &mut prepared.headers,
@@ -18038,6 +18142,9 @@ fn execute_runner_request(
     scripts_enabled: bool,
     save_responses: bool,
     proxy_bypass: Option<String>,
+    ca_cert_path: Option<String>,
+    client_cert_path: Option<String>,
+    client_cert_password: Option<String>,
 ) -> RunnerJobOutput {
     let mut mutations: Vec<apilogue_script::VariableMutation> = Vec::new();
     let mut logs: Vec<apilogue_script::ConsoleEntry> = Vec::new();
@@ -18181,6 +18288,9 @@ fn execute_runner_request(
     );
     let prepared = match apilogue_core::prepare(&spec, &vars) {
         Ok((mut prepared, _)) => {
+            prepared.ca_cert_path = ca_cert_path;
+            prepared.client_cert_path = client_cert_path;
+            prepared.client_cert_password = client_cert_password;
             if cookie_jar_enabled {
                 let effective_cookies: Vec<CookieData> = jar.iter().map(cookie_to_data).collect();
                 apply_cookie_jar_to_headers(
@@ -22130,6 +22240,9 @@ mod tests {
             true,
             false,
             None,
+            None,
+            None,
+            None,
         );
         let captured = server.join().expect("mock thread");
         assert!(output.result.ok, "error={:?}", output.result.error);
@@ -22270,6 +22383,9 @@ mod tests {
             true,
             false,
             None,
+            None,
+            None,
+            None,
         );
         assert!(output.result.skipped, "error={:?}", output.result.error);
         assert!(!output.result.passed());
@@ -22321,6 +22437,9 @@ mod tests {
             64 * 1024 * 1024,
             true,
             true,
+            None,
+            None,
+            None,
             None,
         );
         server.join().expect("mock thread");
@@ -22429,6 +22548,9 @@ mod tests {
             64 * 1024 * 1024,
             true,
             false,
+            None,
+            None,
+            None,
             None,
         );
         let captured = server.join().expect("mock thread");
@@ -22624,6 +22746,9 @@ mod tests {
             64 * 1024 * 1024,
             true,
             false,
+            None,
+            None,
+            None,
             None,
         );
         let seen = server.join().expect("mock server");
@@ -23134,6 +23259,9 @@ mod tests {
             proxy_password: "p@ss word:1".into(),
             proxy_bypass: " localhost, .internal ".into(),
             verify_tls: false,
+            ca_cert_path: String::new(),
+            client_cert_path: String::new(),
+            client_cert_password: String::new(),
         };
         assert_eq!(encode_proxy_userinfo("user-._~"), "user-._~");
         assert_eq!(encode_proxy_userinfo("p@ss word:1"), "p%40ss%20word%3A1");
@@ -23417,6 +23545,43 @@ mod tests {
         assert_eq!(spec.headers.len(), 1);
         assert_eq!(spec.headers[0].value, "Token manual");
         assert!(warnings.iter().any(|w| w.contains("Authorization")));
+    }
+
+    #[test]
+    fn network_tls_settings_copy_onto_prepared_request() {
+        use super::apply_network_tls;
+        use apilogue_storage::NetworkSettingsData;
+        use std::collections::BTreeMap;
+
+        let (mut prepared, _) = apilogue_core::prepare(
+            &RequestSpec::new(Method::Get, "http://127.0.0.1/tls".to_string()),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let network = NetworkSettingsData {
+            ca_cert_path: "  C:\\certs\\ca.pem  ".into(),
+            client_cert_path: " C:\\certs\\client.p12 ".into(),
+            client_cert_password: " s3cret ".into(),
+            ..NetworkSettingsData::default()
+        };
+        apply_network_tls(&mut prepared, &network);
+        assert_eq!(prepared.ca_cert_path.as_deref(), Some("C:\\certs\\ca.pem"));
+        assert_eq!(
+            prepared.client_cert_path.as_deref(),
+            Some("C:\\certs\\client.p12")
+        );
+        assert_eq!(prepared.client_cert_password.as_deref(), Some("s3cret"));
+
+        // Password is ignored when no client certificate is configured.
+        let only_ca = NetworkSettingsData {
+            ca_cert_path: "C:\\certs\\ca.pem".into(),
+            client_cert_password: "orphan".into(),
+            ..NetworkSettingsData::default()
+        };
+        apply_network_tls(&mut prepared, &only_ca);
+        assert_eq!(prepared.ca_cert_path.as_deref(), Some("C:\\certs\\ca.pem"));
+        assert_eq!(prepared.client_cert_path, None);
+        assert_eq!(prepared.client_cert_password, None);
     }
 
     #[test]
@@ -23995,6 +24160,29 @@ pub fn effective_proxy_for_request(
 }
 
 /// Global bypass list to append to `NO_PROXY` (SEC-02); empty means none.
+/// SEC-04: copy the global custom CA / client certificate settings onto a
+/// prepared request so the transport uses them when building its TLS client.
+pub fn apply_network_tls(
+    prepared: &mut apilogue_core::PreparedRequest,
+    network: &NetworkSettingsData,
+) {
+    let clean = |value: &str| {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
+    prepared.ca_cert_path = clean(&network.ca_cert_path);
+    prepared.client_cert_path = clean(&network.client_cert_path);
+    prepared.client_cert_password = if prepared.client_cert_path.is_some() {
+        clean(&network.client_cert_password)
+    } else {
+        None
+    };
+}
+
 pub fn network_proxy_bypass(network: &NetworkSettingsData) -> Option<String> {
     let bypass = network.proxy_bypass.trim();
     if bypass.is_empty() {

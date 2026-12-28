@@ -78,7 +78,8 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                                 .w_full()
                                 .gap(px(12.))
                                 .child(proxy_card(app, &t, &network, &proxy_result, cx))
-                                .child(tls_card(app, &t, cx)),
+                                .child(tls_card(app, &t, cx))
+                                .child(certs_card(app, &t, cx)),
                         ),
                 )
                 .child(
@@ -397,6 +398,124 @@ fn tls_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> Any
         .into_any_element()
 }
 
+fn certs_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    card(t)
+        .child(card_head(
+            t,
+            Ic::Lock,
+            "自定义 CA 与客户端证书",
+            "SEC-04 · 本机设置",
+        ))
+        .child(
+            col()
+                .px(px(16.))
+                .pt(px(12.))
+                .pb(px(16.))
+                .gap(px(12.))
+                .child(
+                    col()
+                        .gap(px(5.))
+                        .child(normal("自定义根 CA 证书（PEM，可选）", 11., t.text_muted))
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .child(net_input(&app.network_ca_cert_input, t, true)),
+                                )
+                                .child(
+                                    button(
+                                        t,
+                                        BtnKind::Secondary,
+                                        Some(Ic::Folder),
+                                        "选择文件…",
+                                        30.,
+                                        true,
+                                    )
+                                    .id("network-ca-pick")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.pick_network_ca_file(window, cx)
+                                    })),
+                                ),
+                        )
+                        .child(paragraph(
+                            "用于信任自签名或内部 CA 签发的 HTTPS 服务器：文件需包含一个或多个 -----BEGIN CERTIFICATE----- PEM 块；留空时仅使用系统根证书。",
+                            10.5,
+                            t.text_faint,
+                        )),
+                )
+                .child(
+                    col()
+                        .gap(px(5.))
+                        .child(normal("客户端证书（PKCS#12 / PEM，可选）", 11., t.text_muted))
+                        .child(
+                            row()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .child(net_input(&app.network_client_cert_input, t, true)),
+                                )
+                                .child(
+                                    button(
+                                        t,
+                                        BtnKind::Secondary,
+                                        Some(Ic::Folder),
+                                        "选择文件…",
+                                        30.,
+                                        true,
+                                    )
+                                    .id("network-cert-pick")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.pick_network_client_cert_file(window, cx)
+                                    })),
+                                ),
+                        )
+                        .child(paragraph(
+                            "用于双向 TLS（mTLS）：.p12 / .pfx 文件通过下方密码解密；.pem 文件需同时包含 CERTIFICATE 块与一个 PKCS#8 私钥块（-----BEGIN PRIVATE KEY-----）。",
+                            10.5,
+                            t.text_faint,
+                        )),
+                )
+                .child(
+                    col()
+                        .gap(px(5.))
+                        .child(normal("客户端证书密码（PKCS#12，可选）", 11., t.text_muted))
+                        .child(net_input(&app.network_client_cert_pass_input, t, false))
+                        .child(paragraph(
+                            "仅用于解密 PKCS#12 客户端证书；与代理密码一样在 state.json 中加密保存，界面与摘要不回显。",
+                            10.5,
+                            t.text_faint,
+                        )),
+                )
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(7.))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(t.panel)
+                        .border_1()
+                        .border_color(t.line)
+                        .child(icon(Ic::Info, t.text_faint, 12.))
+                        .child(
+                            div().flex_1().min_w(px(0.)).child(paragraph(
+                                "生效范围：主请求、最终请求预览与集合运行器（含全局 TLS 校验开启时）。自签 CA / 客户端证书仅在配置后启用，文件缺失或格式错误时发送会返回中文错误（自定义 CA 证书 / 客户端证书加载失败），不会静默降级。WebDAV 请在 WebDAV 页面单独配置 CA；pm.sendRequest 仍使用系统证书。",
+                                10.5,
+                                t.text_faint,
+                            )),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
 fn info_row(t: &Tokens, label: &'static str, value: String, value_color: Rgba) -> AnyElement {
     row()
         .items_start()
@@ -474,6 +593,42 @@ fn effective_card(
                 .child(info_row(t, "全局代理", proxy_value, proxy_color))
                 .child(info_row(t, "绕过列表", bypass_text, t.text_2))
                 .child(info_row(t, "TLS 校验", tls_text, tls_color))
+                .child(info_row(
+                    t,
+                    "自定义 CA",
+                    if network.ca_cert_path.trim().is_empty() {
+                        "未配置（使用系统根证书）".to_string()
+                    } else {
+                        format!("已配置 · {}", network.ca_cert_path.trim())
+                    },
+                    if network.ca_cert_path.trim().is_empty() {
+                        t.text_muted
+                    } else {
+                        t.accent_text
+                    },
+                ))
+                .child(info_row(
+                    t,
+                    "客户端证书",
+                    if network.client_cert_path.trim().is_empty() {
+                        "未配置".to_string()
+                    } else {
+                        format!(
+                            "已配置 · {}{}",
+                            network.client_cert_path.trim(),
+                            if network.client_cert_password.is_empty() {
+                                ""
+                            } else {
+                                "（带密码）"
+                            }
+                        )
+                    },
+                    if network.client_cert_path.trim().is_empty() {
+                        t.text_muted
+                    } else {
+                        t.accent_text
+                    },
+                ))
                 .child(div().h(px(1.)).w_full().bg(t.line))
                 .child(paragraph(
                     "这些设置仅保存在本机 state.json，不随 .apilogue 数据包或 WebDAV 同步，避免把本机代理地址 / 证书策略带到其他设备。",
@@ -485,7 +640,7 @@ fn effective_card(
 }
 
 fn rules_card(t: &Tokens) -> AnyElement {
-    let rules: [(&str, &str); 4] = [
+    let rules: [(&str, &str); 5] = [
         (
             "代理优先级",
             "请求「设置」中的 HTTP 代理 > 全局自定义代理 > HTTPS_PROXY / HTTP_PROXY / ALL_PROXY 环境变量 > 系统代理。",
@@ -501,6 +656,10 @@ fn rules_card(t: &Tokens) -> AnyElement {
         (
             "证书校验",
             "默认开启；仅建议本地调试时关闭。全局关闭会影响单次发送与集合运行器，且不会修改单个请求已保存的关闭状态。",
+        ),
+        (
+            "自定义证书",
+            "自定义 CA（PEM 多证书块）与客户端证书（PKCS#12 需密码 / PEM 需 PKCS#8 私钥 + 证书）仅对本机主请求、预览与运行器生效；加载失败直接报错，不回退为跳过校验。",
         ),
     ];
     let mut list = col().px(px(16.)).pt(px(10.)).pb(px(14.)).gap(px(10.));
@@ -521,7 +680,7 @@ fn rules_card(t: &Tokens) -> AnyElement {
         );
     }
     card(t)
-        .child(card_head(t, Ic::Info, "规则与限制", "SEC-02 / SEC-03"))
+        .child(card_head(t, Ic::Info, "规则与限制", "SEC-02 / SEC-03 / SEC-04"))
         .child(list)
         .into_any_element()
 }
