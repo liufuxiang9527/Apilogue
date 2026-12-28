@@ -296,6 +296,9 @@ pub struct WebDavData {
     /// DAV-16: optional path to a PEM root CA certificate used to verify
     /// self-signed / private WebDAV servers.
     pub ca_cert_path: String,
+    /// DAV-06: whether the first-sync merge wizard has been completed (or the
+    /// remote was initialized from an empty state). Default false.
+    pub initial_sync_confirmed: bool,
 }
 
 impl Default for WebDavData {
@@ -313,6 +316,7 @@ impl Default for WebDavData {
             conflict_policy: "newer".into(),
             allow_insecure_http: false,
             ca_cert_path: String::new(),
+            initial_sync_confirmed: false,
         }
     }
 }
@@ -922,6 +926,7 @@ mod tests {
                 conflict_policy: "newer".into(),
                 allow_insecure_http: false,
                 ca_cert_path: String::new(),
+                initial_sync_confirmed: false,
             },
             collections: vec![CollectionData {
                 id: "col-users".into(),
@@ -1668,6 +1673,7 @@ mod tests {
         assert_eq!(defaults.conflict_policy, "newer");
         assert!(!defaults.allow_insecure_http);
         assert!(defaults.ca_cert_path.is_empty());
+        assert!(!defaults.initial_sync_confirmed);
 
         // Legacy state files without the new fields keep the default scope.
         let legacy: WebDavData = serde_json::from_str(
@@ -1679,6 +1685,7 @@ mod tests {
         assert_eq!(legacy.conflict_policy, "newer");
         assert!(!legacy.allow_insecure_http);
         assert!(legacy.ca_cert_path.is_empty());
+        assert!(!legacy.initial_sync_confirmed);
 
         let custom = WebDavData {
             sync_settings: true,
@@ -1687,6 +1694,7 @@ mod tests {
             conflict_policy: "local".into(),
             allow_insecure_http: true,
             ca_cert_path: "C:/certs/root-ca.pem".into(),
+            initial_sync_confirmed: true,
             ..WebDavData::default()
         };
         let json = serde_json::to_string(&custom).unwrap();

@@ -257,6 +257,21 @@ pub enum SyncScopeItem {
     History,
 }
 
+/// First-sync merge strategy choices shown by the WebDAV wizard (DAV-06).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MergeWizardChoice {
+    Newer,
+    LocalFirst,
+    RemoteFirst,
+    KeepBoth,
+}
+
+/// Result of a bidirectional WebDAV sync task.
+enum SyncRunOutcome {
+    Done(apilogue_sync::SyncOutcome, apilogue_sync::SyncChangeSummary),
+    NeedsMergeWizard(apilogue_sync::RemoteBundle),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SyncStatus {
     Idle,
@@ -1550,6 +1565,8 @@ pub struct ApilogueApp {
     pub webdav_ca_input: Entity<InputState>,
     /// DAV-16: explicit opt-in for plain `http://` (default false = HTTPS only).
     pub webdav_allow_insecure: bool,
+    /// DAV-06: whether the first-sync merge wizard has been completed.
+    pub webdav_initial_sync_confirmed: bool,
     pub sync_direction: SyncDirection,
     /// DAV-04 WebDAV sync scope selection (persisted in `WebDavData`).
     pub sync_scope_collections: bool,
@@ -1561,6 +1578,10 @@ pub struct ApilogueApp {
     pub conflict_policy: apilogue_sync::ConflictPolicy,
     /// DAV-05 summary of the latest sync operation (session only).
     pub sync_summary: Option<apilogue_sync::SyncChangeSummary>,
+    /// DAV-06 first-sync merge wizard modal state (session only).
+    pub show_merge_wizard: bool,
+    /// Remote bundle waiting for the user's merge-strategy choice.
+    pub pending_remote_sync: Option<apilogue_sync::RemoteBundle>,
     pub sync_status: SyncStatus,
     pub sync_logs: Vec<SyncLogEntry>,
     /// Collections + saved requests shown in the sidebar tree (source of truth).
@@ -2760,6 +2781,7 @@ impl ApilogueApp {
             webdav_pass_input,
             webdav_ca_input,
             webdav_allow_insecure: saved_webdav.allow_insecure_http,
+            webdav_initial_sync_confirmed: saved_webdav.initial_sync_confirmed,
             sync_direction: SyncDirection::Both,
             sync_scope_collections: saved_webdav.sync_collections,
             sync_scope_environments: saved_webdav.sync_environments,
@@ -2770,6 +2792,8 @@ impl ApilogueApp {
                 &saved_webdav.conflict_policy,
             ),
             sync_summary: None,
+            show_merge_wizard: false,
+            pending_remote_sync: None,
             sync_status: SyncStatus::Idle,
             sync_logs: Vec::new(),
             collections,
@@ -6065,6 +6089,9 @@ impl ApilogueApp {
                     s.set_value(webdav.ca_cert_path.clone(), window, cx)
                 });
                 self.webdav_allow_insecure = webdav.allow_insecure_http;
+                self.webdav_initial_sync_confirmed = webdav.initial_sync_confirmed;
+                self.show_merge_wizard = false;
+                self.pending_remote_sync = None;
                 self.sync_scope_collections = webdav.sync_collections;
                 self.sync_scope_environments = webdav.sync_environments;
                 self.sync_scope_globals = webdav.sync_globals;
@@ -6130,6 +6157,8 @@ impl ApilogueApp {
         self.var_completion = None;
         self.show_request_preview = false;
         self.request_preview = None;
+        self.show_merge_wizard = false;
+        self.pending_remote_sync = None;
         self.show_cookies = false;
         self.show_snippets = false;
         self.confirm_dialog = None;
@@ -7103,6 +7132,7 @@ impl ApilogueApp {
             conflict_policy: self.conflict_policy.id().to_string(),
             allow_insecure_http: self.webdav_allow_insecure,
             ca_cert_path: self.webdav_ca_input.read(cx).value().trim().to_string(),
+            initial_sync_confirmed: self.webdav_initial_sync_confirmed,
         }
     }
 
@@ -7587,6 +7617,125 @@ impl ApilogueApp {
         self.push_toast(ToastTone::Info, msg, cx);
     }
 
+    /// DAV-06: persist the first-sync wizard confirmation flag without touching
+    /// the editor or draft state.
+    fn persist_initial_sync_flag(&mut self, confirmed: bool) {
+        self.webdav_initial_sync_confirmed = confirmed;
+        if let Some(mut state) = apilogue_storage::load_state(&self.data_dir) {
+            state.webdav.initial_sync_confirmed = confirmed;
+            let _ = apilogue_storage::save_state(&self.data_dir, &state);
+        }
+    }
+
+    fn mark_initial_sync_confirmed(&mut self) {
+        if self.webdav_initial_sync_confirmed {
+            return;
+        }
+        self.persist_initial_sync_flag(true);
+    }
+
+    /// Reset the first-sync wizard so the next bidirectional sync asks for a
+    /// merge strategy again (DAV-06).
+    pub fn reset_initial_sync_wizard(&mut self, cx: &mut Context<Self>) {
+        self.persist(cx);
+        self.persist_initial_sync_flag(false);
+        self.push_sync_log(
+            SyncLogLevel::Info,
+            "已重置首次同步向导；下次双向同步会重新询问合并策略",
+        );
+        cx.notify();
+    }
+
+    fn write_conflict_copy(
+        &self,
+        snapshot: &apilogue_sync::SyncSnapshot,
+    ) -> Result<PathBuf, String> {
+        let path = self
+            .data_dir
+            .join(format!("sync-conflict-{}.json", now_unix_ms()));
+        let bytes = serde_json::to_vec_pretty(snapshot).map_err(|e| e.to_string())?;
+        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        Ok(path)
+    }
+
+    /// DAV-06: apply the user's first-sync merge strategy choice.
+    pub fn resolve_merge_wizard(
+        &mut self,
+        choice: MergeWizardChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pending = self.pending_remote_sync.take();
+        self.show_merge_wizard = false;
+        match choice {
+            MergeWizardChoice::Newer => {
+                self.mark_initial_sync_confirmed();
+                self.webdav_sync(window, cx);
+            }
+            MergeWizardChoice::LocalFirst => {
+                self.mark_initial_sync_confirmed();
+                self.webdav_upload(window, cx);
+            }
+            MergeWizardChoice::RemoteFirst => {
+                self.mark_initial_sync_confirmed();
+                self.webdav_download(window, cx);
+            }
+            MergeWizardChoice::KeepBoth => {
+                let summary = apilogue_sync::SyncChangeSummary {
+                    conflicts: 1,
+                    ..Default::default()
+                };
+                self.sync_summary = Some(summary);
+                let saved = pending.map(|bundle| self.write_conflict_copy(&bundle.snapshot));
+                match saved {
+                    Some(Ok(path)) => {
+                        self.sync_status = SyncStatus::Ok("冲突 · 已保留双方副本".into());
+                        self.push_sync_log(
+                            SyncLogLevel::Info,
+                            format!(
+                                "保留双方副本：本地未改动，远端快照已保存到 {}；如需继续请分别执行「仅上传」或「仅下载」",
+                                path.display()
+                            ),
+                        );
+                        self.push_sync_log(
+                            SyncLogLevel::Info,
+                            format!("结果摘要：{}", summary.label()),
+                        );
+                    }
+                    Some(Err(err)) => {
+                        self.sync_status = SyncStatus::Error("冲突副本保存失败".into());
+                        self.push_sync_log(
+                            SyncLogLevel::Error,
+                            format!(
+                                "保留双方副本失败：无法保存远端快照（{err}），本地与远端均未改动"
+                            ),
+                        );
+                    }
+                    None => {
+                        self.sync_status = SyncStatus::Idle;
+                        self.push_sync_log(
+                            SyncLogLevel::Info,
+                            "保留双方副本：已取消，本地与远端均未改动",
+                        );
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// DAV-06: dismiss the wizard without syncing; both sides stay untouched.
+    pub fn cancel_merge_wizard(&mut self, cx: &mut Context<Self>) {
+        self.show_merge_wizard = false;
+        self.pending_remote_sync = None;
+        self.sync_status = SyncStatus::Idle;
+        self.push_sync_log(
+            SyncLogLevel::Info,
+            "已取消首次同步向导，本地与远端均未改动",
+        );
+        cx.notify();
+    }
+
     pub fn webdav_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cfg = self.webdav_config(cx);
         self.sync_status = SyncStatus::Busy("正在测试连接…".into());
@@ -7668,6 +7817,7 @@ impl ApilogueApp {
                 match result {
                     Ok((manifest, summary)) => {
                         let hash: String = manifest.sha256.chars().take(10).collect();
+                        this.mark_initial_sync_confirmed();
                         this.sync_summary = Some(summary);
                         this.push_sync_log(
                             SyncLogLevel::Up,
@@ -7717,6 +7867,7 @@ impl ApilogueApp {
                         let applied = this.apply_sync_snapshot_with_scope(
                             snapshot, scope, false, window, cx,
                         );
+                        this.mark_initial_sync_confirmed();
                         this.sync_summary = Some(summary);
                         let msg = if applied.is_empty() {
                             "下载成功 · 远端未包含所选同步范围的数据，本地保持不变".to_string()
@@ -7750,6 +7901,7 @@ impl ApilogueApp {
         let scope = self.current_sync_scope();
         let scope_label = scope.label();
         let policy = self.conflict_policy;
+        let confirmed = self.webdav_initial_sync_confirmed;
         let snapshot = self.build_sync_snapshot(cx);
         let local_mtime =
             apilogue_sync::file_modified_millis(&apilogue_storage::state_path(&self.data_dir));
@@ -7767,6 +7919,17 @@ impl ApilogueApp {
                 &snapshot,
                 scope,
             );
+            // DAV-06: when both sides already hold data and differ, the first
+            // bidirectional sync asks the user to pick a merge strategy.
+            let remote_present = remote.is_some();
+            let same_content = remote
+                .as_ref()
+                .map(|bundle| bundle.snapshot == merged)
+                .unwrap_or(true);
+            if merge_wizard_required(confirmed, remote_present, same_content) {
+                let bundle = remote.expect("checked present");
+                return Ok(SyncRunOutcome::NeedsMergeWizard(bundle));
+            }
             let outcome = apilogue_sync::sync_auto_with_remote(
                 &client,
                 &merged,
@@ -7780,106 +7943,122 @@ impl ApilogueApp {
                 }
                 _ => apilogue_sync::SyncChangeSummary::default(),
             };
-            Ok((outcome, summary))
+            Ok(SyncRunOutcome::Done(outcome, summary))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
-                    Ok((apilogue_sync::SyncOutcome::UpToDate(_), _)) => {
-                        let summary = apilogue_sync::SyncChangeSummary::default();
-                        this.sync_summary = Some(summary);
+                    Ok(SyncRunOutcome::NeedsMergeWizard(bundle)) => {
+                        this.pending_remote_sync = Some(bundle);
+                        this.show_merge_wizard = true;
+                        this.sync_status = SyncStatus::Idle;
                         this.push_sync_log(
                             SyncLogLevel::Info,
-                            format!("本地与远端一致，无需同步（范围：{scope_label}）"),
+                            "本地与远端均有数据且存在差异：请选择合并策略（首次同步向导）",
                         );
-                        this.push_sync_log(
-                            SyncLogLevel::Info,
-                            format!("结果摘要：{}", summary.label()),
-                        );
-                        this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
                     }
-                    Ok((apilogue_sync::SyncOutcome::Uploaded(manifest), summary)) => {
-                        this.sync_summary = Some(summary);
-                        this.push_sync_log(
-                            SyncLogLevel::Up,
-                            format!(
-                                "双向同步：本地较新，已上传（范围：{scope_label}，{} B）",
-                                manifest.size
-                            ),
-                        );
-                        this.push_sync_log(
-                            SyncLogLevel::Info,
-                            format!("结果摘要：{}", summary.label()),
-                        );
-                        this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
-                    }
-                    Ok((apilogue_sync::SyncOutcome::Downloaded(remote), _)) => {
-                        let local = this.build_sync_snapshot(cx);
-                        let summary =
-                            apilogue_sync::summarize_snapshot_diff(&local, &remote, scope);
-                        let applied = this.apply_sync_snapshot_with_scope(
-                            remote, scope, false, window, cx,
-                        );
-                        this.sync_summary = Some(summary);
-                        let detail = if applied.is_empty() {
-                            "远端未包含所选同步范围的数据，本地保持不变".to_string()
-                        } else {
-                            format!("已应用：{}", applied.join(" / "))
-                        };
-                        this.push_sync_log(
-                            SyncLogLevel::Down,
-                            format!("双向同步：远端较新，已下载（范围：{scope_label}）· {detail}"),
-                        );
-                        this.push_sync_log(
-                            SyncLogLevel::Info,
-                            format!("结果摘要：{}", summary.label()),
-                        );
-                        this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
-                    }
-                    Ok((apilogue_sync::SyncOutcome::ConflictKept(remote), _)) => {
-                        let summary = apilogue_sync::SyncChangeSummary {
-                            conflicts: 1,
-                            ..Default::default()
-                        };
-                        this.sync_summary = Some(summary);
-                        this.push_sync_log(
-                            SyncLogLevel::Info,
-                            format!("结果摘要：{}", summary.label()),
-                        );
-                        let path = this
-                            .data_dir
-                            .join(format!("sync-conflict-{}.json", now_unix_ms()));
-                        let saved = match serde_json::to_vec_pretty(&remote) {
-                            Ok(bytes) => std::fs::write(&path, bytes),
-                            Err(err) => Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                err,
-                            )),
-                        };
-                        match saved {
-                            Ok(_) => {
-                                this.push_sync_log(
-                                    SyncLogLevel::Info,
-                                    format!(
-                                        "冲突：本地与远端内容不同，已保留双方副本（本地保持不变，远端快照已保存到 {}）；可稍后选择「仅上传」或「仅下载」",
-                                        path.display()
-                                    ),
-                                );
-                                this.sync_status =
-                                    SyncStatus::Ok("冲突 · 已保留双方副本".into());
-                            }
-                            Err(err) => {
-                                this.push_sync_log(
-                                    SyncLogLevel::Error,
-                                    format!(
-                                        "冲突：保存远端副本失败（{err}），本地与远端均保持不变"
-                                    ),
-                                );
-                                this.sync_status = SyncStatus::Error("冲突副本保存失败".into());
+                    Ok(SyncRunOutcome::Done(outcome, summary)) => match outcome {
+                        apilogue_sync::SyncOutcome::UpToDate(_) => {
+                            let summary = apilogue_sync::SyncChangeSummary::default();
+                            this.mark_initial_sync_confirmed();
+                            this.sync_summary = Some(summary);
+                            this.push_sync_log(
+                                SyncLogLevel::Info,
+                                format!("本地与远端一致，无需同步（范围：{scope_label}）"),
+                            );
+                            this.push_sync_log(
+                                SyncLogLevel::Info,
+                                format!("结果摘要：{}", summary.label()),
+                            );
+                            this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
+                        }
+                        apilogue_sync::SyncOutcome::Uploaded(manifest) => {
+                            this.mark_initial_sync_confirmed();
+                            this.sync_summary = Some(summary);
+                            this.push_sync_log(
+                                SyncLogLevel::Up,
+                                format!(
+                                    "双向同步：本地较新，已上传（范围：{scope_label}，{} B）",
+                                    manifest.size
+                                ),
+                            );
+                            this.push_sync_log(
+                                SyncLogLevel::Info,
+                                format!("结果摘要：{}", summary.label()),
+                            );
+                            this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
+                        }
+                        apilogue_sync::SyncOutcome::Downloaded(remote) => {
+                            let local = this.build_sync_snapshot(cx);
+                            let summary =
+                                apilogue_sync::summarize_snapshot_diff(&local, &remote, scope);
+                            let applied = this.apply_sync_snapshot_with_scope(
+                                remote, scope, false, window, cx,
+                            );
+                            this.mark_initial_sync_confirmed();
+                            this.sync_summary = Some(summary);
+                            let detail = if applied.is_empty() {
+                                "远端未包含所选同步范围的数据，本地保持不变".to_string()
+                            } else {
+                                format!("已应用：{}", applied.join(" / "))
+                            };
+                            this.push_sync_log(
+                                SyncLogLevel::Down,
+                                format!("双向同步：远端较新，已下载（范围：{scope_label}）· {detail}"),
+                            );
+                            this.push_sync_log(
+                                SyncLogLevel::Info,
+                                format!("结果摘要：{}", summary.label()),
+                            );
+                            this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
+                        }
+                        apilogue_sync::SyncOutcome::ConflictKept(remote) => {
+                            let summary = apilogue_sync::SyncChangeSummary {
+                                conflicts: 1,
+                                ..Default::default()
+                            };
+                            this.sync_summary = Some(summary);
+                            this.push_sync_log(
+                                SyncLogLevel::Info,
+                                format!("结果摘要：{}", summary.label()),
+                            );
+                            let path = this
+                                .data_dir
+                                .join(format!("sync-conflict-{}.json", now_unix_ms()));
+                            let saved = match serde_json::to_vec_pretty(&remote) {
+                                Ok(bytes) => std::fs::write(&path, bytes),
+                                Err(err) => Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    err,
+                                )),
+                            };
+                            match saved {
+                                Ok(_) => {
+                                    this.mark_initial_sync_confirmed();
+                                    this.push_sync_log(
+                                        SyncLogLevel::Info,
+                                        format!(
+                                            "冲突：本地与远端内容不同，已保留双方副本（本地保持不变，远端快照已保存到 {}）；可稍后选择「仅上传」或「仅下载」",
+                                            path.display()
+                                        ),
+                                    );
+                                    this.sync_status =
+                                        SyncStatus::Ok("冲突 · 已保留双方副本".into());
+                                }
+                                Err(err) => {
+                                    this.push_sync_log(
+                                        SyncLogLevel::Error,
+                                        format!(
+                                            "冲突：保存远端副本失败（{err}），本地与远端均保持不变"
+                                        ),
+                                    );
+                                    this.sync_status =
+                                        SyncStatus::Error("冲突副本保存失败".into());
+                                }
                             }
                         }
-                    }
+                    },
                     Err(err) => {
                         let is_conflict =
                             matches!(&err, apilogue_sync::SyncError::Conflict);
@@ -10645,6 +10824,8 @@ impl ApilogueApp {
         self.var_completion = None;
         self.show_request_preview = false;
         self.request_preview = None;
+        self.show_merge_wizard = false;
+        self.pending_remote_sync = None;
         self.show_charset_menu = false;
         self.show_snapshots = false;
         self.show_compare = false;
@@ -10702,6 +10883,7 @@ impl ApilogueApp {
             || self.show_env_menu
             || self.show_env_batch
             || self.show_request_preview
+            || self.show_merge_wizard
             || self.context_menu.is_some()
             || self.response_field_menu.is_some()
             || self.rename_target.is_some()
@@ -11652,6 +11834,8 @@ impl ApilogueApp {
         self.var_completion = None;
         self.show_request_preview = false;
         self.request_preview = None;
+        self.show_merge_wizard = false;
+        self.pending_remote_sync = None;
         cx.notify();
     }
 
@@ -12113,6 +12297,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let merge_wizard_modal = if self.show_merge_wizard {
+            Some(screens::webdav::merge_wizard_modal(self, &t, cx))
+        } else {
+            None
+        };
         let confirm_modal = if self.confirm_dialog.is_some() {
             Some(screens::confirm::confirm_modal(self, &t, cx))
         } else {
@@ -12199,6 +12388,9 @@ impl Render for ApilogueApp {
                         } else if this.confirm_dialog.is_some() {
                             cx.stop_propagation();
                             this.close_confirm(cx);
+                        } else if this.show_merge_wizard {
+                            cx.stop_propagation();
+                            this.cancel_merge_wizard(cx);
                         } else if this.show_request_preview {
                             cx.stop_propagation();
                             this.close_request_preview(cx);
@@ -12343,6 +12535,9 @@ impl Render for ApilogueApp {
             root = root.child(modal);
         }
         if let Some(modal) = find_replace_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = merge_wizard_modal {
             root = root.child(modal);
         }
         if let Some(modal) = confirm_modal {
@@ -16463,6 +16658,17 @@ pub fn build_export_dotenv_text(
     (text, exported, skipped, masked)
 }
 
+/// DAV-06: whether a bidirectional sync needs the first-sync merge wizard.
+/// Empty remotes upload directly, identical content is up to date, and the
+/// wizard is shown only once until reset.
+pub fn merge_wizard_required(
+    confirmed: bool,
+    remote_present: bool,
+    same_content: bool,
+) -> bool {
+    !confirmed && remote_present && !same_content
+}
+
 /// Compare open tabs before/after applying a remote collection snapshot
 /// (DAV-21). Returns names of non-active tabs whose request content changed
 /// or disappeared. The active tab is handled by the unsaved-edit guard.
@@ -16627,7 +16833,7 @@ mod tests {
         request_data_from_pasted, export_variable_is_masked, export_variable_value,
         redact_collection_for_export, redact_sensitive_url_for_export,
         build_export_postman_environment, build_export_dotenv_text,
-        changed_open_tabs, preview_tab_names,
+        changed_open_tabs, preview_tab_names, merge_wizard_required, MergeWizardChoice,
         build_runner_html_report, build_runner_junit_report, build_runner_report,
         collection_to_postman, compose_script, curl_name_from_url, default_collections,
         default_open_tabs, describe_auth, collection_matches_filter, describe_bundle_summary,
@@ -17318,6 +17524,30 @@ mod tests {
         assert!(!APP_VERSION.is_empty());
         assert!(!APP_COMMIT.is_empty());
         assert!(!APP_BUILD_NUMBER.is_empty());
+    }
+
+    #[test]
+    fn merge_wizard_is_required_only_for_unconfirmed_divergent_remotes() {
+        // Both sides have different data and the wizard was never completed.
+        assert!(merge_wizard_required(false, true, false));
+        // Confirmed once → later syncs follow the conflict policy directly.
+        assert!(!merge_wizard_required(true, true, false));
+        // Empty remote initializes via direct upload (MKCOL + upload).
+        assert!(!merge_wizard_required(false, false, false));
+        // Identical content needs no merge choice.
+        assert!(!merge_wizard_required(false, true, true));
+        // Distinct wizard choices stay distinct (used for id routing).
+        let choices = [
+            MergeWizardChoice::Newer,
+            MergeWizardChoice::LocalFirst,
+            MergeWizardChoice::RemoteFirst,
+            MergeWizardChoice::KeepBoth,
+        ];
+        for (i, a) in choices.iter().enumerate() {
+            for (j, b) in choices.iter().enumerate() {
+                assert_eq!(i == j, a == b);
+            }
+        }
     }
 
     #[test]

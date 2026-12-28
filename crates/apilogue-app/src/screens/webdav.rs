@@ -1,7 +1,8 @@
 //! 03 · WebDAV 同步设置（真实连接测试 / 上传 / 下载 / 双向同步）
 
 use crate::app::{
-    ApilogueApp, SettingsTab, SyncDirection, SyncLogLevel, SyncScopeItem, SyncStatus,
+    ApilogueApp, MergeWizardChoice, SettingsTab, SyncDirection, SyncLogLevel, SyncScopeItem,
+    SyncStatus,
 };
 use crate::icons::{icon, Ic};
 use crate::screens::settings_common::{page_head, settings_page};
@@ -41,11 +42,16 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                         .min_h(px(0.))
                         .h_full()
                         .overflow_y_scroll()
-                        .gap(px(12.))
-                        .child(connection_card(app, &t, cx))
-                        .child(scope_card(app, &t, cx))
-                        .child(layout_card(&t))
-                        .child(same_format_tip(&t)),
+                        .child(
+                            col()
+                                .flex_none()
+                                .w_full()
+                                .gap(px(12.))
+                                .child(connection_card(app, &t, cx))
+                                .child(scope_card(app, &t, cx))
+                                .child(layout_card(&t))
+                                .child(same_format_tip(&t)),
+                        ),
                 )
                 .child(
                     col()
@@ -618,11 +624,25 @@ fn scope_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 .child(icon(Ic::Shield, t.text_faint, 13.))
                 .child(
                     div().flex_1().min_w(px(0.)).child(paragraph(
-                        "只同步勾选的模块（默认：集合 / 环境 / 全局变量；工作区设置与历史记录默认不同步）。上传时未勾选模块保留远端原值；下载时未勾选模块保留本地内容，远端缺失的模块不会清空本地；至少需勾选一项。双向同步先比较 SHA-256 内容哈希：一致则跳过；内容不同时按「冲突时」策略处理——保留较新版本按 state.json 修改时间与远端 updated_at 比较；本地优先始终上传；远端优先始终下载；保留双方副本不改动本地也不上传，把远端快照另存到数据目录 sync-conflict-*.json。WebDAV 配置、主题与缓存始终不同步。",
+                        "只同步勾选的模块（默认：集合 / 环境 / 全局变量；工作区设置与历史记录默认不同步）。上传时未勾选模块保留远端原值；下载时未勾选模块保留本地内容，远端缺失的模块不会清空本地；至少需勾选一项。双向同步先比较 SHA-256 内容哈希：一致则跳过；内容不同时按「冲突时」策略处理——保留较新版本按 state.json 修改时间与远端 updated_at 比较；本地优先始终上传；远端优先始终下载；保留双方副本不改动本地也不上传，把远端快照另存到数据目录 sync-conflict-*.json。首次双向同步遇到本地与远端均有数据且存在差异时会弹出合并策略向导。WebDAV 配置、主题与缓存始终不同步。",
                         11.,
                         t.text_muted,
                     )),
                 ),
+        )
+        .child(
+            row().justify_end().px(px(16.)).pt(px(8.)).child(
+                button(
+                    t,
+                    BtnKind::Ghost,
+                    Some(Ic::Refresh),
+                    "重新运行首次同步向导",
+                    26.,
+                    true,
+                )
+                .id("sync-wizard-reset")
+                .on_click(cx.listener(|this, _, _, cx| this.reset_initial_sync_wizard(cx))),
+            ),
         )
         .into_any_element()
 }
@@ -1030,5 +1050,301 @@ fn log_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> Any
                 .child(clear),
         )
         .child(body)
+        .into_any_element()
+}
+
+/// Format Unix milliseconds as `YYYY-MM-DD HH:MM UTC` for the sync wizard.
+fn format_remote_time(ms: u64) -> String {
+    let format =
+        time::macros::format_description!("[year]-[month]-[day] [hour]:[minute] UTC");
+    time::OffsetDateTime::from_unix_timestamp((ms / 1000) as i64)
+        .ok()
+        .and_then(|dt| dt.format(format).ok())
+        .unwrap_or_else(|| ms.to_string())
+}
+
+fn snapshot_counts(snapshot: &apilogue_sync::SyncSnapshot) -> (usize, usize, usize, usize) {
+    let requests: usize = snapshot
+        .collections
+        .iter()
+        .map(|c| c.requests.len())
+        .sum();
+    (
+        snapshot.collections.len(),
+        requests,
+        snapshot.environments.len(),
+        snapshot.globals.len(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wizard_option(
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    id: &'static str,
+    ic: Ic,
+    title: &'static str,
+    desc: &'static str,
+    choice: MergeWizardChoice,
+    recommended: bool,
+) -> AnyElement {
+    let t = *t;
+    let mut title_row = row().gap(px(6.)).child(semibold(title, 12., t.text));
+    if recommended {
+        title_row = title_row.child(pill(&t, Tone::Ok, Some(Ic::Check), "推荐"));
+    }
+    row()
+        .id(id)
+        .gap(px(10.))
+        .p(px(10.))
+        .rounded(px(9.))
+        .bg(t.panel_2)
+        .border_1()
+        .border_color(t.line)
+        .cursor_pointer()
+        .hover(move |s| s.border_color(t.accent_line).bg(t.panel_3))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.resolve_merge_wizard(choice, window, cx)
+        }))
+        .child(icon_box(ic, t.accent_text, 14., 30., 8., t.accent_soft))
+        .child(
+            col()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(2.))
+                .child(title_row)
+                .child(paragraph(desc, 10.5, t.text_muted)),
+        )
+        .child(icon(Ic::ArrowRight, t.text_faint, 13.))
+        .into_any_element()
+}
+
+/// DAV-06: first-sync wizard asking how to merge when local and remote both
+/// already hold different data.
+pub fn merge_wizard_modal(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let Some(bundle) = &app.pending_remote_sync else {
+        return div().into_any_element();
+    };
+    let local_requests: usize = app.collections.iter().map(|c| c.requests.len()).sum();
+    let local_globals = app
+        .globals
+        .iter()
+        .filter(|v| v.enabled && !v.key.trim().is_empty())
+        .count();
+    let (remote_collections, remote_requests, remote_environments, remote_globals) =
+        snapshot_counts(&bundle.snapshot);
+    let local_text = format!(
+        "{} 集合 · {} 请求 · {} 环境 · {} 全局变量",
+        app.collections.len(),
+        local_requests,
+        app.environments.len(),
+        local_globals
+    );
+    let remote_text = format!(
+        "{} 集合 · {} 请求 · {} 环境 · {} 全局变量 · 设备 {} · 更新于 {} · {} B",
+        remote_collections,
+        remote_requests,
+        remote_environments,
+        remote_globals,
+        bundle.manifest.device,
+        format_remote_time(bundle.manifest.updated_at),
+        bundle.manifest.size
+    );
+
+    let header = row()
+        .justify_between()
+        .px(px(16.))
+        .pt(px(14.))
+        .pb(px(10.))
+        .child(
+            row()
+                .gap(px(10.))
+                .child(icon_box(
+                    Ic::Cloud,
+                    t.accent_text,
+                    16.,
+                    32.,
+                    9.,
+                    t.accent_soft,
+                ))
+                .child(
+                    col()
+                        .gap(px(2.))
+                        .child(bold("首次同步 · 选择合并策略", 14., t.text))
+                        .child(normal(
+                            "本地与远端均有数据且存在差异，请选择本次同步的处理方式",
+                            11.,
+                            t.text_muted,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .id("merge-wizard-close-x")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.cancel_merge_wizard(cx)))
+                .child(icon_btn(Ic::Close, t.text_muted, 12., 24., t.panel_2)),
+        );
+
+    let info_row = |label: &'static str, ic: Ic, fg: Rgba, bg: Rgba, text: String| -> AnyElement {
+        row()
+            .gap(px(8.))
+            .child(icon_box(ic, fg, 13., 28., 8., bg))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .gap(px(2.))
+                    .child(normal(label, 10.5, t.text_faint))
+                    .child(paragraph(text, 11.5, t.text_2)),
+            )
+            .into_any_element()
+    };
+
+    let summary_card = col()
+        .mx(px(16.))
+        .gap(px(8.))
+        .p(px(10.))
+        .rounded(px(9.))
+        .bg(t.bg_2)
+        .border_1()
+        .border_color(t.line)
+        .child(info_row(
+            "本地（当前工作区）",
+            Ic::Terminal,
+            t.accent_text,
+            t.accent_soft,
+            local_text,
+        ))
+        .child(info_row(
+            "远端（服务器）",
+            Ic::Cloud,
+            t.text_2,
+            t.panel_2,
+            remote_text,
+        ))
+        .child(
+            row()
+                .gap(px(6.))
+                .child(icon(Ic::Info, t.text_faint, 11.))
+                .child(
+                    div().flex_1().min_w(px(0.)).child(paragraph(
+                        format!(
+                            "当前同步范围：{}；仅上传 / 仅下载操作不受此向导影响。",
+                            app.current_sync_scope().label()
+                        ),
+                        10.5,
+                        t.text_faint,
+                    )),
+                ),
+        );
+
+    let options = col()
+        .mx(px(16.))
+        .mt(px(12.))
+        .gap(px(6.))
+        .child(wizard_option(
+            &t,
+            cx,
+            "merge-choice-newer",
+            Ic::Refresh,
+            "按冲突策略自动同步（推荐）",
+            "默认保留较新版本（比较修改时间）；如已选择本地优先 / 远端优先 / 保留双方则按所选策略处理。",
+            MergeWizardChoice::Newer,
+            true,
+        ))
+        .child(wizard_option(
+            &t,
+            cx,
+            "merge-choice-local",
+            Ic::Upload,
+            "以本地为准（上传覆盖远端）",
+            "按当前同步范围上传本地快照；远端未勾选的模块保留原值。",
+            MergeWizardChoice::LocalFirst,
+            false,
+        ))
+        .child(wizard_option(
+            &t,
+            cx,
+            "merge-choice-remote",
+            Ic::Download,
+            "以远端为准（下载覆盖本地）",
+            "下载远端快照并按当前勾选范围应用到本地（未勾选的本地模块保持不变）。",
+            MergeWizardChoice::RemoteFirst,
+            false,
+        ))
+        .child(wizard_option(
+            &t,
+            cx,
+            "merge-choice-both",
+            Ic::Layers,
+            "保留双方副本",
+            "不改动本地也不上传，把远端快照保存为数据目录 sync-conflict-*.json；稍后可分别执行仅上传 / 仅下载。",
+            MergeWizardChoice::KeepBoth,
+            false,
+        ));
+
+    let footer = row()
+        .justify_between()
+        .gap(px(12.))
+        .px(px(16.))
+        .pt(px(12.))
+        .pb(px(14.))
+        .child(
+            div().flex_1().min_w(px(0.)).child(normal(
+                "选择后立即开始同步；取消不会改动本地或远端数据。",
+                10.5,
+                t.text_faint,
+            )),
+        )
+        .child(
+            button(&t, BtnKind::Secondary, None, "取消", 32., false)
+                .id("merge-wizard-cancel")
+                .on_click(cx.listener(|this, _, _, cx| this.cancel_merge_wizard(cx))),
+        );
+
+    div()
+        .id("merge-wizard-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x040912a6))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.cancel_merge_wizard(cx)),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| this.cancel_merge_wizard(cx)),
+        )
+        .child(
+            col()
+                .id("merge-wizard-panel")
+                .w(px(680.))
+                .rounded(px(14.))
+                .bg(t.panel)
+                .border_1()
+                .border_color(t.line)
+                .overflow_hidden()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                )
+                .child(header)
+                .child(summary_card)
+                .child(options)
+                .child(footer),
+        )
         .into_any_element()
 }
