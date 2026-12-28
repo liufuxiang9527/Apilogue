@@ -576,7 +576,7 @@ fn stat_cards(app: &ApilogueApp, t: &Tokens) -> AnyElement {
     let tests_passed: usize = app
         .runner_results
         .iter()
-        .map(|r| r.tests.iter().filter(|x| x.passed).count())
+        .map(|r| r.tests.iter().filter(|x| x.passed && !x.skipped).count())
         .sum();
     let elapsed: Vec<u64> = app
         .runner_results
@@ -733,7 +733,7 @@ fn queue_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
                     .find(|r| r.request_id == req.id);
                 let is_running = running && app.runner_running_request.as_deref() == Some(req.id.as_str());
                 let (kind, sub) = if let Some(result) = latest {
-                    let tp = result.tests.iter().filter(|x| x.passed).count();
+                    let tp = result.tests.iter().filter(|x| x.passed && !x.skipped).count();
                     let tt = result.tests.len();
                     if result.skipped {
                         (
@@ -959,7 +959,7 @@ fn fchip(t: &Tokens, label: &'static str, count: String, dot_color: Option<Rgba>
 fn result_row(t: &Tokens, result: &RunResult) -> AnyElement {
     let skipped = result.skipped;
     let pass = result.passed();
-    let tp = result.tests.iter().filter(|x| x.passed).count();
+    let tp = result.tests.iter().filter(|x| x.passed && !x.skipped).count();
     let tt = result.tests.len();
     let elapsed_text = result
         .elapsed_ms

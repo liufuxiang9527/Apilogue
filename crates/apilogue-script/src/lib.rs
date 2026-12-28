@@ -19,6 +19,37 @@ use std::time::{Duration, Instant};
 
 const PRELUDE_JS: &str = include_str!("prelude.js");
 
+/// Blank lines prepended to the user script wrapper so stack frames coming
+/// from the user script have line numbers above every prelude line (SCR-12).
+/// Keep in sync with `USER_SCRIPT_LINE_OFFSET` in `prelude.js` (padding + 2).
+pub const SCRIPT_LINE_PADDING: usize = 50_000;
+
+fn normalize_script_error_lines(error: String) -> String {
+    let mut out = String::with_capacity(error.len());
+    let mut rest = error.as_str();
+    while let Some(idx) = rest.find("eval_script:") {
+        out.push_str(&rest[..idx + "eval_script:".len()]);
+        rest = &rest[idx + "eval_script:".len()..];
+        let digits_end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if digits_end > 0 {
+            if let Ok(line) = rest[..digits_end].parse::<usize>() {
+                if line > SCRIPT_LINE_PADDING + 1 {
+                    out.push_str(&(line - SCRIPT_LINE_PADDING - 2).to_string());
+                } else {
+                    out.push_str(&rest[..digits_end]);
+                }
+            } else {
+                out.push_str(&rest[..digits_end]);
+            }
+        }
+        rest = &rest[digits_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScriptPhase {
     PreRequest,
@@ -68,6 +99,13 @@ pub struct TestResult {
     pub name: String,
     pub passed: bool,
     pub error: Option<String>,
+    /// True for `pm.test.skip(name)` entries (SCR-12).
+    #[serde(default)]
+    pub skipped: bool,
+    /// 1-based line in the user script where a failed assertion / throw
+    /// happened, when it can be derived from the QuickJS stack (SCR-12).
+    #[serde(default)]
+    pub line: Option<u32>,
 }
 
 /// A variable mutation requested by a script; `value == None` means unset.
@@ -292,7 +330,8 @@ pub fn run_script_with_options(
         // promises, timers and async `pm.test` bodies all work. The wrapper's
         // rejection is stored on the collector instead of escaping.
         let wrapped = format!(
-            "Promise.resolve().then(async () => {{\n{}\n}}).then(() => {{\n  __apilogueState._completed = true;\n}}, e => {{\n  __apilogueState.error = (e && e.message) ? (String(e.message) + (e.stack ? '\\n' + String(e.stack) : '')) : ((e && e.stack) ? String(e.stack) : String(e));\n  __apilogueState._completed = true;\n}});\n",
+            "{}\nPromise.resolve().then(async () => {{\n{}\n}}).then(() => {{\n  __apilogueState._completed = true;\n}}, e => {{\n  __apilogueState.error = (e && e.message) ? (String(e.message) + (e.stack ? '\\n' + String(e.stack) : '')) : ((e && e.stack) ? String(e.stack) : String(e));\n  __apilogueState._completed = true;\n}});\n",
+            "\n".repeat(SCRIPT_LINE_PADDING),
             script
         );
         let mut async_error = ctx.eval::<(), _>(wrapped).err().map(|e| format!("{e}"));
@@ -347,7 +386,11 @@ pub fn run_script_with_options(
             outcome.tests = raw.tests;
             outcome.logs = raw.logs;
             outcome.mutations = raw.mutations;
-            outcome.error = raw.error.filter(|e| !e.trim().is_empty()).or(async_error);
+            outcome.error = raw
+                .error
+                .filter(|e| !e.trim().is_empty())
+                .map(normalize_script_error_lines)
+                .or(async_error.map(normalize_script_error_lines));
             if raw.next_request_set {
                 outcome.next_request = Some(match raw.next_request {
                     Some(name) if !name.trim().is_empty() => {
@@ -358,7 +401,7 @@ pub fn run_script_with_options(
             }
             outcome.skip_request = raw.skip_request;
         } else if let Some(err) = async_error {
-            outcome.error = Some(err);
+            outcome.error = Some(normalize_script_error_lines(err));
         }
     });
 
@@ -1843,6 +1886,46 @@ mod tests {
         assert!(out.mutations.iter().any(|m| {
             m.scope == "globals" && m.key == "region" && m.value.as_deref() == Some("us-west")
         }));
+    }
+
+    #[test]
+    fn pm_test_skip_and_failure_line_numbers_are_collected() {
+        let out = run_script(
+            "pm.test('ok', () => { pm.expect(1).to.equal(1); });\n\
+             pm.test.skip('skipped', () => { throw new Error('never'); });\n\
+             pm.test('fails', () => {\n\
+               pm.expect(1).to.equal(2);\n\
+             });\n",
+            ScriptPhase::Tests,
+            &req(),
+            Some(&resp()),
+            &vars(),
+            3000,
+        );
+        assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
+        assert_eq!(out.tests.len(), 3, "{:?}", out.tests);
+        assert!(out.tests[0].passed && !out.tests[0].skipped);
+        assert_eq!(out.tests[0].line, None);
+        assert!(out.tests[1].passed && out.tests[1].skipped);
+        assert_eq!(out.tests[1].error, None);
+        assert_eq!(out.tests[1].line, None);
+        assert!(!out.tests[2].passed && !out.tests[2].skipped);
+        assert_eq!(out.tests[2].error.as_deref(), Some("期望 1 等于 2"));
+        assert_eq!(out.tests[2].line, Some(4), "{:?}", out.tests[2]);
+
+        // Uncaught error stacks are normalized back to user script lines.
+        let top = run_script(
+            "pm.expect(1).to.equal(2);\n",
+            ScriptPhase::Tests,
+            &req(),
+            Some(&resp()),
+            &vars(),
+            3000,
+        );
+        let err = top.error.expect("uncaught error");
+        assert!(err.contains("期望 1 等于 2"), "{err}");
+        assert!(err.contains("(eval_script:1:"), "{err}");
+        assert!(!err.contains("5000"), "{err}");
     }
 
     #[test]

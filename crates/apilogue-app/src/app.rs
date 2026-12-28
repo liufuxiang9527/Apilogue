@@ -6445,7 +6445,7 @@ impl ApilogueApp {
         let passed_asserts: usize = self
             .runner_results
             .iter()
-            .map(|r| r.tests.iter().filter(|t| t.passed).count())
+            .map(|r| r.tests.iter().filter(|t| t.passed && !t.skipped).count())
             .sum();
         let skipped_part = if skipped > 0 {
             format!(" / {skipped} 跳过")
@@ -6691,7 +6691,7 @@ impl ApilogueApp {
                 }
                 this.runner_logs.truncate(200);
                 if !result.skipped {
-                    let passed_tests = result.tests.iter().filter(|t| t.passed).count();
+                    let passed_tests = result.tests.iter().filter(|t| t.passed && !t.skipped).count();
                     let total_tests = result.tests.len();
                     let elapsed_text = result
                         .elapsed_ms
@@ -10892,6 +10892,8 @@ impl ApilogueApp {
                                         name: "Tests 脚本执行错误".into(),
                                         passed: false,
                                         error: Some(err),
+                                        skipped: false,
+                                        line: None,
                                     });
                                 }
                             }
@@ -11924,7 +11926,7 @@ fn build_runner_report(
     let tests_total: usize = results.iter().map(|r| r.tests.len()).sum();
     let tests_passed: usize = results
         .iter()
-        .map(|r| r.tests.iter().filter(|t| t.passed).count())
+        .map(|r| r.tests.iter().filter(|t| t.passed && !t.skipped).count())
         .sum();
     let elapsed: Vec<u64> = results.iter().filter_map(|r| r.elapsed_ms).collect();
     let avg_elapsed = if elapsed.is_empty() {
@@ -11957,6 +11959,8 @@ fn build_runner_report(
                 "assertions": r.tests.iter().map(|t| serde_json::json!({
                     "name": t.name,
                     "passed": t.passed,
+                    "skipped": t.skipped,
+                    "line": t.line,
                     "error": t.error,
                 })).collect::<Vec<_>>(),
                 "logs": r.logs.iter().map(|l| serde_json::json!({
@@ -12346,7 +12350,7 @@ fn build_runner_html_report(
     let tests_total: usize = results.iter().map(|r| r.tests.len()).sum();
     let tests_passed: usize = results
         .iter()
-        .map(|r| r.tests.iter().filter(|t| t.passed).count())
+        .map(|r| r.tests.iter().filter(|t| t.passed && !t.skipped).count())
         .sum();
     let elapsed_sum: u64 = results.iter().filter_map(|r| r.elapsed_ms).sum();
     let elapsed_count = results.iter().filter(|r| r.elapsed_ms.is_some()).count();
@@ -12426,7 +12430,7 @@ footer { color: #64748b; font-size: 12px; margin-top: 18px; }
     for (idx, result) in results.iter().rev().enumerate() {
         let ok = result.passed();
         let skipped = result.skipped;
-        let tests_passed = result.tests.iter().filter(|t| t.passed).count();
+        let tests_passed = result.tests.iter().filter(|t| t.passed && !t.skipped).count();
         let status = match (result.status, result.status_text.as_str()) {
             (Some(code), text) if !text.is_empty() => format!("{code} {text}"),
             (Some(code), _) => code.to_string(),
@@ -15162,6 +15166,8 @@ fn execute_runner_request(
                         name: "Tests 脚本执行错误".into(),
                         passed: false,
                         error: Some(err.clone()),
+                        skipped: false,
+                        line: None,
                     });
                     result.error = Some(format!(
                         "Tests 脚本错误：{}",
@@ -15830,6 +15836,8 @@ mod tests {
                 name: "status 200".into(),
                 passed: true,
                 error: None,
+                skipped: false,
+                line: None,
             }],
             logs: vec![apilogue_script::ConsoleEntry {
                 level: "log".into(),
@@ -15854,6 +15862,8 @@ mod tests {
                 name: "status 201".into(),
                 passed: false,
                 error: Some("期望 200 等于 201".into()),
+                skipped: false,
+                line: Some(2),
             }],
             logs: vec![],
             response: None,
@@ -15875,6 +15885,8 @@ mod tests {
         assert_eq!(value["results"][1]["request"], "创建用户");
         assert_eq!(value["results"][1]["passed"], false);
         assert_eq!(value["results"][1]["assertions"][0]["passed"], false);
+        assert_eq!(value["results"][1]["assertions"][0]["line"], 2);
+        assert_eq!(value["results"][1]["assertions"][0]["skipped"], false);
     }
 
     #[test]
@@ -15952,6 +15964,8 @@ mod tests {
                 name: "status".into(),
                 passed: true,
                 error: None,
+                skipped: false,
+                line: None,
             }],
             logs: Vec::new(),
             response: None,
@@ -15973,6 +15987,8 @@ mod tests {
                 name: "status 201".into(),
                 passed: false,
                 error: Some("期望 200 < 201 & 失败".into()),
+                skipped: false,
+                line: None,
             }],
             logs: Vec::new(),
             response: None,
@@ -19142,6 +19158,8 @@ mod tests {
             name: "Tests 脚本执行错误".into(),
             passed: false,
             error: Some("boom".into()),
+            skipped: false,
+            line: None,
         });
         assert!(runner_script_error(&tests_error));
     }

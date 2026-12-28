@@ -14,6 +14,24 @@ const __apilogue = (() => {
   const pendingTests = [];
   const timers = [];
   let timerSeq = 1;
+  // User script starts at wrapper line PADDING + 3 (lib.rs prepends 50000 blank
+  // lines plus a newline before the Promise wrapper), so the user line is
+  // `stackLine - 50002` (SCR-12).
+  const USER_SCRIPT_LINE_OFFSET = 50002;
+
+  function scriptErrorLine(err) {
+    const stack = err && err.stack ? String(err.stack) : '';
+    const re = /eval_script:(\d+):\d+/g;
+    let m;
+    while ((m = re.exec(stack))) {
+      const line = parseInt(m[1], 10);
+      if (line > USER_SCRIPT_LINE_OFFSET) {
+        const userLine = line - USER_SCRIPT_LINE_OFFSET;
+        if (userLine > 0) return userLine;
+      }
+    }
+    return null;
+  }
 
   globalThis.setTimeout = (fn, ms, ...args) => {
     const id = timerSeq++;
@@ -352,7 +370,15 @@ const __apilogue = (() => {
   /* ----------------------------- pm.test / pm.response ----------------------------- */
 
   function runTest(name, fn) {
-    const entry = { name: String(name), passed: true, error: null, _pending: false, _settled: false };
+    const entry = {
+      name: String(name),
+      passed: true,
+      skipped: false,
+      error: null,
+      line: null,
+      _pending: false,
+      _settled: false,
+    };
     const settle = (err) => {
       if (entry._settled) return;
       entry._settled = true;
@@ -360,6 +386,7 @@ const __apilogue = (() => {
       if (err) {
         entry.passed = false;
         entry.error = err && err.message ? String(err.message) : String(err);
+        entry.line = scriptErrorLine(err);
       }
     };
     state.tests.push(entry);
@@ -385,7 +412,17 @@ const __apilogue = (() => {
     }
     if (entry._pending && !entry._settled) pendingTests.push(entry);
   }
-  runTest.skip = () => {};
+  runTest.skip = (name) => {
+    state.tests.push({
+      name: String(name),
+      passed: true,
+      skipped: true,
+      error: null,
+      line: null,
+      _pending: false,
+      _settled: true,
+    });
+  };
 
   function buildResponse(r) {
     if (!r) return undefined;
@@ -2998,7 +3035,7 @@ const __apilogue = (() => {
     const legacyTests = globalThis.tests;
     if (legacyTests && typeof legacyTests === 'object' && !Array.isArray(legacyTests)) {
       for (const name of Object.keys(legacyTests)) {
-        const entry = { name: String(name), passed: true, error: null };
+        const entry = { name: String(name), passed: true, skipped: false, error: null, line: null };
         try {
           let value = legacyTests[name];
           if (typeof value === 'function') value = value();
@@ -3017,7 +3054,13 @@ const __apilogue = (() => {
       }
     }
     return JSON.stringify({
-      tests: state.tests.map((t) => ({ name: t.name, passed: t.passed, error: t.error })),
+      tests: state.tests.map((t) => ({
+        name: t.name,
+        passed: t.passed,
+        error: t.error,
+        skipped: !!t.skipped,
+        line: t.line == null ? null : t.line,
+      })),
       logs: state.logs,
       mutations: state.mutations,
       error: state.error,

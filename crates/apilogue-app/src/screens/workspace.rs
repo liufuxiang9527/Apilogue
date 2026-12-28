@@ -4425,13 +4425,19 @@ fn tests_badge(app: &ApilogueApp) -> Option<String> {
     if app.test_results.is_empty() {
         None
     } else {
-        let passed = app.test_results.iter().filter(|t| t.passed).count();
+        let passed = app
+            .test_results
+            .iter()
+            .filter(|t| t.passed && !t.skipped)
+            .count();
         Some(format!("{}/{}", passed, app.test_results.len()))
     }
 }
 
-fn test_result_chip(t: &Tokens, name: &str, passed: bool) -> AnyElement {
-    let (fg, bg, ic) = if passed {
+fn test_result_chip(t: &Tokens, name: &str, passed: bool, skipped: bool) -> AnyElement {
+    let (fg, bg, ic) = if skipped {
+        (t.text_muted, t.panel_2, Ic::ChevRight)
+    } else if passed {
         (t.ok_text, t.ok_soft, Ic::Check)
     } else {
         (t.danger_text, t.danger_soft, Ic::Close)
@@ -4454,8 +4460,13 @@ fn test_result_chip(t: &Tokens, name: &str, passed: bool) -> AnyElement {
 }
 
 fn tests_panel(app: &ApilogueApp, t: &Tokens) -> AnyElement {
-    let passed = app.test_results.iter().filter(|r| r.passed).count();
-    let failed = app.test_results.len() - passed;
+    let skipped = app.test_results.iter().filter(|r| r.skipped).count();
+    let passed = app
+        .test_results
+        .iter()
+        .filter(|r| r.passed && !r.skipped)
+        .count();
+    let failed = app.test_results.len().saturating_sub(passed + skipped);
     let mut content = col().w_full().px(px(12.)).py(px(10.)).gap(px(10.));
 
     if app.test_results.is_empty() && app.script_logs.is_empty() && app.script_error.is_none() {
@@ -4495,37 +4506,54 @@ fn tests_panel(app: &ApilogueApp, t: &Tokens) -> AnyElement {
             );
         }
         if !app.test_results.is_empty() {
-            let mut tests = col().w_full().gap(px(2.)).child(
-                row()
-                    .gap(px(8.))
-                    .pb(px(4.))
-                    .child(icon(Ic::Shield, t.text_muted, 13.))
-                    .child(semibold("测试结果", 11.5, t.text_2))
-                    .child(div().flex_1())
-                    .child(normal(format!("{passed} 通过"), 11., t.ok_text))
-                    .child(normal(
-                        format!("{failed} 失败"),
-                        11.,
-                        if failed > 0 { t.danger_text } else { t.text_faint },
-                    )),
-            );
+            let mut summary = row()
+                .gap(px(8.))
+                .pb(px(4.))
+                .child(icon(Ic::Shield, t.text_muted, 13.))
+                .child(semibold("测试结果", 11.5, t.text_2))
+                .child(div().flex_1())
+                .child(normal(format!("{passed} 通过"), 11., t.ok_text));
+            if skipped > 0 {
+                summary = summary.child(normal(format!("{skipped} 跳过"), 11., t.text_muted));
+            }
+            summary = summary.child(normal(
+                format!("{failed} 失败"),
+                11.,
+                if failed > 0 { t.danger_text } else { t.text_faint },
+            ));
+            let mut tests = col().w_full().gap(px(2.)).child(summary);
             for result in &app.test_results {
-                let (fg, ic) = if result.passed {
+                let skipped_test = result.skipped;
+                let (fg, ic) = if skipped_test {
+                    (t.text_muted, Ic::ChevRight)
+                } else if result.passed {
                     (t.ok, Ic::Check)
                 } else {
                     (t.danger, Ic::Close)
                 };
-                let mut body = col()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .gap(px(2.))
-                    .child(normal(
-                        result.name.clone(),
-                        11.5,
-                        if result.passed { t.text_2 } else { t.danger_text },
-                    ));
+                let name_color = if skipped_test {
+                    t.text_muted
+                } else if result.passed {
+                    t.text_2
+                } else {
+                    t.danger_text
+                };
+                let mut title = row()
+                    .gap(px(6.))
+                    .child(normal(result.name.clone(), 11.5, name_color));
+                if !result.passed && !skipped_test {
+                    if let Some(line) = result.line {
+                        title = title.child(normal(format!("第 {line} 行"), 10., t.text_faint));
+                    }
+                }
+                if skipped_test {
+                    title = title.child(normal("跳过", 10., t.text_faint));
+                }
+                let mut body = col().flex_1().min_w(px(0.)).gap(px(2.)).child(title);
                 if let Some(err) = &result.error {
-                    body = body.child(paragraph(err.clone(), 10.5, t.danger_text));
+                    if !skipped_test {
+                        body = body.child(paragraph(err.clone(), 10.5, t.danger_text));
+                    }
                 }
                 tests = tests.child(
                     row()
@@ -7449,10 +7477,20 @@ fn success_panel(
     if app.test_results.is_empty() {
         strip = strip.child(info_chip(&t, format!("Content-Type: {ct_short}")));
     } else {
-        let passed = app.test_results.iter().filter(|r| r.passed).count();
-        let failed = app.test_results.len() - passed;
+        let skipped = app.test_results.iter().filter(|r| r.skipped).count();
+        let passed = app
+            .test_results
+            .iter()
+            .filter(|r| r.passed && !r.skipped)
+            .count();
+        let failed = app.test_results.len().saturating_sub(passed + skipped);
         for result in app.test_results.iter().take(3) {
-            strip = strip.child(test_result_chip(&t, &result.name, result.passed));
+            strip = strip.child(test_result_chip(
+                &t,
+                &result.name,
+                result.passed,
+                result.skipped,
+            ));
         }
         if app.test_results.len() > 3 {
             strip = strip.child(normal(
@@ -7461,16 +7499,18 @@ fn success_panel(
                 t.text_faint,
             ));
         }
-        strip = strip.child(
-            row()
-                .gap(px(10.))
-                .child(normal(format!("{passed} 通过"), 11., t.text_faint))
-                .child(normal(
-                    format!("{failed} 失败"),
-                    11.,
-                    if failed > 0 { t.danger_text } else { t.text_faint },
-                )),
-        );
+        let mut counts = row()
+            .gap(px(10.))
+            .child(normal(format!("{passed} 通过"), 11., t.text_faint));
+        if skipped > 0 {
+            counts = counts.child(normal(format!("{skipped} 跳过"), 11., t.text_muted));
+        }
+        counts = counts.child(normal(
+            format!("{failed} 失败"),
+            11.,
+            if failed > 0 { t.danger_text } else { t.text_faint },
+        ));
+        strip = strip.child(counts);
     }
     strip = strip
         .child(div().flex_1())
