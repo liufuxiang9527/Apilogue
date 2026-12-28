@@ -4,7 +4,8 @@ use crate::app::{
     charset_key_label, collection_matches_filter, describe_auth, env_viewer_value,
     environment_variable_counts, favorite_first_order, folder_matches_filter,
     format_raw_headers, hex_dump, history_matches, html_preview_text, json_path_child,
-    locate_response_match, request_matches_filter, response_search_analysis, ApilogueApp,
+    locate_response_match, redact_sensitive_url, request_matches_filter,
+    response_search_analysis, ApilogueApp,
     AuthKind, AuthLocation, BodyMode, CollectionModalTab, ContextMenuTarget, DragItem,
     MainScreen, RESPONSE_CHARSET_OPTIONS, PendingAction, RenameTarget, RequestBodyKind,
     RequestHttpVersion, RequestTab, ResponseFieldCopy, ResponseState, ResponseTab,
@@ -878,7 +879,10 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
                             .child(
                                 div()
                                     .overflow_hidden()
-                                    .child(normal(entry.url.clone(), 11.5, t.text_2).truncate()),
+                                    .child(
+                                        normal(redact_sensitive_url(&entry.url), 11.5, t.text_2)
+                                            .truncate(),
+                                    ),
                             )
                             .child(sub),
                     );

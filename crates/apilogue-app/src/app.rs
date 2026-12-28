@@ -4953,10 +4953,19 @@ impl ApilogueApp {
     /// Build a cURL command for the current editor request and copy it.
     pub fn copy_curl(&mut self, cx: &mut Context<Self>) {
         let request = self.curl_request_from_editor(cx);
+        let has_credentials = curl_request_contains_credentials(&request);
         let command = apilogue_core::export_curl(&request);
         cx.write_to_clipboard(ClipboardItem::new_string(command));
         self.curl_copied = true;
-        self.push_toast(ToastTone::Success, "已复制 cURL 命令", cx);
+        if has_credentials {
+            self.push_toast(
+                ToastTone::Info,
+                "已复制 cURL 命令（含凭据，请注意分享安全）",
+                cx,
+            );
+        } else {
+            self.push_toast(ToastTone::Success, "已复制 cURL 命令", cx);
+        }
         cx.notify();
     }
 
@@ -5350,6 +5359,7 @@ impl ApilogueApp {
         };
         let collection_name = collection.name.clone();
         let request_count = collection.requests.len();
+        let has_credentials = collection_contains_credentials(&collection);
         let text = export_postman_collection(&collection_to_postman(&collection));
         let file_name = postman_collection_file_name(&collection_name);
         let directory = std::env::current_dir().unwrap_or_else(|_| self.data_dir.clone());
@@ -5359,14 +5369,27 @@ impl ApilogueApp {
                 let _ = this.update_in(cx, |this, _window, cx| {
                     match std::fs::write(&path, text.as_bytes()) {
                         Ok(_) => {
+                            let reminder = if has_credentials {
+                                "（包含凭据，请注意文件安全）"
+                            } else {
+                                ""
+                            };
                             this.collection_export_feedback = Some((
                                 true,
                                 format!(
-                                    "已导出集合「{collection_name}」（{request_count} 个请求）到 {}",
+                                    "已导出集合「{collection_name}」（{request_count} 个请求）到 {}{reminder}",
                                     path.display()
                                 ),
                             ));
-                            this.push_toast(ToastTone::Success, "已导出 Postman 集合", cx);
+                            if has_credentials {
+                                this.push_toast(
+                                    ToastTone::Info,
+                                    "已导出 Postman 集合（含凭据，请注意安全）",
+                                    cx,
+                                );
+                            } else {
+                                this.push_toast(ToastTone::Success, "已导出 Postman 集合", cx);
+                            }
                         }
                         Err(err) => {
                             this.collection_export_feedback =
@@ -6611,7 +6634,11 @@ impl ApilogueApp {
                         RunnerLog {
                             time: time.clone(),
                             kind: RunnerLogKind::Request,
-                            message: format!("{} {}", result.method, result.url),
+                            message: format!(
+                                "{} {}",
+                                result.method,
+                                redact_sensitive_url(&result.url)
+                            ),
                         },
                     );
                 }
@@ -15083,6 +15110,172 @@ fn merge_dotenv_vars(vars: &mut Vec<VariableData>, entries: &[(String, String)])
     (added, updated)
 }
 
+/// Query parameter names treated as credentials for URL display redaction
+/// (SEC-11).
+const SENSITIVE_QUERY_KEYS: &[&str] = &[
+    "token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "api_key",
+    "apikey",
+    "key",
+    "secret",
+    "client_secret",
+    "password",
+    "passwd",
+    "pwd",
+    "authorization",
+    "auth",
+    "session",
+    "sid",
+    "jwt",
+    "signature",
+    "sig",
+];
+
+fn header_name_is_sensitive(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    matches!(
+        n.as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-api-key" | "api-key"
+    ) || n.contains("token")
+        || n.contains("secret")
+        || n.contains("apikey")
+        || n.contains("api-key")
+        || n.contains("password")
+}
+
+/// Redact credentials in a URL for logs / history display (SEC-11): masks the
+/// password part of `scheme://user:pass@host` and the values of well-known
+/// sensitive query parameters (`token`, `api_key`, `password`, ...). The
+/// original URL is preserved for editing and re-sending.
+pub fn redact_sensitive_url(url: &str) -> String {
+    if url.is_empty() {
+        return String::new();
+    }
+    let mut out = url.to_string();
+    if let Some(scheme_end) = out.find("://") {
+        let authority_start = scheme_end + 3;
+        let rest = &out[authority_start..];
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at) = authority.rfind('@') {
+            let userinfo = &authority[..at];
+            if let Some(colon) = userinfo.find(':') {
+                let user = &userinfo[..colon];
+                let host = &authority[at + 1..];
+                out = format!(
+                    "{}://{}:***@{}{}",
+                    &out[..scheme_end],
+                    user,
+                    host,
+                    &rest[authority_end..]
+                );
+            }
+        }
+    }
+    if let Some((before_q, after_q)) = out.split_once('?') {
+        let (query, fragment) = match after_q.find('#') {
+            Some(i) => (&after_q[..i], &after_q[i..]),
+            None => (after_q, ""),
+        };
+        let mut changed = false;
+        let parts: Vec<String> = query
+            .split('&')
+            .map(|pair| {
+                if let Some((key, value)) = pair.split_once('=') {
+                    if SENSITIVE_QUERY_KEYS.contains(&key.trim().to_ascii_lowercase().as_str()) {
+                        changed = true;
+                        if value.is_empty() {
+                            return format!("{key}=");
+                        }
+                        return format!("{key}=***");
+                    }
+                } else if SENSITIVE_QUERY_KEYS.contains(&pair.trim().to_ascii_lowercase().as_str()) {
+                    changed = true;
+                    return format!("{pair}=***");
+                }
+                pair.to_string()
+            })
+            .collect();
+        if changed {
+            out = format!("{before_q}?{}{fragment}", parts.join("&"));
+        }
+    }
+    out
+}
+
+/// Whether a generated cURL command carries credentials (SEC-11 reminder).
+pub fn curl_request_contains_credentials(request: &apilogue_core::CurlRequest) -> bool {
+    if request.basic_auth.is_some() {
+        return true;
+    }
+    if redact_sensitive_url(&request.url) != request.url {
+        return true;
+    }
+    request
+        .headers
+        .iter()
+        .any(|h| header_name_is_sensitive(&h.name))
+}
+
+fn auth_data_has_literal_credentials(auth: &AuthData) -> bool {
+    [&auth.token, &auth.password, &auth.api_key_value]
+        .iter()
+        .any(|v| {
+            let t = v.trim();
+            !t.is_empty() && !(t.starts_with("{{") && t.ends_with("}}"))
+        })
+}
+
+fn header_value_has_literal_secret(value: &str) -> bool {
+    let mut rest = value.trim();
+    let lower = rest.to_ascii_lowercase();
+    for prefix in ["bearer ", "basic ", "token "] {
+        if lower.starts_with(prefix) {
+            rest = rest[prefix.len()..].trim();
+            break;
+        }
+    }
+    !rest.is_empty() && !(rest.starts_with("{{") && rest.ends_with("}}"))
+}
+
+/// Whether exporting a collection to Postman JSON would include literal
+/// credentials (auth values, secret variables, sensitive query params/headers).
+pub fn collection_contains_credentials(collection: &CollectionData) -> bool {
+    if auth_data_has_literal_credentials(&collection.auth) {
+        return true;
+    }
+    if collection
+        .variables
+        .iter()
+        .any(|v| v.secret && !v.value.trim().is_empty())
+    {
+        return true;
+    }
+    for req in &collection.requests {
+        if auth_data_has_literal_credentials(&req.auth) {
+            return true;
+        }
+        if redact_sensitive_url(&req.url) != req.url {
+            return true;
+        }
+        for line in req.headers_text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if header_name_is_sensitive(name) && header_value_has_literal_secret(value) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn history_matches(entry: &HistoryEntry, query: &str) -> bool {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
@@ -15188,8 +15381,9 @@ mod tests {
         ensure_import_folder, env_viewer_value, environment_variable_counts,
         execute_runner_request, expand_variable_references, favorite_first_order,
         detect_variable_completion, filter_variable_completions, format_request_preview_text,
-        apply_runner_var_baseline, parse_script_memory_limit_mb, parse_script_timeout_ms,
-        postman_script_compat, request_variable_names, resolve_runner_next,
+        apply_runner_var_baseline, collection_contains_credentials,
+        curl_request_contains_credentials, parse_script_memory_limit_mb, parse_script_timeout_ms,
+        postman_script_compat, redact_sensitive_url, request_variable_names, resolve_runner_next,
         resolve_scope_precedence, runner_script_error, saved_runner_response,
         template_variable_names, variable_counts, RequestPreview,
         RunnerAdvance, RunnerVarBaseline, RUNNER_SAVED_BODY_LIMIT, VariableCompletionItem,
@@ -15841,6 +16035,80 @@ mod tests {
             ..failed.clone()
         };
         assert!(!runner_should_retry(&skipped, 1, 2));
+    }
+
+    #[test]
+    fn sensitive_url_redaction_and_credential_reminders() {
+        assert_eq!(
+            redact_sensitive_url(
+                "https://user:pass@example.com/a?token=abc&x=1&api_key=xyz#frag"
+            ),
+            "https://user:***@example.com/a?token=***&x=1&api_key=***#frag"
+        );
+        assert_eq!(
+            redact_sensitive_url("https://example.com/users?id=1&page=2"),
+            "https://example.com/users?id=1&page=2"
+        );
+        assert_eq!(
+            redact_sensitive_url(
+                "http://example.com/?Access_Token=abc&empty=&flag&password="
+            ),
+            "http://example.com/?Access_Token=***&empty=&flag&password="
+        );
+        assert_eq!(redact_sensitive_url("https://example.com/path"), "https://example.com/path");
+        assert_eq!(redact_sensitive_url(""), "");
+
+        let mut curl = apilogue_core::CurlRequest::default();
+        assert!(!curl_request_contains_credentials(&curl));
+        curl.headers.push(KeyValue::new("Accept", "application/json"));
+        assert!(!curl_request_contains_credentials(&curl));
+        curl.headers.push(KeyValue::new("Authorization", "Bearer secret"));
+        assert!(curl_request_contains_credentials(&curl));
+        let mut curl_basic = apilogue_core::CurlRequest::default();
+        curl_basic.basic_auth = Some(("alice".into(), "s3cret".into()));
+        assert!(curl_request_contains_credentials(&curl_basic));
+        let mut curl_query = apilogue_core::CurlRequest::default();
+        curl_query.url = "https://example.com/?access_token=abc".into();
+        assert!(curl_request_contains_credentials(&curl_query));
+
+        let mut collection = CollectionData {
+            id: "c".into(),
+            name: "col".into(),
+            ..Default::default()
+        };
+        assert!(!collection_contains_credentials(&collection));
+        let mut request = RequestData {
+            id: "r".into(),
+            name: "r".into(),
+            method: "GET".into(),
+            url: "https://example.com/users?id=1".into(),
+            ..Default::default()
+        };
+        collection.requests.push(request.clone());
+        assert!(!collection_contains_credentials(&collection));
+        request.auth.token = "literal-token".into();
+        collection.requests = vec![request.clone()];
+        assert!(collection_contains_credentials(&collection));
+        request.auth.token = "{{token}}".into();
+        request.headers_text = "Authorization: Bearer {{token}}".into();
+        collection.requests = vec![request.clone()];
+        assert!(!collection_contains_credentials(&collection));
+        request.headers_text = "X-Api-Key: literal-key".into();
+        collection.requests = vec![request.clone()];
+        assert!(collection_contains_credentials(&collection));
+        request.headers_text.clear();
+        request.url = "https://example.com/users?api_key=abc".into();
+        collection.requests = vec![request];
+        assert!(collection_contains_credentials(&collection));
+        collection.requests.clear();
+        collection.variables.push(VariableData {
+            key: "API_SECRET".into(),
+            value: "shh".into(),
+            description: String::new(),
+            secret: true,
+            enabled: true,
+        });
+        assert!(collection_contains_credentials(&collection));
     }
 
     #[test]
