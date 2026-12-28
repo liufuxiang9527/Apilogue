@@ -448,11 +448,67 @@ pub struct Manifest {
     pub size: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConnectionInfo {
     pub status: u16,
     /// Whether the remote directory already exists.
     pub exists: bool,
+    /// `Server` response header (server type / software), if reported.
+    pub server: Option<String>,
+    /// WebDAV compliance classes from the `DAV` header (`1`, `2`, `3`,
+    /// `access-control`, ...). Class 2 means locking support.
+    pub dav_classes: Vec<String>,
+    /// Methods advertised by `OPTIONS` (`Allow` header), uppercased.
+    pub allow_methods: Vec<String>,
+    /// Whether an `ETag` header was observed on the PROPFIND/OPTIONS response.
+    pub etag: bool,
+}
+
+impl ConnectionInfo {
+    /// WebDAV class 2 compliance implies LOCK / UNLOCK support.
+    pub fn supports_locking(&self) -> bool {
+        self.dav_classes.iter().any(|class| class == "2")
+    }
+
+    /// Whether the server's `Allow` header advertises `method` (uppercase).
+    pub fn supports_method(&self, method: &str) -> bool {
+        self.allow_methods
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(method))
+    }
+
+    /// Compact human-readable capability summary (DAV-02) for logs and the
+    /// WebDAV capabilities card.
+    pub fn summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(server) = &self.server {
+            parts.push(format!("服务器 {server}"));
+        }
+        parts.push(format!(
+            "DAV {}",
+            if self.dav_classes.is_empty() {
+                "未声明".to_string()
+            } else {
+                self.dav_classes.join(" / ")
+            }
+        ));
+        if !self.allow_methods.is_empty() {
+            parts.push(format!("允许方法 {}", self.allow_methods.join(", ")));
+        }
+        parts.push(format!(
+            "锁定 {}",
+            if self.supports_locking() {
+                "支持"
+            } else {
+                "未声明"
+            }
+        ));
+        parts.push(format!(
+            "ETag {}",
+            if self.etag { "已观测" } else { "未声明" }
+        ));
+        parts.join(" · ")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -601,6 +657,50 @@ fn device_name() -> String {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "unknown".to_string())
+}
+
+fn header_text(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)?
+        .to_str()
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Parse a `DAV` header such as `1, 2` or `1 2 access-control` into unique
+/// lowercase compliance classes (DAV-02).
+fn parse_dav_header(value: Option<&reqwest::header::HeaderValue>) -> Vec<String> {
+    let Some(raw) = value.and_then(|v| v.to_str().ok()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for token in raw
+        .split([',', ' ', '\t'])
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let token = token.to_ascii_lowercase();
+        if !out.contains(&token) {
+            out.push(token);
+        }
+    }
+    out
+}
+
+/// Parse an `Allow` header into unique uppercase HTTP method names.
+fn parse_allow_header(value: Option<&reqwest::header::HeaderValue>) -> Vec<String> {
+    let Some(raw) = value.and_then(|v| v.to_str().ok()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for token in raw.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let token = token.to_ascii_uppercase();
+        if !out.contains(&token) {
+            out.push(token);
+        }
+    }
+    out
 }
 
 fn map_transport(e: reqwest::Error) -> SyncError {
@@ -811,28 +911,50 @@ impl WebDavClient {
     }
 
     /// Probe `<remote_dir>/` with PROPFIND Depth: 0.
-    /// 200/207 → directory exists; 404 → server reachable but directory missing.
+    /// 200/207 → directory exists (then an OPTIONS probe reads server type,
+    /// DAV compliance classes, allowed methods and ETag support — DAV-02);
+    /// 404 → server reachable but directory missing; 401/403 → auth failure.
     pub fn test_connection(&self) -> Result<ConnectionInfo, SyncError> {
         let url = self.url_for(&[], true)?;
         let method = Method::from_bytes(b"PROPFIND")
             .map_err(|e| SyncError::Config(format!("无法构造 PROPFIND：{e}")))?;
         let body = r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>"#;
         let resp = self.send_with_retry(
-            self.request(method, url)
+            self.request(method, url.clone())
                 .header("Depth", "0")
                 .header(CONTENT_TYPE, "application/xml; charset=utf-8")
                 .body(body),
         )?;
         let status = resp.status().as_u16();
+        let mut info = ConnectionInfo {
+            status,
+            exists: matches!(status, 200 | 207),
+            server: header_text(resp.headers(), "server"),
+            dav_classes: parse_dav_header(resp.headers().get("dav")),
+            allow_methods: Vec::new(),
+            etag: resp.headers().contains_key("etag"),
+        };
         match status {
-            200 | 207 => Ok(ConnectionInfo {
-                status,
-                exists: true,
-            }),
-            404 => Ok(ConnectionInfo {
-                status,
-                exists: false,
-            }),
+            200 | 207 => {
+                // Many servers only advertise DAV classes / Allow on OPTIONS;
+                // failures there never fail the connection test itself.
+                if let Ok(options) = self.send_with_retry(self.request(Method::OPTIONS, url)) {
+                    if (200..300).contains(&options.status().as_u16()) {
+                        if info.server.is_none() {
+                            info.server = header_text(options.headers(), "server");
+                        }
+                        for class in parse_dav_header(options.headers().get("dav")) {
+                            if !info.dav_classes.contains(&class) {
+                                info.dav_classes.push(class);
+                            }
+                        }
+                        info.allow_methods = parse_allow_header(options.headers().get("allow"));
+                        info.etag = info.etag || options.headers().contains_key("etag");
+                    }
+                }
+                Ok(info)
+            }
+            404 => Ok(info),
             401 | 403 => Err(SyncError::Auth),
             other => Err(SyncError::Status {
                 action: "测试连接",
@@ -1162,10 +1284,31 @@ mod tests {
                             "PROPFIND" => {
                                 let key = format!("{}/", path.trim_end_matches('/'));
                                 if dirs.lock().unwrap().contains(&key) {
-                                    respond(&mut stream, "207 Multi-Status", &[], b"<multistatus/>");
+                                    respond(
+                                        &mut stream,
+                                        "207 Multi-Status",
+                                        &[
+                                            ("Server", "ApilogueMockDAV/1.0"),
+                                            ("DAV", "1, 2"),
+                                            ("ETag", "\"dir-v1\""),
+                                        ],
+                                        b"<multistatus/>",
+                                    );
                                 } else {
                                     respond(&mut stream, "404 Not Found", &[], b"");
                                 }
+                            }
+                            "OPTIONS" => {
+                                respond(
+                                    &mut stream,
+                                    "200 OK",
+                                    &[
+                                        ("Server", "ApilogueMockDAV/1.0"),
+                                        ("DAV", "1, 2"),
+                                        ("Allow", "OPTIONS, PROPFIND, MKCOL, PUT, GET, HEAD"),
+                                    ],
+                                    b"",
+                                );
                             }
                             "MKCOL" => {
                                 let key = format!("{}/", path.trim_end_matches('/'));
@@ -1384,6 +1527,54 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
             WebDavClient::new(&config("file:///tmp/dav", "a", "b")).err(),
             Some(SyncError::Config(_))
         ));
+    }
+
+    #[test]
+    fn dav_and_allow_headers_are_parsed() {
+        assert_eq!(
+            parse_dav_header(Some(&"1, 2, access-control".parse().unwrap())),
+            vec!["1", "2", "access-control"]
+        );
+        assert_eq!(
+            parse_dav_header(Some(&"1 2 1".parse().unwrap())),
+            vec!["1", "2"]
+        );
+        assert!(parse_dav_header(None).is_empty());
+        assert_eq!(
+            parse_allow_header(Some(&"options, PROPFIND, put, propfind".parse().unwrap())),
+            vec!["OPTIONS", "PROPFIND", "PUT"]
+        );
+        assert!(parse_allow_header(None).is_empty());
+    }
+
+    #[test]
+    fn connection_test_reports_server_and_dav_capabilities() {
+        let dav = spawn_mock_dav(false);
+        let client = WebDavClient::new(&config(&dav.base_url, "", "")).unwrap();
+        let missing = client.test_connection().unwrap();
+        assert_eq!(missing.status, 404);
+        assert!(!missing.exists);
+        assert!(missing.server.is_none());
+        assert!(missing.dav_classes.is_empty());
+
+        upload(&client, &sample_snapshot("caps")).unwrap();
+        let info = client.test_connection().unwrap();
+        assert_eq!(info.status, 207);
+        assert!(info.exists);
+        assert_eq!(info.server.as_deref(), Some("ApilogueMockDAV/1.0"));
+        assert_eq!(info.dav_classes, vec!["1".to_string(), "2".to_string()]);
+        assert!(info.supports_locking());
+        assert!(info.supports_method("PROPFIND"));
+        assert!(info.supports_method("MKCOL"));
+        assert!(info.supports_method("PUT"));
+        assert!(info.supports_method("GET"));
+        assert!(!info.supports_method("LOCK"));
+        assert!(info.etag);
+        let summary = info.summary();
+        assert!(summary.contains("服务器 ApilogueMockDAV/1.0"), "{summary}");
+        assert!(summary.contains("DAV 1 / 2"), "{summary}");
+        assert!(summary.contains("锁定 支持"), "{summary}");
+        assert!(summary.contains("ETag 已观测"), "{summary}");
     }
 
     #[test]

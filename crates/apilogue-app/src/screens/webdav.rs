@@ -62,7 +62,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                         .h_full()
                         .gap(px(12.))
                         .child(status_card(app, &t, cx))
-                        .child(caps_card(&t))
+                        .child(caps_card(app, &t))
                         .child(log_card(app, &t, cx)),
                 ),
         );
@@ -928,7 +928,7 @@ fn summary_strip(t: &Tokens, summary: apilogue_sync::SyncChangeSummary) -> AnyEl
         .into_any_element()
 }
 
-fn caps_card(t: &Tokens) -> AnyElement {
+fn caps_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
     let cap = |label: &'static str| -> Div {
         row()
             .flex_none()
@@ -941,6 +941,37 @@ fn caps_card(t: &Tokens) -> AnyElement {
             .child(mono(label, 10.5, t.ok_text, FontWeight::MEDIUM))
     };
 
+    let detected: AnyElement = match &app.sync_connection_info {
+        Some(info) => row()
+            .items_start()
+            .gap(px(6.))
+            .mx(px(16.))
+            .pb(px(12.))
+            .child(icon(Ic::Cloud, t.accent_text, 11.))
+            .child(
+                div().flex_1().min_w(px(0.)).child(paragraph(
+                    format!("最近检测（HTTP {}）：{}", info.status, info.summary()),
+                    10.,
+                    t.text_muted,
+                )),
+            )
+            .into_any_element(),
+        None => row()
+            .items_start()
+            .gap(px(6.))
+            .mx(px(16.))
+            .pb(px(12.))
+            .child(icon(Ic::Info, t.text_faint, 11.))
+            .child(
+                div().flex_1().min_w(px(0.)).child(paragraph(
+                    "尚未检测服务器能力：点击「测试连接」获取服务器类型、DAV 类、允许方法、锁定与 ETag 支持。",
+                    10.,
+                    t.text_faint,
+                )),
+            )
+            .into_any_element(),
+    };
+
     card(t)
         .child(card_head(t, Ic::Shield, "同步客户端能力", "Basic Auth · HTTPS 校验"))
         .child(
@@ -949,7 +980,7 @@ fn caps_card(t: &Tokens) -> AnyElement {
                 .gap(px(6.))
                 .px(px(16.))
                 .pt(px(9.))
-                .pb(px(14.))
+                .pb(px(10.))
                 .child(cap("PROPFIND"))
                 .child(cap("MKCOL"))
                 .child(cap("PUT"))
@@ -957,6 +988,7 @@ fn caps_card(t: &Tokens) -> AnyElement {
                 .child(cap("SHA-256"))
                 .child(cap("429 重试")),
         )
+        .child(detected)
         .into_any_element()
 }
 

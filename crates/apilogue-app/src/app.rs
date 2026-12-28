@@ -1578,6 +1578,8 @@ pub struct ApilogueApp {
     pub conflict_policy: apilogue_sync::ConflictPolicy,
     /// DAV-05 summary of the latest sync operation (session only).
     pub sync_summary: Option<apilogue_sync::SyncChangeSummary>,
+    /// DAV-02 latest connection test result (server type / DAV capabilities).
+    pub sync_connection_info: Option<apilogue_sync::ConnectionInfo>,
     /// DAV-06 first-sync merge wizard modal state (session only).
     pub show_merge_wizard: bool,
     /// Remote bundle waiting for the user's merge-strategy choice.
@@ -2792,6 +2794,7 @@ impl ApilogueApp {
                 &saved_webdav.conflict_policy,
             ),
             sync_summary: None,
+            sync_connection_info: None,
             show_merge_wizard: false,
             pending_remote_sync: None,
             sync_status: SyncStatus::Idle,
@@ -7749,14 +7752,19 @@ impl ApilogueApp {
             let _ = this.update_in(cx, |this, _window, cx| {
                 match result {
                     Ok(info) => {
+                        let summary = info.summary();
                         let msg = if info.exists {
-                            format!("连接成功 · 远端目录已存在（HTTP {}）", info.status)
+                            format!(
+                                "连接成功 · 远端目录已存在（HTTP {}）· {summary}",
+                                info.status
+                            )
                         } else {
                             format!(
-                                "连接成功 · 远端目录尚未创建（HTTP {}），上传时自动创建",
+                                "连接成功 · 远端目录尚未创建（HTTP {}），上传时自动创建 · {summary}",
                                 info.status
                             )
                         };
+                        this.sync_connection_info = Some(info);
                         this.push_sync_log(SyncLogLevel::Ok, msg);
                         this.sync_status = SyncStatus::Ok("连接成功".into());
                     }
