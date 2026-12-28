@@ -68,7 +68,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                         .h_full()
                         .gap(px(12.))
                         .child(usage_card(app, &t, &policy))
-                        .child(files_card(app, &t))
+                        .child(files_card(app, &t, cx))
                         .child(notes_card(&t)),
                 ),
         );
@@ -1230,7 +1230,11 @@ fn files_row(t: &Tokens, label: &'static str, value: String) -> AnyElement {
         .into_any_element()
 }
 
-fn files_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
+fn files_card(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
     let state_size = std::fs::metadata(apilogue_storage::state_path(&app.data_dir))
         .map(|meta| meta.len())
         .unwrap_or(0);
@@ -1253,12 +1257,37 @@ fn files_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
     let backup_count = list_backup_files(&backup_dir).len();
     let backup_size = readable_bytes(dir_size(&backup_dir));
     card(t)
-        .child(card_head(
-            t,
-            Ic::Folder,
-            "文件与目录",
-            "本机数据",
-        ))
+        .child(
+            row()
+                .justify_between()
+                .px(px(16.))
+                .pt(px(12.))
+                .gap(px(8.))
+                .child(
+                    row()
+                        .gap(px(7.))
+                        .child(icon(Ic::Folder, t.text_muted, 14.))
+                        .child(bold("文件与目录", 12.5, t.text)),
+                )
+                .child(
+                    row()
+                        .id("data-copy-structure")
+                        .h(px(24.))
+                        .px(px(8.))
+                        .gap(px(5.))
+                        .rounded(px(6.))
+                        .bg(t.panel_2)
+                        .border_1()
+                        .border_color(t.line)
+                        .cursor_pointer()
+                        .hover(move |s| s.border_color(t.accent_line))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.copy_data_directory_structure(cx)
+                        }))
+                        .child(icon(Ic::Copy, t.text_faint, 11.))
+                        .child(normal("复制结构说明", 10.5, t.text_muted)),
+                ),
+        )
         .child(
             col()
                 .px(px(16.))
@@ -1297,7 +1326,7 @@ fn files_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
                 ))
                 .child(div().w_full().h(px(1.)).bg(t.line))
                 .child(paragraph(
-                    "清理策略只裁剪 state.json 中对应列表与当前会话日志；草稿 / 布局 / Git 镜像 / 崩溃日志文件不会自动删除，可在导入页或系统文件管理器中处理。",
+                    "清理策略仅裁剪 state.json 列表与会话日志，其他文件不自动删除；结构与迁移见 docs/DATA_DIRECTORY.md。",
                     10.5,
                     t.text_faint,
                 )),

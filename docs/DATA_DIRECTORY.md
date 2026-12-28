@@ -1,0 +1,99 @@
+# 数据目录结构与迁移（DATA-13）
+
+本文档记录 Apilogue 本地数据目录的解析规则、完整文件结构、文件命名、写入格式、备份方式与整目录迁移步骤。需求见 `docs/FEATURES.md` 的 `DATA-10` / `DATA-11` / `DATA-12` / `DATA-13`。
+
+## 1. 数据目录解析顺序
+
+启动时按以下优先级确定本次生效的数据目录（`apilogue-storage` 的 `default_data_dir_with_mode()`）：
+
+1. **环境变量 `APILOGUE_DATA_DIR`**（非空时）：测试、脚本与截图使用；重启后仍最高优先。
+2. **便携模式**：可执行文件同目录存在标记文件 `apilogue.portable` → 使用 `<exe_dir>/data`。
+3. **自定义目录**：平台默认目录下的 `data-location.json` 指向路径（设置 → 数据与备份 → 更改数据目录 时写入）。
+4. **平台默认目录**：
+   - Windows：`%APPDATA%\Apilogue`
+   - macOS / Linux：`~/.apilogue`（或环境回退 `.apilogue`）
+
+路径支持空格与中文；文件读写全部使用 UTF-8（`state.json` / 数据包等 JSON 文件不带 BOM，换行统一为 `\n`）。
+
+## 2. 目录结构
+
+以 Windows 默认目录 `C:\Users\<用户>\AppData\Roaming\Apilogue\` 为例：
+
+```text
+Apilogue/
+├── state.json                         # 主状态（集合/请求/环境/全局变量/历史/快照/回收站/Cookie/设置）
+├── draft.json                         # 当前未保存请求的自动草稿（保存成功后自动删除；Auth 字段加密）
+├── layout.json                        # 工作区布局（侧栏宽度、折叠状态、侧栏页签；与请求编辑解耦）
+├── instance.lock                      # 单实例独占写锁文件（进程退出后保留空文件）
+├── instance.json                      # 当前写锁持有者元数据 {"pid": 1234, "acquired_at_ms": 179...}
+├── crash.log                          # 最近一次崩溃的 panic 报告（存在崩溃时才有）
+├── crash.pending                      # 待提示崩溃标记（启动提示后自动删除）
+├── credentials.key                    # 仅非 Windows 平台：ring AES-256-GCM 凭据密钥（Unix 0600）
+├── response-preview.<ext>             # 图片响应预览临时文件（png / jpg / gif / webp，按需生成）
+├── sync-conflict-<unix_ms>.json       # WebDAV 冲突保留副本（保留较新冲突 / 首次同步选择保留双方时写出）
+├── backups/                           # 自动 / 手动备份目录（DATA-05）
+│   └── apilogue-backup-YYYYMMDD-HHMMSS[-N].apilogue
+└── git/                               # Git 友好镜像目录（AUTO-04，可关闭）
+    ├── collections/
+    │   └── <sanitized-id>.json        # 每个集合一个文件（脱敏）
+    ├── environments/
+    │   └── <sanitized-id>.json        # 每个环境一个文件（Secret 值清空）
+    ├── globals.json                   # 全局变量数组（Secret 值清空）
+    ├── manifest.json                  # 无时间戳清单（格式 / 版本 / 文件列表）
+    └── README.md                      # 镜像说明
+```
+
+平台默认目录下还可能存在：
+
+- `data-location.json`：仅在设置中选择了自定义数据目录时写入，内容 `{ "data_dir": "<绝对路径>" }`，用于下次启动定位自定义目录。
+- 可执行文件同目录的 `apilogue.portable`：启用便携模式时由「启用便携模式」写入（内容 `portable`）；数据随程序保存在 `<exe_dir>/data/`。
+
+## 3. 文件说明与命名规则
+
+| 文件 / 目录 | 写入方与写入时机 | 命名与格式 | 说明 |
+|---|---|---|---|
+| `state.json` | 每次保存（Ctrl+S、发送请求、修改环境 / 设置、切换清理策略等） | 稳定 pretty JSON：2 空格缩进、结构体固定字段顺序、`\n` 换行、单个结尾换行 | 写入前按清理策略裁剪历史 / 快照 / 回收站；凭据字段加密为 `enc:v1:<base64>`；`schema_version` 当前为 `1`，旧字段由 `serde(default)` 兼容 |
+| `draft.json` | 请求编辑器任意输入变更时（`mark_dirty`）写入；显式保存 / 丢弃后删除 | 同上稳定 JSON；`request.auth` 加密 | 只保留最后编辑的请求；下次启动自动恢复并标记未保存 |
+| `layout.json` | 折叠集合 / 文件夹、调整侧栏宽度、切换侧栏页签时 | 同上稳定 JSON | 独立于 `state.json`，拖拽 / 折叠不会触发请求保存或清空草稿 |
+| `state.json` 内 `history[].timestamp_ms` / `snapshots[].saved_at_ms` | 发送请求 / 保存快照时写入 Unix 毫秒 | 旧版记录为 `0` | 清理策略按天数清理时不会删除时间戳为 `0` 的旧记录 |
+| `instance.lock` / `instance.json` | 启动获取写锁时 / 正常退出释放时删除 `instance.json` | `instance.json` 为稳定 JSON `{ pid, acquired_at_ms }` | 第二实例无法获取锁时以只读模式启动，不写入任何本地文件；文件随进程退出释放 |
+| `backups/apilogue-backup-<stamp>[-N].apilogue` | 开启自动备份后按间隔触发、点击「立即备份」；每次写入后按保留数量清理最旧文件 | UTC 时间戳 `YYYYMMDD-HHMMSS`；同一秒重复备份追加 `-2`、`-3`…；文件为 `.apilogue` 配置数据包（稳定 JSON） | 默认包含历史、不包含凭据；开启「包含凭据」才写入明文凭据；可用导入页「配置数据包」恢复 |
+| `git/collections/<id>.json` 等 | 开启「Git 友好存储」后每次保存 | 文件名按集合 / 环境 id 转小写白名单 `[a-z0-9._-]`、非法或空回退 `unnamed`、截断 80 字符、大小写冲突追加 `-2`；全部 2 空格缩进 + `\n` | 仅单向生成（不回写），凭据 / Secret / 敏感头 / URL 敏感参数已脱敏；不进入 `.apilogue` 或 WebDAV 同步 |
+| `crash.log` | 全局 panic hook | 纯文本：时间戳（Unix ms）/ Message / Location / Backtrace | 只保留最近一次；关于页可查看大小并导出诊断报告 |
+| `sync-conflict-<unix_ms>.json` | WebDAV 冲突策略为「保留较新」遇到冲突且内容不同，或首次同步向导选择「保留双方副本」 | Unix 毫秒时间戳 + `.json`，内容为远端快照 pretty JSON | 不自动清理，可手动删除或作为参考合并 |
+| `credentials.key` | 非 Windows 首次加密凭据时生成 | 32 字节随机密钥 | 与 `state.json` 必须一起迁移，否则加密凭据无法解密（Windows 使用当前用户 DPAPI，无需该文件） |
+
+### 写入安全
+
+- 所有 JSON 文件通过 `atomic_write` 写入：同目录隐藏临时文件 `.<文件名>.tmp` → `fsync` → 原子 rename；写入失败会清理临时文件，不会留下半截 JSON。
+- `state.json` 损坏时应用启动仍可继续（忽略损坏文件并按默认状态启动，不覆盖原文件直到下次保存）。
+- 清理策略（DATA-12）只裁剪 `state.json` 内列表与会话日志；除 `backups/` 自动按保留数量轮转外，不会自动删除 `draft.json` / `layout.json` / `git/` / `crash.log` / `sync-conflict-*.json`。
+
+## 4. 备份方式
+
+1. **配置数据包 `.apilogue`（IO-10 / IO-11）**：导入页「配置数据包」卡片可导出全部或勾选历史 / 凭据，默认剔除字面量凭据与 Secret 变量值；可 Merge / Copy / Replace 导入恢复。
+2. **自动备份（DATA-05）**：数据与备份页开启后，每次保存时若距上次备份超过间隔，就在 `backups/` 写入一份 `.apilogue` 备份并保留最近 `max_files` 份；「立即备份」不受开关与间隔限制。
+3. **Git 友好镜像（AUTO-04）**：开启后 `git/` 下为脱敏、稳定排序的分文件 JSON，可直接纳入仓库版本管理。
+4. **整目录快照**：关闭应用后直接复制整个数据目录（见下节），作为最完整的离线备份。
+
+## 5. 整目录迁移（直接复制目录即可）
+
+1. 在旧机器退出 Apilogue（确保 `state.json` 写入完成并释放 `instance.lock`）。
+2. 复制整个数据目录（含 `state.json`、`layout.json`、`backups/`、`git/` 等）到新机器。
+   - Windows → 非 Windows 迁移时，加密凭据（Auth Token / 密码 / Secret 变量 / WebDAV 密码 / 代理密码 / 客户端证书密码 / Cookie 值）由旧系统 DPAPI 加密，无法在新系统解密：请先在导入页重新填写，或使用不含凭据的 `.apilogue` 数据包迁移后重新录入凭据。
+   - 非 Windows → 非 Windows 迁移时必须同时复制 `credentials.key`。
+3. 在新机器任选一种方式指向该目录：
+   - 启动后在 设置 → 数据与备份 →「更改数据目录…」选择复制后的目录（会再复制一份到所选目录并写入 `data-location.json`）；或
+   - 直接把复制目录放到平台默认位置（Windows `%APPDATA%\Apilogue`）；或
+   - 便携模式：把程序放到新目录，在同目录创建 `apilogue.portable`（或在数据与备份页点击「启用便携模式」），并将复制内容放到 `<exe_dir>/data/`；或
+   - 启动时设置环境变量 `APILOGUE_DATA_DIR=<该目录>`。
+4. 启动后检查集合、环境、历史数量与备份目录；如同时迁移了 `instance.lock` / `instance.json` 可删除（应用会自动重建），避免旧 PID 元数据造成误解。
+
+> 不要直接复制包含 `sync-conflict-*.json` 的文件当作配置使用；它们是参考副本，需要手动合并或删除。
+
+## 6. 相关入口
+
+- 设置 → 数据与备份：当前目录、模式、清理策略、自动备份、数据目录结构复制（`data-copy-structure`）、手动清空、用量统计（DATA-10 / DATA-12 / DATA-05）。
+- 设置 → 代理与网络：代理 / TLS / 自定义 CA 与客户端证书（SEC-02 / SEC-03 / SEC-04，仅本机 `state.json`）。
+- 设置 → WebDAV 同步：同步范围 / 冲突策略 / 自签 CA（DAV-04 / DAV-09 / DAV-16）。
+- 关于页：本地数据目录、Git 友好存储开关、崩溃诊断导出（UX-16 / DATA-08）。

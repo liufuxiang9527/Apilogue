@@ -8621,6 +8621,15 @@ impl ApilogueApp {
         );
     }
 
+    /// DATA-13: copy a Markdown summary of the data directory layout / backup
+    /// rules to the clipboard.
+    pub fn copy_data_directory_structure(&mut self, cx: &mut Context<Self>) {
+        let text = data_directory_structure_markdown(&self.data_dir);
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.push_toast(ToastTone::Success, "已复制数据目录结构说明", cx);
+        cx.notify();
+    }
+
     /// DATA-11: try to take the exclusive instance write lock for `data_dir`.
     fn acquire_instance_lock(&mut self) -> bool {
         match apilogue_storage::InstanceLock::acquire(&self.data_dir) {
@@ -23585,6 +23594,30 @@ mod tests {
     }
 
     #[test]
+    fn data_directory_structure_markdown_lists_files_and_migration_rules() {
+        use super::data_directory_structure_markdown;
+        let text =
+            data_directory_structure_markdown(std::path::Path::new("C:/data/Ap 目录"));
+        for key in [
+            "C:/data/Ap 目录",
+            "state.json",
+            "draft.json",
+            "layout.json",
+            "instance.lock / instance.json",
+            "credentials.key",
+            "backups/apilogue-backup-YYYYMMDD-HHMMSS[-N].apilogue",
+            "git/collections/<sanitized-id>.json",
+            "sync-conflict-<unix_ms>.json",
+            "原子写入",
+            "enc:v1:",
+            "DPAPI",
+            "docs/DATA_DIRECTORY.md",
+        ] {
+            assert!(text.contains(key), "missing {key} in structure summary");
+        }
+    }
+
+    #[test]
     fn history_redaction_strips_body_only_for_sensitive_headers_when_enabled() {
         use super::redact_history_request;
         use apilogue_storage::{FormFieldData, RequestData};
@@ -24226,6 +24259,34 @@ pub fn parse_cleanup_limit(
 
 /// Maximum response-body characters stored in one saved example (MOCK-01).
 pub const RESPONSE_EXAMPLE_BODY_LIMIT: usize = 20_000;
+
+/// DATA-13: Markdown summary of the data directory layout, naming and backup
+/// rules (mirrors `docs/DATA_DIRECTORY.md`, copied from the Data & Backup page).
+pub fn data_directory_structure_markdown(data_dir: &Path) -> String {
+    format!(
+        "# Apilogue 数据目录结构\n\n\
+当前数据目录：`{}`\n\n\
+```text\n\
+state.json                              主状态（集合/请求/环境/历史/快照/回收站/Cookie/设置）\n\
+draft.json                              未保存请求草稿（保存后删除，Auth 加密）\n\
+layout.json                             侧栏宽度/折叠状态/页签（布局独立落盘）\n\
+instance.lock / instance.json           单实例独占写锁与持有者 PID 元数据\n\
+crash.log / crash.pending               最近崩溃报告与待提示标记\n\
+credentials.key                         仅非 Windows：AES-256-GCM 凭据密钥\n\
+response-preview.<ext>                  图片响应临时预览（png/jpg/gif/webp）\n\
+sync-conflict-<unix_ms>.json            WebDAV 冲突保留副本\n\
+backups/apilogue-backup-YYYYMMDD-HHMMSS[-N].apilogue   自动/手动配置备份（UTC 时间戳，同秒追加 -2/-3，按保留数清理最旧）\n\
+git/collections/<sanitized-id>.json     集合镜像（脱敏，id 小写白名单 [a-z0-9._-]）\n\
+git/environments/<sanitized-id>.json    环境镜像（Secret 值清空）\n\
+git/globals.json / manifest.json / README.md              全局变量、无时间戳清单与说明\n\
+```\n\n\
+写入约定：UTF-8、`\\n` 换行、2 空格缩进 + 单个结尾换行；所有 JSON 通过同目录 `.临时文件` + fsync + rename 原子写入；凭据加密为 `enc:v1:<base64>`。\n\n\
+备份方式：配置数据包 `.apilogue`（默认剔除凭据）、自动备份 `backups/`（默认含历史、不含凭据，可切换）、Git 友好镜像（单向脱敏）、关闭应用后整目录复制。\n\n\
+整目录迁移：退出应用后复制整个数据目录到新机器；Windows DPAPI 加密的凭据跨系统无法解密需重新填写；非 Windows 需同时复制 `credentials.key`；可通过「更改数据目录…」、平台默认目录、便携模式（`apilogue.portable` + `data/`）或 `APILOGUE_DATA_DIR` 指向复制目录。\n\n\
+完整说明见仓库文档 `docs/DATA_DIRECTORY.md`。\n",
+        data_dir.display()
+    )
+}
 
 /// Local directory holding automatic / manual `.apilogue` backups (DATA-05).
 pub fn auto_backup_directory(data_dir: &Path) -> PathBuf {
