@@ -1184,9 +1184,12 @@ mod tests {
             r#"
             pm.test("unknown require", () => {
                 let msg = "";
-                try { require("cheerio"); } catch (e) { msg = String(e.message || e); }
+                try { require("left-pad"); } catch (e) { msg = String(e.message || e); }
                 pm.expect(msg).to.include("暂不兼容");
                 pm.expect(msg).to.include("cheerio");
+                pm.expect(msg).to.include("xml2js");
+                pm.expect(msg).to.include("ajv");
+                pm.expect(msg).to.include("tv4");
                 let lodashMsg = "";
                 try { require("lodash/notARealFn"); } catch (e) { lodashMsg = String(e.message || e); }
                 pm.expect(lodashMsg).to.include("notARealFn");
@@ -1194,6 +1197,198 @@ mod tests {
             "#,
         );
         assert!(out.tests[0].passed, "{:?}", out.tests[0].error);
+    }
+
+    #[test]
+    fn cheerio_module_parses_html_and_queries_with_css_selectors() {
+        let out = run_tests(
+            r##"
+            const cheerio = require("cheerio");
+            const $ = cheerio.load('<div id="app"><h1 class="title">Hello <b>World</b></h1><ul><li class="item" data-id="1">One</li><li class="item active" data-id="2">Two</li><li class="item" data-id="3">Three</li></ul><a href="/next?x=1&amp;y=2">Next</a></div>');
+            pm.test("text and selectors", () => {
+                pm.expect($("h1").text()).to.equal("Hello World");
+                pm.expect($("ul > li.item").length).to.equal(3);
+                pm.expect($("li.item.active").attr("data-id")).to.equal("2");
+                pm.expect($("li:first").text()).to.equal("One");
+                pm.expect($("li:eq(1)").text()).to.equal("Two");
+                pm.expect($("li:last").text()).to.equal("Three");
+                pm.expect($("li:contains(Three)").attr("data-id")).to.equal("3");
+                pm.expect($("li:nth-child(2)").text()).to.equal("Two");
+                pm.expect($("a[href^='/next']").attr("href")).to.equal("/next?x=1&y=2");
+                pm.expect($("li:lt(2)").map((i, el) => $(el).text()).get().join(",")).to.equal("One,Two");
+                pm.expect($("li[data-id='2'], a").length).to.equal(2);
+            });
+            pm.test("traversal", () => {
+                const texts = [];
+                $("li.item").each((i, el) => texts.push($(el).text()));
+                pm.expect(texts.join(",")).to.equal("One,Two,Three");
+                const mapped = $("li").map((i, el) => $(el).attr("data-id")).get();
+                pm.expect(mapped.join("-")).to.equal("1-2-3");
+                pm.expect($("li").first().text()).to.equal("One");
+                pm.expect($("li").eq(-1).text()).to.equal("Three");
+                pm.expect($("li").filter(".active").text()).to.equal("Two");
+                pm.expect($("h1 b").parent().attr("class")).to.equal("title");
+                pm.expect($("h1").parent().attr("id")).to.equal("app");
+                pm.expect($("li.active").prev().text()).to.equal("One");
+                pm.expect($("li.active").next().text()).to.equal("Three");
+                pm.expect($("li.active").hasClass("item")).to.equal(true);
+                pm.expect($("h1").html()).to.equal("Hello <b>World</b>");
+                pm.expect($("a").closest("#app").attr("id")).to.equal("app");
+                pm.expect($("li").not(".active").length).to.equal(2);
+                pm.expect($("ul").find("li.active").is(".item")).to.equal(true);
+            });
+            pm.test("mutation and fragment", () => {
+                $("li").eq(0).attr("data-id", "9").addClass("done");
+                pm.expect($("li").first().attr("data-id")).to.equal("9");
+                pm.expect($("li").first().hasClass("done")).to.equal(true);
+                pm.expect($("ul li.done").length).to.equal(1);
+                pm.expect($.text()).to.include("Two");
+                pm.expect($.html()).to.include('<div id="app">');
+                const frag = $('<p class="x">Hi <em>there</em></p>');
+                pm.expect(frag.length).to.equal(1);
+                pm.expect(frag.text()).to.equal("Hi there");
+            });
+            "##,
+        );
+        assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
+        assert_eq!(out.tests.len(), 3, "{:?}", out.tests);
+        for test in &out.tests {
+            assert!(test.passed, "{} failed: {:?}", test.name, test.error);
+        }
+    }
+
+    #[test]
+    fn xml2js_module_parses_builds_and_reports_errors() {
+        let out = run_tests(
+            r#"
+            const xml2js = require("xml2js");
+            const xml = '<?xml version="1.0"?><root id="1"><item>One</item><item>Two</item><meta><![CDATA[a < b]]></meta></root>';
+            let parsed = null;
+            xml2js.parseString(xml, (err, res) => { parsed = { err: err, res: res }; });
+            pm.test("callback parse", () => {
+                pm.expect(parsed.err).to.be.null;
+                const root = parsed.res.root;
+                pm.expect(root.$.id).to.equal("1");
+                pm.expect(root.item.length).to.equal(2);
+                pm.expect(root.item[0]).to.equal("One");
+                pm.expect(root.meta[0]).to.equal("a < b");
+            });
+            pm.test("options", () => {
+                const r = xml2js.parseString(xml, { explicitArray: false, mergeAttrs: true });
+                pm.expect(r.root.id).to.equal("1");
+                pm.expect(r.root.item.join(",")).to.equal("One,Two");
+                const plain = xml2js.parseString("<a> hi </a>", { explicitRoot: false, trim: true });
+                pm.expect(plain).to.equal("hi");
+            });
+            pm.test("errors", () => {
+                let e = null;
+                xml2js.parseString("<a><b></a>", (err) => { e = err; });
+                pm.expect(e).to.not.equal(null);
+                pm.expect(String(e.message)).to.include("Invalid XML");
+                let e2 = null;
+                xml2js.parseString("<a><b></a>", (err) => { e2 = err; });
+                pm.expect(e2).to.not.equal(null);
+            });
+            pm.test("builder", () => {
+                const builder = new xml2js.Builder({ headless: true });
+                const built = builder.buildObject({ root: { $: { id: "7" }, item: ["One", "Two"], meta: "a & b" } });
+                pm.expect(built).to.include('<root id="7">');
+                pm.expect(built).to.include("<item>One</item><item>Two</item>");
+                pm.expect(built).to.include("<meta>a &amp; b</meta>");
+                const withHead = new xml2js.Builder().buildObject({ root: "x" });
+                pm.expect(withHead).to.include("<?xml version=");
+            });
+            let asyncResult = null;
+            xml2js.parseStringPromise("<a><b>1</b></a>").then((r) => { asyncResult = r.a.b[0]; });
+            "#,
+        );
+        assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
+        assert_eq!(out.tests.len(), 4, "{:?}", out.tests);
+        for test in &out.tests {
+            assert!(test.passed, "{} failed: {:?}", test.name, test.error);
+        }
+    }
+
+    #[test]
+    fn ajv_and_tv4_validate_json_schema_subsets() {
+        let out = run_tests(
+            r##"
+            const Ajv = require("ajv");
+            const tv4 = require("tv4");
+            const schema = {
+                type: "object",
+                required: ["user", "items"],
+                additionalProperties: false,
+                properties: {
+                    user: { $ref: "#/$defs/user" },
+                    items: { type: "array", minItems: 1, uniqueItems: true, items: { type: "integer", minimum: 1 } },
+                    status: { enum: ["active", "disabled"] },
+                    email: { type: "string", format: "email" }
+                },
+                $defs: {
+                    user: { type: "object", required: ["name"], properties: { name: { type: "string", minLength: 2 }, age: { type: "integer", maximum: 150 } } }
+                }
+            };
+            const ajv = new Ajv();
+            const validate = ajv.compile(schema);
+            pm.test("ajv valid", () => {
+                const ok = validate({ user: { name: "Ada", age: 30 }, items: [1, 2], status: "active", email: "ada@example.com" });
+                pm.expect(ok).to.equal(true);
+                pm.expect(validate.errors).to.be.null;
+            });
+            pm.test("ajv invalid", () => {
+                const ok = validate({ user: { name: "A" }, items: [1, 1], status: "unknown", extra: true });
+                pm.expect(ok).to.equal(false);
+                const errs = validate.errors || [];
+                pm.expect(errs.some((e) => e.keyword === "additionalProperties")).to.equal(true);
+                pm.expect(errs.some((e) => e.keyword === "enum")).to.equal(true);
+                pm.expect(errs.some((e) => e.keyword === "uniqueItems")).to.equal(true);
+                pm.expect(errs.some((e) => e.keyword === "minLength")).to.equal(true);
+                pm.expect(errs.some((e) => e.instancePath === "/user/name")).to.equal(true);
+                pm.expect(ajv.errorsText(errs)).to.include("must");
+                pm.expect(validate({ user: { name: "Ada" } })).to.equal(false);
+                pm.expect((validate.errors || []).some((e) => e.keyword === "required" && e.params.missingProperty === "items")).to.equal(true);
+            });
+            pm.test("ajv formats and api", () => {
+                ajv.addFormat("even-len", (s) => String(s).length % 2 === 0);
+                pm.expect(ajv.validate({ type: "string", format: "even-len" }, "abcd")).to.equal(true);
+                pm.expect(ajv.validate({ type: "string", format: "even-len" }, "abc")).to.equal(false);
+                pm.expect(ajv.errors[0].keyword).to.equal("format");
+                pm.expect(ajv.validate({ type: "string", format: "email" }, "not-an-email")).to.equal(false);
+                pm.expect(ajv.validate({ type: "array", items: [{ type: "string" }, { type: "integer" }], additionalItems: false }, ["a", 1])).to.equal(true);
+                pm.expect(ajv.validate({ type: "array", items: [{ type: "string" }], additionalItems: false }, ["a", "b"])).to.equal(false);
+                pm.expect(ajv.validate({ allOf: [{ minimum: 1 }, { maximum: 3 }] }, 2)).to.equal(true);
+                pm.expect(ajv.validate({ anyOf: [{ type: "string" }, { minimum: 10 }] }, 5)).to.equal(false);
+                pm.expect(ajv.validate({ oneOf: [{ type: "string" }, { type: "number" }] }, "x")).to.equal(true);
+                pm.expect(ajv.validate({ oneOf: [{ type: "string" }, { type: "number" }] }, true)).to.equal(false);
+                pm.expect(ajv.validate({ not: { type: "string" } }, 5)).to.equal(true);
+                pm.expect(ajv.validate({ not: { type: "string" } }, "x")).to.equal(false);
+                pm.expect(ajv.validate({ type: "object", patternProperties: { "^x-": { type: "integer" } } }, { "x-a": 1, b: "ok" })).to.equal(true);
+                pm.expect(ajv.validate({ type: "object", patternProperties: { "^x-": { type: "integer" } } }, { "x-a": "no" })).to.equal(false);
+                ajv.addKeyword("even", { validate: (sch, data) => !sch || data % 2 === 0 });
+                pm.expect(ajv.validate({ type: "integer", even: true }, 4)).to.equal(true);
+                pm.expect(ajv.validate({ type: "integer", even: true }, 3)).to.equal(false);
+            });
+            pm.test("tv4", () => {
+                pm.expect(tv4.validate({ user: { name: "Ada", age: 20 }, items: [3] }, schema)).to.equal(true);
+                pm.expect(tv4.error).to.be.null;
+                pm.expect(tv4.validate({ user: { name: "A" } }, schema)).to.equal(false);
+                pm.expect(tv4.error).to.not.equal(null);
+                const multi = tv4.validateMultiple({ user: { name: "Ada" }, items: [] }, schema);
+                pm.expect(multi.valid).to.equal(false);
+                pm.expect(multi.errors.length).to.be.above(0);
+                pm.expect(typeof multi.errors[0].dataPath).to.equal("string");
+                const res = tv4.validateResult({ user: { name: "Ada" }, items: [1] }, schema);
+                pm.expect(res.valid).to.equal(true);
+                pm.expect(res.error).to.be.null;
+            });
+            "##,
+        );
+        assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
+        assert_eq!(out.tests.len(), 4, "{:?}", out.tests);
+        for test in &out.tests {
+            assert!(test.passed, "{} failed: {:?}", test.name, test.error);
+        }
     }
 
     #[test]

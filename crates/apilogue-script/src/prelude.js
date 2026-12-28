@@ -1400,6 +1400,1560 @@ const __apilogue = (() => {
     return m;
   })();
 
+  /* ----------------------------- built-in require() modules (SCR-18) ----------------------------- */
+
+  function decodeXmlEntities(s) {
+    return String(s).replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z][a-zA-Z0-9]+);/g, (m, e) => {
+      if (e[0] === '#') {
+        const cp = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+        if (Number.isFinite(cp)) {
+          try {
+            return String.fromCodePoint(cp);
+          } catch (err) {
+            return m;
+          }
+        }
+        return m;
+      }
+      const named = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0' };
+      return Object.prototype.hasOwnProperty.call(named, e) ? named[e] : m;
+    });
+  }
+  function xmlEscapeText(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+  function xmlEscapeAttr(s) {
+    return xmlEscapeText(s).replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+  }
+
+  // ---- cheerio (HTML parsing + CSS selector subset) ----
+  const cheerioModule = (() => {
+    const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
+    const RAW_TAGS = new Set(['script', 'style']);
+
+    function parseAttributes(raw) {
+      const attrs = {};
+      const re = /([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+      let m;
+      while ((m = re.exec(raw))) {
+        const name = m[1].toLowerCase();
+        const val = m[2] !== undefined ? m[2] : m[3] !== undefined ? m[3] : m[4] !== undefined ? m[4] : '';
+        attrs[name] = decodeXmlEntities(val);
+      }
+      return attrs;
+    }
+    function parseHtml(html) {
+      const root = { type: 'root', name: '#root', attribs: {}, children: [], parent: null };
+      const input = String(html == null ? '' : html);
+      const stack = [root];
+      let pos = 0;
+      const len = input.length;
+      const pushText = (text) => {
+        if (!text) return;
+        const parent = stack[stack.length - 1];
+        const decoded = decodeXmlEntities(text);
+        const last = parent.children[parent.children.length - 1];
+        if (last && last.type === 'text') last.data += decoded;
+        else parent.children.push({ type: 'text', data: decoded, parent });
+      };
+      while (pos < len) {
+        const lt = input.indexOf('<', pos);
+        if (lt < 0) {
+          pushText(input.slice(pos));
+          break;
+        }
+        if (lt > pos) pushText(input.slice(pos, lt));
+        if (input.startsWith('<!--', lt)) {
+          const end = input.indexOf('-->', lt + 4);
+          pos = end < 0 ? len : end + 3;
+          continue;
+        }
+        if (input.startsWith('<![CDATA[', lt)) {
+          const end = input.indexOf(']]>', lt + 9);
+          const data = end < 0 ? input.slice(lt + 9) : input.slice(lt + 9, end);
+          const parent = stack[stack.length - 1];
+          parent.children.push({ type: 'text', data: data, cdata: true, parent });
+          pos = end < 0 ? len : end + 3;
+          continue;
+        }
+        if (input.startsWith('<!', lt) || input.startsWith('<?', lt)) {
+          const end = input.indexOf('>', lt + 2);
+          pos = end < 0 ? len : end + 1;
+          continue;
+        }
+        const gt = input.indexOf('>', lt + 1);
+        if (gt < 0) {
+          pushText(input.slice(lt));
+          break;
+        }
+        const raw = input.slice(lt + 1, gt);
+        pos = gt + 1;
+        if (raw[0] === '/') {
+          const name = raw.slice(1).trim().toLowerCase();
+          for (let i = stack.length - 1; i > 0; i--) {
+            if (stack[i].name === name) {
+              stack.length = i;
+              break;
+            }
+          }
+          continue;
+        }
+        const selfClose = /\/\s*$/.test(raw);
+        const body = selfClose ? raw.replace(/\/\s*$/, '') : raw;
+        const nm = /^([^\s/>]+)/.exec(body);
+        if (!nm) {
+          pushText('<' + raw + '>');
+          continue;
+        }
+        const name = nm[1].toLowerCase();
+        const parent = stack[stack.length - 1];
+        const el = { type: 'tag', name: name, attribs: parseAttributes(body.slice(nm[0].length)), children: [], parent: parent };
+        parent.children.push(el);
+        if (selfClose || VOID_TAGS.has(name)) continue;
+        if (RAW_TAGS.has(name)) {
+          const closeRe = new RegExp('</\\s*' + name + '\\s*>', 'i');
+          closeRe.lastIndex = pos;
+          const m = closeRe.exec(input);
+          const content = input.slice(pos, m ? m.index : len);
+          if (content) el.children.push({ type: 'text', data: content, parent: el });
+          pos = m ? m.index + m[0].length : len;
+          continue;
+        }
+        stack.push(el);
+      }
+      return root;
+    }
+    function serializeChildren(node) {
+      return (node.children || []).map(serializeNode).join('');
+    }
+    function serializeNode(node) {
+      if (!node) return '';
+      if (node.type === 'text') return node.cdata ? '<![CDATA[' + node.data + ']]>' : xmlEscapeText(node.data || '');
+      if (node.type === 'root') return serializeChildren(node);
+      if (node.type !== 'tag') return '';
+      let out = '<' + node.name;
+      for (const k of Object.keys(node.attribs || {})) out += ' ' + k + '="' + xmlEscapeAttr(node.attribs[k]) + '"';
+      out += '>';
+      if (VOID_TAGS.has(node.name)) return out;
+      return out + serializeChildren(node) + '</' + node.name + '>';
+    }
+    function textOf(node) {
+      if (!node) return '';
+      if (node.type === 'text') return node.data || '';
+      if (node.type === 'root' || node.type === 'tag') return (node.children || []).map(textOf).join('');
+      return '';
+    }
+    function allElements(node, out) {
+      const list = out || [];
+      if (!node) return list;
+      if (node.type === 'tag') list.push(node);
+      if (node.children) for (const c of node.children) allElements(c, list);
+      return list;
+    }
+    function descendants(node) {
+      const out = [];
+      if (node && node.children) for (const c of node.children) allElements(c, out);
+      return out;
+    }
+    function attrValue(el, name) {
+      return el && el.attribs && Object.prototype.hasOwnProperty.call(el.attribs, name) ? el.attribs[name] : undefined;
+    }
+    function hasClass(el, cls) {
+      const c = attrValue(el, 'class');
+      return c !== undefined && String(c).split(/\s+/).indexOf(cls) >= 0;
+    }
+    function elementSiblings(el) {
+      if (!el || !el.parent) return [];
+      return (el.parent.children || []).filter((n) => n.type === 'tag');
+    }
+    function splitTopLevel(str, sep) {
+      const out = [];
+      let cur = '', depthBracket = 0, depthParen = 0, quote = null;
+      for (let i = 0; i < str.length; i++) {
+        const ch = str[i];
+        if (quote) {
+          cur += ch;
+          if (ch === quote) quote = null;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          cur += ch;
+          continue;
+        }
+        if (ch === '[') depthBracket++;
+        else if (ch === ']') depthBracket = Math.max(0, depthBracket - 1);
+        else if (ch === '(') depthParen++;
+        else if (ch === ')') depthParen = Math.max(0, depthParen - 1);
+        if (ch === sep && depthBracket === 0 && depthParen === 0) {
+          out.push(cur);
+          cur = '';
+          continue;
+        }
+        cur += ch;
+      }
+      out.push(cur);
+      return out.map((s) => s.trim()).filter(Boolean);
+    }
+    function decodeAttrValue(raw) {
+      const v = raw.trim();
+      if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) return decodeXmlEntities(v.slice(1, -1));
+      return decodeXmlEntities(v);
+    }
+    function parseCompound(text) {
+      const compound = { tag: null, id: null, classes: [], attrs: [], pseudos: [], setPseudos: [] };
+      let i = 0;
+      const n = text.length;
+      while (i < n) {
+        const ch = text[i];
+        if (ch === '*') {
+          compound.tag = '*';
+          i++;
+        } else if (ch === '#') {
+          let j = i + 1;
+          while (j < n && !/[\s.#\[\]:>+~,()]/.test(text[j])) j++;
+          compound.id = text.slice(i + 1, j);
+          i = j;
+        } else if (ch === '.') {
+          let j = i + 1;
+          while (j < n && !/[\s.#\[\]:>+~,()]/.test(text[j])) j++;
+          compound.classes.push(text.slice(i + 1, j));
+          i = j;
+        } else if (ch === '[') {
+          let j = i + 1, quote = null;
+          for (; j < n; j++) {
+            const c = text[j];
+            if (quote) {
+              if (c === quote) quote = null;
+              continue;
+            }
+            if (c === '"' || c === "'") quote = c;
+            else if (c === ']') break;
+          }
+          const inner = text.slice(i + 1, j).trim();
+          const am = /^([^\s~|^$*!=]+)\s*(?:([~|^$*!]?=)\s*(.*))?$/.exec(inner);
+          if (am) {
+            compound.attrs.push({
+              name: am[1].toLowerCase(),
+              op: am[2] || null,
+              value: am[3] !== undefined ? decodeAttrValue(am[3]) : null,
+            });
+          }
+          i = j + 1;
+        } else if (ch === ':') {
+          let j = i + 1;
+          while (j < n && /[a-zA-Z0-9_-]/.test(text[j])) j++;
+          const name = text.slice(i + 1, j).toLowerCase();
+          let arg = null;
+          if (text[j] === '(') {
+            let depth = 0, quote = null, k = j;
+            for (; k < n; k++) {
+              const c = text[k];
+              if (quote) {
+                if (c === quote) quote = null;
+                continue;
+              }
+              if (c === '"' || c === "'") quote = c;
+              else if (c === '(') depth++;
+              else if (c === ')') {
+                depth--;
+                if (depth === 0) break;
+              }
+            }
+            arg = text.slice(j + 1, k).trim();
+            i = k + 1;
+          } else {
+            i = j;
+          }
+          if (name === 'first' || name === 'last' || name === 'eq' || name === 'lt' || name === 'gt') {
+            compound.setPseudos.push({ name: name, arg: arg });
+          } else {
+            compound.pseudos.push({ name: name, arg: arg });
+          }
+        } else {
+          let j = i;
+          while (j < n && !/[\s.#\[\]:>+~,()]/.test(text[j])) j++;
+          if (j === i) {
+            i++;
+            continue;
+          }
+          compound.tag = text.slice(i, j).toLowerCase();
+          i = j;
+        }
+      }
+      return compound;
+    }
+    function parseGroup(group) {
+      const steps = [];
+      let buf = '', comb = null, i = 0;
+      const flush = (nextComb) => {
+        const s = buf.trim();
+        if (s) {
+          steps.push({ compound: parseCompound(s), combinator: steps.length === 0 ? null : comb || ' ' });
+          buf = '';
+          comb = nextComb;
+        } else if (nextComb === '>' || nextComb === '+' || nextComb === '~') {
+          comb = nextComb;
+        } else if (comb === null) {
+          comb = nextComb;
+        }
+      };
+      while (i < group.length) {
+        const ch = group[i];
+        if (ch === '[' || ch === '(') {
+          const open = ch, close = ch === '[' ? ']' : ')';
+          let depth = 0, quote = null, j = i;
+          for (; j < group.length; j++) {
+            const c = group[j];
+            if (quote) {
+              if (c === quote) quote = null;
+              continue;
+            }
+            if (c === '"' || c === "'") {
+              quote = c;
+              continue;
+            }
+            if (c === open) depth++;
+            else if (c === close) {
+              depth--;
+              if (depth === 0) {
+                j++;
+                break;
+              }
+            }
+          }
+          buf += group.slice(i, j);
+          i = j;
+          continue;
+        }
+        if (/\s/.test(ch)) {
+          if (buf.trim()) flush(' ');
+          i++;
+          continue;
+        }
+        if (ch === '>' || ch === '+' || ch === '~') {
+          if (buf.trim()) flush(ch);
+          else comb = ch;
+          i++;
+          continue;
+        }
+        buf += ch;
+        i++;
+      }
+      if (buf.trim()) flush(null);
+      return steps;
+    }
+    function nthMatches(expr, indexOneBased) {
+      const e = String(expr || '').trim().toLowerCase();
+      if (!e) return false;
+      if (e === 'odd') return indexOneBased % 2 === 1;
+      if (e === 'even') return indexOneBased % 2 === 0;
+      if (/^-?\d+$/.test(e)) return indexOneBased === parseInt(e, 10);
+      const m = /^([+-]?\d*)n(?:\s*([+-])\s*(\d+))?$/.exec(e);
+      if (m) {
+        const a = m[1] === '' || m[1] === '+' ? 1 : m[1] === '-' ? -1 : parseInt(m[1], 10);
+        const b = m[3] ? (m[2] === '-' ? -parseInt(m[3], 10) : parseInt(m[3], 10)) : 0;
+        if (a === 0) return indexOneBased === b;
+        const diff = indexOneBased - b;
+        return diff % a === 0 && diff / a >= 0;
+      }
+      return false;
+    }
+    function matchesSelector(el, selector, docRoot) {
+      if (!el || el.type !== 'tag') return false;
+      const root = docRoot || rootOf(el);
+      for (const group of splitTopLevel(String(selector || ''), ',')) {
+        const steps = parseGroup(group);
+        if (steps.length && matchSteps(el, steps, steps.length - 1, root)) return true;
+      }
+      return false;
+    }
+    function rootOf(node) {
+      let n = node;
+      while (n && n.parent) n = n.parent;
+      return n || { type: 'root', children: node ? [node] : [], parent: null };
+    }
+    function matchSteps(el, steps, idx, docRoot) {
+      const step = steps[idx];
+      if (!matchesCompound(el, step.compound, docRoot)) return false;
+      if (idx === 0) return true;
+      const comb = step.combinator;
+      if (comb === '>') {
+        const p = el.parent;
+        return p && p.type === 'tag' && matchSteps(p, steps, idx - 1, docRoot);
+      }
+      if (comb === ' ') {
+        let p = el.parent;
+        while (p && p.type === 'tag') {
+          if (matchSteps(p, steps, idx - 1, docRoot)) return true;
+          p = p.parent;
+        }
+        return false;
+      }
+      if (comb === '+') {
+        const sib = elementSiblings(el);
+        const i = sib.indexOf(el);
+        return i > 0 && matchSteps(sib[i - 1], steps, idx - 1, docRoot);
+      }
+      if (comb === '~') {
+        const sib = elementSiblings(el);
+        const i = sib.indexOf(el);
+        for (let k = i - 1; k >= 0; k--) if (matchSteps(sib[k], steps, idx - 1, docRoot)) return true;
+        return false;
+      }
+      return false;
+    }
+    function matchesCompound(el, c) {
+      if (!el || el.type !== 'tag') return false;
+      if (c.tag && c.tag !== '*' && el.name !== c.tag) return false;
+      if (c.id !== null && attrValue(el, 'id') !== c.id) return false;
+      for (const cls of c.classes) if (!hasClass(el, cls)) return false;
+      for (const a of c.attrs) {
+        const val = attrValue(el, a.name);
+        if (a.op === null) {
+          if (val === undefined) return false;
+          continue;
+        }
+        if (val === undefined) return false;
+        const v = String(val), wanted = a.value;
+        if (a.op === '=' && v !== wanted) return false;
+        if (a.op === '!=' && v === wanted) return false;
+        if (a.op === '^=' && !v.startsWith(wanted)) return false;
+        if (a.op === '$=' && !v.endsWith(wanted)) return false;
+        if (a.op === '*=' && v.indexOf(wanted) < 0) return false;
+        if (a.op === '~=' && v.split(/\s+/).indexOf(wanted) < 0) return false;
+        if (a.op === '|=' && !(v === wanted || v.startsWith(wanted + '-'))) return false;
+      }
+      const siblings = elementSiblings(el);
+      const idx = siblings.indexOf(el);
+      for (const p of c.pseudos) {
+        const name = p.name, arg = p.arg;
+        if (name === 'first-child') {
+          if (idx !== 0) return false;
+        } else if (name === 'last-child') {
+          if (idx !== siblings.length - 1) return false;
+        } else if (name === 'only-child') {
+          if (siblings.length !== 1) return false;
+        } else if (name === 'nth-child') {
+          if (!nthMatches(arg, idx + 1)) return false;
+        } else if (name === 'nth-last-child') {
+          if (!nthMatches(arg, siblings.length - idx)) return false;
+        } else if (name === 'empty') {
+          if ((el.children || []).some((ch) => ch.type === 'tag' || (ch.type === 'text' && ch.data))) return false;
+        } else if (name === 'checked') {
+          if (attrValue(el, 'checked') === undefined) return false;
+        } else if (name === 'selected') {
+          if (attrValue(el, 'selected') === undefined) return false;
+        } else if (name === 'disabled') {
+          if (attrValue(el, 'disabled') === undefined) return false;
+        } else if (name === 'enabled') {
+          if (attrValue(el, 'disabled') !== undefined) return false;
+        } else if (name === 'not') {
+          if (matchesSelector(el, arg || '', rootOf(el))) return false;
+        } else if (name === 'contains') {
+          if (textOf(el).indexOf(arg || '') < 0) return false;
+        } else if (name === 'has') {
+          if (!descendants(el).some((d) => matchesSelector(d, arg || '', rootOf(el)))) return false;
+        }
+      }
+      return true;
+    }
+    function applySetPseudos(list, compound) {
+      let res = list;
+      for (const p of compound.setPseudos || []) {
+        if (p.name === 'first') res = res.slice(0, 1);
+        else if (p.name === 'last') res = res.length ? [res[res.length - 1]] : [];
+        else if (p.name === 'eq') {
+          const raw = Number(p.arg || 0);
+          const i = raw < 0 ? res.length + raw : raw;
+          res = i >= 0 && i < res.length ? [res[i]] : [];
+        } else if (p.name === 'lt') {
+          const raw = Number(p.arg || 0);
+          const i = raw < 0 ? res.length + raw : raw;
+          res = res.slice(0, Math.max(0, Math.min(res.length, i)));
+        } else if (p.name === 'gt') {
+          const raw = Number(p.arg || 0);
+          const i = raw < 0 ? res.length + raw : raw;
+          res = res.slice(Math.max(0, i + 1));
+        }
+      }
+      return res;
+    }
+    function queryFromContexts(contexts, selector, docRoot) {
+      const order = allElements(docRoot);
+      const resultSet = new Set();
+      for (const group of splitTopLevel(String(selector || ''), ',')) {
+        const steps = parseGroup(group);
+        if (!steps.length) continue;
+        const first = steps[0];
+        let current = [];
+        for (const ctx of contexts) {
+          const candidates = ctx.type === 'root' ? allElements(ctx) : descendants(ctx);
+          for (const el of candidates) if (matchesCompound(el, first.compound)) current.push(el);
+        }
+        current = applySetPseudos(current, first.compound);
+        for (let si = 1; si < steps.length; si++) {
+          const step = steps[si];
+          const pool = [];
+          for (const el of current) {
+            if (step.combinator === ' ') pool.push.apply(pool, descendants(el));
+            else if (step.combinator === '>') pool.push.apply(pool, (el.children || []).filter((c) => c.type === 'tag'));
+            else if (step.combinator === '+') {
+              const sib = elementSiblings(el);
+              const idx = sib.indexOf(el);
+              if (idx >= 0 && idx + 1 < sib.length) pool.push(sib[idx + 1]);
+            } else if (step.combinator === '~') {
+              const sib = elementSiblings(el);
+              const idx = sib.indexOf(el);
+              for (let k = idx + 1; k < sib.length; k++) pool.push(sib[k]);
+            }
+          }
+          const seen = new Set();
+          const uniq = [];
+          for (const el of pool) {
+            if (!seen.has(el)) {
+              seen.add(el);
+              uniq.push(el);
+            }
+          }
+          let next = uniq.filter((el) => matchesCompound(el, step.compound));
+          next = applySetPseudos(next, step.compound);
+          current = next;
+        }
+        for (const el of current) resultSet.add(el);
+      }
+      const res = Array.from(resultSet);
+      res.sort((a, b) => order.indexOf(a) - order.indexOf(b));
+      return res;
+    }
+    function Wrapper(nodes, root) {
+      this.nodes = (nodes || []).filter(Boolean);
+      this.root = root;
+      this.length = this.nodes.length;
+      for (let i = 0; i < this.nodes.length; i++) this[i] = this.nodes[i];
+      this.cheerio = '[cheerio object]';
+    }
+    Wrapper.prototype._wrap = function (nodes) {
+      return new Wrapper(nodes, this.root);
+    };
+    Wrapper.prototype.get = function (i) {
+      if (i === undefined) return this.nodes.slice();
+      const idx = i < 0 ? this.nodes.length + i : i;
+      return this.nodes[idx];
+    };
+    Wrapper.prototype.toArray = function () {
+      return this.nodes.slice();
+    };
+    Wrapper.prototype.eq = function (i) {
+      const n = this.get(i);
+      return this._wrap(n ? [n] : []);
+    };
+    Wrapper.prototype.first = function () {
+      return this._wrap(this.nodes.slice(0, 1));
+    };
+    Wrapper.prototype.last = function () {
+      return this._wrap(this.nodes.length ? [this.nodes[this.nodes.length - 1]] : []);
+    };
+    Wrapper.prototype.slice = function (a, b) {
+      return this._wrap(this.nodes.slice(a, b));
+    };
+    Wrapper.prototype.each = function (fn) {
+      for (let i = 0; i < this.nodes.length; i++) {
+        if (fn.call(this.nodes[i], i, this.nodes[i]) === false) break;
+      }
+      return this;
+    };
+    Wrapper.prototype.map = function (fn) {
+      const out = [];
+      for (let i = 0; i < this.nodes.length; i++) {
+        const v = fn.call(this.nodes[i], i, this.nodes[i]);
+        if (v === null || v === undefined) continue;
+        if (Array.isArray(v)) {
+          for (const x of v) if (x !== null && x !== undefined) out.push(x);
+        } else {
+          out.push(v);
+        }
+      }
+      const result = { length: out.length, get: () => out.slice(), toArray: () => out.slice() };
+      for (let i = 0; i < out.length; i++) result[i] = out[i];
+      return result;
+    };
+    Wrapper.prototype.find = function (selector) {
+      return this._wrap(queryFromContexts(this.nodes, selector, this.root));
+    };
+    Wrapper.prototype.filter = function (sel) {
+      const self = this;
+      return this._wrap(
+        this.nodes.filter((node, i) => {
+          if (typeof sel === 'function') return !!sel.call(node, i, node);
+          return node.type === 'tag' && matchesSelector(node, sel, self.root);
+        })
+      );
+    };
+    Wrapper.prototype.not = function (sel) {
+      const self = this;
+      return this._wrap(
+        this.nodes.filter((node, i) => {
+          if (typeof sel === 'function') return !sel.call(node, i, node);
+          return !(node.type === 'tag' && matchesSelector(node, sel, self.root));
+        })
+      );
+    };
+    Wrapper.prototype.is = function (sel) {
+      if (typeof sel === 'function') return this.nodes.some((n, i) => !!sel.call(n, i, n));
+      return this.nodes.some((n) => n.type === 'tag' && matchesSelector(n, sel, this.root));
+    };
+    Wrapper.prototype.has = function (selector) {
+      const self = this;
+      return this._wrap(
+        this.nodes.filter((node) => node.type === 'tag' && queryFromContexts([node], selector, self.root).length > 0)
+      );
+    };
+    Wrapper.prototype.children = function (selector) {
+      let list = [];
+      for (const node of this.nodes) {
+        if (node.type !== 'tag') continue;
+        for (const c of node.children || []) if (c.type === 'tag') list.push(c);
+      }
+      if (selector) list = list.filter((el) => matchesSelector(el, selector, this.root));
+      return this._wrap(list);
+    };
+    Wrapper.prototype.parent = function () {
+      const list = [];
+      for (const node of this.nodes) {
+        if (node && node.parent && node.parent.type === 'tag' && list.indexOf(node.parent) < 0) list.push(node.parent);
+      }
+      return this._wrap(list);
+    };
+    Wrapper.prototype.parents = function (selector) {
+      const list = [];
+      for (const node of this.nodes) {
+        let p = node ? node.parent : null;
+        while (p && p.type === 'tag') {
+          if (list.indexOf(p) < 0) list.push(p);
+          p = p.parent;
+        }
+      }
+      return this._wrap(selector ? list.filter((el) => matchesSelector(el, selector, this.root)) : list);
+    };
+    Wrapper.prototype.closest = function (selector) {
+      const list = [];
+      for (const node of this.nodes) {
+        let p = node;
+        while (p) {
+          if (p.type === 'tag' && matchesSelector(p, selector, this.root)) {
+            if (list.indexOf(p) < 0) list.push(p);
+            break;
+          }
+          p = p.parent;
+        }
+      }
+      return this._wrap(list);
+    };
+    Wrapper.prototype.siblings = function (selector) {
+      const list = [];
+      for (const node of this.nodes) {
+        if (!node || !node.parent) continue;
+        for (const sib of node.parent.children || []) {
+          if (sib.type === 'tag' && sib !== node && list.indexOf(sib) < 0) list.push(sib);
+        }
+      }
+      return this._wrap(selector ? list.filter((el) => matchesSelector(el, selector, this.root)) : list);
+    };
+    Wrapper.prototype.next = function () {
+      const list = [];
+      for (const node of this.nodes) {
+        const sib = elementSiblings(node);
+        const i = sib.indexOf(node);
+        if (i >= 0 && i + 1 < sib.length && list.indexOf(sib[i + 1]) < 0) list.push(sib[i + 1]);
+      }
+      return this._wrap(list);
+    };
+    Wrapper.prototype.prev = function () {
+      const list = [];
+      for (const node of this.nodes) {
+        const sib = elementSiblings(node);
+        const i = sib.indexOf(node);
+        if (i > 0 && list.indexOf(sib[i - 1]) < 0) list.push(sib[i - 1]);
+      }
+      return this._wrap(list);
+    };
+    Wrapper.prototype.nextAll = function () {
+      const list = [];
+      for (const node of this.nodes) {
+        const sib = elementSiblings(node);
+        const i = sib.indexOf(node);
+        for (let k = i + 1; k < sib.length; k++) if (list.indexOf(sib[k]) < 0) list.push(sib[k]);
+      }
+      return this._wrap(list);
+    };
+    Wrapper.prototype.prevAll = function () {
+      const list = [];
+      for (const node of this.nodes) {
+        const sib = elementSiblings(node);
+        const i = sib.indexOf(node);
+        for (let k = i - 1; k >= 0; k--) if (list.indexOf(sib[k]) < 0) list.push(sib[k]);
+      }
+      return this._wrap(list);
+    };
+    Wrapper.prototype.text = function (value) {
+      if (value === undefined) return this.nodes.map((n) => textOf(n)).join('');
+      for (const node of this.nodes) {
+        if (node.type === 'tag' || node.type === 'root') {
+          node.children = [];
+          if (String(value) !== '') node.children.push({ type: 'text', data: String(value), parent: node });
+        } else if (node.type === 'text') {
+          node.data = String(value);
+        }
+      }
+      return this;
+    };
+    Wrapper.prototype.html = function (value) {
+      if (value === undefined) {
+        const node = this.nodes[0];
+        if (!node) return null;
+        if (node.type === 'tag' || node.type === 'root') return serializeChildren(node);
+        if (node.type === 'text') return node.data || '';
+        return '';
+      }
+      for (const node of this.nodes) {
+        if (node.type === 'tag' || node.type === 'root') {
+          const frag = parseHtml(String(value));
+          node.children = frag.children || [];
+          for (const c of node.children) c.parent = node;
+        }
+      }
+      return this;
+    };
+    Wrapper.prototype.outerHtml = function () {
+      return this.nodes.map((n) => serializeNode(n)).join('');
+    };
+    Wrapper.prototype.toString = function () {
+      return this.outerHtml();
+    };
+    Wrapper.prototype.attr = function (name, value) {
+      if (name && typeof name === 'object') {
+        for (const k of Object.keys(name)) this.attr(k, name[k]);
+        return this;
+      }
+      const key = String(name).toLowerCase();
+      if (value === undefined) {
+        for (const node of this.nodes) {
+          if (node.type === 'tag' && Object.prototype.hasOwnProperty.call(node.attribs, key)) return node.attribs[key];
+        }
+        return undefined;
+      }
+      for (const node of this.nodes) {
+        if (node.type !== 'tag') continue;
+        if (value === null) delete node.attribs[key];
+        else node.attribs[key] = String(value);
+      }
+      return this;
+    };
+    Wrapper.prototype.removeAttr = function (name) {
+      const key = String(name).toLowerCase();
+      for (const node of this.nodes) if (node.type === 'tag') delete node.attribs[key];
+      return this;
+    };
+    Wrapper.prototype.hasClass = function (cls) {
+      return this.nodes.some((node) => node.type === 'tag' && hasClass(node, String(cls)));
+    };
+    Wrapper.prototype.addClass = function (cls) {
+      const add = String(cls).split(/\s+/).filter(Boolean);
+      for (const node of this.nodes) {
+        if (node.type !== 'tag') continue;
+        const cur = String(attrValue(node, 'class') || '').split(/\s+/).filter(Boolean);
+        for (const c of add) if (cur.indexOf(c) < 0) cur.push(c);
+        node.attribs['class'] = cur.join(' ');
+      }
+      return this;
+    };
+    Wrapper.prototype.removeClass = function (cls) {
+      const remove = String(cls).split(/\s+/).filter(Boolean);
+      for (const node of this.nodes) {
+        if (node.type !== 'tag') continue;
+        const cur = String(attrValue(node, 'class') || '').split(/\s+/).filter((c) => c && remove.indexOf(c) < 0);
+        if (cur.length) node.attribs['class'] = cur.join(' ');
+        else delete node.attribs['class'];
+      }
+      return this;
+    };
+    Wrapper.prototype.toggleClass = function (cls) {
+      return this.hasClass(cls) ? this.removeClass(cls) : this.addClass(cls);
+    };
+    Wrapper.prototype.prop = function (name, value) {
+      const bools = ['checked', 'selected', 'disabled', 'readonly', 'required', 'multiple', 'hidden', 'autofocus'];
+      const key = String(name).toLowerCase();
+      if (value === undefined) {
+        const node = this.nodes.find((n) => n.type === 'tag');
+        if (!node) return undefined;
+        if (bools.indexOf(key) >= 0) return attrValue(node, key) !== undefined;
+        if (key === 'value') return attrValue(node, 'value') !== undefined ? attrValue(node, 'value') : '';
+        return attrValue(node, key);
+      }
+      for (const node of this.nodes) {
+        if (node.type !== 'tag') continue;
+        if (bools.indexOf(key) >= 0) {
+          if (value) node.attribs[key] = key;
+          else delete node.attribs[key];
+        } else if (value === null) delete node.attribs[key];
+        else node.attribs[key] = String(value);
+      }
+      return this;
+    };
+    Wrapper.prototype.data = function (name) {
+      const raw = this.attr('data-' + String(name));
+      if (raw === undefined) return undefined;
+      const text = String(raw);
+      if (text === 'true') return true;
+      if (text === 'false') return false;
+      if (text === 'null') return null;
+      if (/^-?\d+(\.\d+)?$/.test(text)) return Number(text);
+      if ((text.startsWith('{') && text.endsWith('}')) || (text.startsWith('[') && text.endsWith(']'))) {
+        try {
+          return JSON.parse(text);
+        } catch (e) {
+          return text;
+        }
+      }
+      return text;
+    };
+    Wrapper.prototype.val = function (value) {
+      if (value === undefined) {
+        for (const node of this.nodes) {
+          if (node.type !== 'tag') continue;
+          if (node.name === 'textarea') return textOf(node);
+          return attrValue(node, 'value') !== undefined ? attrValue(node, 'value') : '';
+        }
+        return undefined;
+      }
+      for (const node of this.nodes) {
+        if (node.type !== 'tag') continue;
+        if (node.name === 'textarea') {
+          node.children = String(value) === '' ? [] : [{ type: 'text', data: String(value), parent: node }];
+        } else {
+          node.attribs.value = String(value);
+        }
+      }
+      return this;
+    };
+    Wrapper.prototype.css = function (name) {
+      const node = this.nodes.find((n) => n.type === 'tag');
+      if (!node) return undefined;
+      const style = String(attrValue(node, 'style') || '');
+      for (const part of style.split(';')) {
+        const idx = part.indexOf(':');
+        if (idx < 0) continue;
+        if (part.slice(0, idx).trim().toLowerCase() === String(name).toLowerCase()) return part.slice(idx + 1).trim();
+      }
+      return undefined;
+    };
+    function load(html) {
+      const root = parseHtml(html);
+      function $(arg, context) {
+        if (arg === undefined || arg === null || arg === '') return new Wrapper([], root);
+        if (arg instanceof Wrapper) return arg;
+        if (typeof arg === 'string') {
+          const trimmed = arg.trim();
+          if (trimmed.startsWith('<')) {
+            const frag = parseHtml(trimmed);
+            const top = [];
+            for (const c of frag.children || []) if (c.type === 'tag') top.push(c);
+            return new Wrapper(top, root);
+          }
+          if (context !== undefined && context !== null) {
+            const ctx = $(context);
+            return new Wrapper(queryFromContexts(ctx.nodes, trimmed, root), root);
+          }
+          return new Wrapper(queryFromContexts([root], trimmed, root), root);
+        }
+        if (Array.isArray(arg)) return new Wrapper(arg.filter((n) => n && (n.type === 'tag' || n.type === 'text')), root);
+        if (typeof arg === 'object' && arg.type) return new Wrapper([arg], root);
+        return new Wrapper([], root);
+      }
+      $.root = () => new Wrapper([root], root);
+      $.html = (selector) => {
+        if (selector === undefined) return serializeNode(root);
+        const first = $(selector).get(0);
+        return first ? serializeNode(first) : null;
+      };
+      $.text = () => textOf(root);
+      $.contains = (container, contained) => {
+        const c = container && container.type ? container : $(container).get(0);
+        const d = contained && contained.type ? contained : $(contained).get(0);
+        if (!c || !d) return false;
+        let p = d.parent;
+        while (p) {
+          if (p === c) return true;
+          p = p.parent;
+        }
+        return false;
+      };
+      $.fn = Wrapper.prototype;
+      return $;
+    }
+    load.load = load;
+    return load;
+  })();
+
+  // ---- xml2js (XML parsing / building subset) ----
+  const xml2jsModule = (() => {
+    function parseAttributes(raw) {
+      const attrs = {};
+      const re = /([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+      let m;
+      while ((m = re.exec(raw))) {
+        const val = m[2] !== undefined ? m[2] : m[3] !== undefined ? m[3] : m[4] !== undefined ? m[4] : '';
+        attrs[m[1]] = decodeXmlEntities(val);
+      }
+      return attrs;
+    }
+    function parseTree(xml) {
+      const root = { name: '#root', attrs: {}, children: [], text: '' };
+      const stack = [root];
+      const input = String(xml == null ? '' : xml);
+      let pos = 0;
+      const len = input.length;
+      const appendText = (text, raw) => {
+        if (!text) return;
+        stack[stack.length - 1].text += raw ? text : decodeXmlEntities(text);
+      };
+      while (pos < len) {
+        const lt = input.indexOf('<', pos);
+        if (lt < 0) {
+          appendText(input.slice(pos));
+          break;
+        }
+        if (lt > pos) appendText(input.slice(pos, lt));
+        if (input.startsWith('<!--', lt)) {
+          const end = input.indexOf('-->', lt + 4);
+          pos = end < 0 ? len : end + 3;
+          continue;
+        }
+        if (input.startsWith('<![CDATA[', lt)) {
+          const end = input.indexOf(']]>', lt + 9);
+          const content = end < 0 ? input.slice(lt + 9) : input.slice(lt + 9, end);
+          appendText(content, true);
+          pos = end < 0 ? len : end + 3;
+          continue;
+        }
+        if (input.startsWith('<?', lt) || input.startsWith('<!', lt)) {
+          const end = input.indexOf('>', lt + 2);
+          pos = end < 0 ? len : end + 1;
+          continue;
+        }
+        const gt = input.indexOf('>', lt + 1);
+        if (gt < 0) throw new Error('Invalid XML: unclosed tag at position ' + lt);
+        const raw = input.slice(lt + 1, gt);
+        pos = gt + 1;
+        if (raw[0] === '/') {
+          const name = raw.slice(1).trim();
+          if (stack.length <= 1 || stack[stack.length - 1].name !== name) {
+            throw new Error('Invalid XML: unexpected closing tag </' + name + '>');
+          }
+          stack.pop();
+          continue;
+        }
+        const selfClose = /\/\s*$/.test(raw);
+        const body = selfClose ? raw.replace(/\/\s*$/, '') : raw;
+        const nm = /^([^\s/>]+)/.exec(body);
+        if (!nm) throw new Error('Invalid XML: malformed tag');
+        const node = { name: nm[1], attrs: parseAttributes(body.slice(nm[0].length)), children: [], text: '' };
+        stack[stack.length - 1].children.push(node);
+        if (!selfClose) stack.push(node);
+      }
+      if (stack.length > 1) throw new Error('Invalid XML: unclosed tag <' + stack[stack.length - 1].name + '>');
+      if (!root.children.length) throw new Error('Invalid XML: no root element');
+      return root.children[0];
+    }
+    function normalizeOptions(options) {
+      const o = Object.assign(
+        {
+          explicitArray: true,
+          explicitRoot: true,
+          explicitCharkey: false,
+          mergeAttrs: false,
+          attrkey: '$',
+          charkey: '_',
+          trim: false,
+        },
+        options || {}
+      );
+      if (o.attrkey === undefined) o.attrkey = '$';
+      if (o.charkey === undefined) o.charkey = '_';
+      return o;
+    }
+    function nodeToValue(node, o) {
+      const attrKeys = Object.keys(node.attrs || {});
+      const hasAttrs = attrKeys.length > 0;
+      const hasChildren = node.children.length > 0;
+      let text = node.text || '';
+      if (o.trim) text = text.trim();
+      if (!hasChildren) {
+        if (hasAttrs) {
+          const obj = {};
+          if (o.mergeAttrs) Object.assign(obj, node.attrs);
+          else obj[o.attrkey] = Object.assign({}, node.attrs);
+          if (text.trim() !== '' || o.explicitCharkey) obj[o.charkey] = text;
+          return obj;
+        }
+        return text;
+      }
+      const obj = {};
+      if (hasAttrs) {
+        if (o.mergeAttrs) Object.assign(obj, node.attrs);
+        else obj[o.attrkey] = Object.assign({}, node.attrs);
+      }
+      if (text.trim() !== '' || o.explicitCharkey) obj[o.charkey] = text;
+      for (const child of node.children) {
+        const v = nodeToValue(child, o);
+        if (o.explicitArray !== false) {
+          if (!Array.isArray(obj[child.name])) obj[child.name] = [];
+          obj[child.name].push(v);
+        } else if (obj[child.name] === undefined) {
+          obj[child.name] = v;
+        } else if (Array.isArray(obj[child.name])) {
+          obj[child.name].push(v);
+        } else {
+          obj[child.name] = [obj[child.name], v];
+        }
+      }
+      return obj;
+    }
+    function parseString(xml, options, callback) {
+      let opts = options, cb = callback;
+      if (typeof options === 'function') {
+        cb = options;
+        opts = {};
+      }
+      let result, err = null;
+      try {
+        const root = parseTree(xml);
+        const o = normalizeOptions(opts);
+        const value = nodeToValue(root, o);
+        if (o.explicitRoot === false) result = value;
+        else {
+          result = {};
+          result[root.name] = value;
+        }
+      } catch (e) {
+        err = e instanceof Error ? e : new Error(String(e));
+      }
+      if (typeof cb === 'function') {
+        cb(err, result);
+        return undefined;
+      }
+      if (err) throw err;
+      return result;
+    }
+    function parseStringPromise(xml, options) {
+      return new Promise((resolve, reject) => {
+        parseString(xml, options || {}, (err, result) => {
+          if (err) reject(err);
+          else resolve(result);
+        });
+      });
+    }
+    class Builder {
+      constructor(options) {
+        this.options = Object.assign({ headless: false, rootName: 'root' }, options || {});
+      }
+      buildObject(obj) {
+        const data = obj || {};
+        const keys = Object.keys(data);
+        let rootName = this.options.rootName || 'root';
+        let rootValue = data;
+        if (keys.length === 1 && keys[0] !== '$' && keys[0] !== '_' && data[keys[0]] && typeof data[keys[0]] === 'object') {
+          rootName = keys[0];
+          rootValue = data[rootName];
+        }
+        const render = (name, value) => {
+          if (Array.isArray(value)) return value.map((v) => render(name, v)).join('');
+          if (value instanceof Date) return '<' + name + '>' + xmlEscapeText(value.toISOString()) + '</' + name + '>';
+          if (value !== null && typeof value === 'object') {
+            let attrs = '', text = '', kids = '';
+            for (const k of Object.keys(value)) {
+              if (k === '$') {
+                const a = value[k] || {};
+                for (const ak of Object.keys(a)) attrs += ' ' + ak + '="' + xmlEscapeAttr(a[ak]) + '"';
+              } else if (k === '_') {
+                text = xmlEscapeText(value[k]);
+              } else if (value[k] !== undefined && value[k] !== null) {
+                const v = value[k];
+                if (Array.isArray(v)) for (const item of v) kids += render(k, item);
+                else kids += render(k, v);
+              }
+            }
+            return '<' + name + attrs + '>' + text + kids + '</' + name + '>';
+          }
+          if (value === undefined || value === null) return '<' + name + '/>';
+          return '<' + name + '>' + xmlEscapeText(value) + '</' + name + '>';
+        };
+        const head = this.options.headless ? '' : '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+        return head + render(rootName, rootValue);
+      }
+    }
+    return {
+      parseString: parseString,
+      parseStringPromise: parseStringPromise,
+      Builder: Builder,
+      Parser: function () {},
+    };
+  })();
+
+  // ---- JSON Schema validation core shared by ajv / tv4 ----
+  const jsonSchemaCore = (() => {
+    const BUILTIN_FORMATS = {
+      email: /^[^\s@]+@[^\s@]+\.[^\s@]+$/,
+      uri: /^[a-zA-Z][a-zA-Z0-9+.-]*:/,
+      'uri-reference': /^\S*$/,
+      date: /^\d{4}-\d{2}-\d{2}$/,
+      time: /^\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:?\d{2})?$/,
+      'date-time': /^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:?\d{2})$/,
+      uuid: /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      ipv4: /^(\d{1,3}\.){3}\d{1,3}$/,
+    };
+    function typeOf(data) {
+      if (data === null) return 'null';
+      if (Array.isArray(data)) return 'array';
+      if (typeof data === 'number') return Number.isInteger(data) ? 'integer' : 'number';
+      return typeof data;
+    }
+    function typeMatches(data, type) {
+      const t = typeOf(data);
+      if (type === 'number') return t === 'number' || t === 'integer';
+      if (type === 'integer') return t === 'integer';
+      return t === type;
+    }
+    function pointerEscape(part) {
+      return String(part).replace(/~/g, '~0').replace(/\//g, '~1');
+    }
+    function formatValid(name, value, formats) {
+      let def = formats && Object.prototype.hasOwnProperty.call(formats, name) ? formats[name] : BUILTIN_FORMATS[name];
+      if (def === undefined) return true;
+      if (typeof def === 'function') {
+        const res = def(value);
+        if (res === false) return false;
+        if (typeof res === 'string') return res;
+        return true;
+      }
+      if (def instanceof RegExp) return def.test(String(value));
+      return true;
+    }
+    function resolveRef(ref, root, registry) {
+      if (ref === '#') return { value: root, root: root };
+      if (ref.startsWith('#/')) {
+        const parts = ref.slice(2).split('/').map((p) => decodeURIComponent(p).replace(/~1/g, '/').replace(/~0/g, '~'));
+        let cur = root;
+        for (const p of parts) {
+          if (cur === null || cur === undefined || (typeof cur !== 'object' && typeof cur !== 'function')) return null;
+          cur = cur[p];
+        }
+        return cur === undefined ? null : { value: cur, root: root };
+      }
+      if (registry && Object.prototype.hasOwnProperty.call(registry, ref)) return { value: registry[ref], root: registry[ref] };
+      return null;
+    }
+    function error(errors, instancePath, schemaPath, keyword, message, params) {
+      errors.push({
+        instancePath: instancePath,
+        schemaPath: schemaPath + '/' + keyword,
+        keyword: keyword,
+        params: params || {},
+        message: message,
+      });
+    }
+    function pushSubErrors(target, sub) {
+      for (const e of sub) target.push(e);
+    }
+    function validateNode(schema, data, root, instancePath, schemaPath, errors, ctx, depth) {
+      if (depth > 64) return;
+      if (schema === true || schema === undefined || schema === null) return;
+      if (schema === false) {
+        error(errors, instancePath, schemaPath, 'false schema', 'boolean schema is false');
+        return;
+      }
+      if (typeof schema !== 'object') return;
+      if (typeof schema.$ref === 'string') {
+        const resolved = resolveRef(schema.$ref, root, ctx.registry);
+        if (!resolved) {
+          error(errors, instancePath, schemaPath, '$ref', "can't resolve reference " + schema.$ref, { ref: schema.$ref });
+        } else {
+          validateNode(resolved.value, data, resolved.root, instancePath, schemaPath + '/$ref', errors, ctx, depth + 1);
+        }
+        return;
+      }
+      if (schema.nullable === true && data === null) return;
+      if (schema.type !== undefined) {
+        const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+        if (!types.some((t) => typeMatches(data, t))) {
+          error(errors, instancePath, schemaPath, 'type', 'must be ' + types.join(','), { type: types.join(',') });
+          return;
+        }
+      }
+      if (Array.isArray(schema.enum)) {
+        if (!schema.enum.some((v) => deepEqual(v, data))) {
+          error(errors, instancePath, schemaPath, 'enum', 'must be equal to one of the allowed values', { allowedValues: schema.enum });
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(schema, 'const')) {
+        if (!deepEqual(schema.const, data)) {
+          error(errors, instancePath, schemaPath, 'const', 'must be equal to constant', { allowedValue: schema.const });
+        }
+      }
+      if (Array.isArray(schema.allOf)) {
+        for (const sub of schema.allOf) validateNode(sub, data, root, instancePath, schemaPath, errors, ctx, depth + 1);
+      }
+      if (Array.isArray(schema.anyOf)) {
+        let ok = false;
+        for (const sub of schema.anyOf) {
+          const test = [];
+          validateNode(sub, data, root, instancePath, schemaPath, test, ctx, depth + 1);
+          if (!test.length) {
+            ok = true;
+            break;
+          }
+        }
+        if (!ok) error(errors, instancePath, schemaPath, 'anyOf', 'must match a schema in anyOf');
+      }
+      if (Array.isArray(schema.oneOf)) {
+        let count = 0;
+        for (const sub of schema.oneOf) {
+          const test = [];
+          validateNode(sub, data, root, instancePath, schemaPath, test, ctx, depth + 1);
+          if (!test.length) count++;
+        }
+        if (count !== 1) {
+          error(errors, instancePath, schemaPath, 'oneOf', 'must match exactly one schema in oneOf', { passingSchemas: count });
+        }
+      }
+      if (schema.not !== undefined) {
+        const test = [];
+        validateNode(schema.not, data, root, instancePath, schemaPath, test, ctx, depth + 1);
+        if (!test.length) error(errors, instancePath, schemaPath, 'not', 'must NOT be valid');
+      }
+      if (schema.if !== undefined) {
+        const test = [];
+        validateNode(schema.if, data, root, instancePath, schemaPath, test, ctx, depth + 1);
+        if (!test.length) {
+          if (schema.then !== undefined) validateNode(schema.then, data, root, instancePath, schemaPath, errors, ctx, depth + 1);
+        } else if (schema.else !== undefined) {
+          validateNode(schema.else, data, root, instancePath, schemaPath, errors, ctx, depth + 1);
+        }
+      }
+      if (typeof data === 'string') {
+        const len = Array.from(data).length;
+        if (schema.minLength !== undefined && len < schema.minLength) {
+          error(errors, instancePath, schemaPath, 'minLength', 'must NOT have fewer than ' + schema.minLength + ' characters', { limit: schema.minLength });
+        }
+        if (schema.maxLength !== undefined && len > schema.maxLength) {
+          error(errors, instancePath, schemaPath, 'maxLength', 'must NOT have more than ' + schema.maxLength + ' characters', { limit: schema.maxLength });
+        }
+        if (schema.pattern !== undefined) {
+          let re;
+          try {
+            re = new RegExp(schema.pattern);
+          } catch (e) {
+            re = null;
+          }
+          if (re && !re.test(data)) {
+            error(errors, instancePath, schemaPath, 'pattern', 'must match pattern "' + schema.pattern + '"', { pattern: schema.pattern });
+          }
+        }
+        if (schema.format !== undefined) {
+          const fv = formatValid(schema.format, data, ctx.formats);
+          if (fv === false) {
+            error(errors, instancePath, schemaPath, 'format', 'must match format "' + schema.format + '"', { format: schema.format });
+          } else if (typeof fv === 'string') {
+            error(errors, instancePath, schemaPath, 'format', fv, { format: schema.format });
+          }
+        }
+      }
+      if (typeof data === 'number') {
+        const exclMin = typeof schema.exclusiveMinimum === 'number' ? schema.exclusiveMinimum : schema.exclusiveMinimum === true ? schema.minimum : undefined;
+        const exclMax = typeof schema.exclusiveMaximum === 'number' ? schema.exclusiveMaximum : schema.exclusiveMaximum === true ? schema.maximum : undefined;
+        const min = typeof schema.exclusiveMinimum === 'number' ? undefined : schema.exclusiveMinimum === true ? undefined : schema.minimum;
+        const max = typeof schema.exclusiveMaximum === 'number' ? undefined : schema.exclusiveMaximum === true ? undefined : schema.maximum;
+        if (min !== undefined && data < min) error(errors, instancePath, schemaPath, 'minimum', 'must be >= ' + min, { comparison: '>=', limit: min });
+        if (max !== undefined && data > max) error(errors, instancePath, schemaPath, 'maximum', 'must be <= ' + max, { comparison: '<=', limit: max });
+        if (exclMin !== undefined && data <= exclMin) error(errors, instancePath, schemaPath, 'exclusiveMinimum', 'must be > ' + exclMin, { comparison: '>', limit: exclMin });
+        if (exclMax !== undefined && data >= exclMax) error(errors, instancePath, schemaPath, 'exclusiveMaximum', 'must be < ' + exclMax, { comparison: '<', limit: exclMax });
+        if (schema.multipleOf !== undefined) {
+          const q = data / schema.multipleOf;
+          if (schema.multipleOf <= 0 || Math.abs(q - Math.round(q)) > 1e-9) {
+            error(errors, instancePath, schemaPath, 'multipleOf', 'must be multiple of ' + schema.multipleOf, { multipleOf: schema.multipleOf });
+          }
+        }
+      }
+      if (Array.isArray(data)) {
+        if (schema.minItems !== undefined && data.length < schema.minItems) {
+          error(errors, instancePath, schemaPath, 'minItems', 'must NOT have fewer than ' + schema.minItems + ' items', { limit: schema.minItems });
+        }
+        if (schema.maxItems !== undefined && data.length > schema.maxItems) {
+          error(errors, instancePath, schemaPath, 'maxItems', 'must NOT have more than ' + schema.maxItems + ' items', { limit: schema.maxItems });
+        }
+        if (schema.uniqueItems === true) {
+          let dup = false;
+          for (let i = 0; i < data.length && !dup; i++) for (let j = i + 1; j < data.length; j++) if (deepEqual(data[i], data[j])) { dup = true; break; }
+          if (dup) error(errors, instancePath, schemaPath, 'uniqueItems', 'must NOT have duplicate items', { i: 0, j: 0 });
+        }
+        const items = schema.items !== undefined ? schema.items : schema.prefixItems;
+        if (Array.isArray(items)) {
+          for (let i = 0; i < data.length; i++) {
+            const ip = instancePath + '/' + i;
+            if (i < items.length) validateNode(items[i], data[i], root, ip, schemaPath + '/items/' + i, errors, ctx, depth + 1);
+            else if (schema.additionalItems === false) error(errors, ip, schemaPath, 'additionalItems', 'must NOT have more than ' + items.length + ' items', { limit: items.length });
+            else if (schema.additionalItems && typeof schema.additionalItems === 'object') validateNode(schema.additionalItems, data[i], root, ip, schemaPath + '/additionalItems', errors, ctx, depth + 1);
+          }
+        } else if (items !== undefined) {
+          for (let i = 0; i < data.length; i++) validateNode(items, data[i], root, instancePath + '/' + i, schemaPath + '/items', errors, ctx, depth + 1);
+        }
+        if (schema.contains !== undefined) {
+          let found = false;
+          for (let i = 0; i < data.length; i++) {
+            const test = [];
+            validateNode(schema.contains, data[i], root, instancePath + '/' + i, schemaPath + '/contains', test, ctx, depth + 1);
+            if (!test.length) { found = true; break; }
+          }
+          if (!found) error(errors, instancePath, schemaPath, 'contains', 'must contain at least 1 valid item(s)', { minContains: 1 });
+        }
+      }
+      if (data !== null && typeof data === 'object' && !Array.isArray(data)) {
+        const keys = Object.keys(data);
+        if (schema.minProperties !== undefined && keys.length < schema.minProperties) {
+          error(errors, instancePath, schemaPath, 'minProperties', 'must NOT have fewer than ' + schema.minProperties + ' properties', { limit: schema.minProperties });
+        }
+        if (schema.maxProperties !== undefined && keys.length > schema.maxProperties) {
+          error(errors, instancePath, schemaPath, 'maxProperties', 'must NOT have more than ' + schema.maxProperties + ' properties', { limit: schema.maxProperties });
+        }
+        if (Array.isArray(schema.required)) {
+          for (const req of schema.required) {
+            if (!Object.prototype.hasOwnProperty.call(data, req)) {
+              error(errors, instancePath, schemaPath, 'required', "must have required property '" + req + "'", { missingProperty: req });
+            }
+          }
+        }
+        const props = schema.properties || {};
+        const patterns = schema.patternProperties || {};
+        const matched = new Set();
+        const checkProp = (key, subschema, schemaSubPath) => {
+          if (matched.has(key)) return;
+          matched.add(key);
+          validateNode(subschema, data[key], root, instancePath + '/' + pointerEscape(key), schemaPath + schemaSubPath, errors, ctx, depth + 1);
+        };
+        for (const key of Object.keys(props)) {
+          if (Object.prototype.hasOwnProperty.call(data, key)) checkProp(key, props[key], '/properties/' + pointerEscape(key));
+        }
+        for (const pat of Object.keys(patterns)) {
+          let re;
+          try {
+            re = new RegExp(pat);
+          } catch (e) {
+            re = null;
+          }
+          if (!re) continue;
+          for (const key of keys) if (re.test(key) && !matched.has(key)) checkProp(key, patterns[pat], '/patternProperties/' + pointerEscape(pat));
+        }
+        for (const key of keys) {
+          if (matched.has(key)) continue;
+          if (schema.additionalProperties === false) {
+            error(errors, instancePath, schemaPath, 'additionalProperties', 'must NOT have additional properties', { additionalProperty: key });
+          } else if (schema.additionalProperties && typeof schema.additionalProperties === 'object') {
+            validateNode(schema.additionalProperties, data[key], root, instancePath + '/' + pointerEscape(key), schemaPath + '/additionalProperties', errors, ctx, depth + 1);
+          }
+          matched.add(key);
+        }
+        if (schema.propertyNames !== undefined) {
+          for (const key of keys) validateNode(schema.propertyNames, key, root, instancePath + '/' + pointerEscape(key), schemaPath + '/propertyNames', errors, ctx, depth + 1);
+        }
+        if (schema.dependencies && typeof schema.dependencies === 'object') {
+          for (const key of Object.keys(schema.dependencies)) {
+            if (!Object.prototype.hasOwnProperty.call(data, key)) continue;
+            const dep = schema.dependencies[key];
+            if (Array.isArray(dep)) {
+              for (const need of dep) {
+                if (!Object.prototype.hasOwnProperty.call(data, need)) {
+                  error(errors, instancePath, schemaPath, 'dependencies', "must have property " + need + " when property " + key + ' is present', { property: key, missingProperty: need, depsCount: dep.length, deps: dep.join(', ') });
+                }
+              }
+            } else {
+              validateNode(dep, data, root, instancePath, schemaPath + '/dependencies/' + pointerEscape(key), errors, ctx, depth + 1);
+            }
+          }
+        }
+        if (schema.dependentRequired && typeof schema.dependentRequired === 'object') {
+          for (const key of Object.keys(schema.dependentRequired)) {
+            if (!Object.prototype.hasOwnProperty.call(data, key)) continue;
+            for (const need of schema.dependentRequired[key]) {
+              if (!Object.prototype.hasOwnProperty.call(data, need)) {
+                error(errors, instancePath, schemaPath, 'dependentRequired', "must have property " + need + " when property " + key + ' is present', { property: key, missingProperty: need });
+              }
+            }
+          }
+        }
+      }
+      if (ctx.keywords) {
+        for (const name of Object.keys(ctx.keywords)) {
+          if (!Object.prototype.hasOwnProperty.call(schema, name)) continue;
+          const def = ctx.keywords[name];
+          try {
+            if (typeof def === 'function') {
+              if (def(schema[name], data, schema, { instancePath: instancePath, rootData: ctx.rootData }) === false) {
+                error(errors, instancePath, schemaPath, name, 'must pass "' + name + '" keyword validation');
+              }
+            } else if (def && typeof def.validate === 'function') {
+              if (def.validate(schema[name], data, schema, { instancePath: instancePath, rootData: ctx.rootData }) === false) {
+                error(errors, instancePath, schemaPath, name, 'must pass "' + name + '" keyword validation');
+              }
+            } else if (def && def.compile) {
+              const fn = def.compile(schema[name], schema, !!(def.metaSchema));
+              if (fn(data, { instancePath: instancePath, rootData: ctx.rootData }) === false) {
+                error(errors, instancePath, schemaPath, name, 'must pass "' + name + '" keyword validation');
+              }
+            }
+          } catch (e) {
+            error(errors, instancePath, schemaPath, name, e && e.message ? String(e.message) : String(e));
+          }
+        }
+      }
+    }
+    function validateRoot(schema, data, root, formats, keywords, registry) {
+      const errors = [];
+      validateNode(schema, data, root, '', '#', errors, { formats: formats || {}, keywords: keywords || {}, registry: registry || {}, rootData: data }, 0);
+      return errors;
+    }
+    return { validateRoot: validateRoot };
+  })();
+
+  // ---- ajv (JSON Schema validator subset) ----
+  const ajvModule = (() => {
+    class Ajv {
+      constructor(options) {
+        this.opts = options || {};
+        this.errors = null;
+        this._formats = Object.assign({}, (options && options.formats) || {});
+        this._schemas = {};
+        this._keywords = {};
+      }
+      addFormat(name, format) {
+        this._formats[name] = format;
+        return this;
+      }
+      addKeyword(name, def) {
+        this._keywords[name] = def;
+        return this;
+      }
+      removeKeyword(name) {
+        delete this._keywords[name];
+        return this;
+      }
+      addSchema(schema, key) {
+        const id = key || (schema && (schema.$id || schema.id));
+        if (id) this._schemas[id] = schema;
+        if (schema && (schema.$id || schema.id)) this._schemas[schema.$id || schema.id] = schema;
+        return this;
+      }
+      getSchema(key) {
+        const schema = this._schemas[key];
+        return schema ? this.compile(schema) : undefined;
+      }
+      compile(schema) {
+        const ajv = this;
+        const validate = function (data) {
+          const errors = jsonSchemaCore.validateRoot(schema, data, schema, ajv._formats, ajv._keywords, ajv._schemas);
+          validate.errors = errors.length ? errors : null;
+          return errors.length === 0;
+        };
+        validate.schema = schema;
+        validate.errors = null;
+        return validate;
+      }
+      validate(schemaOrKey, data) {
+        let schema = schemaOrKey;
+        if (typeof schemaOrKey === 'string') {
+          schema = this._schemas[schemaOrKey];
+          if (!schema) throw new Error('no schema with key or ref "' + schemaOrKey + '"');
+        }
+        const v = this.compile(schema);
+        const ok = v(data);
+        this.errors = v.errors;
+        return ok;
+      }
+      errorsText(errors, opts) {
+        const list = errors || this.errors;
+        if (!list || !list.length) return opts && opts.dataVar ? opts.dataVar + ' data is valid' : 'No errors';
+        const sep = (opts && opts.separator) || ', ';
+        return list.map((e) => (e.instancePath || '') + ' ' + e.message).join(sep);
+      }
+    }
+    Ajv.default = Ajv;
+    Ajv.Ajv = Ajv;
+    return Ajv;
+  })();
+
+  // ---- tv4 (JSON Schema validator subset) ----
+  const tv4Module = (() => {
+    const schemas = {};
+    const formats = {};
+    const tv4 = {
+      error: null,
+      missing: [],
+      language: 'en',
+      addSchema(urlOrKey, schema) {
+        if (typeof urlOrKey === 'string') {
+          schemas[urlOrKey] = schema;
+        } else if (urlOrKey) {
+          const id = urlOrKey.id || urlOrKey.$id;
+          if (id) schemas[id] = urlOrKey;
+        }
+        return tv4;
+      },
+      getSchema(url) {
+        return schemas[url];
+      },
+      addFormat(name, fn) {
+        formats[name] = fn;
+        return tv4;
+      },
+      validateMultiple(data, schema) {
+        let s = schema;
+        let root = schema;
+        if (typeof schema === 'string') {
+          s = schemas[schema];
+          root = s;
+          if (!s) {
+            const err = { message: 'Schema not found: ' + schema, dataPath: '', schemaPath: '', code: 0 };
+            tv4.error = err;
+            tv4.missing = [schema];
+            return { valid: false, errors: [err], missing: [schema] };
+          }
+        }
+        const errors = jsonSchemaCore.validateRoot(s, data, root || s, formats, {}, schemas);
+        const mapped = errors.map((e) => ({
+          message: e.message,
+          dataPath: e.instancePath,
+          schemaPath: e.schemaPath,
+          code: 0,
+        }));
+        tv4.error = mapped[0] || null;
+        tv4.missing = [];
+        return { valid: mapped.length === 0, errors: mapped, missing: [] };
+      },
+      validateResult(data, schema) {
+        const res = tv4.validateMultiple(data, schema);
+        return { valid: res.valid, error: res.errors[0] || null, missing: res.missing || [] };
+      },
+      validate(data, schema) {
+        const res = tv4.validateMultiple(data, schema);
+        return res.valid;
+      },
+      freshApi() {
+        return tv4Module;
+      },
+    };
+    return tv4;
+  })();
+
   const moduleCache = {};
   globalThis.require = function (name) {
     const raw = String(name == null ? '' : name).trim();
@@ -1416,8 +2970,12 @@ const __apilogue = (() => {
       if (typeof fn !== 'function') throw new Error('lodash 模块不包含 "' + fnName + '"');
       mod = fn;
     } else if (key === 'moment') mod = momentModule;
+    else if (key === 'cheerio') mod = cheerioModule;
+    else if (key === 'xml2js') mod = xml2jsModule;
+    else if (key === 'ajv') mod = ajvModule;
+    else if (key === 'tv4') mod = tv4Module;
     else {
-      throw new Error('require("' + raw + '") 暂不兼容：Apilogue 沙箱内置 crypto-js（摘要/HMAC）、lodash（常用集合与对象函数）、moment（日期格式化/运算）、uuid；cheerio / xml2js / ajv / tv4 等尚未支持');
+      throw new Error('require("' + raw + '") 暂不兼容：Apilogue 沙箱内置 crypto-js（摘要/HMAC；AES/TripleDES 暂未兼容）、lodash、moment、uuid、cheerio、xml2js、ajv、tv4；其他 npm 模块尚未支持');
     }
     moduleCache[key] = mod;
     return mod;
