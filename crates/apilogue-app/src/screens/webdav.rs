@@ -7,6 +7,7 @@ use crate::icons::{icon, Ic};
 use crate::screens::settings_common::{page_head, settings_page};
 use crate::theme::Tokens;
 use crate::ui::*;
+use apilogue_sync::ConflictPolicy;
 use gpui_kit::component::input::Input;
 use gpui_kit::*;
 
@@ -320,6 +321,35 @@ fn scope_chip(
         .into_any_element()
 }
 
+fn policy_chip(
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    current: ConflictPolicy,
+    policy: ConflictPolicy,
+) -> AnyElement {
+    let active = current == policy;
+    let base = row()
+        .flex_none()
+        .h(px(26.))
+        .px(px(8.))
+        .rounded(px(6.))
+        .cursor_pointer();
+    let el = if active {
+        base.bg(t.accent_soft)
+            .border_1()
+            .border_color(t.accent_line)
+            .child(semibold(policy.label(), 10.5, t.text))
+    } else {
+        base.bg(t.input)
+            .border_1()
+            .border_color(t.line)
+            .child(normal(policy.label(), 10.5, t.text_muted))
+    };
+    el.id(SharedString::from(format!("conflict-policy-{}", policy.id())))
+        .on_click(cx.listener(move |this, _, _, cx| this.set_conflict_policy(policy, cx)))
+        .into_any_element()
+}
+
 fn scope_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let globals_enabled = if app.viewing_global {
         app.env_rows.iter().filter(|r| r.enabled).count()
@@ -452,20 +482,43 @@ fn scope_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 .child(
                     col()
                         .flex_1()
+                        .min_w(px(0.))
                         .gap(px(5.))
-                        .child(normal("冲突时", 11., t.text_muted))
+                        .child(normal("冲突时（双向同步内容不同）", 11., t.text_muted))
                         .child(
                             row()
-                                .h(px(34.))
-                                .px(px(10.))
-                                .justify_between()
-                                .rounded(px(8.))
-                                .bg(t.input)
-                                .border_1()
-                                .border_color(t.line)
-                                .child(normal("保留较新版本", 12., t.text))
-                                .child(icon(Ic::ChevDown, t.text_faint, 13.)),
-                        ),
+                                .flex_wrap()
+                                .gap(px(5.))
+                                .child(policy_chip(
+                                    t,
+                                    cx,
+                                    app.conflict_policy,
+                                    ConflictPolicy::KeepNewer,
+                                ))
+                                .child(policy_chip(
+                                    t,
+                                    cx,
+                                    app.conflict_policy,
+                                    ConflictPolicy::LocalPriority,
+                                ))
+                                .child(policy_chip(
+                                    t,
+                                    cx,
+                                    app.conflict_policy,
+                                    ConflictPolicy::RemotePriority,
+                                ))
+                                .child(policy_chip(
+                                    t,
+                                    cx,
+                                    app.conflict_policy,
+                                    ConflictPolicy::KeepBoth,
+                                )),
+                        )
+                        .child(paragraph(
+                            app.conflict_policy.description(),
+                            10.,
+                            t.text_faint,
+                        )),
                 ),
         )
         .child(
@@ -483,7 +536,7 @@ fn scope_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 .child(icon(Ic::Shield, t.text_faint, 13.))
                 .child(
                     div().flex_1().min_w(px(0.)).child(paragraph(
-                        "只同步勾选的模块（默认：集合 / 环境 / 全局变量；工作区设置与历史记录默认不同步）。上传时未勾选模块保留远端原值；下载时未勾选模块保留本地内容，远端缺失的模块不会清空本地；至少需勾选一项。双向同步会先比较 SHA-256 内容哈希：一致则跳过；本地较新（按 state.json 修改时间与远端更新时间比较）则上传，远端较新则下载；时间相同且内容不同会提示冲突，请改用「仅上传」或「仅下载」。WebDAV 配置、主题与缓存始终不同步。",
+                        "只同步勾选的模块（默认：集合 / 环境 / 全局变量；工作区设置与历史记录默认不同步）。上传时未勾选模块保留远端原值；下载时未勾选模块保留本地内容，远端缺失的模块不会清空本地；至少需勾选一项。双向同步先比较 SHA-256 内容哈希：一致则跳过；内容不同时按「冲突时」策略处理——保留较新版本按 state.json 修改时间与远端 updated_at 比较；本地优先始终上传；远端优先始终下载；保留双方副本不改动本地也不上传，把远端快照另存到数据目录 sync-conflict-*.json。WebDAV 配置、主题与缓存始终不同步。",
                         11.,
                         t.text_muted,
                     )),

@@ -301,6 +301,73 @@ pub enum SyncOutcome {
     UpToDate(Manifest),
     Uploaded(Manifest),
     Downloaded(SyncSnapshot),
+    /// Both sides changed and `ConflictPolicy::KeepBoth` is active: the local
+    /// side was left untouched and the remote snapshot is returned so the app
+    /// can save it as a conflict copy before the user picks a direction (DAV-09).
+    ConflictKept(SyncSnapshot),
+}
+
+/// How bidirectional sync resolves divergent local and remote snapshots
+/// (DAV-09). `KeepNewer` keeps the legacy time-based winner rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictPolicy {
+    KeepNewer,
+    LocalPriority,
+    RemotePriority,
+    KeepBoth,
+}
+
+impl ConflictPolicy {
+    pub const ALL: [ConflictPolicy; 4] = [
+        ConflictPolicy::KeepNewer,
+        ConflictPolicy::LocalPriority,
+        ConflictPolicy::RemotePriority,
+        ConflictPolicy::KeepBoth,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            ConflictPolicy::KeepNewer => "newer",
+            ConflictPolicy::LocalPriority => "local",
+            ConflictPolicy::RemotePriority => "remote",
+            ConflictPolicy::KeepBoth => "both",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ConflictPolicy::KeepNewer => "保留较新版本",
+            ConflictPolicy::LocalPriority => "本地优先",
+            ConflictPolicy::RemotePriority => "远端优先",
+            ConflictPolicy::KeepBoth => "保留双方副本",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            ConflictPolicy::KeepNewer => {
+                "按 state.json 修改时间与远端 updated_at 比较，较新一方生效；时间相同且内容不同时报冲突并提示手动选择方向。"
+            }
+            ConflictPolicy::LocalPriority => {
+                "内容不同时始终上传本地版本覆盖远端（仅上传 / 仅下载不受影响）。"
+            }
+            ConflictPolicy::RemotePriority => {
+                "内容不同时始终下载远端版本覆盖本地（仅上传 / 仅下载不受影响）。"
+            }
+            ConflictPolicy::KeepBoth => {
+                "内容不同时不覆盖本地也不上传：远端快照另存为本地冲突副本文件，稍后可手动选择「仅上传」或「仅下载」。"
+            }
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "local" => ConflictPolicy::LocalPriority,
+            "remote" => ConflictPolicy::RemotePriority,
+            "both" => ConflictPolicy::KeepBoth,
+            _ => ConflictPolicy::KeepNewer,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -645,18 +712,29 @@ pub fn sync_auto(
     local: &SyncSnapshot,
     local_modified_at: u64,
 ) -> Result<SyncOutcome, SyncError> {
-    let remote = fetch_remote(client)?;
-    sync_auto_with_remote(client, local, local_modified_at, remote)
+    sync_auto_with_policy(client, local, local_modified_at, ConflictPolicy::KeepNewer)
 }
 
-/// Same as [`sync_auto`] but reuses an already fetched remote bundle. Scoped
-/// syncs (DAV-04) need it to merge unselected modules into the local snapshot
-/// before comparing hashes without downloading the remote a second time.
+/// Bidirectional sync with an explicit conflict policy (DAV-09).
+pub fn sync_auto_with_policy(
+    client: &WebDavClient,
+    local: &SyncSnapshot,
+    local_modified_at: u64,
+    policy: ConflictPolicy,
+) -> Result<SyncOutcome, SyncError> {
+    let remote = fetch_remote(client)?;
+    sync_auto_with_remote(client, local, local_modified_at, remote, policy)
+}
+
+/// Same as [`sync_auto_with_policy`] but reuses an already fetched remote
+/// bundle. Scoped syncs (DAV-04) need it to merge unselected modules into the
+/// local snapshot before comparing hashes without downloading twice.
 pub fn sync_auto_with_remote(
     client: &WebDavClient,
     local: &SyncSnapshot,
     local_modified_at: u64,
     remote: Option<RemoteBundle>,
+    policy: ConflictPolicy,
 ) -> Result<SyncOutcome, SyncError> {
     let local_bytes = snapshot_bytes(local)?;
     let local_hash = sha256_hex(&local_bytes);
@@ -666,12 +744,19 @@ pub fn sync_auto_with_remote(
     if remote.manifest.sha256 == local_hash {
         return Ok(SyncOutcome::UpToDate(remote.manifest));
     }
-    if remote.manifest.updated_at > local_modified_at {
-        Ok(SyncOutcome::Downloaded(remote.snapshot))
-    } else if local_modified_at > remote.manifest.updated_at {
-        upload(client, local).map(SyncOutcome::Uploaded)
-    } else {
-        Err(SyncError::Conflict)
+    match policy {
+        ConflictPolicy::KeepNewer => {
+            if remote.manifest.updated_at > local_modified_at {
+                Ok(SyncOutcome::Downloaded(remote.snapshot))
+            } else if local_modified_at > remote.manifest.updated_at {
+                upload(client, local).map(SyncOutcome::Uploaded)
+            } else {
+                Err(SyncError::Conflict)
+            }
+        }
+        ConflictPolicy::LocalPriority => upload(client, local).map(SyncOutcome::Uploaded),
+        ConflictPolicy::RemotePriority => Ok(SyncOutcome::Downloaded(remote.snapshot)),
+        ConflictPolicy::KeepBoth => Ok(SyncOutcome::ConflictKept(remote.snapshot)),
     }
 }
 
@@ -1277,9 +1362,14 @@ mod tests {
         let remote_bundle = fetch_remote(&client).unwrap().unwrap();
         let merged =
             merge_snapshot_for_upload(Some(&remote_bundle.snapshot), &local, only_collections);
-        let outcome =
-            sync_auto_with_remote(&client, &merged, first.updated_at + 100, Some(remote_bundle))
-                .unwrap();
+        let outcome = sync_auto_with_remote(
+            &client,
+            &merged,
+            first.updated_at + 100,
+            Some(remote_bundle),
+            ConflictPolicy::KeepNewer,
+        )
+        .unwrap();
         match outcome {
             SyncOutcome::Uploaded(m) => {
                 let after = download(&client).unwrap();
@@ -1298,9 +1388,118 @@ mod tests {
         let merged =
             merge_snapshot_for_upload(Some(&remote_bundle.snapshot), &local, only_collections);
         assert!(matches!(
-            sync_auto_with_remote(&client, &merged, 1, Some(remote_bundle)).unwrap(),
+            sync_auto_with_remote(
+                &client,
+                &merged,
+                1,
+                Some(remote_bundle),
+                ConflictPolicy::KeepNewer,
+            )
+            .unwrap(),
             SyncOutcome::UpToDate(_)
         ));
+    }
+
+    #[test]
+    fn conflict_policies_resolve_divergent_snapshots() {
+        let dav = spawn_mock_dav(false);
+        let client = WebDavClient::new(&config(&dav.base_url, "", "")).unwrap();
+        let remote = sample_snapshot("remote");
+        let local = sample_snapshot("local");
+
+        // KeepNewer: newer local uploads, newer remote downloads, same time conflicts.
+        let manifest = upload(&client, &remote).unwrap();
+        let outcome = sync_auto_with_policy(
+            &client,
+            &local,
+            manifest.updated_at + 100,
+            ConflictPolicy::KeepNewer,
+        )
+        .unwrap();
+        assert!(matches!(outcome, SyncOutcome::Uploaded(_)));
+        assert_eq!(download(&client).unwrap(), local);
+
+        let manifest = upload(&client, &remote).unwrap();
+        let outcome = sync_auto_with_policy(
+            &client,
+            &local,
+            manifest.updated_at - 100,
+            ConflictPolicy::KeepNewer,
+        )
+        .unwrap();
+        assert_eq!(outcome, SyncOutcome::Downloaded(remote.clone()));
+        assert_eq!(
+            sync_auto_with_policy(
+                &client,
+                &local,
+                manifest.updated_at,
+                ConflictPolicy::KeepNewer,
+            )
+            .unwrap_err(),
+            SyncError::Conflict
+        );
+
+        // LocalPriority always uploads the local snapshot even when it is older.
+        let manifest = upload(&client, &remote).unwrap();
+        let outcome = sync_auto_with_policy(
+            &client,
+            &local,
+            manifest.updated_at - 100,
+            ConflictPolicy::LocalPriority,
+        )
+        .unwrap();
+        assert!(matches!(outcome, SyncOutcome::Uploaded(_)));
+        assert_eq!(download(&client).unwrap(), local);
+
+        // RemotePriority always downloads the remote snapshot even when local is newer.
+        let manifest = upload(&client, &remote).unwrap();
+        let outcome = sync_auto_with_policy(
+            &client,
+            &local,
+            manifest.updated_at + 100,
+            ConflictPolicy::RemotePriority,
+        )
+        .unwrap();
+        assert_eq!(outcome, SyncOutcome::Downloaded(remote.clone()));
+        assert_eq!(download(&client).unwrap(), remote);
+
+        // KeepBoth leaves both sides untouched and returns the remote snapshot
+        // for the app to save as a conflict copy.
+        let manifest = upload(&client, &remote).unwrap();
+        let outcome = sync_auto_with_policy(
+            &client,
+            &local,
+            manifest.updated_at + 100,
+            ConflictPolicy::KeepBoth,
+        )
+        .unwrap();
+        assert_eq!(outcome, SyncOutcome::ConflictKept(remote.clone()));
+        assert_eq!(download(&client).unwrap(), remote);
+
+        // Identical content and an empty remote behave the same for every policy.
+        assert!(matches!(
+            sync_auto_with_policy(&client, &remote, 0, ConflictPolicy::LocalPriority).unwrap(),
+            SyncOutcome::UpToDate(_)
+        ));
+        dav.state.lock().unwrap().clear();
+        let outcome =
+            sync_auto_with_policy(&client, &local, 100, ConflictPolicy::RemotePriority).unwrap();
+        assert!(matches!(outcome, SyncOutcome::Uploaded(_)));
+    }
+
+    #[test]
+    fn conflict_policy_ids_labels_and_fallback() {
+        for policy in ConflictPolicy::ALL {
+            assert_eq!(ConflictPolicy::from_id(policy.id()), policy);
+            assert!(!policy.label().is_empty());
+            assert!(!policy.description().is_empty());
+        }
+        assert_eq!(ConflictPolicy::from_id("unknown"), ConflictPolicy::KeepNewer);
+        assert_eq!(ConflictPolicy::from_id(" BOTH "), ConflictPolicy::KeepBoth);
+        assert_eq!(
+            ConflictPolicy::ALL.map(|p| p.id()),
+            ["newer", "local", "remote", "both"]
+        );
     }
 
     #[test]

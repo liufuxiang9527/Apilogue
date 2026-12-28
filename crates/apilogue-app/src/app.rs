@@ -1553,6 +1553,8 @@ pub struct ApilogueApp {
     pub sync_scope_globals: bool,
     pub sync_scope_settings: bool,
     pub sync_scope_history: bool,
+    /// DAV-09 conflict policy for bidirectional WebDAV sync (persisted).
+    pub conflict_policy: apilogue_sync::ConflictPolicy,
     pub sync_status: SyncStatus,
     pub sync_logs: Vec<SyncLogEntry>,
     /// Collections + saved requests shown in the sidebar tree (source of truth).
@@ -2750,6 +2752,9 @@ impl ApilogueApp {
             sync_scope_globals: saved_webdav.sync_globals,
             sync_scope_settings: saved_webdav.sync_settings,
             sync_scope_history: saved_webdav.sync_history,
+            conflict_policy: apilogue_sync::ConflictPolicy::from_id(
+                &saved_webdav.conflict_policy,
+            ),
             sync_status: SyncStatus::Idle,
             sync_logs: Vec::new(),
             collections,
@@ -6046,6 +6051,8 @@ impl ApilogueApp {
                 self.sync_scope_globals = webdav.sync_globals;
                 self.sync_scope_settings = webdav.sync_settings;
                 self.sync_scope_history = webdav.sync_history;
+                self.conflict_policy =
+                    apilogue_sync::ConflictPolicy::from_id(&webdav.conflict_policy);
                 let snapshot = apilogue_sync::SyncSnapshot {
                     url: state.url.clone(),
                     method: state.method.clone(),
@@ -7074,7 +7081,18 @@ impl ApilogueApp {
             sync_globals: self.sync_scope_globals,
             sync_settings: self.sync_scope_settings,
             sync_history: self.sync_scope_history,
+            conflict_policy: self.conflict_policy.id().to_string(),
         }
+    }
+
+    pub fn set_conflict_policy(
+        &mut self,
+        policy: apilogue_sync::ConflictPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        self.conflict_policy = policy;
+        self.persist(cx);
+        cx.notify();
     }
 
     pub fn set_sync_direction(&mut self, direction: SyncDirection, cx: &mut Context<Self>) {
@@ -7520,6 +7538,7 @@ impl ApilogueApp {
         let cfg = self.webdav_config(cx);
         let scope = self.current_sync_scope();
         let scope_label = scope.label();
+        let policy = self.conflict_policy;
         let snapshot = self.build_sync_snapshot(cx);
         let local_mtime =
             apilogue_sync::file_modified_millis(&apilogue_storage::state_path(&self.data_dir));
@@ -7533,7 +7552,7 @@ impl ApilogueApp {
                 &snapshot,
                 scope,
             );
-            apilogue_sync::sync_auto_with_remote(&client, &merged, local_mtime, remote)
+            apilogue_sync::sync_auto_with_remote(&client, &merged, local_mtime, remote, policy)
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -7570,6 +7589,40 @@ impl ApilogueApp {
                             format!("双向同步：远端较新，已下载（范围：{scope_label}）· {detail}"),
                         );
                         this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
+                    }
+                    Ok(apilogue_sync::SyncOutcome::ConflictKept(remote)) => {
+                        let path = this
+                            .data_dir
+                            .join(format!("sync-conflict-{}.json", now_unix_ms()));
+                        let saved = match serde_json::to_vec_pretty(&remote) {
+                            Ok(bytes) => std::fs::write(&path, bytes),
+                            Err(err) => Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                err,
+                            )),
+                        };
+                        match saved {
+                            Ok(_) => {
+                                this.push_sync_log(
+                                    SyncLogLevel::Info,
+                                    format!(
+                                        "冲突：本地与远端内容不同，已保留双方副本（本地保持不变，远端快照已保存到 {}）；可稍后选择「仅上传」或「仅下载」",
+                                        path.display()
+                                    ),
+                                );
+                                this.sync_status =
+                                    SyncStatus::Ok("冲突 · 已保留双方副本".into());
+                            }
+                            Err(err) => {
+                                this.push_sync_log(
+                                    SyncLogLevel::Error,
+                                    format!(
+                                        "冲突：保存远端副本失败（{err}），本地与远端均保持不变"
+                                    ),
+                                );
+                                this.sync_status = SyncStatus::Error("冲突副本保存失败".into());
+                            }
+                        }
                     }
                     Err(err) => {
                         let msg = err.to_string();
@@ -14991,6 +15044,13 @@ fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn now_unix_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
         .unwrap_or(0)
 }
 

@@ -287,6 +287,9 @@ pub struct WebDavData {
     pub sync_globals: bool,
     pub sync_settings: bool,
     pub sync_history: bool,
+    /// DAV-09 bidirectional conflict policy: `newer` (default) | `local` |
+    /// `remote` | `both`.
+    pub conflict_policy: String,
 }
 
 impl Default for WebDavData {
@@ -301,6 +304,7 @@ impl Default for WebDavData {
             sync_globals: true,
             sync_settings: false,
             sync_history: false,
+            conflict_policy: "newer".into(),
         }
     }
 }
@@ -907,6 +911,7 @@ mod tests {
                 sync_globals: true,
                 sync_settings: true,
                 sync_history: true,
+                conflict_policy: "newer".into(),
             },
             collections: vec![CollectionData {
                 id: "col-users".into(),
@@ -1650,6 +1655,7 @@ mod tests {
         assert!(defaults.sync_globals);
         assert!(!defaults.sync_settings);
         assert!(!defaults.sync_history);
+        assert_eq!(defaults.conflict_policy, "newer");
 
         // Legacy state files without the new fields keep the default scope.
         let legacy: WebDavData = serde_json::from_str(
@@ -1658,11 +1664,13 @@ mod tests {
         .unwrap();
         assert!(legacy.sync_collections && legacy.sync_environments && legacy.sync_globals);
         assert!(!legacy.sync_settings && !legacy.sync_history);
+        assert_eq!(legacy.conflict_policy, "newer");
 
         let custom = WebDavData {
             sync_settings: true,
             sync_history: true,
             sync_globals: false,
+            conflict_policy: "local".into(),
             ..WebDavData::default()
         };
         let json = serde_json::to_string(&custom).unwrap();
