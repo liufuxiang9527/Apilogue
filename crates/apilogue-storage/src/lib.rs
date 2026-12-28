@@ -1,9 +1,11 @@
 //! Local persistence for Apilogue: a single JSON state file written atomically.
 //!
-//! Data directory selection:
-//! 1. `APILOGUE_DATA_DIR` env var (used by tests / portable mode / dev screenshots)
-//! 2. `%APPDATA%/Apilogue` on Windows, `~/Library/Application Support/Apilogogue`-style fallbacks otherwise
-//! 3. `.apilogue` in the current directory
+//! Data directory selection (DATA-10):
+//! 1. `APILOGUE_DATA_DIR` env var (used by tests / scripts / dev screenshots)
+//! 2. Portable mode: `<exe_dir>/apilogue.portable` marker → `<exe_dir>/data`
+//! 3. Custom directory saved in `<base>/data-location.json`
+//! 4. Platform default: `%APPDATA%/Apilogue` on Windows, `~/Library/Application Support/...`
+//!    fallbacks otherwise (`.apilogue` in the current directory as last resort)
 
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -870,14 +872,86 @@ pub fn stable_pretty_json<T: Serialize>(value: &T) -> Result<String, String> {
     Ok(text)
 }
 
-/// Resolve the directory that stores Apilogue's local state.
-pub fn default_data_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("APILOGUE_DATA_DIR") {
-        let dir = dir.trim();
-        if !dir.is_empty() {
-            return PathBuf::from(dir);
+/// Marker file placed next to the executable to enable portable mode (DATA-10).
+pub const PORTABLE_MARKER_FILE: &str = "apilogue.portable";
+/// Data sub-directory created next to the executable in portable mode.
+pub const PORTABLE_DATA_DIR: &str = "data";
+/// Pointer file in the default config directory that remembers a custom data
+/// directory chosen from Settings → 数据与备份 (DATA-10).
+pub const DATA_LOCATION_FILE: &str = "data-location.json";
+
+/// How the effective data directory was chosen (DATA-10).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DataDirMode {
+    /// Platform default (`%APPDATA%/Apilogue`, `~/.apilogue`, `.apilogue`).
+    #[default]
+    Default,
+    /// Overridden by the `APILOGUE_DATA_DIR` environment variable.
+    EnvOverride,
+    /// Portable mode (`apilogue.portable` next to the executable).
+    Portable,
+    /// Custom directory saved in `data-location.json`.
+    Custom,
+}
+
+impl DataDirMode {
+    pub const ALL: [DataDirMode; 4] = [
+        DataDirMode::Default,
+        DataDirMode::EnvOverride,
+        DataDirMode::Portable,
+        DataDirMode::Custom,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            DataDirMode::Default => "default",
+            DataDirMode::EnvOverride => "env",
+            DataDirMode::Portable => "portable",
+            DataDirMode::Custom => "custom",
         }
     }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DataDirMode::Default => "默认目录",
+            DataDirMode::EnvOverride => "环境变量覆盖",
+            DataDirMode::Portable => "便携模式",
+            DataDirMode::Custom => "自定义目录",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            DataDirMode::Default => "使用系统默认配置目录（Windows 为 %APPDATA%\\Apilogue）。",
+            DataDirMode::EnvOverride => {
+                "由环境变量 APILOGUE_DATA_DIR 指定，优先级最高；启动时生效。"
+            }
+            DataDirMode::Portable => {
+                "检测到可执行文件同目录的 apilogue.portable，数据保存在安装目录 data/ 下，可随程序整体拷贝。"
+            }
+            DataDirMode::Custom => "使用设置页中选择的自定义数据目录（记录在默认目录的 data-location.json）。",
+        }
+    }
+
+    pub fn from_id(id: &str) -> DataDirMode {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.id() == id.trim())
+            .unwrap_or(DataDirMode::Default)
+    }
+}
+
+/// Pointer file content remembering a custom data directory (DATA-10).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DataLocationData {
+    pub data_dir: String,
+}
+
+/// Platform default config directory, ignoring env overrides, portable mode
+/// and a saved custom location.
+pub fn platform_data_dir() -> PathBuf {
     if cfg!(windows) {
         if let Ok(appdata) = std::env::var("APPDATA") {
             if !appdata.trim().is_empty() {
@@ -891,6 +965,179 @@ pub fn default_data_dir() -> PathBuf {
         }
     }
     PathBuf::from(".apilogue")
+}
+
+/// Directory containing the running executable (portable mode anchor).
+pub fn current_exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+}
+
+/// Path of the portable-mode marker file inside `exe_dir`.
+pub fn portable_marker_path(exe_dir: &Path) -> PathBuf {
+    exe_dir.join(PORTABLE_MARKER_FILE)
+}
+
+/// Portable-mode data directory inside `exe_dir`.
+pub fn portable_data_dir(exe_dir: &Path) -> PathBuf {
+    exe_dir.join(PORTABLE_DATA_DIR)
+}
+
+/// Where the custom data directory pointer is stored.
+pub fn data_location_path(base_dir: &Path) -> PathBuf {
+    base_dir.join(DATA_LOCATION_FILE)
+}
+
+/// Read the custom data directory pointer from `base_dir`.
+pub fn load_data_location(base_dir: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(data_location_path(base_dir)).ok()?;
+    let data = serde_json::from_str::<DataLocationData>(&text).ok()?;
+    let trimmed = data.data_dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        Some(base_dir.join(path))
+    }
+}
+
+/// Persist a custom data directory pointer (atomic, stable JSON).
+pub fn save_data_location(base_dir: &Path, data_dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(base_dir)?;
+    let data = DataLocationData {
+        data_dir: data_dir.display().to_string(),
+    };
+    let json = stable_pretty_json(&data)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    atomic_write(&data_location_path(base_dir), json.as_bytes())
+}
+
+/// Remove a saved custom data directory pointer (no-op when missing).
+pub fn clear_data_location(base_dir: &Path) -> io::Result<()> {
+    match fs::remove_file(data_location_path(base_dir)) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Pure data-directory resolution (DATA-10). Precedence:
+/// env override → portable marker → saved custom pointer → platform default.
+pub fn resolve_data_dir(
+    env_override: Option<&str>,
+    exe_dir: Option<&Path>,
+    base_dir: &Path,
+) -> (PathBuf, DataDirMode) {
+    if let Some(dir) = env_override {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            return (PathBuf::from(dir), DataDirMode::EnvOverride);
+        }
+    }
+    if let Some(exe_dir) = exe_dir {
+        if portable_marker_path(exe_dir).is_file() {
+            return (portable_data_dir(exe_dir), DataDirMode::Portable);
+        }
+    }
+    if let Some(custom) = load_data_location(base_dir) {
+        if custom != base_dir {
+            return (custom, DataDirMode::Custom);
+        }
+    }
+    (base_dir.to_path_buf(), DataDirMode::Default)
+}
+
+/// Resolve the directory that stores Apilogue's local state for this process.
+pub fn default_data_dir() -> PathBuf {
+    default_data_dir_with_mode().0
+}
+
+/// Resolve the data directory together with the mode that selected it.
+pub fn default_data_dir_with_mode() -> (PathBuf, DataDirMode) {
+    let env_override = std::env::var("APILOGUE_DATA_DIR").ok();
+    let exe_dir = current_exe_dir();
+    resolve_data_dir(env_override.as_deref(), exe_dir.as_deref(), &platform_data_dir())
+}
+
+/// Recompute the mode that currently selects `dir`, used after runtime switches
+/// in the settings page.
+pub fn data_dir_mode_for(
+    dir: &Path,
+    env_override: Option<&str>,
+    exe_dir: Option<&Path>,
+    base_dir: &Path,
+) -> DataDirMode {
+    let (resolved, mode) = resolve_data_dir(env_override, exe_dir, base_dir);
+    if resolved == dir {
+        return mode;
+    }
+    if let Some(exe_dir) = exe_dir {
+        if portable_marker_path(exe_dir).is_file() && portable_data_dir(exe_dir) == dir {
+            return DataDirMode::Portable;
+        }
+    }
+    if let Some(custom) = load_data_location(base_dir) {
+        if custom == dir {
+            return DataDirMode::Custom;
+        }
+    }
+    if base_dir == dir {
+        return DataDirMode::Default;
+    }
+    DataDirMode::Custom
+}
+
+/// Copy a data directory recursively into `to` (DATA-10 migration) and return
+/// the number of files copied. Skips the pointer file itself, and guards
+/// against copying a directory into its own subtree.
+pub fn copy_data_dir(from: &Path, to: &Path) -> io::Result<usize> {
+    if !from.exists() {
+        fs::create_dir_all(to)?;
+        return Ok(0);
+    }
+    fs::create_dir_all(to)?;
+    // Canonicalize after creating `to` so a non-existent destination still
+    // resolves to its real path (prevents copying into own subtree).
+    let from_canon = fs::canonicalize(from).unwrap_or_else(|_| from.to_path_buf());
+    let to_canon = fs::canonicalize(to).unwrap_or_else(|_| to.to_path_buf());
+    if from_canon == to_canon {
+        return Ok(0);
+    }
+    let mut copied = 0usize;
+    let mut stack = vec![(from.to_path_buf(), to.to_path_buf())];
+    while let Some((src_dir, dst_dir)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&src_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name == DATA_LOCATION_FILE {
+                continue;
+            }
+            let src = entry.path();
+            let dst = dst_dir.join(&name);
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                let src_canon = fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
+                if src_canon == to_canon || src_canon.starts_with(&to_canon) {
+                    continue;
+                }
+                fs::create_dir_all(&dst)?;
+                stack.push((src, dst));
+            } else if file_type.is_file() {
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(&src, &dst)?;
+                copied += 1;
+            }
+        }
+    }
+    Ok(copied)
 }
 
 pub fn state_path(dir: &Path) -> PathBuf {
@@ -1442,6 +1689,115 @@ mod tests {
         assert_eq!(loaded.history.len(), MAX_HISTORY);
         assert_eq!(loaded.history[0].url, "https://example.com/0");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn data_dir_resolution_prefers_env_portable_and_custom_pointer() {
+        let base = temp_dir("resolve-base");
+        let custom = temp_dir("解析 自定义 目录 with space");
+        let exe_dir = temp_dir("resolve-exe");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&exe_dir).unwrap();
+
+        // 1. Platform default when nothing is configured.
+        let (dir, mode) = resolve_data_dir(None, Some(&exe_dir), &base);
+        assert_eq!(dir, base);
+        assert_eq!(mode, DataDirMode::Default);
+        assert_eq!(mode.id(), "default");
+        assert!(mode.label().contains("默认"));
+
+        // 2. Empty env override falls through; non-empty wins over everything.
+        let (dir, mode) = resolve_data_dir(Some("   "), Some(&exe_dir), &base);
+        assert_eq!((dir, mode), (base.clone(), DataDirMode::Default));
+        let (dir, mode) = resolve_data_dir(Some("E:/env dir"), Some(&exe_dir), &base);
+        assert_eq!(dir, PathBuf::from("E:/env dir"));
+        assert_eq!(mode, DataDirMode::EnvOverride);
+
+        // 3. Custom pointer (unicode + spaces) wins over the platform default.
+        save_data_location(&base, &custom).unwrap();
+        assert_eq!(load_data_location(&base).as_deref(), Some(custom.as_path()));
+        assert!(fs::read_to_string(data_location_path(&base))
+            .unwrap()
+            .contains("data_dir"));
+        let (dir, mode) = resolve_data_dir(Some(""), Some(&exe_dir), &base);
+        assert_eq!(dir, custom);
+        assert_eq!(mode, DataDirMode::Custom);
+        assert_eq!(data_dir_mode_for(&custom, None, Some(&exe_dir), &base), DataDirMode::Custom);
+        // Env override still beats the custom pointer.
+        let (dir, mode) = resolve_data_dir(Some("E:/env dir"), Some(&exe_dir), &base);
+        assert_eq!(dir, PathBuf::from("E:/env dir"));
+        assert_eq!(mode, DataDirMode::EnvOverride);
+
+        // 4. Portable marker next to the executable beats the custom pointer.
+        let marker = portable_marker_path(&exe_dir);
+        assert_eq!(marker.file_name().and_then(|n| n.to_str()), Some(PORTABLE_MARKER_FILE));
+        fs::write(&marker, "").unwrap();
+        let (dir, mode) = resolve_data_dir(None, Some(&exe_dir), &base);
+        assert_eq!(dir, portable_data_dir(&exe_dir));
+        assert_eq!(mode, DataDirMode::Portable);
+        assert_eq!(
+            data_dir_mode_for(&portable_data_dir(&exe_dir), None, Some(&exe_dir), &base),
+            DataDirMode::Portable
+        );
+
+        // 5. Clearing the pointer and marker returns to the platform default.
+        clear_data_location(&base).unwrap();
+        clear_data_location(&base).unwrap();
+        assert_eq!(load_data_location(&base), None);
+        fs::remove_file(&marker).unwrap();
+        let (dir, mode) = resolve_data_dir(None, Some(&exe_dir), &base);
+        assert_eq!((dir, mode), (base.clone(), DataDirMode::Default));
+
+        // Mode ids round-trip through from_id with fallback.
+        for mode in DataDirMode::ALL {
+            assert_eq!(DataDirMode::from_id(mode.id()), mode);
+            assert!(!mode.label().is_empty());
+            assert!(!mode.description().is_empty());
+        }
+        assert_eq!(DataDirMode::from_id("unknown"), DataDirMode::Default);
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&exe_dir);
+        // `custom` does not exist on disk (we never created it) — nothing to clean.
+    }
+
+    #[test]
+    fn copy_data_dir_migrates_nested_files_with_unicode_and_skips_pointer() {
+        let root = temp_dir("copy-root");
+        let from = root.join("源 目录 with spaces");
+        let to = root.join("目标 目录 copy");
+        fs::create_dir_all(from.join("backups")).unwrap();
+        fs::create_dir_all(from.join("git").join("collections")).unwrap();
+        fs::write(from.join("state.json"), "{\"theme\":\"midnight\"}").unwrap();
+        fs::write(from.join("layout.json"), "{}").unwrap();
+        fs::write(from.join(DATA_LOCATION_FILE), "{\"data_dir\":\"ignored\"}").unwrap();
+        fs::write(from.join("backups").join("apilogue-backup-20260101-000000.apilogue"), "b1").unwrap();
+        fs::write(from.join("backups").join("apilogue-backup-20260102-000000.apilogue"), "b2").unwrap();
+        fs::write(from.join("git").join("collections").join("col-users.json"), "{}").unwrap();
+
+        let copied = copy_data_dir(&from, &to).unwrap();
+        assert_eq!(copied, 5);
+        assert!(to.join("state.json").exists());
+        assert!(to.join("layout.json").exists());
+        assert!(!to.join(DATA_LOCATION_FILE).exists());
+        assert_eq!(
+            fs::read_to_string(to.join("backups").join("apilogue-backup-20260102-000000.apilogue")).unwrap(),
+            "b2"
+        );
+        assert!(to.join("git").join("collections").join("col-users.json").exists());
+
+        // Copying into the same directory is a no-op.
+        assert_eq!(copy_data_dir(&to, &to).unwrap(), 0);
+        // Copying into a sub-directory of itself does not recurse.
+        let nested = from.join("nested-copy");
+        let copied = copy_data_dir(&from, &nested).unwrap();
+        assert_eq!(copied, 5);
+        assert!(!nested.join("nested-copy").exists());
+        // Missing source simply creates the destination.
+        let missing = root.join("missing-source");
+        let fresh = root.join("fresh-target");
+        assert_eq!(copy_data_dir(&missing, &fresh).unwrap(), 0);
+        assert!(fresh.is_dir());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

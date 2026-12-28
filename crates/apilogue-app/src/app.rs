@@ -1627,6 +1627,10 @@ pub struct ApilogueApp {
     pub history: Vec<HistoryEntry>,
     pub history_search_input: Entity<InputState>,
     pub data_dir: PathBuf,
+    /// DATA-10: how the active data directory was selected (shown in settings).
+    pub data_dir_mode: apilogue_storage::DataDirMode,
+    /// DATA-10: last data-directory action feedback (session only).
+    pub data_dir_feedback: Option<(bool, String)>,
     /// Whether the response body was copied since the last send.
     pub copied: bool,
     /// Response search query (highlights Body lines in success state, RES-19).
@@ -1910,7 +1914,7 @@ impl ApilogueApp {
             "about" => View::Settings(SettingsTab::About),
             _ => View::Main(MainScreen::Workspace),
         };
-        let data_dir = apilogue_storage::default_data_dir();
+        let (data_dir, data_dir_mode) = apilogue_storage::default_data_dir_with_mode();
         let pending_crash_notice = apilogue_storage::take_crash_notice(&data_dir);
         let saved = apilogue_storage::load_state(&data_dir).unwrap_or_default();
         let saved_layout = apilogue_storage::load_layout(&data_dir);
@@ -3039,6 +3043,8 @@ impl ApilogueApp {
             history: saved.history,
             history_search_input,
             data_dir,
+            data_dir_mode,
+            data_dir_feedback: None,
             copied: false,
             response_search_input,
             response_search_case_sensitive: false,
@@ -8107,6 +8113,213 @@ impl ApilogueApp {
             }
         }
         cx.notify();
+    }
+
+    /// DATA-10: recompute the mode label for the active data directory.
+    fn refresh_data_dir_mode(&mut self) {
+        self.data_dir_mode = apilogue_storage::data_dir_mode_for(
+            &self.data_dir,
+            std::env::var("APILOGUE_DATA_DIR").ok().as_deref(),
+            apilogue_storage::current_exe_dir().as_deref(),
+            &apilogue_storage::platform_data_dir(),
+        );
+    }
+
+    /// DATA-10: switch the active data directory, migrating existing local
+    /// data (state / layout / draft / backups / git) into the target. When
+    /// `remember_custom` is set the pointer is written into the platform
+    /// default directory so the choice survives restarts (unless overridden
+    /// by `APILOGUE_DATA_DIR` or portable mode).
+    pub fn apply_data_dir(&mut self, target: PathBuf, remember_custom: bool, cx: &mut Context<Self>) {
+        if target.as_os_str().is_empty() {
+            self.data_dir_feedback = Some((false, "数据目录路径不能为空".into()));
+            self.push_toast(ToastTone::Error, "数据目录路径无效", cx);
+            cx.notify();
+            return;
+        }
+        if target == self.data_dir {
+            if remember_custom {
+                if let Err(err) = apilogue_storage::save_data_location(
+                    &apilogue_storage::platform_data_dir(),
+                    &target,
+                ) {
+                    self.data_dir_feedback = Some((false, format!("无法保存数据目录设置：{err}")));
+                } else {
+                    self.data_dir_feedback = Some((true, "当前已使用该数据目录".into()));
+                }
+            }
+            self.refresh_data_dir_mode();
+            cx.notify();
+            return;
+        }
+        if let Err(err) = std::fs::create_dir_all(&target) {
+            self.data_dir_feedback = Some((
+                false,
+                format!("无法创建数据目录 {}：{err}", target.display()),
+            ));
+            self.push_toast(ToastTone::Error, "切换数据目录失败", cx);
+            cx.notify();
+            return;
+        }
+        let previous = self.data_dir.clone();
+        let copied = match apilogue_storage::copy_data_dir(&previous, &target) {
+            Ok(count) => count,
+            Err(err) => {
+                self.data_dir_feedback = Some((
+                    false,
+                    format!("迁移本地数据失败：{err}（仍使用原目录 {}）", previous.display()),
+                ));
+                self.push_toast(ToastTone::Error, "迁移本地数据失败", cx);
+                cx.notify();
+                return;
+            }
+        };
+        if remember_custom {
+            if let Err(err) = apilogue_storage::save_data_location(
+                &apilogue_storage::platform_data_dir(),
+                &target,
+            ) {
+                self.data_dir_feedback = Some((false, format!("无法保存数据目录设置：{err}")));
+                self.push_toast(ToastTone::Error, "切换数据目录失败", cx);
+                cx.notify();
+                return;
+            }
+        }
+        self.data_dir = target.clone();
+        self.refresh_data_dir_mode();
+        self.auto_backup_feedback = None;
+        self.cleanup_feedback = None;
+        self.persist(cx);
+        self.data_dir_feedback = Some((
+            true,
+            format!(
+                "已切换数据目录到 {}，并迁移 {copied} 个文件（原目录 {} 保留为备份）",
+                target.display(),
+                previous.display()
+            ),
+        ));
+        self.push_toast(ToastTone::Success, "数据目录已切换", cx);
+        cx.notify();
+    }
+
+    /// DATA-10: open the native directory picker and switch to the chosen dir.
+    pub fn pick_data_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择数据目录".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    this.apply_data_dir(path, true, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// DATA-10: clear the custom pointer and migrate data back to the default
+    /// (platform / portable / env) data directory.
+    pub fn reset_data_directory(&mut self, cx: &mut Context<Self>) {
+        if let Err(err) =
+            apilogue_storage::clear_data_location(&apilogue_storage::platform_data_dir())
+        {
+            self.data_dir_feedback = Some((false, format!("无法清除自定义目录设置：{err}")));
+            self.push_toast(ToastTone::Error, "恢复默认数据目录失败", cx);
+            cx.notify();
+            return;
+        }
+        let target = apilogue_storage::default_data_dir();
+        if target == self.data_dir {
+            self.refresh_data_dir_mode();
+            self.data_dir_feedback = Some((true, "当前已使用默认数据目录".into()));
+            self.persist(cx);
+            self.push_toast(ToastTone::Info, "当前已是默认数据目录", cx);
+            cx.notify();
+            return;
+        }
+        self.apply_data_dir(target, false, cx);
+    }
+
+    /// DATA-10: enable / disable portable mode by creating / removing the
+    /// `apilogue.portable` marker next to the executable and migrating data
+    /// to `<exe_dir>/data`.
+    pub fn toggle_portable_mode(&mut self, cx: &mut Context<Self>) {
+        let Some(exe_dir) = apilogue_storage::current_exe_dir() else {
+            self.data_dir_feedback = Some((false, "无法定位可执行文件所在目录".into()));
+            self.push_toast(ToastTone::Error, "无法启用便携模式", cx);
+            cx.notify();
+            return;
+        };
+        let marker = apilogue_storage::portable_marker_path(&exe_dir);
+        if marker.is_file() {
+            if let Err(err) = std::fs::remove_file(&marker) {
+                self.data_dir_feedback = Some((
+                    false,
+                    format!("无法移除便携模式标记 {}：{err}", marker.display()),
+                ));
+                self.push_toast(ToastTone::Error, "退出便携模式失败", cx);
+                cx.notify();
+                return;
+            }
+            let target = apilogue_storage::default_data_dir();
+            if target == self.data_dir {
+                self.refresh_data_dir_mode();
+                self.data_dir_feedback = Some((true, "已退出便携模式；数据目录保持不变".into()));
+                self.persist(cx);
+                self.push_toast(ToastTone::Info, "已退出便携模式", cx);
+                cx.notify();
+                return;
+            }
+            self.apply_data_dir(target, false, cx);
+            if let Some((_, message)) = &mut self.data_dir_feedback {
+                *message = format!("已退出便携模式：{message}");
+            }
+            self.data_dir_mode = apilogue_storage::data_dir_mode_for(
+                &self.data_dir,
+                std::env::var("APILOGUE_DATA_DIR").ok().as_deref(),
+                Some(&exe_dir),
+                &apilogue_storage::platform_data_dir(),
+            );
+            cx.notify();
+        } else {
+            if let Err(err) = std::fs::write(&marker, "portable\n") {
+                self.data_dir_feedback = Some((
+                    false,
+                    format!(
+                        "无法创建便携模式标记 {}：{err}（请确认对程序所在目录有写权限）",
+                        marker.display()
+                    ),
+                ));
+                self.push_toast(ToastTone::Error, "无法启用便携模式", cx);
+                cx.notify();
+                return;
+            }
+            let target = apilogue_storage::portable_data_dir(&exe_dir);
+            if target == self.data_dir {
+                self.refresh_data_dir_mode();
+                self.data_dir_feedback = Some((
+                    true,
+                    format!("已启用便携模式，数据保存在 {}", target.display()),
+                ));
+                self.persist(cx);
+                self.push_toast(ToastTone::Success, "已启用便携模式", cx);
+                cx.notify();
+                return;
+            }
+            self.apply_data_dir(target, false, cx);
+            if let Some((_, message)) = &mut self.data_dir_feedback {
+                *message = format!("已启用便携模式：{message}");
+            }
+            self.data_dir_mode = apilogue_storage::DataDirMode::Portable;
+            self.persist(cx);
+            cx.notify();
+        }
     }
 
     pub fn webdav_config(&self, cx: &App) -> WebDavData {

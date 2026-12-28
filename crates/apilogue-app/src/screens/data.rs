@@ -51,6 +51,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                                 .w_full()
                                 .gap(px(12.))
                                 .child(overview_card(app, &t, cx))
+                                .child(data_dir_card(app, &t, cx))
                                 .child(policy_card(app, &t, cx))
                                 .child(auto_backup_card(app, &t, cx))
                                 .child(manual_card(app, &t, cx)),
@@ -250,6 +251,190 @@ fn overview_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
                         )),
                 ),
         )
+        .into_any_element()
+}
+
+fn data_dir_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let mode = app.data_dir_mode;
+    let env_override = std::env::var("APILOGUE_DATA_DIR")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let portable_marker = apilogue_storage::current_exe_dir()
+        .map(|dir| apilogue_storage::portable_marker_path(&dir));
+    let portable_data = apilogue_storage::current_exe_dir()
+        .map(|dir| apilogue_storage::portable_data_dir(&dir));
+    let portable_active = mode == apilogue_storage::DataDirMode::Portable;
+
+    let mode_pill = pill(
+        t,
+        match mode {
+            apilogue_storage::DataDirMode::Default => Tone::Neutral,
+            apilogue_storage::DataDirMode::EnvOverride => Tone::Warn,
+            apilogue_storage::DataDirMode::Portable => Tone::Ok,
+            apilogue_storage::DataDirMode::Custom => Tone::Ok,
+        },
+        Some(Ic::Folder),
+        mode.label(),
+    );
+
+    let mut body = col()
+        .px(px(16.))
+        .pt(px(12.))
+        .pb(px(16.))
+        .gap(px(10.))
+        .child(
+            row()
+                .items_start()
+                .gap(px(10.))
+                .child(mode_pill)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(paragraph(mode.description(), 11., t.text_muted)),
+                ),
+        )
+        .child(
+            col()
+                .gap(px(4.))
+                .child(normal("当前生效数据目录", 10.5, t.text_faint))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .p(px(8.))
+                        .rounded(px(7.))
+                        .bg(t.bg_2)
+                        .border_1()
+                        .border_color(t.line)
+                        .child(
+                            paragraph(app.data_dir.display().to_string(), 10.5, t.text_2)
+                                .font_family(MONO_FONT)
+                                .line_height(relative(1.45)),
+                        ),
+                ),
+        );
+
+    if let Some(env_dir) = &env_override {
+        if app.data_dir.display().to_string() != *env_dir {
+            body = body.child(
+                row()
+                    .items_start()
+                    .gap(px(7.))
+                    .p(px(8.))
+                    .rounded(px(8.))
+                    .bg(t.warn_soft)
+                    .child(icon(Ic::Alert, t.warn_text, 12.))
+                    .child(
+                        div().flex_1().min_w(px(0.)).child(paragraph(
+                            format!(
+                                "环境变量 APILOGUE_DATA_DIR 当前已设置为 {}，优先级最高：本次运行已临时切换到上方目录，但重启后会重新使用环境变量指定的目录。",
+                                env_dir
+                            ),
+                            10.5,
+                            t.warn_text,
+                        )),
+                    ),
+            );
+        }
+    }
+
+    if let Some(marker) = &portable_marker {
+        body = body.child(normal(
+            format!(
+                "便携模式标记：{} · 数据目录：{}",
+                marker.display(),
+                portable_data
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default()
+            ),
+            10.,
+            t.text_faint,
+        ));
+    }
+
+    if let Some((ok, msg)) = &app.data_dir_feedback {
+        let (ic, fg, bg) = if *ok {
+            (Ic::Check, t.ok_text, t.ok_soft)
+        } else {
+            (Ic::Alert, t.danger_text, t.danger_soft)
+        };
+        body = body.child(
+            row()
+                .items_start()
+                .gap(px(7.))
+                .p(px(9.))
+                .rounded(px(8.))
+                .bg(bg)
+                .child(icon(ic, fg, 12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(paragraph(msg.clone(), 10.5, fg)),
+                ),
+        );
+    }
+
+    body = body
+        .child(
+            row()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(
+                    button(
+                        t,
+                        BtnKind::Secondary,
+                        Some(Ic::Folder),
+                        "更改数据目录…",
+                        30.,
+                        true,
+                    )
+                    .id("data-change-dir")
+                    .on_click(cx.listener(|this, _, window, cx| this.pick_data_directory(window, cx))),
+                )
+                .child(
+                    button(t, BtnKind::Secondary, Some(Ic::Refresh), "恢复默认目录", 30., true)
+                        .id("data-reset-dir")
+                        .on_click(cx.listener(|this, _, _, cx| this.reset_data_directory(cx))),
+                )
+                .child(
+                    button(
+                        t,
+                        if portable_active {
+                            BtnKind::Soft
+                        } else {
+                            BtnKind::Secondary
+                        },
+                        Some(Ic::Cloud),
+                        if portable_active {
+                            "退出便携模式"
+                        } else {
+                            "启用便携模式"
+                        },
+                        30.,
+                        true,
+                    )
+                    .id("data-portable-toggle")
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_portable_mode(cx))),
+                ),
+        )
+        .child(paragraph(
+            "支持含空格与中文路径。切换数据目录会把当前目录中的 state.json、layout.json、草稿、backups/ 与 git/ 镜像复制到新目录（原目录保留作为备份）；直接复制整个数据目录到另一台电脑即可完成迁移。便携模式在可执行文件同目录创建 apilogue.portable，数据写入程序旁边的 data/，随程序整体拷贝。",
+            10.5,
+            t.text_faint,
+        ));
+
+    card(t)
+        .child(card_head(
+            t,
+            Ic::Folder,
+            "数据目录与便携模式",
+            "DATA-10 · 本机设置",
+        ))
+        .child(body)
         .into_any_element()
 }
 
