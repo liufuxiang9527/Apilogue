@@ -1782,6 +1782,9 @@ pub struct ApilogueApp {
     pub auto_backup_interval_input: Entity<InputState>,
     pub auto_backup_max_files_input: Entity<InputState>,
     pub auto_backup_feedback: Option<(bool, String)>,
+    /// SEC-08: omit request bodies from history snapshots when the request
+    /// carries sensitive headers (persisted in state.json, default true).
+    pub history_redact_sensitive: bool,
     pub sync_direction: SyncDirection,
     /// DAV-04 WebDAV sync scope selection (persisted in `WebDavData`).
     pub sync_scope_collections: bool,
@@ -2727,6 +2730,7 @@ impl ApilogueApp {
         });
 
         let auto_backup = saved.auto_backup.normalized();
+        let history_redact_sensitive = saved.history_redact_sensitive;
         let auto_backup_interval_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(auto_backup.interval_minutes.to_string())
@@ -3160,6 +3164,7 @@ impl ApilogueApp {
             auto_backup_interval_input,
             auto_backup_max_files_input,
             auto_backup_feedback: None,
+            history_redact_sensitive,
             sync_direction: SyncDirection::Both,
             sync_scope_collections: saved_webdav.sync_collections,
             sync_scope_environments: saved_webdav.sync_environments,
@@ -11372,6 +11377,7 @@ impl ApilogueApp {
             cleanup: cleanup_policy,
             auto_backup,
             git_friendly_store: self.git_friendly_store,
+            history_redact_sensitive: self.history_redact_sensitive,
         }
     }
 
@@ -11569,6 +11575,19 @@ impl ApilogueApp {
         }
     }
 
+    /// SEC-08: toggle redaction of request bodies in history snapshots for
+    /// requests that carry sensitive headers.
+    pub fn toggle_history_redact_sensitive(&mut self, cx: &mut Context<Self>) {
+        self.history_redact_sensitive = !self.history_redact_sensitive;
+        self.persist(cx);
+        if self.history_redact_sensitive {
+            self.push_toast(ToastTone::Success, "已开启历史脱敏：敏感请求不记录请求体", cx);
+        } else {
+            self.push_toast(ToastTone::Info, "已关闭历史脱敏：历史将记录完整请求体", cx);
+        }
+        cx.notify();
+    }
+
     fn push_history(
         &mut self,
         method: String,
@@ -11578,6 +11597,12 @@ impl ApilogueApp {
         ok: bool,
         request: Option<RequestData>,
     ) {
+        // SEC-08: when enabled, requests with sensitive headers keep their
+        // history snapshot without request body content.
+        let request = request.map(|mut request| {
+            redact_history_request(&mut request, self.history_redact_sensitive);
+            request
+        });
         self.history.insert(
             0,
             HistoryEntry {
@@ -18005,6 +18030,32 @@ fn header_name_is_sensitive(name: &str) -> bool {
         || n.contains("password")
 }
 
+/// SEC-08: when `enabled`, strip request-body content from a history snapshot
+/// if the request carries any sensitive header (Authorization, Cookie,
+/// X-Api-Key or names containing token / secret / password ...). Returns
+/// `true` when body content was actually removed. Only affects new history
+/// entries; already stored entries are untouched.
+pub fn redact_history_request(request: &mut RequestData, enabled: bool) -> bool {
+    if !enabled {
+        return false;
+    }
+    let (headers, _) = parse_headers_text(&request.headers_text);
+    let has_sensitive_header = headers
+        .iter()
+        .any(|header| header_name_is_sensitive(&header.name));
+    if !has_sensitive_header {
+        return false;
+    }
+    let had_body = !request.body_text.is_empty()
+        || !request.form_fields.is_empty()
+        || !request.binary_path.is_empty();
+    request.body_text.clear();
+    request.form_fields.clear();
+    request.binary_path.clear();
+    request.body_mode = "none".to_string();
+    had_body
+}
+
 /// Redact credentials in a URL for logs / history display (SEC-11): masks the
 /// password part of `scheme://user:pass@host` and the values of well-known
 /// sensitive query parameters (`token`, `api_key`, `password`, ...). The
@@ -22920,6 +22971,64 @@ mod tests {
         assert_eq!(final_files.len(), 1);
         assert_eq!(final_files[0], fourth);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_redaction_strips_body_only_for_sensitive_headers_when_enabled() {
+        use super::redact_history_request;
+        use apilogue_storage::{FormFieldData, RequestData};
+
+        let mut req = RequestData::default();
+        req.headers_text = "Accept: application/json\nAuthorization: Bearer secret".into();
+        req.body_text = "{\"password\":\"p@ss\"}".into();
+        req.body_mode = "raw".into();
+        assert!(redact_history_request(&mut req, true));
+        assert!(req.body_text.is_empty());
+        assert_eq!(req.body_mode, "none");
+        assert!(req.headers_text.contains("Authorization"));
+
+        let mut form = RequestData::default();
+        form.headers_text = "X-Api-Key: abc".into();
+        form.body_mode = "form_data".into();
+        form.form_fields = vec![FormFieldData {
+            key: "k".into(),
+            value: "v".into(),
+            is_file: false,
+            enabled: true,
+        }];
+        assert!(redact_history_request(&mut form, true));
+        assert!(form.form_fields.is_empty());
+
+        let mut binary = RequestData::default();
+        binary.headers_text = "Cookie: sid=1".into();
+        binary.body_mode = "binary".into();
+        binary.binary_path = "C:\\tmp\\blob.bin".into();
+        assert!(redact_history_request(&mut binary, true));
+        assert!(binary.binary_path.is_empty());
+
+        // No sensitive headers: body is kept even when enabled.
+        let mut plain = RequestData::default();
+        plain.headers_text =
+            "Accept: */*\nContent-Type: application/json\n# Authorization: {{token}}".into();
+        plain.body_text = "hello".into();
+        plain.body_mode = "raw".into();
+        assert!(!redact_history_request(&mut plain, true));
+        assert_eq!(plain.body_text, "hello");
+        assert_eq!(plain.body_mode, "raw");
+
+        // Disabled: sensitive header does not strip the body.
+        let mut off = RequestData::default();
+        off.headers_text = "Authorization: Bearer x".into();
+        off.body_text = "keep".into();
+        off.body_mode = "raw".into();
+        assert!(!redact_history_request(&mut off, false));
+        assert_eq!(off.body_text, "keep");
+        assert_eq!(off.body_mode, "raw");
+
+        // Sensitive header but no body content: nothing to remove.
+        let mut empty = RequestData::default();
+        empty.headers_text = "Authorization: Bearer x".into();
+        assert!(!redact_history_request(&mut empty, true));
     }
 
     #[test]

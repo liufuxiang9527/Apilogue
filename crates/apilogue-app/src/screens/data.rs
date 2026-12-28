@@ -54,6 +54,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                                 .child(data_dir_card(app, &t, cx))
                                 .child(instance_lock_card(app, &t, cx))
                                 .child(policy_card(app, &t, cx))
+                                .child(history_redact_card(app, &t, cx))
                                 .child(auto_backup_card(app, &t, cx))
                                 .child(manual_card(app, &t, cx)),
                         ),
@@ -717,6 +718,70 @@ fn policy_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
             "DATA-12 · 输入失焦自动保存",
         ))
         .child(body)
+        .into_any_element()
+}
+
+fn history_redact_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let enabled = app.history_redact_sensitive;
+    let toggle = row()
+        .id("data-history-redact-toggle")
+        .items_start()
+        .gap(px(10.))
+        .p(px(11.))
+        .rounded(px(9.))
+        .bg(if enabled { t.accent_soft } else { t.panel_2 })
+        .border_1()
+        .border_color(if enabled { t.accent_line } else { t.line })
+        .cursor_pointer()
+        .hover(move |s| s.border_color(t.accent_line))
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_history_redact_sensitive(cx)))
+        .child(checkbox_box(enabled, t))
+        .child(
+            col()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(3.))
+                .child(semibold(
+                    if enabled {
+                        "不记录含敏感头的请求体（已开启）"
+                    } else {
+                        "不记录含敏感头的请求体（已关闭）"
+                    },
+                    12.,
+                    if enabled { t.accent_text } else { t.text },
+                ))
+                .child(paragraph(
+                    "开启后，当请求包含敏感请求头（Authorization、Proxy-Authorization、Cookie、X-Api-Key，或名称含 token / secret / api-key / password 等）时，写入历史的请求快照不保存 raw 请求体、form-data 字段与 binary 文件路径，避免本地历史泄露请求体；请求头仍按原样保存在快照中（列表展示由 SEC-11 脱敏）。关闭后恢复记录完整请求体。仅影响之后新增的历史记录，已有历史不会被改写。",
+                    10.5,
+                    t.text_muted,
+                )),
+        )
+        .child(icon(
+            if enabled { Ic::Lock } else { Ic::Shield },
+            if enabled { t.accent_text } else { t.text_faint },
+            14.,
+        ));
+
+    card(t)
+        .child(card_head(
+            t,
+            Ic::Shield,
+            "历史记录与隐私",
+            format!("SEC-08 · 现有历史 {} 条", app.history.len()),
+        ))
+        .child(
+            col()
+                .px(px(16.))
+                .pt(px(12.))
+                .pb(px(16.))
+                .gap(px(8.))
+                .child(toggle)
+                .child(normal(
+                    "存储在 state.json 的 history[].request 中；设置随 state.json 保存在本机，不写入 .apilogue 数据包 / WebDAV 快照。",
+                    10.5,
+                    t.text_faint,
+                )),
+        )
         .into_any_element()
 }
 

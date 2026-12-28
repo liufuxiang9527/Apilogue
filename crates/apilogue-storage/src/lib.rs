@@ -671,6 +671,9 @@ pub struct AppStateData {
     /// AUTO-04: mirror collections / environments / globals into the
     /// Git-friendly `<data_dir>/git/` directory on every save (local only).
     pub git_friendly_store: bool,
+    /// SEC-08: omit request bodies from history snapshots when the request
+    /// carries sensitive headers (default true; local only).
+    pub history_redact_sensitive: bool,
 }
 
 impl Default for AppStateData {
@@ -717,6 +720,7 @@ impl Default for AppStateData {
             cleanup: CleanupPolicyData::default(),
             auto_backup: AutoBackupData::default(),
             git_friendly_store: false,
+            history_redact_sensitive: true,
         }
     }
 }
@@ -1606,13 +1610,16 @@ mod tests {
     #[test]
     fn save_load_roundtrip() {
         let dir = temp_dir("roundtrip");
-        let state = sample_state();
+        let mut state = sample_state();
+        assert!(AppStateData::default().history_redact_sensitive);
+        state.history_redact_sensitive = false;
         save_state(&dir, &state).unwrap();
         let loaded = load_state(&dir).expect("state should load");
         // schema_version is always refreshed on save.
         let mut expected = state.clone();
         expected.schema_version = STATE_SCHEMA_VERSION;
         assert_eq!(loaded, expected);
+        assert!(!loaded.history_redact_sensitive);
         assert_eq!(loaded.history.len(), 1);
         assert_eq!(loaded.history[0].status, Some(201));
         let snapshot = loaded.history[0].request.as_ref().expect("history request snapshot");
