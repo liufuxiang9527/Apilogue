@@ -363,6 +363,8 @@ fn apply_runner_var_baseline(
 #[derive(Clone, Debug)]
 pub struct RunResult {
     pub iteration: usize,
+    /// 1-based attempt number for this request (RUN-08 retries increment it).
+    pub attempt: u32,
     pub request_id: String,
     pub request_name: String,
     pub method: String,
@@ -1290,6 +1292,11 @@ pub struct ApilogueApp {
     /// Delay between consecutive runner requests in milliseconds (RUN-12).
     pub runner_delay_input: Entity<InputState>,
     pub runner_delay_ms: u64,
+    /// Retry count for failed runner requests (0–10, RUN-08) and the current
+    /// 1-based attempt for the running request.
+    pub runner_retries_input: Entity<InputState>,
+    pub runner_retries: u32,
+    pub runner_current_attempt: u32,
     pub runner_data_path_input: Entity<InputState>,
     pub runner_data: Option<apilogue_core::RunnerData>,
     pub runner_data_info: Option<RunnerDataInfo>,
@@ -1951,6 +1958,7 @@ impl ApilogueApp {
         };
         let saved_runner_iterations = saved_runner.iterations.clamp(1, 50);
         let saved_runner_delay = saved_runner.delay_ms.min(60_000);
+        let saved_runner_retries = saved_runner.retries.min(10);
         let runner_iterations_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_runner_iterations.to_string())
@@ -1972,6 +1980,20 @@ impl ApilogueApp {
         });
         let runner_delay_sub = cx.subscribe_in(
             &runner_delay_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::Blur => this.persist(cx),
+                _ => {}
+            },
+        );
+        let runner_retries_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_runner_retries.to_string())
+                .placeholder("0")
+        });
+        let runner_retries_sub = cx.subscribe_in(
+            &runner_retries_input,
             window,
             |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
                 InputEvent::Change => cx.notify(),
@@ -2439,6 +2461,7 @@ impl ApilogueApp {
             import_sub,
             runner_iterations_sub,
             runner_delay_sub,
+            runner_retries_sub,
             runner_data_sub,
             history_search_sub,
             response_search_sub,
@@ -2508,6 +2531,9 @@ impl ApilogueApp {
             runner_iterations_input,
             runner_delay_input,
             runner_delay_ms: saved_runner_delay,
+            runner_retries_input,
+            runner_retries: saved_runner_retries,
+            runner_current_attempt: 1,
             runner_data_path_input,
             runner_data: None,
             runner_data_info: None,
@@ -6239,7 +6265,10 @@ impl ApilogueApp {
             )
         };
         let delay_ms = parse_runner_delay(&self.runner_delay_input.read(cx).value());
+        let retries = parse_runner_retries(&self.runner_retries_input.read(cx).value());
         self.runner_delay_ms = delay_ms;
+        self.runner_retries = retries;
+        self.runner_current_attempt = 1;
         self.runner_var_baseline = Some(self.capture_runner_var_baseline());
         self.runner_reset_applied_iteration = 0;
         self.runner_run_id = self.runner_run_id.wrapping_add(1);
@@ -6312,6 +6341,7 @@ impl ApilogueApp {
         }
         self.runner_status = RunnerStatus::Stopped;
         self.runner_running_request = None;
+        self.runner_current_attempt = 1;
         self.runner_run_id = self.runner_run_id.wrapping_add(1);
         self.push_runner_log(RunnerLogKind::Info, "已停止运行");
         self.restore_runner_vars_if_needed(window, cx);
@@ -6365,6 +6395,7 @@ impl ApilogueApp {
     ) {
         self.runner_status = RunnerStatus::Stopped;
         self.runner_running_request = None;
+        self.runner_current_attempt = 1;
         self.runner_run_id = self.runner_run_id.wrapping_add(1);
         self.push_runner_log(kind, message);
         self.push_runner_summary_log();
@@ -6557,7 +6588,9 @@ impl ApilogueApp {
                     }
                 }
                 this.runner_done += 1;
-                let result = output.result;
+                let attempt = this.runner_current_attempt;
+                let mut result = output.result;
+                result.attempt = attempt;
                 let next_request = output.next_request;
                 let time = now_hms();
                 if result.skipped {
@@ -6645,9 +6678,50 @@ impl ApilogueApp {
                 let script_error = runner_script_error(&result);
                 let stop_now = this.runner_stop_on_script_error && script_error && !result.skipped;
                 let request_failed = !result.passed() && !result.skipped;
+                let max_attempts = this.runner_retries.saturating_add(1);
+                let retry_reason = if runner_should_retry(&result, attempt, this.runner_retries) {
+                    Some(
+                        result
+                            .error
+                            .as_deref()
+                            .and_then(|e| e.lines().next())
+                            .or_else(|| {
+                                result
+                                    .tests
+                                    .iter()
+                                    .find(|t| !t.passed)
+                                    .map(|t| t.name.as_str())
+                            })
+                            .unwrap_or("请求失败")
+                            .to_string(),
+                    )
+                } else {
+                    None
+                };
+                let retry_name = result.request_name.clone();
                 this.runner_results.insert(0, result);
                 this.runner_running_request = None;
                 this.persist(cx);
+                if let Some(reason) = retry_reason {
+                    this.runner_current_attempt = attempt.saturating_add(1);
+                    this.runner_current_index = req_index;
+                    this.runner_iteration = job_iteration;
+                    this.push_runner_log(
+                        RunnerLogKind::Info,
+                        format!(
+                            "请求「{retry_name}」第 {attempt}/{max_attempts} 次尝试失败（{reason}），开始重试"
+                        ),
+                    );
+                    if this.runner_status == RunnerStatus::Running {
+                        cx.notify();
+                        this.schedule_next_runner_job(window, job_delay_ms, run_id, cx);
+                    } else {
+                        // Paused: resume_runner retries the same request.
+                        cx.notify();
+                    }
+                    return;
+                }
+                this.runner_current_attempt = 1;
                 if stop_now {
                     this.stop_runner_with_reason(
                         window,
@@ -9026,6 +9100,7 @@ impl ApilogueApp {
                     .trim()
                     .to_string(),
                 delay_ms: parse_runner_delay(&self.runner_delay_input.read(cx).value()),
+                retries: parse_runner_retries(&self.runner_retries_input.read(cx).value()),
                 continue_on_error: self.runner_continue_on_error,
                 save_responses: self.runner_save_responses,
                 reset_variables_each_iteration: self.runner_reset_variables,
@@ -11561,6 +11636,12 @@ pub fn resolve_runner_next(
     }
 }
 
+/// Whether a failed runner result should be retried (RUN-08). `attempt` is
+/// 1-based; `retries` is the configured number of additional attempts.
+pub fn runner_should_retry(result: &RunResult, attempt: u32, retries: u32) -> bool {
+    !result.passed() && !result.skipped && retries > 0 && attempt <= retries
+}
+
 fn runner_script_error(result: &RunResult) -> bool {
     result
         .error
@@ -11738,6 +11819,7 @@ fn build_runner_report(
         .map(|r| {
             serde_json::json!({
                 "iteration": r.iteration,
+                "attempt": r.attempt,
                 "request": r.request_name,
                 "method": r.method,
                 "url": r.url,
@@ -12052,7 +12134,14 @@ fn build_runner_junit_report(
     ));
     for result in results.iter().rev() {
         let classname = format!("{collection_name}.{}", result.request_name);
-        let name = format!("{} [迭代 {}]", result.request_name, result.iteration);
+        let name = if result.attempt > 1 {
+            format!(
+                "{} [迭代 {} · 尝试 {}]",
+                result.request_name, result.iteration, result.attempt
+            )
+        } else {
+            format!("{} [迭代 {}]", result.request_name, result.iteration)
+        };
         let time = seconds_text(result.elapsed_ms.unwrap_or(0));
         let system_out = result.response.as_ref().map(|resp| {
             format!(
@@ -12222,6 +12311,11 @@ footer { color: #64748b; font-size: 12px; margin-top: 18px; }
             .elapsed_ms
             .map(|ms| format!("{ms} ms"))
             .unwrap_or_else(|| "—".to_string());
+        let iteration_label = if result.attempt > 1 {
+            format!("{} · 尝试 {}", result.iteration, result.attempt)
+        } else {
+            result.iteration.to_string()
+        };
         let (row_class, verdict_class, verdict_text) = if skipped {
             ("skip-row", "muted", "跳过")
         } else if ok {
@@ -12233,7 +12327,7 @@ footer { color: #64748b; font-size: 12px; margin-top: 18px; }
             "<tr class=\"{}\"><td>{}</td><td>{}</td><td><strong>{}</strong></td><td><span class=\"method\">{}</span></td><td class=\"url\">{}</td><td>{}</td><td>{}</td><td>{}/{}</td><td class=\"{}\">{}</td></tr>\n",
             row_class,
             idx + 1,
-            result.iteration,
+            iteration_label,
             html_escape(&result.request_name),
             html_escape(&result.method),
             html_escape(&result.url),
@@ -14730,6 +14824,7 @@ fn execute_runner_request(
             return RunnerJobOutput {
                 result: RunResult {
                     iteration,
+                    attempt: 1,
                     request_id: request.id.clone(),
                     request_name: request.name.clone(),
                     method: request.method.clone(),
@@ -14754,6 +14849,7 @@ fn execute_runner_request(
             return RunnerJobOutput {
                 result: RunResult {
                     iteration,
+                    attempt: 1,
                     request_id: request.id.clone(),
                     request_name: request.name.clone(),
                     method: request.method.clone(),
@@ -14826,6 +14922,7 @@ fn execute_runner_request(
             return RunnerJobOutput {
                 result: RunResult {
                     iteration,
+                    attempt: 1,
                     request_id: request.id.clone(),
                     request_name: request.name.clone(),
                     method: request.method.clone(),
@@ -14861,6 +14958,7 @@ fn execute_runner_request(
         Err(err) => RunnerJobOutput {
             result: RunResult {
                 iteration,
+                attempt: 1,
                 request_id: request.id.clone(),
                 request_name: request.name.clone(),
                 method: request.method.clone(),
@@ -14886,6 +14984,7 @@ fn execute_runner_request(
             }
             let mut result = RunResult {
                 iteration,
+                attempt: 1,
                 request_id: request.id.clone(),
                 request_name: request.name.clone(),
                 method: request.method.clone(),
@@ -15101,7 +15200,8 @@ mod tests {
         json_path_child, locate_response_match, make_response_snapshot, merge_dotenv_vars,
         merge_variable_scopes,
         move_selection_index, next_response_match, next_tab_index, normalized_response_view,
-        normalized_sidebar_width, parse_headers_text, parse_runner_delay,
+        normalized_sidebar_width, parse_headers_text, parse_runner_delay, parse_runner_retries,
+        runner_should_retry,
         postman_auth_to_auth_data, postman_collection_file_name, postman_environment_file_name,
         request_in, request_matches_filter, response_match_ranges, response_search_analysis,
         restore_draft, restore_trashed_entry_into, search_workspace,
@@ -15423,6 +15523,7 @@ mod tests {
     fn runner_report_json_sums_results_and_keeps_assertions() {
         let ok = RunResult {
             iteration: 1,
+            attempt: 1,
             request_id: "r1".into(),
             request_name: "查询用户".into(),
             method: "GET".into(),
@@ -15446,6 +15547,7 @@ mod tests {
         };
         let bad = RunResult {
             iteration: 2,
+            attempt: 1,
             request_id: "r2".into(),
             request_name: "创建用户".into(),
             method: "POST".into(),
@@ -15543,6 +15645,7 @@ mod tests {
     fn runner_html_and_junit_reports_escape_content_and_keep_chronological_order() {
         let ok = RunResult {
             iteration: 1,
+            attempt: 1,
             request_id: "r1".into(),
             request_name: "查询 <用户> & \"全部\"".into(),
             method: "GET".into(),
@@ -15563,6 +15666,7 @@ mod tests {
         };
         let bad = RunResult {
             iteration: 2,
+            attempt: 1,
             request_id: "r2".into(),
             request_name: "创建 <script>".into(),
             method: "POST".into(),
@@ -15620,6 +15724,7 @@ mod tests {
     fn runner_reports_mark_skipped_results() {
         let skipped = RunResult {
             iteration: 1,
+            attempt: 1,
             request_id: "r1".into(),
             request_name: "跳过 <请求>".into(),
             method: "GET".into(),
@@ -15696,6 +15801,49 @@ mod tests {
     }
 
     #[test]
+    fn runner_retries_parse_clamp_and_should_retry_failed_attempts() {
+        assert_eq!(parse_runner_retries("0"), 0);
+        assert_eq!(parse_runner_retries(" 3 "), 3);
+        assert_eq!(parse_runner_retries("99"), 10);
+        assert_eq!(parse_runner_retries("-2"), 0);
+        assert_eq!(parse_runner_retries("abc"), 0);
+        assert_eq!(parse_runner_retries(""), 0);
+
+        let failed = RunResult {
+            iteration: 1,
+            attempt: 1,
+            request_id: "r".into(),
+            request_name: "r".into(),
+            method: "GET".into(),
+            url: "https://example.com".into(),
+            status: Some(500),
+            status_text: "Server Error".into(),
+            elapsed_ms: Some(1),
+            ok: true,
+            skipped: false,
+            error: Some("server error".into()),
+            tests: Vec::new(),
+            logs: Vec::new(),
+            response: None,
+        };
+        assert!(runner_should_retry(&failed, 1, 2));
+        assert!(runner_should_retry(&failed, 2, 2));
+        assert!(!runner_should_retry(&failed, 3, 2));
+        assert!(!runner_should_retry(&failed, 1, 0));
+        let passed = RunResult {
+            error: None,
+            ..failed.clone()
+        };
+        assert!(passed.passed());
+        assert!(!runner_should_retry(&passed, 1, 2));
+        let skipped = RunResult {
+            skipped: true,
+            ..failed.clone()
+        };
+        assert!(!runner_should_retry(&skipped, 1, 2));
+    }
+
+    #[test]
     fn runner_reports_include_saved_response_and_truncate_long_bodies() {
         let long_body = "a".repeat(RUNNER_SAVED_BODY_LIMIT + 5);
         let truncated = saved_runner_response(
@@ -15716,6 +15864,7 @@ mod tests {
 
         let result = RunResult {
             iteration: 1,
+            attempt: 1,
             request_id: "r1".into(),
             request_name: "查询".into(),
             method: "GET".into(),
@@ -18487,6 +18636,7 @@ mod tests {
 
         let base = RunResult {
             iteration: 1,
+            attempt: 1,
             request_id: "r".into(),
             request_name: "req".into(),
             method: "GET".into(),
@@ -18794,6 +18944,15 @@ fn parse_runner_delay(text: &str) -> u64 {
         .parse::<i64>()
         .ok()
         .map(|n| n.clamp(0, 60_000) as u64)
+        .unwrap_or(0)
+}
+
+/// Parse the runner retry count input (0–10; invalid falls back to 0, RUN-08).
+pub fn parse_runner_retries(text: &str) -> u32 {
+    text.trim()
+        .parse::<i64>()
+        .ok()
+        .map(|n| n.clamp(0, 10) as u32)
         .unwrap_or(0)
 }
 

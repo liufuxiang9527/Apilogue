@@ -368,6 +368,8 @@ pub struct RunnerConfigData {
     pub data_path: String,
     /// Delay between consecutive requests in milliseconds (0–60000).
     pub delay_ms: u64,
+    /// Retry count for failed requests (0–10, RUN-08).
+    pub retries: u32,
     /// Continue running after a failed request (RUN-04, default true).
     pub continue_on_error: bool,
     /// Save response headers / body in runner results and reports (RUN-04).
@@ -385,6 +387,7 @@ impl Default for RunnerConfigData {
             iterations: 1,
             data_path: String::new(),
             delay_ms: 0,
+            retries: 0,
             continue_on_error: true,
             save_responses: false,
             reset_variables_each_iteration: false,
@@ -939,6 +942,7 @@ mod tests {
                 iterations: 3,
                 data_path: "C:\\tmp\\data.csv".into(),
                 delay_ms: 250,
+                retries: 2,
                 continue_on_error: false,
                 save_responses: true,
                 reset_variables_each_iteration: true,

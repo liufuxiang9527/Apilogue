@@ -224,6 +224,15 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
         .text_size(px(11.5))
         .font_family(MONO_FONT)
         .text_color(t.text);
+    let retries_input = Input::new(&app.runner_retries_input)
+        .appearance(false)
+        .bordered(false)
+        .focus_bordered(false)
+        .h(px(26.))
+        .w_full()
+        .text_size(px(11.5))
+        .font_family(MONO_FONT)
+        .text_color(t.text);
 
     let top = row()
         .flex_none()
@@ -272,6 +281,19 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
                         .child(normal("间隔", 11.5, t.text_muted))
                         .child(div().w(px(56.)).child(delay_input))
                         .child(normal("ms", 10.5, t.text_faint)),
+                )
+                .child(
+                    row()
+                        .h(px(30.))
+                        .px(px(9.))
+                        .gap(px(6.))
+                        .rounded(px(8.))
+                        .bg(t.panel)
+                        .border_1()
+                        .border_color(t.line)
+                        .child(normal("重试", 11.5, t.text_muted))
+                        .child(div().w(px(36.)).child(retries_input))
+                        .child(normal("次", 10.5, t.text_faint)),
                 )
                 .child(pill(&t, tone, Some(status_icon), status_text))
                 .child(
@@ -719,15 +741,20 @@ fn queue_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
                             format!("迭代 {} · 已跳过（skipRequest）", result.iteration),
                         )
                     } else {
+                        let attempt_text = if result.attempt > 1 {
+                            format!(" · 尝试 {}", result.attempt)
+                        } else {
+                            String::new()
+                        };
                         let sub = if let Some(err) = &result.error {
                             format!(
-                                "迭代 {} · {}",
+                                "迭代 {}{attempt_text} · {}",
                                 result.iteration,
                                 err.lines().next().unwrap_or(err)
                             )
                         } else {
                             format!(
-                                "迭代 {} · HTTP {} · 断言 {}/{} · {} ms",
+                                "迭代 {}{attempt_text} · HTTP {} · 断言 {}/{} · {} ms",
                                 result.iteration,
                                 result.status
                                     .map(|c| c.to_string())
@@ -944,8 +971,13 @@ fn result_row(t: &Tokens, result: &RunResult) -> AnyElement {
             result.iteration
         )
     } else {
+        let attempt_text = if result.attempt > 1 {
+            format!(" · 尝试 {}", result.attempt)
+        } else {
+            String::new()
+        };
         format!(
-            "迭代 {} · HTTP {} · 断言 {}/{} · {}",
+            "迭代 {}{attempt_text} · HTTP {} · 断言 {}/{} · {}",
             result.iteration,
             result
                 .status
@@ -981,7 +1013,11 @@ fn result_row(t: &Tokens, result: &RunResult) -> AnyElement {
                         ).truncate()),
                 )
                 .child(mono(
-                    format!("迭代 {}", result.iteration),
+                    if result.attempt > 1 {
+                        format!("迭代 {} · 尝试 {}", result.iteration, result.attempt)
+                    } else {
+                        format!("迭代 {}", result.iteration)
+                    },
                     10.,
                     t.text_faint,
                     FontWeight::NORMAL,
