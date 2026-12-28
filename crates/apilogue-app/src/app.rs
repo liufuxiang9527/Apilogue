@@ -269,6 +269,97 @@ pub struct RunnerLog {
     pub message: String,
 }
 
+/// Maximum saved response body characters per runner result (RUN-04).
+pub const RUNNER_SAVED_BODY_LIMIT: usize = 8_000;
+
+/// Saved response snapshot for a runner result when "保存响应" is enabled
+/// (RUN-04).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedRunnerResponse {
+    pub status: u16,
+    pub status_text: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    pub body_truncated: bool,
+    pub elapsed_ms: u64,
+}
+
+/// Build a saved runner response, clipping the body to
+/// [`RUNNER_SAVED_BODY_LIMIT`] characters.
+pub fn saved_runner_response(
+    status: u16,
+    status_text: &str,
+    headers: &[(String, String)],
+    body_text: &str,
+    elapsed_ms: u64,
+) -> SavedRunnerResponse {
+    let body_chars = body_text.chars().count();
+    let truncated = body_chars > RUNNER_SAVED_BODY_LIMIT;
+    let body = if truncated {
+        body_text.chars().take(RUNNER_SAVED_BODY_LIMIT).collect()
+    } else {
+        body_text.to_string()
+    };
+    SavedRunnerResponse {
+        status,
+        status_text: status_text.to_string(),
+        headers: headers.to_vec(),
+        body,
+        body_truncated: truncated,
+        elapsed_ms,
+    }
+}
+
+fn saved_response_from_http(data: &apilogue_http::HttpResponseData) -> SavedRunnerResponse {
+    saved_runner_response(
+        data.status,
+        &data.status_text,
+        &data.headers,
+        &data.body_text,
+        data.elapsed_ms as u64,
+    )
+}
+
+/// Baseline of mutable variables captured when a runner starts (RUN-04).
+#[derive(Clone, Debug, Default)]
+struct RunnerVarBaseline {
+    environments: Vec<EnvironmentData>,
+    globals: Vec<VariableData>,
+    collections: Vec<(String, Vec<VariableData>)>,
+}
+
+/// Restore environment / global / collection variables from a runner baseline
+/// (RUN-04). Returns `true` when anything changed.
+fn apply_runner_var_baseline(
+    environments: &mut [EnvironmentData],
+    globals: &mut Vec<VariableData>,
+    collections: &mut [CollectionData],
+    baseline: &RunnerVarBaseline,
+) -> bool {
+    let mut changed = false;
+    for env in environments.iter_mut() {
+        if let Some(saved) = baseline.environments.iter().find(|e| e.id == env.id) {
+            if env.variables != saved.variables {
+                env.variables = saved.variables.clone();
+                changed = true;
+            }
+        }
+    }
+    if *globals != baseline.globals {
+        *globals = baseline.globals.clone();
+        changed = true;
+    }
+    for col in collections.iter_mut() {
+        if let Some((_, saved)) = baseline.collections.iter().find(|(id, _)| id == &col.id) {
+            if col.variables != *saved {
+                col.variables = saved.clone();
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 #[derive(Clone, Debug)]
 pub struct RunResult {
     pub iteration: usize,
@@ -286,6 +377,8 @@ pub struct RunResult {
     pub error: Option<String>,
     pub tests: Vec<apilogue_script::TestResult>,
     pub logs: Vec<apilogue_script::ConsoleEntry>,
+    /// Saved response when runner option「保存响应」is enabled (RUN-04).
+    pub response: Option<SavedRunnerResponse>,
 }
 
 impl RunResult {
@@ -1208,6 +1301,15 @@ pub struct ApilogueApp {
     /// for flow control (SCR-09 / RUN-05).
     pub runner_current_index: usize,
     pub runner_iteration: usize,
+    /// Runner options (RUN-04): continue after request failures, save response
+    /// headers / body, reset variables each iteration, keep script-modified
+    /// variables after the run.
+    pub runner_continue_on_error: bool,
+    pub runner_save_responses: bool,
+    pub runner_reset_variables: bool,
+    pub runner_keep_session_variables: bool,
+    runner_var_baseline: Option<RunnerVarBaseline>,
+    runner_reset_applied_iteration: usize,
     pub runner_run_id: u64,
     pub runner_running_request: Option<String>,
     pub runner_results: Vec<RunResult>,
@@ -2415,6 +2517,12 @@ impl ApilogueApp {
             runner_iterations: 1,
             runner_current_index: 0,
             runner_iteration: 0,
+            runner_continue_on_error: saved_runner.continue_on_error,
+            runner_save_responses: saved_runner.save_responses,
+            runner_reset_variables: saved_runner.reset_variables_each_iteration,
+            runner_keep_session_variables: saved_runner.keep_session_variables,
+            runner_var_baseline: None,
+            runner_reset_applied_iteration: 0,
             runner_run_id: 0,
             runner_running_request: None,
             runner_results: Vec::new(),
@@ -2648,6 +2756,49 @@ impl ApilogueApp {
 
     pub fn toggle_runner_stop_on_script_error(&mut self, cx: &mut Context<Self>) {
         self.runner_stop_on_script_error = !self.runner_stop_on_script_error;
+        self.persist(cx);
+        cx.notify();
+    }
+
+    fn runner_options_locked(&self) -> bool {
+        matches!(
+            self.runner_status,
+            RunnerStatus::Running | RunnerStatus::Paused
+        )
+    }
+
+    pub fn toggle_runner_continue_on_error(&mut self, cx: &mut Context<Self>) {
+        if self.runner_options_locked() {
+            return;
+        }
+        self.runner_continue_on_error = !self.runner_continue_on_error;
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_runner_save_responses(&mut self, cx: &mut Context<Self>) {
+        if self.runner_options_locked() {
+            return;
+        }
+        self.runner_save_responses = !self.runner_save_responses;
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_runner_reset_variables(&mut self, cx: &mut Context<Self>) {
+        if self.runner_options_locked() {
+            return;
+        }
+        self.runner_reset_variables = !self.runner_reset_variables;
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_runner_keep_session_variables(&mut self, cx: &mut Context<Self>) {
+        if self.runner_options_locked() {
+            return;
+        }
+        self.runner_keep_session_variables = !self.runner_keep_session_variables;
         self.persist(cx);
         cx.notify();
     }
@@ -6088,6 +6239,8 @@ impl ApilogueApp {
         };
         let delay_ms = parse_runner_delay(&self.runner_delay_input.read(cx).value());
         self.runner_delay_ms = delay_ms;
+        self.runner_var_baseline = Some(self.capture_runner_var_baseline());
+        self.runner_reset_applied_iteration = 0;
         self.runner_run_id = self.runner_run_id.wrapping_add(1);
         self.runner_iterations = iterations;
         self.runner_total = iterations * collection.requests.len();
@@ -6149,7 +6302,7 @@ impl ApilogueApp {
         }
     }
 
-    pub fn stop_runner(&mut self, cx: &mut Context<Self>) {
+    pub fn stop_runner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(
             self.runner_status,
             RunnerStatus::Running | RunnerStatus::Paused
@@ -6160,6 +6313,61 @@ impl ApilogueApp {
         self.runner_running_request = None;
         self.runner_run_id = self.runner_run_id.wrapping_add(1);
         self.push_runner_log(RunnerLogKind::Info, "已停止运行");
+        self.restore_runner_vars_if_needed(window, cx);
+        cx.notify();
+    }
+
+    fn capture_runner_var_baseline(&self) -> RunnerVarBaseline {
+        RunnerVarBaseline {
+            environments: self.environments.clone(),
+            globals: self.globals.clone(),
+            collections: self
+                .collections
+                .iter()
+                .map(|c| (c.id.clone(), c.variables.clone()))
+                .collect(),
+        }
+    }
+
+    fn restore_runner_var_baseline(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(baseline) = self.runner_var_baseline.clone() else {
+            return false;
+        };
+        let changed = apply_runner_var_baseline(
+            &mut self.environments,
+            &mut self.globals,
+            &mut self.collections,
+            &baseline,
+        );
+        if changed {
+            self.rebuild_env_rows(window, cx);
+            self.persist(cx);
+        }
+        changed
+    }
+
+    fn restore_runner_vars_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.runner_keep_session_variables {
+            return;
+        }
+        if self.restore_runner_var_baseline(window, cx) {
+            self.push_runner_log(RunnerLogKind::Info, "已恢复运行前变量（未保持会话变量）");
+        }
+    }
+
+    fn stop_runner_with_reason(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        kind: RunnerLogKind,
+        message: impl Into<String>,
+    ) {
+        self.runner_status = RunnerStatus::Stopped;
+        self.runner_running_request = None;
+        self.runner_run_id = self.runner_run_id.wrapping_add(1);
+        self.push_runner_log(kind, message);
+        self.push_runner_summary_log();
+        self.restore_runner_vars_if_needed(window, cx);
         cx.notify();
     }
 
@@ -6249,6 +6457,22 @@ impl ApilogueApp {
             self.runner_status = RunnerStatus::Stopped;
             return;
         }
+        // RUN-04: reset script-modified variables once at the start of each new
+        // iteration.
+        if self.runner_reset_variables
+            && self.runner_iteration > 1
+            && self.runner_reset_applied_iteration != self.runner_iteration
+        {
+            self.runner_reset_applied_iteration = self.runner_iteration;
+            self.restore_runner_var_baseline(window, cx);
+            self.push_runner_log(
+                RunnerLogKind::Info,
+                format!(
+                    "已重置变量到运行前状态（第 {} 次迭代）",
+                    self.runner_iteration
+                ),
+            );
+        }
         let req_index = self.runner_current_index.min(collection.requests.len() - 1);
         let job_iteration = self.runner_iteration;
         let mut request = collection.requests[req_index].clone();
@@ -6284,6 +6508,7 @@ impl ApilogueApp {
         let (script_memory_mb, _) = self.script_memory_limit_setting(cx);
         let script_memory_bytes = script_memory_mb as usize * 1024 * 1024;
         let scripts_enabled = self.scripts_enabled;
+        let save_responses = self.runner_save_responses;
         let task = cx.background_spawn(async move {
             execute_runner_request(
                 request,
@@ -6297,6 +6522,7 @@ impl ApilogueApp {
                 script_timeout_ms,
                 script_memory_bytes,
                 scripts_enabled,
+                save_responses,
             )
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -6417,27 +6643,35 @@ impl ApilogueApp {
                 }
                 let script_error = runner_script_error(&result);
                 let stop_now = this.runner_stop_on_script_error && script_error && !result.skipped;
+                let request_failed = !result.passed() && !result.skipped;
                 this.runner_results.insert(0, result);
                 this.runner_running_request = None;
                 this.persist(cx);
                 if stop_now {
-                    this.runner_status = RunnerStatus::Stopped;
-                    this.runner_run_id += 1;
-                    this.push_runner_log(
+                    this.stop_runner_with_reason(
+                        window,
+                        cx,
                         RunnerLogKind::Fail,
-                        "检测到脚本错误，已按配置停止运行".to_string(),
+                        "检测到脚本错误，已按配置停止运行",
                     );
-                    cx.notify();
+                    return;
+                }
+                if request_failed && !this.runner_continue_on_error {
+                    this.stop_runner_with_reason(
+                        window,
+                        cx,
+                        RunnerLogKind::Fail,
+                        "检测到请求失败，已按配置停止运行",
+                    );
                     return;
                 }
                 if this.runner_done >= RUNNER_MAX_JOBS {
-                    this.runner_status = RunnerStatus::Stopped;
-                    this.runner_run_id = this.runner_run_id.wrapping_add(1);
-                    this.push_runner_log(
+                    this.stop_runner_with_reason(
+                        window,
+                        cx,
                         RunnerLogKind::Fail,
                         format!("已达到最大执行步数（{RUNNER_MAX_JOBS}），已停止运行"),
                     );
-                    cx.notify();
                     return;
                 }
                 let requests: Vec<RequestData> = this
@@ -6467,27 +6701,24 @@ impl ApilogueApp {
                     RunnerAdvance::Finished => {
                         this.runner_status = RunnerStatus::Finished;
                         this.push_runner_summary_log();
+                        this.restore_runner_vars_if_needed(window, cx);
                         cx.notify();
                     }
                     RunnerAdvance::StopByScript => {
-                        this.runner_status = RunnerStatus::Stopped;
-                        this.runner_run_id = this.runner_run_id.wrapping_add(1);
-                        this.push_runner_log(
+                        this.stop_runner_with_reason(
+                            window,
+                            cx,
                             RunnerLogKind::Info,
-                            "脚本请求停止运行（setNextRequest(null)）".to_string(),
+                            "脚本请求停止运行（setNextRequest(null)）",
                         );
-                        this.push_runner_summary_log();
-                        cx.notify();
                     }
                     RunnerAdvance::UnknownTarget(target) => {
-                        this.runner_status = RunnerStatus::Stopped;
-                        this.runner_run_id = this.runner_run_id.wrapping_add(1);
-                        this.push_runner_log(
+                        this.stop_runner_with_reason(
+                            window,
+                            cx,
                             RunnerLogKind::Fail,
                             format!("setNextRequest 未找到请求「{target}」，已停止运行"),
                         );
-                        this.push_runner_summary_log();
-                        cx.notify();
                     }
                 }
             });
@@ -8794,6 +9025,10 @@ impl ApilogueApp {
                     .trim()
                     .to_string(),
                 delay_ms: parse_runner_delay(&self.runner_delay_input.read(cx).value()),
+                continue_on_error: self.runner_continue_on_error,
+                save_responses: self.runner_save_responses,
+                reset_variables_each_iteration: self.runner_reset_variables,
+                keep_session_variables: self.runner_keep_session_variables,
             },
             response_view: normalized_response_view(self.response_view.clone()),
             trash: self.trash.clone(),
@@ -11520,6 +11755,14 @@ fn build_runner_report(
                     "level": l.level,
                     "message": l.message,
                 })).collect::<Vec<_>>(),
+                "response": r.response.as_ref().map(|resp| serde_json::json!({
+                    "status": resp.status,
+                    "status_text": resp.status_text,
+                    "headers": resp.headers,
+                    "body": resp.body,
+                    "body_truncated": resp.body_truncated,
+                    "elapsed_ms": resp.elapsed_ms,
+                })),
             })
         })
         .collect();
@@ -11810,18 +12053,43 @@ fn build_runner_junit_report(
         let classname = format!("{collection_name}.{}", result.request_name);
         let name = format!("{} [迭代 {}]", result.request_name, result.iteration);
         let time = seconds_text(result.elapsed_ms.unwrap_or(0));
+        let system_out = result.response.as_ref().map(|resp| {
+            format!(
+                "      <system-out>{}{}</system-out>\n",
+                xml_escape(&resp.body),
+                if resp.body_truncated {
+                    "\n[响应体已截断至 8000 字符]"
+                } else {
+                    ""
+                }
+            )
+        });
         if result.skipped {
             out.push_str(&format!(
-                "    <testcase classname=\"{}\" name=\"{}\" time=\"{time}\">\n      <skipped message=\"pm.execution.skipRequest\"/>\n    </testcase>\n",
+                "    <testcase classname=\"{}\" name=\"{}\" time=\"{time}\">\n      <skipped message=\"pm.execution.skipRequest\"/>\n",
                 xml_escape(&classname),
                 xml_escape(&name)
             ));
+            if let Some(block) = &system_out {
+                out.push_str(block);
+            }
+            out.push_str("    </testcase>\n");
         } else if result.passed() {
-            out.push_str(&format!(
-                "    <testcase classname=\"{}\" name=\"{}\" time=\"{time}\"/>\n",
-                xml_escape(&classname),
-                xml_escape(&name)
-            ));
+            if let Some(block) = &system_out {
+                out.push_str(&format!(
+                    "    <testcase classname=\"{}\" name=\"{}\" time=\"{time}\">\n",
+                    xml_escape(&classname),
+                    xml_escape(&name)
+                ));
+                out.push_str(block);
+                out.push_str("    </testcase>\n");
+            } else {
+                out.push_str(&format!(
+                    "    <testcase classname=\"{}\" name=\"{}\" time=\"{time}\"/>\n",
+                    xml_escape(&classname),
+                    xml_escape(&name)
+                ));
+            }
         } else {
             let lines = runner_failure_lines(result);
             let message = lines
@@ -11838,6 +12106,9 @@ fn build_runner_junit_report(
                 "      <failure message=\"{}\" type=\"AssertionError\">{body}</failure>\n",
                 xml_escape(&message)
             ));
+            if let Some(block) = &system_out {
+                out.push_str(block);
+            }
             out.push_str("    </testcase>\n");
         }
     }
@@ -11896,6 +12167,8 @@ tr:last-child td { border-bottom: none; }
 tr.fail-row td { background: rgba(248, 113, 113, 0.06); }
 tr.skip-row td { background: rgba(148, 163, 184, 0.06); color: #94a3b8; }
 tr.detail td { background: rgba(248, 113, 113, 0.04); padding-top: 0; }
+pre.resp-body { color: #cbd5e1; background: rgba(148, 163, 184, 0.06); padding: 8px 10px; border-radius: 8px; }
+.meta-line { color: #94a3b8; font-size: 12px; margin-bottom: 6px; }
 pre { margin: 0; white-space: pre-wrap; word-break: break-word; color: #fca5a5; font-family: Consolas, monospace; font-size: 12px; }
 footer { color: #64748b; font-size: 12px; margin-top: 18px; }
 </style>
@@ -11975,6 +12248,28 @@ footer { color: #64748b; font-size: 12px; margin-top: 18px; }
             html.push_str(&format!(
                 "<tr class=\"detail\"><td></td><td colspan=\"8\"><pre>{}</pre></td></tr>\n",
                 html_escape(&lines.join("\n"))
+            ));
+        }
+        if let Some(resp) = &result.response {
+            let body_chars = resp.body.chars().count();
+            let preview: String = resp.body.chars().take(4000).collect();
+            let truncated = resp.body_truncated || body_chars > 4000;
+            let label = format!(
+                "已保存响应 · HTTP {} {} · {} 字符{}",
+                resp.status,
+                resp.status_text.trim(),
+                body_chars,
+                if resp.body_truncated {
+                    "（保存时已截断至 8000 字符）"
+                } else {
+                    ""
+                }
+            );
+            html.push_str(&format!(
+                "<tr class=\"detail\"><td></td><td colspan=\"8\"><div class=\"meta-line\">{}</div><pre class=\"resp-body\">{}{}</pre></td></tr>\n",
+                html_escape(&label),
+                html_escape(&preview),
+                if truncated { "\n…" } else { "" }
             ));
         }
     }
@@ -14374,6 +14669,7 @@ fn execute_runner_request(
     script_timeout_ms: u64,
     script_memory_limit_bytes: usize,
     scripts_enabled: bool,
+    save_responses: bool,
 ) -> RunnerJobOutput {
     let mut mutations: Vec<apilogue_script::VariableMutation> = Vec::new();
     let mut logs: Vec<apilogue_script::ConsoleEntry> = Vec::new();
@@ -14445,6 +14741,7 @@ fn execute_runner_request(
                     error: Some(format!("Pre-request 脚本执行失败：{first}")),
                     tests,
                     logs,
+                    response: None,
                 },
                 mutations,
                 set_cookies: Vec::new(),
@@ -14468,6 +14765,7 @@ fn execute_runner_request(
                     error: None,
                     tests,
                     logs,
+                    response: None,
                 },
                 mutations,
                 set_cookies: Vec::new(),
@@ -14539,6 +14837,7 @@ fn execute_runner_request(
                     error: Some(err.to_string()),
                     tests,
                     logs,
+                    response: None,
                 },
                 mutations,
                 set_cookies: Vec::new(),
@@ -14573,6 +14872,7 @@ fn execute_runner_request(
                 error: Some(err.to_string()),
                 tests,
                 logs,
+                response: None,
             },
             mutations,
             set_cookies: Vec::new(),
@@ -14597,6 +14897,7 @@ fn execute_runner_request(
                 error: None,
                 tests: Vec::new(),
                 logs: Vec::new(),
+                response: None,
             };
             let test_script = compose_script(&[&collection_test_script, &request.test_script]);
             if scripts_enabled && !test_script.trim().is_empty() {
@@ -14645,6 +14946,9 @@ fn execute_runner_request(
             }
             result.tests = tests;
             result.logs = logs;
+            if save_responses {
+                result.response = Some(saved_response_from_http(&data));
+            }
             let set_cookies: Vec<(String, String)> = data
                 .set_cookies
                 .iter()
@@ -14784,10 +15088,10 @@ mod tests {
         ensure_import_folder, env_viewer_value, environment_variable_counts,
         execute_runner_request, expand_variable_references, favorite_first_order,
         detect_variable_completion, filter_variable_completions, format_request_preview_text,
-        parse_script_memory_limit_mb, parse_script_timeout_ms, request_variable_names,
-        resolve_runner_next, resolve_scope_precedence, runner_script_error,
-        template_variable_names, variable_counts, RequestPreview, RunnerAdvance,
-        VariableCompletionItem,
+        apply_runner_var_baseline, parse_script_memory_limit_mb, parse_script_timeout_ms,
+        request_variable_names, resolve_runner_next, resolve_scope_precedence, runner_script_error,
+        saved_runner_response, template_variable_names, variable_counts, RequestPreview,
+        RunnerAdvance, RunnerVarBaseline, RUNNER_SAVED_BODY_LIMIT, VariableCompletionItem,
         find_replace_matches, find_replace_matches_checked, apply_find_replace,
         apply_find_replace_checked, FindCategory,
         folder_matches_filter, folder_path_names, format_raw_headers, header_exists, hex_dump,
@@ -15136,6 +15440,7 @@ mod tests {
                 level: "log".into(),
                 message: "hi".into(),
             }],
+            response: None,
         };
         let bad = RunResult {
             iteration: 2,
@@ -15155,6 +15460,7 @@ mod tests {
                 error: Some("期望 200 等于 201".into()),
             }],
             logs: vec![],
+            response: None,
         };
         // Results are stored newest-first; export should be chronological.
         let report = build_runner_report("用户服务", "开发环境", 2, &[bad, ok]);
@@ -15251,6 +15557,7 @@ mod tests {
                 error: None,
             }],
             logs: Vec::new(),
+            response: None,
         };
         let bad = RunResult {
             iteration: 2,
@@ -15270,6 +15577,7 @@ mod tests {
                 error: Some("期望 200 < 201 & 失败".into()),
             }],
             logs: Vec::new(),
+            response: None,
         };
         let results = vec![bad, ok.clone()];
 
@@ -15322,6 +15630,7 @@ mod tests {
             error: None,
             tests: Vec::new(),
             logs: Vec::new(),
+            response: None,
         };
         assert!(!skipped.passed());
         let report = build_runner_report("集合", "环境", 1, std::slice::from_ref(&skipped));
@@ -15341,6 +15650,111 @@ mod tests {
         assert!(html.contains("class=\"skip-row\""));
         assert!(html.contains(">跳过<"));
         assert!(html.contains("跳过 &lt;请求&gt;"));
+    }
+
+    #[test]
+    fn runner_reports_include_saved_response_and_truncate_long_bodies() {
+        let long_body = "a".repeat(RUNNER_SAVED_BODY_LIMIT + 5);
+        let truncated = saved_runner_response(
+            201,
+            "Created",
+            &[("Content-Type".into(), "text/plain".into())],
+            &long_body,
+            12,
+        );
+        assert_eq!(truncated.body.chars().count(), RUNNER_SAVED_BODY_LIMIT);
+        assert!(truncated.body_truncated);
+        assert_eq!(truncated.status, 201);
+        assert_eq!(truncated.headers.len(), 1);
+
+        let short = saved_runner_response(200, "OK", &[], "<ok & done>", 7);
+        assert!(!short.body_truncated);
+        assert_eq!(short.body, "<ok & done>");
+
+        let result = RunResult {
+            iteration: 1,
+            request_id: "r1".into(),
+            request_name: "查询".into(),
+            method: "GET".into(),
+            url: "https://example.com".into(),
+            status: Some(200),
+            status_text: "OK".into(),
+            elapsed_ms: Some(7),
+            ok: true,
+            skipped: false,
+            error: None,
+            tests: Vec::new(),
+            logs: Vec::new(),
+            response: Some(short),
+        };
+        let json = build_runner_report("集合", "环境", 1, std::slice::from_ref(&result));
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["results"][0]["response"]["status"], 200);
+        assert_eq!(value["results"][0]["response"]["body"], "<ok & done>");
+        assert_eq!(value["results"][0]["response"]["body_truncated"], false);
+
+        let html = build_runner_html_report("集合", "环境", 1, std::slice::from_ref(&result));
+        assert!(html.contains("resp-body"));
+        assert!(html.contains("&lt;ok &amp; done&gt;"));
+        assert!(html.contains("已保存响应 · HTTP 200 OK"));
+
+        let junit = build_runner_junit_report("集合", "环境", 1, std::slice::from_ref(&result));
+        assert!(junit.contains("<system-out>&lt;ok &amp; done&gt;</system-out>"));
+    }
+
+    #[test]
+    fn runner_variable_baseline_restores_env_globals_and_collections() {
+        let var = |key: &str, value: &str| VariableData {
+            key: key.into(),
+            value: value.into(),
+            description: String::new(),
+            secret: false,
+            enabled: true,
+        };
+        let mut envs = vec![EnvironmentData {
+            id: "e1".into(),
+            name: "dev".into(),
+            variables: vec![var("a", "1")],
+        }];
+        let mut globals = vec![var("g", "x")];
+        let mut cols = vec![CollectionData {
+            id: "c1".into(),
+            name: "col".into(),
+            variables: vec![var("cv", "v")],
+            ..Default::default()
+        }];
+        let baseline = RunnerVarBaseline {
+            environments: envs.clone(),
+            globals: globals.clone(),
+            collections: vec![("c1".into(), vec![var("cv", "v")])],
+        };
+        assert!(!apply_runner_var_baseline(
+            &mut envs,
+            &mut globals,
+            &mut cols,
+            &baseline
+        ));
+        envs[0].variables[0].value = "2".into();
+        globals.push(var("new", "n"));
+        cols[0].variables.push(var("added", "z"));
+        assert!(apply_runner_var_baseline(
+            &mut envs,
+            &mut globals,
+            &mut cols,
+            &baseline
+        ));
+        assert_eq!(envs[0].variables.len(), 1);
+        assert_eq!(envs[0].variables[0].value, "1");
+        assert_eq!(globals.len(), 1);
+        assert_eq!(globals[0].key, "g");
+        assert_eq!(cols[0].variables.len(), 1);
+        assert_eq!(cols[0].variables[0].key, "cv");
+        assert!(!apply_runner_var_baseline(
+            &mut envs,
+            &mut globals,
+            &mut cols,
+            &baseline
+        ));
     }
 
     #[test]
@@ -17210,6 +17624,7 @@ mod tests {
             5_000,
             64 * 1024 * 1024,
             true,
+            false,
         );
         let captured = server.join().expect("mock thread");
         assert!(output.result.ok, "error={:?}", output.result.error);
@@ -17348,6 +17763,7 @@ mod tests {
             5_000,
             64 * 1024 * 1024,
             true,
+            false,
         );
         assert!(output.result.skipped, "error={:?}", output.result.error);
         assert!(!output.result.passed());
@@ -17398,12 +17814,21 @@ mod tests {
             5_000,
             64 * 1024 * 1024,
             true,
+            true,
         );
         server.join().expect("mock thread");
         assert!(output.result.ok, "error={:?}", output.result.error);
         assert!(!output.result.skipped);
         assert_eq!(output.result.tests.len(), 1);
         assert!(output.result.tests[0].passed);
+        let saved = output
+            .result
+            .response
+            .as_ref()
+            .expect("save_responses should store the response");
+        assert_eq!(saved.status, 200);
+        assert_eq!(saved.body, "ok");
+        assert!(!saved.body_truncated);
         assert_eq!(
             output.next_request,
             Some(apilogue_script::NextRequestDirective::Name("查询".into()))
@@ -17575,6 +18000,7 @@ mod tests {
             5_000,
             64 * 1024 * 1024,
             true,
+            false,
         );
         let seen = server.join().expect("mock server");
         assert!(
@@ -18030,6 +18456,7 @@ mod tests {
             error: None,
             tests: Vec::new(),
             logs: Vec::new(),
+            response: None,
         };
         assert!(!runner_script_error(&base));
         let mut pre_error = base.clone();

@@ -313,7 +313,7 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
                 .child(
                     button(&t, BtnKind::DangerSoft, Some(Ic::Stop), "停止", 30., true)
                         .id("runner-stop")
-                        .on_click(cx.listener(|this, _, _, cx| this.stop_runner(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.stop_runner(window, cx))),
                 ),
         );
 
@@ -445,11 +445,68 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
         )
         .child(div().flex_1().min_w(px(0.)).child(info_el));
 
+    let options: [(&'static str, &'static str, bool); 4] = [
+        (
+            "runner-opt-continue",
+            "遇错继续",
+            app.runner_continue_on_error,
+        ),
+        ("runner-opt-save", "保存响应", app.runner_save_responses),
+        ("runner-opt-reset", "每轮重置变量", app.runner_reset_variables),
+        (
+            "runner-opt-keep",
+            "保持会话变量",
+            app.runner_keep_session_variables,
+        ),
+    ];
+    let mut options_row = row()
+        .flex_none()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.))
+        .child(normal("运行选项", 11., t.text_faint));
+    for (idx, (id, label, checked)) in options.iter().enumerate() {
+        let chip = row()
+            .id(*id)
+            .h(px(26.))
+            .px(px(9.))
+            .gap(px(5.))
+            .items_center()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(if *checked { t.accent_line } else { t.line })
+            .bg(if *checked { t.accent_soft } else { t.panel })
+            .child(if *checked {
+                icon(Ic::Check, t.accent_text, 11.)
+            } else {
+                icon(Ic::Close, t.text_faint, 11.)
+            })
+            .child(normal(
+                *label,
+                11.5,
+                if *checked { t.accent_text } else { t.text_muted },
+            ));
+        let chip = if running {
+            chip
+        } else {
+            chip.hover(move |s| s.bg(t.panel_2)).cursor_pointer().on_click(
+                cx.listener(move |this, _, _, cx| match idx {
+                    0 => this.toggle_runner_continue_on_error(cx),
+                    1 => this.toggle_runner_save_responses(cx),
+                    2 => this.toggle_runner_reset_variables(cx),
+                    _ => this.toggle_runner_keep_session_variables(cx),
+                }),
+            )
+        };
+        options_row = options_row.child(chip);
+    }
+
     col()
         .flex_none()
         .gap(px(8.))
         .child(top)
         .child(chips)
+        .child(options_row)
         .child(data_row)
         .into_any_element()
 }
@@ -955,6 +1012,45 @@ fn result_row(t: &Tokens, result: &RunResult) -> AnyElement {
                         .child(paragraph(detail, 10.5, t.danger_text)),
                 ),
         );
+    }
+    if let Some(resp) = &result.response {
+        let preview: String = resp.body.chars().take(240).collect();
+        let preview = preview.lines().collect::<Vec<_>>().join(" ⏎ ");
+        let more = if resp.body_truncated {
+            "（已截断至 8000 字符）"
+        } else {
+            ""
+        };
+        info = info
+            .child(
+                row()
+                    .gap(px(5.))
+                    .child(icon(Ic::File, t.text_faint, 11.))
+                    .child(normal(
+                        format!(
+                            "已保存响应 · HTTP {} {} · {} 字符{}",
+                            resp.status,
+                            resp.status_text.trim(),
+                            resp.body.chars().count(),
+                            more
+                        ),
+                        10.5,
+                        t.text_muted,
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .bg(t.panel_2)
+                    .border_1()
+                    .border_color(t.line)
+                    .overflow_hidden()
+                    .child(mono(preview, 10.5, t.text_2, FontWeight::NORMAL).truncate()),
+            );
     }
     let mut r = row().items_start().px(px(8.)).py(px(8.)).gap(px(9.)).rounded(px(7.));
     if skipped {

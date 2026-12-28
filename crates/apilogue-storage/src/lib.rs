@@ -368,6 +368,14 @@ pub struct RunnerConfigData {
     pub data_path: String,
     /// Delay between consecutive requests in milliseconds (0–60000).
     pub delay_ms: u64,
+    /// Continue running after a failed request (RUN-04, default true).
+    pub continue_on_error: bool,
+    /// Save response headers / body in runner results and reports (RUN-04).
+    pub save_responses: bool,
+    /// Restore variables to their pre-run values at every new iteration (RUN-04).
+    pub reset_variables_each_iteration: bool,
+    /// Keep variables modified by scripts after the run ends (RUN-04, default true).
+    pub keep_session_variables: bool,
 }
 
 impl Default for RunnerConfigData {
@@ -377,6 +385,10 @@ impl Default for RunnerConfigData {
             iterations: 1,
             data_path: String::new(),
             delay_ms: 0,
+            continue_on_error: true,
+            save_responses: false,
+            reset_variables_each_iteration: false,
+            keep_session_variables: true,
         }
     }
 }
@@ -927,6 +939,10 @@ mod tests {
                 iterations: 3,
                 data_path: "C:\\tmp\\data.csv".into(),
                 delay_ms: 250,
+                continue_on_error: false,
+                save_responses: true,
+                reset_variables_each_iteration: true,
+                keep_session_variables: false,
             },
             ..Default::default()
         }
