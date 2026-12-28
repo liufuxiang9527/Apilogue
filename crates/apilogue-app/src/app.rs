@@ -7280,6 +7280,24 @@ impl ApilogueApp {
         if !plan.any() {
             return labels;
         }
+        // DAV-21: capture local editing state before remote modules touch the
+        // editor/collections so unsaved edits are never silently overwritten.
+        let protect_edits = !fallback_empty;
+        let dirty_req = if protect_edits && self.dirty {
+            Some(self.editor_request_snapshot(cx))
+        } else {
+            None
+        };
+        let dirty_origin_collection = dirty_req
+            .as_ref()
+            .and_then(|req| self.collection_id_of_request(&req.id));
+        let old_collections = if protect_edits && plan.collections {
+            Some(self.collections.clone())
+        } else {
+            None
+        };
+        let old_open_tabs = self.open_tabs.clone();
+        let active_before = self.active_request.clone();
         if plan.history {
             if let Some(history) = &snapshot.history {
                 self.history = history.clone();
@@ -7441,7 +7459,129 @@ impl ApilogueApp {
         }
         self.rebuild_env_rows(window, cx);
         self.persist(cx);
+        if protect_edits {
+            self.protect_unsaved_edits_after_sync(
+                dirty_req,
+                dirty_origin_collection,
+                plan.collections || plan.settings,
+                window,
+                cx,
+            );
+            if plan.collections {
+                if let Some(old) = old_collections {
+                    let (updated, removed) = changed_open_tabs(
+                        &old,
+                        &self.collections,
+                        &old_open_tabs,
+                        active_before.as_deref(),
+                    );
+                    if !updated.is_empty() {
+                        let msg = format!(
+                            "远端更新了 {} 个已打开标签：{}（切换标签时加载最新内容）",
+                            updated.len(),
+                            preview_tab_names(&updated)
+                        );
+                        self.push_sync_log(SyncLogLevel::Info, msg.clone());
+                        self.push_toast(ToastTone::Info, msg, cx);
+                    }
+                    if !removed.is_empty() {
+                        let msg = format!(
+                            "远端删除了 {} 个已打开请求：{}（已关闭对应标签）",
+                            removed.len(),
+                            preview_tab_names(&removed)
+                        );
+                        self.push_sync_log(SyncLogLevel::Info, msg.clone());
+                        self.push_toast(ToastTone::Info, msg, cx);
+                    }
+                }
+            }
+        }
         labels
+    }
+
+    /// DAV-21: after a WebDAV sync was applied, restore unsaved editor edits
+    /// that the remote update would otherwise overwrite. When the edited
+    /// request was deleted remotely, keep the local content as a duplicate.
+    fn protect_unsaved_edits_after_sync(
+        &mut self,
+        dirty: Option<RequestData>,
+        origin_collection: Option<String>,
+        remote_touched_editor: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dirty) = dirty else {
+            return;
+        };
+        if !remote_touched_editor {
+            self.dirty = true;
+            self.save_active_draft();
+            self.push_sync_log(
+                SyncLogLevel::Info,
+                "检测到未保存编辑：本次同步未修改当前请求，编辑器内容与草稿已保留",
+            );
+            return;
+        }
+        if request_in(&self.collections, &dirty.id).is_some() {
+            let remote_version = request_in(&self.collections, &dirty.id).cloned();
+            let original_name = dirty.name.clone();
+            self.load_request_into_editor(&dirty, window, cx);
+            self.clean_request_snapshot = remote_version;
+            self.dirty = true;
+            self.save_active_draft();
+            let msg = format!(
+                "检测到未保存编辑：请求「{original_name}」的本地编辑与草稿已保留（远端更新已写入底层集合，保存将覆盖远端版本）"
+            );
+            self.push_sync_log(SyncLogLevel::Info, msg.clone());
+            self.push_toast(ToastTone::Info, msg, cx);
+            return;
+        }
+        // The remote deleted the request being edited: keep a local duplicate.
+        let original_name = dirty.name.clone();
+        let mut copy = dirty;
+        copy.id = new_id("req");
+        copy.name = format!("{original_name}（同步冲突副本）");
+        let folder_valid = copy
+            .folder_id
+            .as_deref()
+            .map(|fid| {
+                self.collections
+                    .iter()
+                    .any(|c| c.folders.iter().any(|f| f.id == fid))
+            })
+            .unwrap_or(false);
+        if !folder_valid {
+            copy.folder_id = None;
+        }
+        let target = origin_collection
+            .filter(|cid| self.collections.iter().any(|c| &c.id == cid))
+            .or_else(|| self.collections.first().map(|c| c.id.clone()));
+        if let Some(cid) = target {
+            if let Some(col) = self.collections.iter_mut().find(|c| c.id == cid) {
+                col.requests.push(copy.clone());
+            }
+        } else {
+            self.collections.push(CollectionData {
+                id: new_id("col"),
+                name: "同步冲突副本".into(),
+                requests: vec![copy.clone()],
+                ..Default::default()
+            });
+        }
+        let copy_id = copy.id.clone();
+        if !self.open_tabs.contains(&copy_id) {
+            self.open_tabs.push(copy_id.clone());
+        }
+        self.active_request = Some(copy_id);
+        let loaded = copy.clone();
+        self.load_request_into_editor(&loaded, window, cx);
+        self.persist(cx);
+        let msg = format!(
+            "正在编辑的请求「{original_name}」在远端已不存在，本地未保存内容已保留为副本请求「{}」",
+            copy.name
+        );
+        self.push_sync_log(SyncLogLevel::Info, msg.clone());
+        self.push_toast(ToastTone::Info, msg, cx);
     }
 
     pub fn webdav_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -16244,6 +16384,43 @@ pub fn build_export_dotenv_text(
     (text, exported, skipped, masked)
 }
 
+/// Compare open tabs before/after applying a remote collection snapshot
+/// (DAV-21). Returns names of non-active tabs whose request content changed
+/// or disappeared. The active tab is handled by the unsaved-edit guard.
+pub fn changed_open_tabs(
+    old: &[CollectionData],
+    new: &[CollectionData],
+    open_tabs: &[String],
+    active: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
+    let mut updated = Vec::new();
+    let mut removed = Vec::new();
+    for id in open_tabs {
+        if active == Some(id.as_str()) {
+            continue;
+        }
+        let before = request_in(old, id);
+        let after = request_in(new, id);
+        match (before, after) {
+            (Some(b), None) => removed.push(b.name.clone()),
+            (Some(b), Some(a)) if b != a => updated.push(a.name.clone()),
+            (None, Some(a)) => updated.push(a.name.clone()),
+            _ => {}
+        }
+    }
+    (updated, removed)
+}
+
+/// Join up to four tab names for a sync notice, appending `等` when longer.
+pub fn preview_tab_names(names: &[String]) -> String {
+    const MAX: usize = 4;
+    if names.len() <= MAX {
+        names.join("、")
+    } else {
+        format!("{} 等", names[..MAX].join("、"))
+    }
+}
+
 pub fn history_matches(entry: &HistoryEntry, query: &str) -> bool {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
@@ -16371,6 +16548,7 @@ mod tests {
         request_data_from_pasted, export_variable_is_masked, export_variable_value,
         redact_collection_for_export, redact_sensitive_url_for_export,
         build_export_postman_environment, build_export_dotenv_text,
+        changed_open_tabs, preview_tab_names,
         build_runner_html_report, build_runner_junit_report, build_runner_report,
         collection_to_postman, compose_script, curl_name_from_url, default_collections,
         default_open_tabs, describe_auth, collection_matches_filter, describe_bundle_summary,
@@ -17061,6 +17239,43 @@ mod tests {
         assert!(!APP_VERSION.is_empty());
         assert!(!APP_COMMIT.is_empty());
         assert!(!APP_BUILD_NUMBER.is_empty());
+    }
+
+    #[test]
+    fn changed_open_tabs_detects_remote_edits_and_deletions() {
+        let old = default_collections();
+        let mut new = old.clone();
+        let active_id = new[0].requests[0].id.clone();
+        let updated_id = new[0].requests[1].id.clone();
+        let removed_id = new[0].requests[2].id.clone();
+        let untouched_id = new[0].requests[3].id.clone();
+        new[0].requests[1].body_text = "{\"changed\":true}".into();
+        new[0].requests.retain(|r| r.id != removed_id);
+        let open_tabs = vec![
+            active_id.clone(),
+            updated_id.clone(),
+            removed_id.clone(),
+            untouched_id.clone(),
+        ];
+        let (updated, removed) =
+            changed_open_tabs(&old, &new, &open_tabs, Some(&active_id));
+        assert_eq!(updated, vec![new[0].requests[1].name.clone()]);
+        assert_eq!(removed, vec![old[0].requests[2].name.clone()]);
+
+        // The active tab is reported through the unsaved-edit guard instead.
+        let mut new_active = new.clone();
+        new_active[0].requests[0].body_text = "{\"active\":true}".into();
+        let (updated, removed) =
+            changed_open_tabs(&old, &new_active, &open_tabs, Some(&active_id));
+        assert!(
+            updated.iter().all(|name| name != &new_active[0].requests[0].name),
+            "{updated:?}"
+        );
+        assert_eq!(removed, vec![old[0].requests[2].name.clone()]);
+
+        assert_eq!(preview_tab_names(&["A".into(), "B".into()]), "A、B");
+        let many: Vec<String> = (1..=6).map(|i| format!("R{i}")).collect();
+        assert_eq!(preview_tab_names(&many), "R1、R2、R3、R4 等");
     }
 
     #[test]
