@@ -17,6 +17,31 @@ pub fn col() -> Div {
     div().flex().flex_col()
 }
 
+/// Shared checkbox square used in toggle rows (checked shows the primary check).
+pub fn checkbox_box(checked: bool, t: &Tokens) -> AnyElement {
+    if checked {
+        div()
+            .flex_none()
+            .size(px(16.))
+            .rounded(px(4.))
+            .bg(t.accent)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon(Ic::Check, t.on_accent, 10.))
+            .into_any_element()
+    } else {
+        div()
+            .flex_none()
+            .size(px(16.))
+            .rounded(px(4.))
+            .bg(t.input)
+            .border_1()
+            .border_color(t.line_3)
+            .into_any_element()
+    }
+}
+
 pub fn card(t: &Tokens) -> Div {
     col()
         .bg(t.panel)

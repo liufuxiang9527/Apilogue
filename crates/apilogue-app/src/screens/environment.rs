@@ -519,6 +519,39 @@ fn main_area(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> An
                             this.export_postman_environment_file(window, cx)
                         })),
                 )
+                .child(
+                    div()
+                        .id("env-export-secrets-toggle")
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(28.))
+                        .px(px(8.))
+                        .rounded(px(7.))
+                        .bg(if app.export_include_secrets {
+                            t.danger_soft
+                        } else {
+                            t.panel
+                        })
+                        .border_1()
+                        .border_color(if app.export_include_secrets {
+                            t.danger_text
+                        } else {
+                            t.line
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_export_include_secrets(cx)))
+                        .child(checkbox_box(app.export_include_secrets, &t))
+                        .child(normal(
+                            "导出含敏感值",
+                            11.,
+                            if app.export_include_secrets {
+                                t.danger_text
+                            } else {
+                                t.text_muted
+                            },
+                        )),
+                )
                 .child(if viewing_global {
                     div().into_any_element()
                 } else {

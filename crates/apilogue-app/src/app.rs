@@ -1348,6 +1348,10 @@ pub struct ApilogueApp {
     pub import_done: Option<ImportDone>,
     /// Feedback from exporting a collection as Postman v2.1 on the import page.
     pub collection_export_feedback: Option<(bool, String)>,
+    /// IO-15: whether collection / environment exports include literal secret
+    /// values. Off by default (literal secrets are masked with `***`); session
+    /// only so every launch starts safe.
+    pub export_include_secrets: bool,
     /// `.apilogue` configuration bundle export / import state.
     pub show_bundle_export: bool,
     pub bundle_export_include_history: bool,
@@ -2602,6 +2606,7 @@ impl ApilogueApp {
             import_error: None,
             import_done: None,
             collection_export_feedback: None,
+            export_include_secrets: false,
             show_bundle_export: false,
             bundle_export_include_history: false,
             bundle_export_include_credentials: false,
@@ -5502,8 +5507,14 @@ impl ApilogueApp {
         };
         let collection_name = collection.name.clone();
         let request_count = collection.requests.len();
+        let include_secrets = self.export_include_secrets;
         let has_credentials = collection_contains_credentials(&collection);
-        let text = export_postman_collection(&collection_to_postman(&collection));
+        let (export_collection, redacted_any) = if include_secrets {
+            (collection, false)
+        } else {
+            redact_collection_for_export(&collection)
+        };
+        let text = export_postman_collection(&collection_to_postman(&export_collection));
         let file_name = postman_collection_file_name(&collection_name);
         let directory = std::env::current_dir().unwrap_or_else(|_| self.data_dir.clone());
         let rx = cx.prompt_for_new_path(&directory, Some(file_name.as_str()));
@@ -5512,8 +5523,10 @@ impl ApilogueApp {
                 let _ = this.update_in(cx, |this, _window, cx| {
                     match std::fs::write(&path, text.as_bytes()) {
                         Ok(_) => {
-                            let reminder = if has_credentials {
+                            let reminder = if include_secrets && has_credentials {
                                 "（包含凭据，请注意文件安全）"
+                            } else if redacted_any {
+                                "（敏感值已掩码为 ***，模板变量保留）"
                             } else {
                                 ""
                             };
@@ -5524,10 +5537,16 @@ impl ApilogueApp {
                                     path.display()
                                 ),
                             ));
-                            if has_credentials {
+                            if include_secrets && has_credentials {
                                 this.push_toast(
                                     ToastTone::Info,
                                     "已导出 Postman 集合（含凭据，请注意安全）",
+                                    cx,
+                                );
+                            } else if redacted_any {
+                                this.push_toast(
+                                    ToastTone::Info,
+                                    "已导出 Postman 集合（敏感值已脱敏为 ***）",
                                     cx,
                                 );
                             } else {
@@ -5824,6 +5843,13 @@ impl ApilogueApp {
 
     pub fn toggle_bundle_export_credentials(&mut self, cx: &mut Context<Self>) {
         self.bundle_export_include_credentials = !self.bundle_export_include_credentials;
+        cx.notify();
+    }
+
+    /// Toggle the IO-15 "include secret values" switch used by Postman
+    /// collection / environment and .env exports (session only, default off).
+    pub fn toggle_export_include_secrets(&mut self, cx: &mut Context<Self>) {
+        self.export_include_secrets = !self.export_include_secrets;
         cx.notify();
     }
 
@@ -8726,14 +8752,12 @@ impl ApilogueApp {
                 .map(|e| e.variables.clone())
                 .unwrap_or_default()
         };
-        let total = vars.len();
-        let entries: Vec<(String, String)> = vars
-            .into_iter()
-            .filter(|v| v.enabled && !v.key.trim().is_empty())
-            .map(|v| (v.key.trim().to_string(), v.value))
-            .collect();
-        let skipped = total.saturating_sub(entries.len());
-        if entries.is_empty() {
+        let (text, exported, skipped, masked) = build_export_dotenv_text(
+            &scope_label,
+            &vars,
+            self.export_include_secrets,
+        );
+        if exported == 0 {
             self.env_feedback = Some((
                 false,
                 format!("「{scope_label}」没有已启用的变量可导出"),
@@ -8741,9 +8765,6 @@ impl ApilogueApp {
             cx.notify();
             return;
         }
-        let exported = entries.len();
-        let mut text = format!("# Apilogue environment export · {scope_label}\n");
-        text.push_str(&apilogue_core::format_dotenv(&entries));
         let directory = std::env::current_dir().unwrap_or_else(|_| self.data_dir.clone());
         let rx = cx.prompt_for_new_path(&directory, Some("apilogue.env"));
         cx.spawn_in(window, async move |this, cx| {
@@ -8754,6 +8775,9 @@ impl ApilogueApp {
                             let mut msg = format!("已导出 {exported} 个变量到 {}", path.display());
                             if skipped > 0 {
                                 msg.push_str(&format!("（跳过 {skipped} 个已禁用/空名变量）"));
+                            }
+                            if masked > 0 {
+                                msg.push_str(&format!("（{masked} 个敏感值已掩码为 ***）"));
                             }
                             this.env_feedback = Some((true, msg));
                         }
@@ -8911,24 +8935,13 @@ impl ApilogueApp {
         let total = vars.len();
         let disabled = vars.iter().filter(|v| !v.enabled).count();
         let secrets = vars.iter().filter(|v| v.secret).count();
-        let env = PostmanEnvironment {
-            name: scope_label.clone(),
-            scope: if is_global {
-                "globals".into()
-            } else {
-                "environment".into()
-            },
-            values: vars
-                .iter()
-                .map(|v| PostmanEnvValue {
-                    key: v.key.clone(),
-                    value: v.value.clone(),
-                    secret: v.secret,
-                    enabled: v.enabled,
-                })
-                .collect(),
-            skipped: 0,
+        let include_secrets = self.export_include_secrets;
+        let masked = if include_secrets {
+            0
+        } else {
+            vars.iter().filter(|v| export_variable_is_masked(v)).count()
         };
+        let env = build_export_postman_environment(&scope_label, is_global, &vars, include_secrets);
         let text = export_postman_environment(&env);
         let file_name = postman_environment_file_name(&scope_label);
         let directory = std::env::current_dir().unwrap_or_else(|_| self.data_dir.clone());
@@ -8940,8 +8953,10 @@ impl ApilogueApp {
                         Ok(_) => {
                             let mut msg =
                                 format!("已导出 {total} 个变量到 {}", path.display());
-                            if secrets > 0 {
+                            if include_secrets && secrets > 0 {
                                 msg.push_str(&format!("（{secrets} 个 Secret 明文写入）"));
+                            } else if masked > 0 {
+                                msg.push_str(&format!("（{masked} 个敏感值已掩码为 ***）"));
                             }
                             if disabled > 0 {
                                 msg.push_str(&format!("，{disabled} 个禁用变量保留 enabled=false"));
@@ -15642,6 +15657,290 @@ pub fn collection_contains_credentials(collection: &CollectionData) -> bool {
     false
 }
 
+/// Placeholder written in place of redacted secret values during export (IO-15).
+pub const EXPORT_SECRET_MASK: &str = "***";
+
+/// True when `value` has non-whitespace literal text outside `{{...}}`
+/// template placeholders. Pure templates like `{{token}}` return false so they
+/// survive redacted exports unchanged.
+fn export_text_has_literal(value: &str) -> bool {
+    let mut rest = String::new();
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '{' && chars.peek() == Some(&'{') {
+            chars.next();
+            let mut closed = false;
+            while let Some(c) = chars.next() {
+                if c == '}' && chars.peek() == Some(&'}') {
+                    chars.next();
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                rest.push_str("{{");
+            }
+        } else {
+            rest.push(ch);
+        }
+    }
+    !rest.trim().is_empty()
+}
+
+/// Whether a variable name looks like it carries a token / password / secret.
+fn variable_key_is_sensitive(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    if k.is_empty() {
+        return false;
+    }
+    SENSITIVE_QUERY_KEYS.contains(&k.as_str())
+        || k.contains("token")
+        || k.contains("secret")
+        || k.contains("password")
+        || k.contains("passwd")
+        || k.contains("apikey")
+        || k.contains("api_key")
+}
+
+/// Whether exporting `v` should mask its value (IO-15): Secret variables and
+/// sensitive-named variables whose value contains literal text.
+pub fn export_variable_is_masked(v: &VariableData) -> bool {
+    let value = v.value.as_str();
+    if value.trim().is_empty() {
+        return false;
+    }
+    if !(v.secret || variable_key_is_sensitive(&v.key)) {
+        return false;
+    }
+    export_text_has_literal(value)
+}
+
+/// Value of `v` for an export (IO-15): literal secrets become `***` unless
+/// `include_secrets` is on; templates, empty values and ordinary variables are
+/// exported as-is.
+pub fn export_variable_value(v: &VariableData, include_secrets: bool) -> String {
+    if include_secrets {
+        v.value.clone()
+    } else if export_variable_is_masked(v) {
+        EXPORT_SECRET_MASK.to_string()
+    } else {
+        v.value.clone()
+    }
+}
+
+/// Mask a literal Auth value for export; pure `{{变量}}` templates and
+/// `Bearer {{token}}` style template values are kept.
+fn redact_secret_text_for_export(value: &str) -> String {
+    if !export_text_has_literal(value) {
+        return value.to_string();
+    }
+    let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["bearer ", "basic ", "token "] {
+        if lower.starts_with(prefix) {
+            let rest = &trimmed[prefix.len()..];
+            if !rest.trim().is_empty() && !export_text_has_literal(rest) {
+                return value.to_string();
+            }
+            break;
+        }
+    }
+    EXPORT_SECRET_MASK.to_string()
+}
+
+fn redact_auth_for_export(auth: &mut AuthData) -> bool {
+    let mut changed = false;
+    for field in [
+        &mut auth.token,
+        &mut auth.password,
+        &mut auth.api_key_value,
+    ] {
+        let next = redact_secret_text_for_export(field);
+        if next != *field {
+            *field = next;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn redact_headers_text_for_export(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return line.to_string();
+            }
+            match line.split_once(':') {
+                Some((name, value))
+                    if header_name_is_sensitive(name) && header_value_has_literal_secret(value) =>
+                {
+                    format!("{}: {}", name.trim(), EXPORT_SECRET_MASK)
+                }
+                _ => line.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Mask literal secrets in a URL's sensitive query parameters and userinfo
+/// password while leaving `{{变量}}` placeholders intact (IO-15 export).
+pub fn redact_sensitive_url_for_export(url: &str) -> String {
+    if url.is_empty() {
+        return String::new();
+    }
+    let mut out = url.to_string();
+    if let Some(scheme_end) = out.find("://") {
+        let authority_start = scheme_end + 3;
+        let rest = &out[authority_start..];
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at) = authority.rfind('@') {
+            let userinfo = &authority[..at];
+            if let Some(colon) = userinfo.find(':') {
+                let password = &userinfo[colon + 1..];
+                if export_text_has_literal(password) {
+                    let user = &userinfo[..colon];
+                    let host = &authority[at + 1..];
+                    out = format!(
+                        "{}://{}:{}@{}{}",
+                        &out[..scheme_end],
+                        user,
+                        EXPORT_SECRET_MASK,
+                        host,
+                        &rest[authority_end..]
+                    );
+                }
+            }
+        }
+    }
+    if let Some((before_q, after_q)) = out.split_once('?') {
+        let (query, fragment) = match after_q.find('#') {
+            Some(i) => (&after_q[..i], &after_q[i..]),
+            None => (after_q, ""),
+        };
+        let mut changed = false;
+        let parts: Vec<String> = query
+            .split('&')
+            .map(|pair| {
+                if let Some((key, value)) = pair.split_once('=') {
+                    if SENSITIVE_QUERY_KEYS.contains(&key.trim().to_ascii_lowercase().as_str())
+                        && export_text_has_literal(value)
+                    {
+                        changed = true;
+                        return format!("{key}={EXPORT_SECRET_MASK}");
+                    }
+                } else if SENSITIVE_QUERY_KEYS
+                    .contains(&pair.trim().to_ascii_lowercase().as_str())
+                {
+                    changed = true;
+                    return format!("{pair}={EXPORT_SECRET_MASK}");
+                }
+                pair.to_string()
+            })
+            .collect();
+        if changed {
+            out = format!("{before_q}?{}{fragment}", parts.join("&"));
+        }
+    }
+    out
+}
+
+/// Clone `collection` and mask literal credentials for a default (safe)
+/// Postman export (IO-15): Auth values, sensitive headers, sensitive query
+/// parameters and Secret / sensitive variables. Returns the redacted copy and
+/// whether anything changed.
+pub fn redact_collection_for_export(collection: &CollectionData) -> (CollectionData, bool) {
+    let mut out = collection.clone();
+    let mut changed = false;
+    if redact_auth_for_export(&mut out.auth) {
+        changed = true;
+    }
+    for v in &mut out.variables {
+        if export_variable_is_masked(v) {
+            v.value = EXPORT_SECRET_MASK.to_string();
+            changed = true;
+        }
+    }
+    for req in &mut out.requests {
+        if redact_auth_for_export(&mut req.auth) {
+            changed = true;
+        }
+        let redacted_url = redact_sensitive_url_for_export(&req.url);
+        if redacted_url != req.url {
+            req.url = redacted_url;
+            changed = true;
+        }
+        let redacted_headers = redact_headers_text_for_export(&req.headers_text);
+        if redacted_headers != req.headers_text {
+            req.headers_text = redacted_headers;
+            changed = true;
+        }
+    }
+    (out, changed)
+}
+
+/// Build a Postman Environment payload for export (IO-04 / IO-15), masking
+/// literal secrets unless `include_secrets` is on.
+pub fn build_export_postman_environment(
+    scope_label: &str,
+    is_global: bool,
+    vars: &[VariableData],
+    include_secrets: bool,
+) -> PostmanEnvironment {
+    PostmanEnvironment {
+        name: scope_label.to_string(),
+        scope: if is_global {
+            "globals".into()
+        } else {
+            "environment".into()
+        },
+        values: vars
+            .iter()
+            .map(|v| PostmanEnvValue {
+                key: v.key.clone(),
+                value: export_variable_value(v, include_secrets),
+                secret: v.secret,
+                enabled: v.enabled,
+            })
+            .collect(),
+        skipped: 0,
+    }
+}
+
+/// Build `.env` export text for the enabled variables (IO-15). Returns
+/// `(text, exported, skipped, masked)`.
+pub fn build_export_dotenv_text(
+    scope_label: &str,
+    vars: &[VariableData],
+    include_secrets: bool,
+) -> (String, usize, usize, usize) {
+    let total = vars.len();
+    let masked = if include_secrets {
+        0
+    } else {
+        vars.iter()
+            .filter(|v| v.enabled && !v.key.trim().is_empty() && export_variable_is_masked(v))
+            .count()
+    };
+    let entries: Vec<(String, String)> = vars
+        .iter()
+        .filter(|v| v.enabled && !v.key.trim().is_empty())
+        .map(|v| {
+            (
+                v.key.trim().to_string(),
+                export_variable_value(v, include_secrets),
+            )
+        })
+        .collect();
+    let exported = entries.len();
+    let skipped = total.saturating_sub(exported);
+    let mut text = format!("# Apilogue environment export · {scope_label}\n");
+    text.push_str(&apilogue_core::format_dotenv(&entries));
+    (text, exported, skipped, masked)
+}
+
 pub fn history_matches(entry: &HistoryEntry, query: &str) -> bool {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
@@ -15766,7 +16065,9 @@ mod tests {
     // and shadow the built-in `#[test]` attribute.
     use super::{
         apply_auth, apply_mutations_to_maps, auth_data_to_postman, build_response_search,
-        request_data_from_pasted,
+        request_data_from_pasted, export_variable_is_masked, export_variable_value,
+        redact_collection_for_export, redact_sensitive_url_for_export,
+        build_export_postman_environment, build_export_dotenv_text,
         build_runner_html_report, build_runner_junit_report, build_runner_report,
         collection_to_postman, compose_script, curl_name_from_url, default_collections,
         default_open_tabs, describe_auth, collection_matches_filter, describe_bundle_summary,
@@ -16457,6 +16758,181 @@ mod tests {
         assert!(!APP_VERSION.is_empty());
         assert!(!APP_COMMIT.is_empty());
         assert!(!APP_BUILD_NUMBER.is_empty());
+    }
+
+    #[test]
+    fn export_redaction_masks_literal_secrets_and_keeps_templates() {
+        let mut collection = default_collections().into_iter().next().unwrap();
+        collection.auth = AuthData {
+            kind: "bearer".into(),
+            token: "literal-collection-token".into(),
+            ..AuthData::default()
+        };
+        collection.variables = vec![
+            apilogue_storage::VariableData {
+                key: "secret_var".into(),
+                value: "top-secret".into(),
+                description: String::new(),
+                secret: true,
+                enabled: true,
+            },
+            apilogue_storage::VariableData {
+                key: "db_password".into(),
+                value: "hunter2".into(),
+                description: String::new(),
+                secret: false,
+                enabled: true,
+            },
+            apilogue_storage::VariableData {
+                key: "api_token".into(),
+                value: "{{token}}".into(),
+                description: String::new(),
+                secret: false,
+                enabled: true,
+            },
+            apilogue_storage::VariableData {
+                key: "base_url".into(),
+                value: "https://api.example.com".into(),
+                description: String::new(),
+                secret: false,
+                enabled: true,
+            },
+        ];
+        let req = collection.requests.first_mut().unwrap();
+        req.name = "脱敏测试".into();
+        req.method = "POST".into();
+        req.url = "https://alice:pw123@api.example.com/v1/users?api_key=lit-key&access_token={{token}}&page=2".into();
+        req.headers_text = "Authorization: Bearer header-secret\nX-Api-Key: {{api_key}}\nX-Trace: trace-1\n# Authorization: Bearer comment".into();
+        req.auth = AuthData {
+            kind: "basic".into(),
+            username: "alice".into(),
+            password: "request-password".into(),
+            ..AuthData::default()
+        };
+
+        let (redacted, changed) = redact_collection_for_export(&collection);
+        assert!(changed);
+        let json = apilogue_core::export_postman_collection(&collection_to_postman(&redacted));
+        for secret in [
+            "literal-collection-token",
+            "top-secret",
+            "hunter2",
+            "pw123",
+            "lit-key",
+            "header-secret",
+            "request-password",
+        ] {
+            assert!(!json.contains(secret), "secret leaked: {secret}\n{json}");
+        }
+        assert!(json.contains("{{token}}"), "{json}");
+        assert!(json.contains("{{api_key}}"), "{json}");
+        assert!(json.contains("***"), "{json}");
+        assert!(json.contains("trace-1"), "{json}");
+        assert!(json.contains("https://api.example.com"), "{json}");
+        assert!(json.contains("api_key=***"), "{json}");
+        assert!(json.contains("access_token={{token}}"), "{json}");
+
+        assert_eq!(
+            redact_sensitive_url_for_export("https://u:p@h/x?token=abc&k={{t}}&x=1"),
+            "https://u:***@h/x?token=***&k={{t}}&x=1"
+        );
+
+        // With the include switch on the original collection exports as-is.
+        let full = apilogue_core::export_postman_collection(&collection_to_postman(&collection));
+        assert!(full.contains("literal-collection-token"));
+        assert!(full.contains("top-secret"));
+        assert!(full.contains("hunter2"));
+        assert!(full.contains("lit-key"));
+        assert!(full.contains("request-password"));
+    }
+
+    #[test]
+    fn export_variable_redaction_handles_secret_flags_sensitive_keys_and_templates() {
+        let mk = |key: &str, value: &str, secret: bool| apilogue_storage::VariableData {
+            key: key.into(),
+            value: value.into(),
+            description: String::new(),
+            secret,
+            enabled: true,
+        };
+        let secret = mk("plain", "s3cr3t", true);
+        let sensitive_key = mk("db_password", "hunter2", false);
+        let template = mk("api_token", "{{token}}", false);
+        let normal = mk("base_url", "https://api.example.com", false);
+        let empty_secret = mk("empty_secret", "", true);
+        assert!(export_variable_is_masked(&secret));
+        assert_eq!(export_variable_value(&secret, false), "***");
+        assert_eq!(export_variable_value(&secret, true), "s3cr3t");
+        assert!(export_variable_is_masked(&sensitive_key));
+        assert_eq!(export_variable_value(&sensitive_key, false), "***");
+        assert_eq!(export_variable_value(&sensitive_key, true), "hunter2");
+        assert!(!export_variable_is_masked(&template));
+        assert_eq!(export_variable_value(&template, false), "{{token}}");
+        assert!(!export_variable_is_masked(&normal));
+        assert_eq!(export_variable_value(&normal, false), "https://api.example.com");
+        assert!(!export_variable_is_masked(&empty_secret));
+        assert_eq!(export_variable_value(&empty_secret, false), "");
+        assert!(export_variable_is_masked(&mk("x_api_key", "abc", false)));
+        assert!(export_variable_is_masked(&mk("access_token", "abc", false)));
+        assert!(!export_variable_is_masked(&mk("tenant_id", "acme", false)));
+
+        let env = apilogue_core::PostmanEnvironment {
+            name: "dev".into(),
+            scope: "environment".into(),
+            values: vec![
+                apilogue_core::PostmanEnvValue {
+                    key: "db_password".into(),
+                    value: export_variable_value(&sensitive_key, false),
+                    secret: false,
+                    enabled: true,
+                },
+                apilogue_core::PostmanEnvValue {
+                    key: "base_url".into(),
+                    value: export_variable_value(&normal, false),
+                    secret: false,
+                    enabled: true,
+                },
+            ],
+            skipped: 0,
+        };
+        let json = apilogue_core::export_postman_environment(&env);
+        assert!(json.contains("\"***\""), "{json}");
+        assert!(!json.contains("hunter2"), "{json}");
+        assert!(json.contains("https://api.example.com"), "{json}");
+
+        let vars = vec![
+            mk("base_url", "https://api.example.com", false),
+            mk("db_password", "hunter2", false),
+            mk("token", "tok-123", true),
+            mk("template_var", "{{token}}", true),
+            apilogue_storage::VariableData {
+                enabled: false,
+                ..mk("disabled_secret", "hidden-value", true)
+            },
+        ];
+        let (text, exported, skipped, masked) = build_export_dotenv_text("开发", &vars, false);
+        assert_eq!((exported, skipped, masked), (4, 1, 2));
+        assert!(text.contains("db_password=***"), "{text}");
+        assert!(text.contains("token=***"), "{text}");
+        assert!(text.contains("base_url=https://api.example.com"), "{text}");
+        assert!(text.contains("template_var={{token}}"), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains("tok-123"), "{text}");
+        assert!(!text.contains("hidden-value"), "{text}");
+        let (raw_text, _, _, raw_masked) = build_export_dotenv_text("开发", &vars, true);
+        assert_eq!(raw_masked, 0);
+        assert!(raw_text.contains("db_password=hunter2"), "{raw_text}");
+        assert!(raw_text.contains("token=tok-123"), "{raw_text}");
+
+        let built_env = build_export_postman_environment("开发", false, &vars, false);
+        let env_json = apilogue_core::export_postman_environment(&built_env);
+        assert!(env_json.contains("\"***\""), "{env_json}");
+        assert!(!env_json.contains("hunter2"), "{env_json}");
+        assert!(!env_json.contains("tok-123"), "{env_json}");
+        assert!(!env_json.contains("hidden-value"), "{env_json}");
+        assert!(env_json.contains("{{token}}"), "{env_json}");
+        let full_env = build_export_postman_environment("开发", false, &vars, true);
+        assert!(apilogue_core::export_postman_environment(&full_env).contains("hunter2"));
     }
 
     #[test]

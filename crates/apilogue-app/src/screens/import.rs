@@ -1151,6 +1151,50 @@ fn aside(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEle
                 ),
         );
     }
+    let export_secrets_toggle = row()
+        .id("export-secrets-toggle")
+        .items_start()
+        .mx(px(10.))
+        .mt(px(8.))
+        .px(px(9.))
+        .py(px(8.))
+        .gap(px(9.))
+        .rounded(px(8.))
+        .bg(if app.export_include_secrets {
+            t.danger_soft
+        } else {
+            t.panel_2
+        })
+        .border_1()
+        .border_color(if app.export_include_secrets {
+            t.warn
+        } else {
+            t.line
+        })
+        .cursor_pointer()
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_export_include_secrets(cx)))
+        .child(checkbox_box(app.export_include_secrets, &t))
+        .child(
+            col()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(2.))
+                .child(semibold("包含敏感值", 11.5, t.text))
+                .child(paragraph(
+                    if app.export_include_secrets {
+                        "将明文写入 Auth / 敏感 Headers / Secret 或敏感变量 / 敏感 Query 参数；请妥善保管导出文件。"
+                    } else {
+                        "默认将字面量 Auth / 敏感 Headers / Secret 或敏感变量 / 敏感 Query 参数掩码为 ***，{{变量}} 模板保留。"
+                    },
+                    10.,
+                    if app.export_include_secrets {
+                        t.danger_text
+                    } else {
+                        t.text_muted
+                    },
+                )),
+        );
+
     let export_card = card(t)
         .child(side_head(
             t,
@@ -1158,6 +1202,7 @@ fn aside(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEle
             "导出集合（Postman v2.1）",
             Some("点击下载"),
         ))
+        .child(export_secrets_toggle)
         .child(export_rows)
         .child(div().h(px(10.)));
 
