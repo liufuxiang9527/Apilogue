@@ -88,6 +88,8 @@ pub struct ScriptOptions {
     pub cookie_jar: Option<Vec<apilogue_core::Cookie>>,
     /// Per-request timeout for `pm.sendRequest` in milliseconds (`0` → 30 s).
     pub send_request_timeout_ms: u64,
+    /// QuickJS heap limit in bytes (`0` = unlimited; SCR-16).
+    pub memory_limit_bytes: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -174,6 +176,9 @@ pub fn run_script_with_options(
             return outcome;
         }
     };
+    if options.memory_limit_bytes > 0 {
+        runtime.set_memory_limit(options.memory_limit_bytes);
+    }
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let flag = timed_out.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || {
@@ -1324,6 +1329,7 @@ mod tests {
         let options = ScriptOptions {
             cookie_jar: Some(vec![theme]),
             send_request_timeout_ms: 3_000,
+            memory_limit_bytes: 0,
         };
         let script = format!(
             r#"
@@ -1406,6 +1412,7 @@ mod tests {
         let options = ScriptOptions {
             cookie_jar: None,
             send_request_timeout_ms: 100,
+            memory_limit_bytes: 0,
         };
         let out = run_script_with_options(
             &script,

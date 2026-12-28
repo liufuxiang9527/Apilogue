@@ -2860,24 +2860,125 @@ fn script_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
             )
             .into_any_element()
     };
-    div()
-        .flex()
-        .flex_row()
+    let check_box = |checked: bool| -> Div {
+        if checked {
+            div()
+                .flex_none()
+                .size(px(14.))
+                .rounded(px(4.))
+                .bg(t.accent)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(Ic::Check, t.on_accent, 9.))
+        } else {
+            div()
+                .flex_none()
+                .size(px(14.))
+                .rounded(px(4.))
+                .bg(t.input)
+                .border_1()
+                .border_color(t.line_3)
+        }
+    };
+    let constraints = row()
+        .flex_none()
+        .w_full()
+        .flex_wrap()
+        .items_center()
+        .gap(px(10.))
+        .px(px(8.))
+        .py(px(4.))
+        .rounded(px(8.))
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.line)
+        .child(
+            row()
+                .id("script-enabled-toggle")
+                .flex_none()
+                .gap(px(5.))
+                .items_center()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_scripts_enabled(cx)))
+                .child(check_box(app.scripts_enabled))
+                .child(normal(
+                    if app.scripts_enabled {
+                        "启用脚本执行"
+                    } else {
+                        "脚本已全局禁用"
+                    },
+                    10.5,
+                    if app.scripts_enabled {
+                        t.text
+                    } else {
+                        t.warn_text
+                    },
+                )),
+        )
+        .child(
+            row()
+                .flex_none()
+                .gap(px(5.))
+                .items_center()
+                .child(normal("单脚本超时(ms)", 10.5, t.text_muted))
+                .child(
+                    div()
+                        .w(px(76.))
+                        .child(form_input(&app.script_timeout_input, &t, true)),
+                ),
+        )
+        .child(
+            row()
+                .flex_none()
+                .gap(px(5.))
+                .items_center()
+                .child(normal("内存上限(MB)", 10.5, t.text_muted))
+                .child(
+                    div()
+                        .w(px(68.))
+                        .child(form_input(&app.script_memory_limit_input, &t, true)),
+                )
+                .child(normal("0=不限", 9.5, t.text_faint)),
+        )
+        .child(
+            row()
+                .id("runner-stop-script-toggle")
+                .flex_none()
+                .gap(px(5.))
+                .items_center()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_runner_stop_on_script_error(cx)))
+                .child(check_box(app.runner_stop_on_script_error))
+                .child(normal("Runner 脚本错误时停止", 10.5, t.text_muted)),
+        );
+
+    col()
         .flex_1()
         .min_h(px(0.))
         .w_full()
-        .gap(px(10.))
-        .child(pane(
-            "Pre-request Script",
-            "请求发送前执行（JavaScript）",
-            &app.pre_script_input,
-        ))
-        .child(pane(
-            "Tests · Post-response",
-            "收到响应后执行（JavaScript）",
-            &app.test_script_input,
-        ))
-        .child(script_snippets_panel(app, &t, cx))
+        .gap(px(6.))
+        .child(constraints)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .gap(px(10.))
+                .child(pane(
+                    "Pre-request Script",
+                    "请求发送前执行（JavaScript）",
+                    &app.pre_script_input,
+                ))
+                .child(pane(
+                    "Tests · Post-response",
+                    "收到响应后执行（JavaScript）",
+                    &app.test_script_input,
+                ))
+                .child(script_snippets_panel(app, &t, cx)),
+        )
         .into_any_element()
 }
 

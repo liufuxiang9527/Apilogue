@@ -520,6 +520,14 @@ pub struct AppStateData {
     pub cookies: Vec<CookieData>,
     /// Whether the automatic Cookie Jar captures / sends cookies (REQ-15).
     pub cookie_jar_enabled: bool,
+    /// Per-script execution timeout in milliseconds (SCR-16, default 5000).
+    pub script_timeout_ms: u64,
+    /// Per-script QuickJS memory limit in MiB (0 = unlimited; SCR-16, default 64).
+    pub script_memory_limit_mb: u32,
+    /// Global switch allowing Pre-request / Tests scripts to run (SCR-16).
+    pub scripts_enabled: bool,
+    /// Stop the collection runner on a script error instead of continuing (SCR-16).
+    pub runner_stop_on_script_error: bool,
 }
 
 impl Default for AppStateData {
@@ -557,6 +565,10 @@ impl Default for AppStateData {
             snapshots: Vec::new(),
             cookies: Vec::new(),
             cookie_jar_enabled: true,
+            script_timeout_ms: 5_000,
+            script_memory_limit_mb: 64,
+            scripts_enabled: true,
+            runner_stop_on_script_error: false,
         }
     }
 }

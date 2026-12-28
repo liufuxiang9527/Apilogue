@@ -41,6 +41,10 @@ pub struct BundleSettings {
     pub webdav: WebDavData,
     pub open_tabs: Vec<String>,
     pub active_request: Option<String>,
+    pub script_timeout_ms: u64,
+    pub script_memory_limit_mb: u32,
+    pub scripts_enabled: bool,
+    pub runner_stop_on_script_error: bool,
 }
 
 impl Default for BundleSettings {
@@ -67,6 +71,10 @@ impl Default for BundleSettings {
             webdav: WebDavData::default(),
             open_tabs: Vec::new(),
             active_request: None,
+            script_timeout_ms: 5_000,
+            script_memory_limit_mb: 64,
+            scripts_enabled: true,
+            runner_stop_on_script_error: false,
         }
     }
 }
@@ -173,6 +181,10 @@ pub fn bundle_from_state(state: &AppStateData, options: BundleExportOptions) -> 
             webdav: state.webdav.clone(),
             open_tabs: state.open_tabs.clone(),
             active_request: state.active_request.clone(),
+            script_timeout_ms: state.script_timeout_ms,
+            script_memory_limit_mb: state.script_memory_limit_mb,
+            scripts_enabled: state.scripts_enabled,
+            runner_stop_on_script_error: state.runner_stop_on_script_error,
         },
         history: if options.include_history {
             state.history.clone()
@@ -373,6 +385,10 @@ pub fn apply_bundle(
             state.webdav = s.webdav.clone();
             state.open_tabs = s.open_tabs.clone();
             state.active_request = s.active_request.clone();
+            state.script_timeout_ms = s.script_timeout_ms.clamp(50, 600_000);
+            state.script_memory_limit_mb = s.script_memory_limit_mb.min(4096);
+            state.scripts_enabled = s.scripts_enabled;
+            state.runner_stop_on_script_error = s.runner_stop_on_script_error;
             state.active_environment = if state
                 .environments
                 .iter()

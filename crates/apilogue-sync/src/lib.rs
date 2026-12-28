@@ -53,6 +53,11 @@ pub struct SyncSnapshot {
     pub globals: Vec<VariableData>,
     /// Collections with their saved requests (added in schema 2).
     pub collections: Vec<CollectionData>,
+    /// Script runtime constraints (SCR-16).
+    pub script_timeout_ms: u64,
+    pub script_memory_limit_mb: u32,
+    pub scripts_enabled: bool,
+    pub runner_stop_on_script_error: bool,
 }
 
 impl Default for SyncSnapshot {
@@ -78,6 +83,10 @@ impl Default for SyncSnapshot {
             environments: Vec::new(),
             globals: Vec::new(),
             collections: Vec::new(),
+            script_timeout_ms: 5_000,
+            script_memory_limit_mb: 64,
+            scripts_enabled: true,
+            runner_stop_on_script_error: false,
         }
     }
 }

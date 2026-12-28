@@ -983,6 +983,30 @@ impl RequestHttpVersion {
     }
 }
 
+/// Parse the per-script timeout input (50–600000 ms; invalid falls back).
+pub fn parse_script_timeout_ms(raw: &str, fallback: u64) -> (u64, Option<String>) {
+    let fallback = fallback.clamp(50, 600_000);
+    match raw.trim().parse::<u64>() {
+        Ok(ms) if (50..=600_000).contains(&ms) => (ms, None),
+        _ => (
+            fallback,
+            Some(format!("脚本超时时间无效（需 50–600000 ms），使用 {fallback} ms")),
+        ),
+    }
+}
+
+/// Parse the per-script memory limit input (0–4096 MiB; 0 = unlimited).
+pub fn parse_script_memory_limit_mb(raw: &str, fallback: u32) -> (u32, Option<String>) {
+    let fallback = fallback.min(4096);
+    match raw.trim().parse::<u32>() {
+        Ok(mb) if mb <= 4096 => (mb, None),
+        _ => (
+            fallback,
+            Some(format!("脚本内存上限无效（需 0–4096 MB，0 为不限），使用 {fallback} MB")),
+        ),
+    }
+}
+
 /// Built-in Postman-style dynamic variable names offered by autocomplete (ENV-06).
 pub const DYNAMIC_VARIABLE_NAMES: &[&str] = &[
     "$guid",
@@ -1273,6 +1297,13 @@ pub struct ApilogueApp {
     pub verify_tls: bool,
     pub proxy_input: Entity<InputState>,
     pub http_version: RequestHttpVersion,
+    /// Script runtime constraints (SCR-16).
+    pub script_timeout_ms: u64,
+    pub script_timeout_input: Entity<InputState>,
+    pub script_memory_limit_mb: u32,
+    pub script_memory_limit_input: Entity<InputState>,
+    pub scripts_enabled: bool,
+    pub runner_stop_on_script_error: bool,
     /// Editable Path Variables rows (derived from `:name` in the URL path, REQ-04).
     pub path_rows: Vec<PathRow>,
     /// Editable Query Params rows (two-way synced with `url_input`).
@@ -2058,6 +2089,16 @@ impl ApilogueApp {
                 .default_value(saved_proxy.clone())
                 .placeholder("HTTP 代理，例如 http://127.0.0.1:7890（留空使用系统代理）")
         });
+        let script_timeout_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved.script_timeout_ms.clamp(50, 600_000).to_string())
+                .placeholder("5000")
+        });
+        let script_memory_limit_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved.script_memory_limit_mb.min(4096).to_string())
+                .placeholder("64")
+        });
 
         // WebDAV configuration inputs.
         let saved_webdav = saved.webdav.clone();
@@ -2124,6 +2165,17 @@ impl ApilogueApp {
                         this.mark_dirty(cx);
                         cx.notify();
                     }
+                    _ => {}
+                },
+            ));
+        }
+        for input in [&script_timeout_input, &script_memory_limit_input] {
+            form_subs.push(cx.subscribe_in(
+                input,
+                window,
+                |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::Blur => this.persist_script_settings(cx),
                     _ => {}
                 },
             ));
@@ -2406,6 +2458,12 @@ impl ApilogueApp {
             verify_tls: saved_verify_tls,
             proxy_input,
             http_version: saved_http_version,
+            script_timeout_ms: saved.script_timeout_ms.clamp(50, 600_000),
+            script_timeout_input,
+            script_memory_limit_mb: saved.script_memory_limit_mb.min(4096),
+            script_memory_limit_input,
+            scripts_enabled: saved.scripts_enabled,
+            runner_stop_on_script_error: saved.runner_stop_on_script_error,
             path_rows: Vec::new(),
             param_rows: Vec::new(),
             auth_kind,
@@ -2543,6 +2601,42 @@ impl ApilogueApp {
             self.http_version = version;
             self.mark_dirty(cx);
             cx.notify();
+        }
+    }
+
+    pub fn script_timeout_setting(&self, cx: &App) -> (u64, Option<String>) {
+        let raw = self.script_timeout_input.read(cx).value().to_string();
+        parse_script_timeout_ms(&raw, self.script_timeout_ms)
+    }
+
+    pub fn script_memory_limit_setting(&self, cx: &App) -> (u32, Option<String>) {
+        let raw = self.script_memory_limit_input.read(cx).value().to_string();
+        parse_script_memory_limit_mb(&raw, self.script_memory_limit_mb)
+    }
+
+    pub fn toggle_scripts_enabled(&mut self, cx: &mut Context<Self>) {
+        self.scripts_enabled = !self.scripts_enabled;
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_runner_stop_on_script_error(&mut self, cx: &mut Context<Self>) {
+        self.runner_stop_on_script_error = !self.runner_stop_on_script_error;
+        self.persist(cx);
+        cx.notify();
+    }
+
+    fn persist_script_settings(&mut self, cx: &App) {
+        let (timeout_ms, _) = self.script_timeout_setting(cx);
+        let (memory_mb, _) = self.script_memory_limit_setting(cx);
+        self.script_timeout_ms = timeout_ms;
+        self.script_memory_limit_mb = memory_mb;
+        if let Some(mut state) = apilogue_storage::load_state(&self.data_dir) {
+            state.script_timeout_ms = timeout_ms;
+            state.script_memory_limit_mb = memory_mb;
+            state.scripts_enabled = self.scripts_enabled;
+            state.runner_stop_on_script_error = self.runner_stop_on_script_error;
+            let _ = apilogue_storage::save_state(&self.data_dir, &state);
         }
     }
 
@@ -5551,6 +5645,10 @@ impl ApilogueApp {
                     environments: state.environments.clone(),
                     globals: state.globals.clone(),
                     collections: state.collections.clone(),
+                    script_timeout_ms: state.script_timeout_ms,
+                    script_memory_limit_mb: state.script_memory_limit_mb,
+                    scripts_enabled: state.scripts_enabled,
+                    runner_stop_on_script_error: state.runner_stop_on_script_error,
                 };
                 self.apply_sync_snapshot(snapshot, window, cx);
                 if globals_empty {
@@ -6116,6 +6214,10 @@ impl ApilogueApp {
             inherited_scripts_for_request(&collection, &request);
         let jar_cookies = self.cookies.clone();
         let cookie_jar_enabled = self.cookie_jar_enabled;
+        let (script_timeout_ms, _) = self.script_timeout_setting(cx);
+        let (script_memory_mb, _) = self.script_memory_limit_setting(cx);
+        let script_memory_bytes = script_memory_mb as usize * 1024 * 1024;
+        let scripts_enabled = self.scripts_enabled;
         let task = cx.background_spawn(async move {
             execute_runner_request(
                 request,
@@ -6126,6 +6228,9 @@ impl ApilogueApp {
                 script_vars,
                 jar_cookies,
                 cookie_jar_enabled,
+                script_timeout_ms,
+                script_memory_bytes,
+                scripts_enabled,
             )
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -6227,9 +6332,21 @@ impl ApilogueApp {
                         ),
                     );
                 }
+                let script_error = runner_script_error(&result);
+                let stop_now = this.runner_stop_on_script_error && script_error;
                 this.runner_results.insert(0, result);
                 this.runner_running_request = None;
                 this.persist(cx);
+                if stop_now {
+                    this.runner_status = RunnerStatus::Stopped;
+                    this.runner_run_id += 1;
+                    this.push_runner_log(
+                        RunnerLogKind::Fail,
+                        "检测到脚本错误，已按配置停止运行".to_string(),
+                    );
+                    cx.notify();
+                    return;
+                }
                 if this.runner_done >= this.runner_total {
                     this.runner_status = RunnerStatus::Finished;
                     let passed = this.runner_results.iter().filter(|r| r.passed()).count();
@@ -6339,6 +6456,10 @@ impl ApilogueApp {
             environments,
             globals,
             collections: self.collections.clone(),
+            script_timeout_ms: self.script_timeout_setting(cx).0,
+            script_memory_limit_mb: self.script_memory_limit_setting(cx).0,
+            scripts_enabled: self.scripts_enabled,
+            runner_stop_on_script_error: self.runner_stop_on_script_error,
         }
     }
 
@@ -6419,6 +6540,16 @@ impl ApilogueApp {
         } else {
             snapshot.collections.clone()
         };
+        self.script_timeout_ms = snapshot.script_timeout_ms.clamp(50, 600_000);
+        self.script_timeout_input.update(cx, |s, cx| {
+            s.set_value(self.script_timeout_ms.to_string(), window, cx)
+        });
+        self.script_memory_limit_mb = snapshot.script_memory_limit_mb.min(4096);
+        self.script_memory_limit_input.update(cx, |s, cx| {
+            s.set_value(self.script_memory_limit_mb.to_string(), window, cx)
+        });
+        self.scripts_enabled = snapshot.scripts_enabled;
+        self.runner_stop_on_script_error = snapshot.runner_stop_on_script_error;
         let valid_ids: Vec<String> = self
             .collections
             .iter()
@@ -8555,6 +8686,10 @@ impl ApilogueApp {
             snapshots: self.snapshots.clone(),
             cookies: self.cookies.clone(),
             cookie_jar_enabled: self.cookie_jar_enabled,
+            script_timeout_ms: self.script_timeout_setting(cx).0,
+            script_memory_limit_mb: self.script_memory_limit_setting(cx).0,
+            scripts_enabled: self.scripts_enabled,
+            runner_stop_on_script_error: self.runner_stop_on_script_error,
         }
     }
 
@@ -9846,6 +9981,14 @@ impl ApilogueApp {
         if let Some(w) = timeout_warning {
             pre_warnings.push(w);
         }
+        let (_, script_timeout_warning) = self.script_timeout_setting(cx);
+        if let Some(w) = script_timeout_warning {
+            pre_warnings.push(w);
+        }
+        let (_, script_memory_warning) = self.script_memory_limit_setting(cx);
+        if let Some(w) = script_memory_warning {
+            pre_warnings.push(w);
+        }
         if let Some(w) = max_redirects_warning {
             pre_warnings.push(w);
         }
@@ -9987,22 +10130,27 @@ impl ApilogueApp {
         let (collection_pre_script, collection_test_script) = self.active_inherited_scripts();
         let request_pre_script = self.pre_script_input.read(cx).value().to_string();
         // SCR-02: collection scripts run first, then request-level scripts.
+        let scripts_enabled = self.scripts_enabled;
+        let (script_run_timeout_ms, script_timeout_warning) = self.script_timeout_setting(cx);
+        let (script_memory_mb, script_memory_warning) = self.script_memory_limit_setting(cx);
+        let script_memory_bytes = script_memory_mb as usize * 1024 * 1024;
         let pre_script = compose_script(&[&collection_pre_script, &request_pre_script]);
-        if !pre_script.trim().is_empty() {
+        if scripts_enabled && !pre_script.trim().is_empty() {
             let script_req = self.script_request_snapshot(cx);
             let script_vars = self.script_variables_for(active_cid.as_deref(), cx);
-            let script_options = script_options_for_jar(
+            let mut script_options = script_options_for_jar(
                 &self.cookies,
                 self.cookie_jar_enabled,
                 self.timeout_setting(cx).0,
             );
+            script_options.memory_limit_bytes = script_memory_bytes;
             let outcome = apilogue_script::run_script_with_options(
                 &pre_script,
                 apilogue_script::ScriptPhase::PreRequest,
                 &script_req,
                 None,
                 &script_vars,
-                5000,
+                script_run_timeout_ms,
                 &script_options,
             );
             if let Some(jar) = &outcome.cookie_jar {
@@ -10114,6 +10262,12 @@ impl ApilogueApp {
         if let Some(w) = timeout_warning {
             pre_warnings.push(w);
         }
+        if let Some(w) = script_timeout_warning {
+            pre_warnings.push(w);
+        }
+        if let Some(w) = script_memory_warning {
+            pre_warnings.push(w);
+        }
         if let Some(w) = max_redirects_warning {
             pre_warnings.push(w);
         }
@@ -10182,7 +10336,7 @@ impl ApilogueApp {
                                     now_unix(),
                                 );
                             }
-                            if !test_script.trim().is_empty() {
+                            if scripts_enabled && !test_script.trim().is_empty() {
                                 let script_resp = apilogue_script::ScriptResponse {
                                     code: data.status,
                                     status: data.status_text.clone(),
@@ -10192,18 +10346,19 @@ impl ApilogueApp {
                                     response_size: data.body_bytes_len,
                                 };
                                 let vars = this.script_variables_for(script_cid.as_deref(), cx);
-                                let script_options = script_options_for_jar(
+                                let mut script_options = script_options_for_jar(
                                     &this.cookies,
                                     this.cookie_jar_enabled,
                                     script_send_timeout_ms,
                                 );
+                                script_options.memory_limit_bytes = script_memory_bytes;
                                 let outcome = apilogue_script::run_script_with_options(
                                     &test_script,
                                     apilogue_script::ScriptPhase::Tests,
                                     &test_request,
                                     Some(&script_resp),
                                     &vars,
-                                    5000,
+                                    script_run_timeout_ms,
                                     &script_options,
                                 );
                                 if let Some(jar) = &outcome.cookie_jar {
@@ -11009,6 +11164,17 @@ fn curl_name_from_url(url: &str) -> String {
         return host.to_string();
     }
     "cURL 导入".to_string()
+}
+
+fn runner_script_error(result: &RunResult) -> bool {
+    result
+        .error
+        .as_deref()
+        .is_some_and(|e| e.starts_with("Pre-request 脚本执行失败"))
+        || result
+            .tests
+            .iter()
+            .any(|t| !t.passed && t.name == "Tests 脚本执行错误")
 }
 
 fn runner_body_from_request(request: &RequestData) -> Option<Body> {
@@ -13945,6 +14111,7 @@ fn script_options_for_jar(
             None
         },
         send_request_timeout_ms: send_request_timeout_ms.max(50),
+        memory_limit_bytes: 0,
     }
 }
 
@@ -13961,6 +14128,7 @@ fn script_options_for_core_jar(
             None
         },
         send_request_timeout_ms: send_request_timeout_ms.max(50),
+        memory_limit_bytes: 0,
     }
 }
 
@@ -14021,6 +14189,9 @@ fn execute_runner_request(
     mut script_vars: apilogue_script::ScriptVariables,
     jar_cookies: Vec<CookieData>,
     cookie_jar_enabled: bool,
+    script_timeout_ms: u64,
+    script_memory_limit_bytes: usize,
+    scripts_enabled: bool,
 ) -> RunnerJobOutput {
     let mut mutations: Vec<apilogue_script::VariableMutation> = Vec::new();
     let mut logs: Vec<apilogue_script::ConsoleEntry> = Vec::new();
@@ -14034,7 +14205,7 @@ fn execute_runner_request(
     let (headers, _) = parse_headers_text(&request.headers_text);
     let pre_script = compose_script(&[&collection_pre_script, &request.pre_request_script]);
 
-    if !pre_script.trim().is_empty() {
+    if scripts_enabled && !pre_script.trim().is_empty() {
         let pre_req = apilogue_script::ScriptRequest {
             method: request.method.clone(),
             url: request.url.clone(),
@@ -14052,15 +14223,16 @@ fn execute_runner_request(
                 None
             },
         };
-        let script_options =
+        let mut script_options =
             script_options_for_core_jar(&jar, cookie_jar_enabled, send_request_timeout_ms);
+        script_options.memory_limit_bytes = script_memory_limit_bytes;
         let outcome = apilogue_script::run_script_with_options(
             &pre_script,
             apilogue_script::ScriptPhase::PreRequest,
             &pre_req,
             None,
             &script_vars,
-            5000,
+            script_timeout_ms,
             &script_options,
         );
         if cookie_jar_enabled {
@@ -14213,7 +14385,7 @@ fn execute_runner_request(
                 logs: Vec::new(),
             };
             let test_script = compose_script(&[&collection_test_script, &request.test_script]);
-            if !test_script.trim().is_empty() {
+            if scripts_enabled && !test_script.trim().is_empty() {
                 let script_resp = apilogue_script::ScriptResponse {
                     code: data.status,
                     status: data.status_text.clone(),
@@ -14222,15 +14394,16 @@ fn execute_runner_request(
                     response_time_ms: data.elapsed_ms as u64,
                     response_size: data.body_bytes_len,
                 };
-                let script_options =
+                let mut script_options =
                     script_options_for_core_jar(&jar, cookie_jar_enabled, send_request_timeout_ms);
+                script_options.memory_limit_bytes = script_memory_limit_bytes;
                 let outcome = apilogue_script::run_script_with_options(
                     &test_script,
                     apilogue_script::ScriptPhase::Tests,
                     &test_request,
                     Some(&script_resp),
                     &script_vars,
-                    5000,
+                    script_timeout_ms,
                     &script_options,
                 );
                 if cookie_jar_enabled {
@@ -14393,7 +14566,8 @@ mod tests {
         ensure_import_folder, env_viewer_value, environment_variable_counts,
         execute_runner_request, expand_variable_references, favorite_first_order,
         detect_variable_completion, filter_variable_completions, format_request_preview_text,
-        request_variable_names, resolve_scope_precedence, template_variable_names, variable_counts,
+        parse_script_memory_limit_mb, parse_script_timeout_ms, request_variable_names,
+        resolve_scope_precedence, runner_script_error, template_variable_names, variable_counts,
         RequestPreview, VariableCompletionItem,
         find_replace_matches, find_replace_matches_checked, apply_find_replace,
         apply_find_replace_checked, FindCategory,
@@ -16773,6 +16947,9 @@ mod tests {
             script_vars,
             jar,
             true,
+            5_000,
+            64 * 1024 * 1024,
+            true,
         );
         let captured = server.join().expect("mock thread");
         assert!(output.result.ok, "error={:?}", output.result.error);
@@ -16951,6 +17128,9 @@ mod tests {
             BTreeMap::new(),
             script_vars,
             jar,
+            true,
+            5_000,
+            64 * 1024 * 1024,
             true,
         );
         let seen = server.join().expect("mock server");
@@ -17374,6 +17554,50 @@ mod tests {
             format_request_preview_text(&failed),
             "请求无法准备：URL 缺少协议"
         );
+    }
+
+    #[test]
+    fn script_constraint_parsers_and_runner_error_detection() {
+        assert_eq!(parse_script_timeout_ms("5000", 5000), (5000, None));
+        assert_eq!(parse_script_timeout_ms("600000", 5000), (600_000, None));
+        let (timeout, warning) = parse_script_timeout_ms("10", 5000);
+        assert_eq!(timeout, 5000);
+        assert!(warning.unwrap().contains("脚本超时时间无效"));
+        let (timeout, warning) = parse_script_timeout_ms("abc", 700_000);
+        assert_eq!(timeout, 600_000);
+        assert!(warning.is_some());
+
+        assert_eq!(parse_script_memory_limit_mb("0", 64), (0, None));
+        assert_eq!(parse_script_memory_limit_mb("256", 64), (256, None));
+        let (memory, warning) = parse_script_memory_limit_mb("5000", 64);
+        assert_eq!(memory, 64);
+        assert!(warning.unwrap().contains("脚本内存上限无效"));
+
+        let base = RunResult {
+            iteration: 1,
+            request_id: "r".into(),
+            request_name: "req".into(),
+            method: "GET".into(),
+            url: "https://example.com".into(),
+            status: Some(200),
+            status_text: "OK".into(),
+            elapsed_ms: Some(1),
+            ok: true,
+            error: None,
+            tests: Vec::new(),
+            logs: Vec::new(),
+        };
+        assert!(!runner_script_error(&base));
+        let mut pre_error = base.clone();
+        pre_error.error = Some("Pre-request 脚本执行失败：boom".into());
+        assert!(runner_script_error(&pre_error));
+        let mut tests_error = base;
+        tests_error.tests.push(apilogue_script::TestResult {
+            name: "Tests 脚本执行错误".into(),
+            passed: false,
+            error: Some("boom".into()),
+        });
+        assert!(runner_script_error(&tests_error));
     }
 
     #[test]
