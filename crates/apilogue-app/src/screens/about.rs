@@ -298,11 +298,69 @@ fn local_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
                         ),
                 ),
         )
-        .child(normal(
+        .child(paragraph(
             "状态 state.json、草稿 draft.json 与布局 layout.json 均保存在该目录；可通过 APILOGUE_DATA_DIR 覆盖。",
             10.5,
             t.text_faint,
         ))
+        .into_any_element()
+}
+
+fn diagnostics_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let crash_path = apilogue_storage::crash_log_path(&app.data_dir);
+    let crash_len = std::fs::metadata(&crash_path).ok().map(|m| m.len());
+    let (status, status_icon, status_color) = match crash_len {
+        Some(len) => (
+            format!("已记录崩溃日志（{len} 字节）"),
+            Ic::Alert,
+            t.warn_text,
+        ),
+        None => ("暂无崩溃日志".to_string(), Ic::Check, t.ok),
+    };
+    card(t)
+        .flex_none()
+        .px(px(16.))
+        .py(px(14.))
+        .gap(px(8.))
+        .child(
+            row()
+                .gap(px(7.))
+                .child(icon(Ic::Shield, t.text_muted, 13.))
+                .child(semibold("崩溃与诊断", 12.5, t.text)),
+        )
+        .child(
+            row()
+                .gap(px(6.))
+                .child(icon(status_icon, status_color, 12.))
+                .child(normal(status, 11.5, t.text_2)),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.))
+                .p(px(8.))
+                .rounded(px(7.))
+                .bg(t.bg_2)
+                .border_1()
+                .border_color(t.line)
+                .child(
+                    paragraph(crash_path.display().to_string(), 10., t.text_2)
+                        .font_family(MONO_FONT)
+                        .line_height(relative(1.45)),
+                ),
+        )
+        .child(paragraph(
+            "未捕获异常会写入 crash.log 并在下次启动时弹出提示（自动草稿同时恢复）；诊断报告仅包含版本、平台、数据目录与崩溃日志，不含令牌 / 密码 / Cookie 值 / 请求体。",
+            10.5,
+            t.text_faint,
+        ))
+        .child(
+            button(&t, BtnKind::Secondary, Some(Ic::Download), "导出诊断报告", 30., true)
+                .id("about-export-diagnostics")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.export_diagnostics_file(window, cx)
+                })),
+        )
         .into_any_element()
 }
 
@@ -350,7 +408,8 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                                 .w(px(330.))
                                 .gap(px(12.))
                                 .child(build_card(&t))
-                                .child(local_card(app, &t)),
+                                .child(local_card(app, &t))
+                                .child(diagnostics_card(app, &t, cx)),
                         ),
                 ),
         );

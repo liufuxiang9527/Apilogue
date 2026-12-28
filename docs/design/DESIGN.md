@@ -265,6 +265,7 @@ docs/design/
 
 ---
 
+- 关于页 · 崩溃与诊断卡（DATA-08）：右列本地数据卡下方增加「崩溃与诊断」卡——标题行 Shield 图标 + 标题、状态行（有日志时琥珀 Alert +「已记录崩溃日志（N 字节）」，无日志时绿色 Check +「暂无崩溃日志」）、`bg_2` 等宽自动换行日志路径、`paragraph` 说明与 Secondary「导出诊断报告」按钮；启动时存在 `crash.pending` 则右上角显示错误 Toast「检测到上次运行异常退出，已写入崩溃日志（草稿已恢复）」。
 - 关于页（UX-16，`screens/about.rs`）：沿用设置页 226px 侧栏（「关于 Apilogue」`nav-about` 激活态左侧 2px 薄荷绿标 + `sel` 背景）与 `page_head`；主区 `about-scroll` 纵向滚动、左宽右 330px 双列——hero 卡（52px `accent_soft` Terminal 图标 + 标题 / 版本 / 本地优先胶囊 + 构建号 / commit / 分支 / 构建时间中性胶囊）、更新通道卡（30px 通道 chips，选中 `accent_soft` + Check，右侧 Primary「检查更新」按钮）、开源许可卡（28px 双列行：等宽组件名 / 许可摘要）、右侧构建信息卡（30px 键值行）与本地数据卡（`bg_2` 等宽自动换行路径）；尚未单独出稿，视觉沿用设置页卡片与胶囊体系。
 
 ## 8. 范围说明

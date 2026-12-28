@@ -1648,6 +1648,7 @@ impl ApilogueApp {
             _ => View::Main(MainScreen::Workspace),
         };
         let data_dir = apilogue_storage::default_data_dir();
+        let pending_crash_notice = apilogue_storage::take_crash_notice(&data_dir);
         let saved = apilogue_storage::load_state(&data_dir).unwrap_or_default();
         let saved_layout = apilogue_storage::load_layout(&data_dir);
 
@@ -2789,6 +2790,9 @@ impl ApilogueApp {
         app.rebuild_env_rows(window, cx);
         app.rebuild_param_rows_from_url(window, cx);
         app.rebuild_path_rows(&saved_path_vars, window, cx);
+        if let Some(notice) = pending_crash_notice {
+            app.push_toast(ToastTone::Error, notice, cx);
+        }
         app
     }
 
@@ -11064,6 +11068,33 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    /// Export the plain-text diagnostics report via a save dialog (DATA-08).
+    pub fn export_diagnostics_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let report = build_diagnostics_report(&self.data_dir);
+        let directory = std::env::current_dir().unwrap_or_else(|_| self.data_dir.clone());
+        let rx = cx.prompt_for_new_path(&directory, Some("apilogue-diagnostics.txt"));
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    match std::fs::write(&path, report.as_bytes()) {
+                        Ok(_) => this.push_toast(
+                            ToastTone::Success,
+                            format!("已导出诊断报告到 {}", path.display()),
+                            cx,
+                        ),
+                        Err(err) => this.push_toast(
+                            ToastTone::Error,
+                            format!("导出诊断报告失败：{err}"),
+                            cx,
+                        ),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn set_update_channel(&mut self, channel: UpdateChannel, cx: &mut Context<Self>) {
         if self.update_channel == channel {
             return;
@@ -15558,6 +15589,32 @@ fn now_hms() -> String {
     time::OffsetDateTime::now_utc().format(format).unwrap_or_default()
 }
 
+/// Plain-text diagnostics report (DATA-08) including build info and the last
+/// crash log, without tokens / passwords / cookie values / request bodies.
+pub fn build_diagnostics_report(data_dir: &std::path::Path) -> String {
+    let crash_path = apilogue_storage::crash_log_path(data_dir);
+    let crash_section = match std::fs::read_to_string(&crash_path) {
+        Ok(text) => format!(
+            "存在（{} 字节）\n\n--- 崩溃日志 ---\n{}",
+            text.len(),
+            text
+        ),
+        Err(_) => "无".to_string(),
+    };
+    let timestamp_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!(
+        "Apilogue 诊断报告\n生成时间（Unix ms）: {timestamp_ms}\n版本: {APP_VERSION}\n构建号: #{APP_BUILD_NUMBER}\nCommit: {APP_COMMIT}\n分支: {APP_BRANCH}\n平台: {} / {} ({} 位)\n数据目录: {}\n崩溃日志路径: {}\n崩溃日志: {crash_section}\n说明: 本报告不包含令牌、密码、Cookie 值或请求体。\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        usize::BITS,
+        data_dir.display(),
+        crash_path.display()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     // Import explicitly: `use super::*` would pull gpui's `test` macro into scope
@@ -15571,7 +15628,7 @@ mod tests {
         ensure_import_folder, env_viewer_value, environment_variable_counts,
         execute_runner_request, expand_variable_references, favorite_first_order,
         detect_variable_completion, filter_variable_completions, format_request_preview_text,
-        apply_runner_var_baseline, collection_contains_credentials,
+        apply_runner_var_baseline, build_diagnostics_report, collection_contains_credentials,
         curl_request_contains_credentials, parse_script_memory_limit_mb, parse_script_timeout_ms,
         postman_script_compat, redact_sensitive_url, request_variable_names, resolve_runner_next,
         resolve_scope_precedence, runner_script_error, saved_runner_response,
@@ -16254,6 +16311,40 @@ mod tests {
         assert!(!APP_VERSION.is_empty());
         assert!(!APP_COMMIT.is_empty());
         assert!(!APP_BUILD_NUMBER.is_empty());
+    }
+
+    #[test]
+    fn diagnostics_report_contains_build_info_and_crash_log() {
+        let dir = std::env::temp_dir().join(format!(
+            "apilogue-diag-report-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = build_diagnostics_report(&dir);
+        assert!(empty.contains(APP_VERSION), "{empty}");
+        assert!(empty.contains(APP_COMMIT), "{empty}");
+        assert!(empty.contains("崩溃日志: 无"), "{empty}");
+        assert!(empty.contains("不包含令牌"), "{empty}");
+
+        apilogue_storage::write_crash_report(
+            &dir,
+            "boom-report-test",
+            "src/lib.rs:1:2",
+            "frame 0",
+            123,
+        )
+        .unwrap();
+        let report = build_diagnostics_report(&dir);
+        assert!(report.contains("boom-report-test"), "{report}");
+        assert!(report.contains("src/lib.rs:1:2"), "{report}");
+        assert!(report.contains("crash.log"), "{report}");
+        assert!(report.contains("--- 崩溃日志 ---"), "{report}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

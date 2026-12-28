@@ -11,8 +11,13 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 mod bundle;
+mod diagnostics;
 mod secrets;
 
+pub use diagnostics::{
+    crash_log_path, crash_marker_path, take_crash_notice, write_crash_report, CRASH_LOG_FILE,
+    CRASH_MARKER_FILE,
+};
 pub use bundle::{
     apply_bundle, bundle_from_state, bundle_to_json, parse_bundle_json, BundleApplySummary,
     BundleData, BundleExportOptions, BundleImportMode, BundleSettings, BUNDLE_FORMAT,
