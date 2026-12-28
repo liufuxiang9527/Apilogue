@@ -212,6 +212,171 @@ pub fn sync_apply_plan(snapshot: &SyncSnapshot, scope: SyncScope) -> SyncApplyPl
     }
 }
 
+/// Result summary of a sync operation (DAV-05): added / updated / removed
+/// items and conflict count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncChangeSummary {
+    pub added: usize,
+    pub updated: usize,
+    pub removed: usize,
+    pub conflicts: usize,
+}
+
+impl SyncChangeSummary {
+    pub fn is_empty(&self) -> bool {
+        self.added == 0 && self.updated == 0 && self.removed == 0 && self.conflicts == 0
+    }
+
+    /// Compact Chinese summary used in sync logs and the status card.
+    pub fn label(&self) -> String {
+        format!(
+            "新增 {} · 更新 {} · 删除 {} · 冲突 {}",
+            self.added, self.updated, self.removed, self.conflicts
+        )
+    }
+}
+
+impl fmt::Display for SyncChangeSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.label())
+    }
+}
+
+fn summarize_variable_list(
+    old: &[VariableData],
+    new: &[VariableData],
+    summary: &mut SyncChangeSummary,
+) {
+    for old_var in old {
+        if !new.iter().any(|v| v.key == old_var.key) {
+            summary.removed += 1;
+        }
+    }
+    for new_var in new {
+        match old.iter().find(|v| v.key == new_var.key) {
+            None => summary.added += 1,
+            Some(old_var) if old_var != new_var => summary.updated += 1,
+            _ => {}
+        }
+    }
+}
+
+/// Summarize what changes between two snapshots for the selected modules
+/// (DAV-05). Counts requests, environments, variables, globals, history
+/// entries and individual workspace settings.
+pub fn summarize_snapshot_diff(
+    old: &SyncSnapshot,
+    new: &SyncSnapshot,
+    scope: SyncScope,
+) -> SyncChangeSummary {
+    let mut summary = SyncChangeSummary::default();
+    if scope.collections {
+        for old_col in &old.collections {
+            if !new.collections.iter().any(|c| c.id == old_col.id) {
+                summary.removed += 1;
+            }
+        }
+        for new_col in &new.collections {
+            match old.collections.iter().find(|c| c.id == new_col.id) {
+                None => summary.added += 1,
+                Some(old_col) => {
+                    let meta_changed = old_col.name != new_col.name
+                        || old_col.description != new_col.description
+                        || old_col.auth != new_col.auth
+                        || old_col.pre_request_script != new_col.pre_request_script
+                        || old_col.test_script != new_col.test_script
+                        || old_col.favorite != new_col.favorite
+                        || old_col.folders != new_col.folders;
+                    if meta_changed {
+                        summary.updated += 1;
+                    }
+                    for old_req in &old_col.requests {
+                        if !new_col.requests.iter().any(|r| r.id == old_req.id) {
+                            summary.removed += 1;
+                        }
+                    }
+                    for new_req in &new_col.requests {
+                        match old_col.requests.iter().find(|r| r.id == new_req.id) {
+                            None => summary.added += 1,
+                            Some(old_req) if old_req != new_req => summary.updated += 1,
+                            _ => {}
+                        }
+                    }
+                    summarize_variable_list(&old_col.variables, &new_col.variables, &mut summary);
+                }
+            }
+        }
+    }
+    if scope.environments {
+        for old_env in &old.environments {
+            if !new.environments.iter().any(|e| e.id == old_env.id) {
+                summary.removed += 1;
+            }
+        }
+        for new_env in &new.environments {
+            match old.environments.iter().find(|e| e.id == new_env.id) {
+                None => summary.added += 1,
+                Some(old_env) => {
+                    if old_env.name != new_env.name {
+                        summary.updated += 1;
+                    }
+                    summarize_variable_list(&old_env.variables, &new_env.variables, &mut summary);
+                }
+            }
+        }
+    }
+    if scope.globals {
+        summarize_variable_list(&old.globals, &new.globals, &mut summary);
+    }
+    if scope.history {
+        let old_hist = old.history.as_deref().unwrap_or(&[]);
+        let new_hist = new.history.as_deref().unwrap_or(&[]);
+        if old.history.is_none() && new.history.is_some() {
+            summary.added += new_hist.len();
+        } else if old.history.is_some() && new.history.is_none() {
+            summary.removed += old_hist.len();
+        } else if old_hist != new_hist {
+            if new_hist.len() > old_hist.len() {
+                summary.added += new_hist.len() - old_hist.len();
+            } else if old_hist.len() > new_hist.len() {
+                summary.removed += old_hist.len() - new_hist.len();
+            } else {
+                summary.updated += 1;
+            }
+        }
+    }
+    if scope.settings {
+        let mut changed = 0usize;
+        let checks = [
+            old.includes_settings != new.includes_settings,
+            old.url != new.url,
+            old.method != new.method,
+            old.headers_text != new.headers_text,
+            old.body_text != new.body_text,
+            old.body_mode != new.body_mode,
+            old.form_fields != new.form_fields,
+            old.binary_path != new.binary_path,
+            old.pre_request_script != new.pre_request_script,
+            old.test_script != new.test_script,
+            old.auth != new.auth,
+            old.timeout_ms != new.timeout_ms,
+            old.follow_redirects != new.follow_redirects,
+            old.max_redirects != new.max_redirects,
+            old.verify_tls != new.verify_tls,
+            old.proxy != new.proxy,
+            old.http_version != new.http_version,
+            old.active_environment != new.active_environment,
+            old.script_timeout_ms != new.script_timeout_ms,
+            old.script_memory_limit_mb != new.script_memory_limit_mb,
+            old.scripts_enabled != new.scripts_enabled,
+            old.runner_stop_on_script_error != new.runner_stop_on_script_error,
+        ];
+        changed += checks.iter().filter(|&&c| c).count();
+        summary.updated += changed;
+    }
+    summary
+}
+
 fn copy_settings_block(dst: &mut SyncSnapshot, src: &SyncSnapshot) {
     dst.url = src.url.clone();
     dst.method = src.method.clone();
@@ -1618,6 +1783,142 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
         // Full scope replaces every module from local.
         let all = merge_snapshot_for_upload(Some(&remote), &local, SyncScope::ALL);
         assert_eq!(all, local);
+    }
+
+    #[test]
+    fn summarize_snapshot_diff_counts_added_updated_removed_and_respects_scope() {
+        let mut old = sample_snapshot("old");
+        let base_req = old.collections[0].requests[0].clone();
+        let mut r2 = base_req.clone();
+        r2.id = "req-2".into();
+        r2.name = "请求二".into();
+        let mut r3 = base_req.clone();
+        r3.id = "req-3".into();
+        r3.name = "请求三".into();
+        old.collections[0].requests.push(r2);
+        old.collections[0].requests.push(r3);
+        old.collections[0].variables.push(VariableData {
+            key: "old_var".into(),
+            value: "1".into(),
+            description: String::new(),
+            secret: false,
+            enabled: true,
+        });
+        old.environments.push(EnvironmentData {
+            id: "staging".into(),
+            name: "预发布".into(),
+            variables: vec![],
+        });
+        old.environments.push(EnvironmentData {
+            id: "prod".into(),
+            name: "生产".into(),
+            variables: vec![],
+        });
+        old.globals.push(VariableData {
+            key: "old_global".into(),
+            value: "1".into(),
+            description: String::new(),
+            secret: false,
+            enabled: true,
+        });
+        old.history = Some(vec![]);
+
+        let mut new = old.clone();
+        // Collection: rename (+1 updated), r1 updated (+1), r2 removed (+1),
+        // r4 added (+1), variable updated/added/removed (+1 each).
+        new.collections[0].name = "用户服务（新）".into();
+        new.collections[0].requests[0].body_text = "{\"name\":\"新\"}".into();
+        new.collections[0].requests.retain(|r| r.id != "req-2");
+        let mut r4 = base_req.clone();
+        r4.id = "req-4".into();
+        r4.name = "请求四".into();
+        new.collections[0].requests.push(r4);
+        new.collections[0].variables.retain(|v| v.key != "user_id");
+        if let Some(v) = new.collections[0]
+            .variables
+            .iter_mut()
+            .find(|v| v.key == "old_var")
+        {
+            v.value = "9".into();
+        }
+        new.collections[0].variables.push(VariableData {
+            key: "new_var".into(),
+            value: "2".into(),
+            description: String::new(),
+            secret: false,
+            enabled: true,
+        });
+        // Environments: prod removed (+1), test added (+1), dev variable
+        // updated (+1) and extra added (+1).
+        new.environments.retain(|e| e.id != "prod");
+        new.environments.push(EnvironmentData {
+            id: "test".into(),
+            name: "测试".into(),
+            variables: vec![],
+        });
+        let dev = new
+            .environments
+            .iter_mut()
+            .find(|e| e.id == "dev")
+            .unwrap();
+        dev.variables[0].value = "https://new.example.com".into();
+        dev.variables.push(VariableData {
+            key: "extra".into(),
+            value: "x".into(),
+            description: String::new(),
+            secret: false,
+            enabled: true,
+        });
+        // Globals: old_global removed (+1), user_agent updated (+1), new added (+1).
+        new.globals.retain(|v| v.key != "old_global");
+        if let Some(v) = new.globals.iter_mut().find(|v| v.key == "user_agent") {
+            v.value = "Apilogue/0.7".into();
+        }
+        new.globals.push(VariableData {
+            key: "new_global".into(),
+            value: "y".into(),
+            description: String::new(),
+            secret: false,
+            enabled: true,
+        });
+        // History: two entries added.
+        new.history = Some(vec![
+            history_entry("https://a.test"),
+            history_entry("https://b.test"),
+        ]);
+        // Settings: url + timeout changed.
+        new.url = "{{base_url}}/v1/changed".into();
+        new.timeout_ms = 60_000;
+
+        let full = summarize_snapshot_diff(&old, &new, SyncScope::ALL);
+        assert_eq!(full.added, 7, "{full:?}");
+        assert_eq!(full.updated, 7, "{full:?}");
+        assert_eq!(full.removed, 4, "{full:?}");
+        assert_eq!(full.conflicts, 0);
+        assert_eq!(full.label(), "新增 7 · 更新 7 · 删除 4 · 冲突 0");
+        assert!(!full.is_empty());
+
+        // Settings and history are excluded by the default scope.
+        let default_scope = summarize_snapshot_diff(&old, &new, SyncScope::DEFAULT);
+        assert_eq!((default_scope.added, default_scope.updated, default_scope.removed), (5, 5, 4));
+
+        let collections_only = SyncScope {
+            collections: true,
+            environments: false,
+            globals: false,
+            settings: false,
+            history: false,
+        };
+        let only = summarize_snapshot_diff(&old, &new, collections_only);
+        assert_eq!((only.added, only.updated, only.removed), (2, 3, 2));
+
+        assert!(summarize_snapshot_diff(&old, &old, SyncScope::ALL).is_empty());
+        let conflict = SyncChangeSummary {
+            conflicts: 1,
+            ..Default::default()
+        };
+        assert_eq!(conflict.label(), "新增 0 · 更新 0 · 删除 0 · 冲突 1");
+        assert!(!conflict.is_empty());
     }
 
     #[test]

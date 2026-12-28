@@ -1559,6 +1559,8 @@ pub struct ApilogueApp {
     pub sync_scope_history: bool,
     /// DAV-09 conflict policy for bidirectional WebDAV sync (persisted).
     pub conflict_policy: apilogue_sync::ConflictPolicy,
+    /// DAV-05 summary of the latest sync operation (session only).
+    pub sync_summary: Option<apilogue_sync::SyncChangeSummary>,
     pub sync_status: SyncStatus,
     pub sync_logs: Vec<SyncLogEntry>,
     /// Collections + saved requests shown in the sidebar tree (source of truth).
@@ -2767,6 +2769,7 @@ impl ApilogueApp {
             conflict_policy: apilogue_sync::ConflictPolicy::from_id(
                 &saved_webdav.conflict_policy,
             ),
+            sync_summary: None,
             sync_status: SyncStatus::Idle,
             sync_logs: Vec::new(),
             collections,
@@ -7647,25 +7650,35 @@ impl ApilogueApp {
             // Merge unselected modules from the remote first so a scoped
             // upload never clobbers data owned by other devices (DAV-04).
             let remote = apilogue_sync::fetch_remote(&client)?;
+            let base = remote
+                .as_ref()
+                .map(|b| b.snapshot.clone())
+                .unwrap_or_default();
             let merged = apilogue_sync::merge_snapshot_for_upload(
                 remote.as_ref().map(|b| &b.snapshot),
                 &snapshot,
                 scope,
             );
-            apilogue_sync::upload(&client, &merged)
+            let summary = apilogue_sync::summarize_snapshot_diff(&base, &merged, scope);
+            apilogue_sync::upload(&client, &merged).map(|manifest| (manifest, summary))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, _window, cx| {
                 match result {
-                    Ok(manifest) => {
+                    Ok((manifest, summary)) => {
                         let hash: String = manifest.sha256.chars().take(10).collect();
+                        this.sync_summary = Some(summary);
                         this.push_sync_log(
                             SyncLogLevel::Up,
                             format!(
                                 "上传成功（范围：{scope_label}） · {} B · SHA-256 {hash}… · 设备 {}",
                                 manifest.size, manifest.device
                             ),
+                        );
+                        this.push_sync_log(
+                            SyncLogLevel::Info,
+                            format!("结果摘要：{}", summary.label()),
                         );
                         this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
                     }
@@ -7698,15 +7711,23 @@ impl ApilogueApp {
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(snapshot) => {
+                        let local = this.build_sync_snapshot(cx);
+                        let summary =
+                            apilogue_sync::summarize_snapshot_diff(&local, &snapshot, scope);
                         let applied = this.apply_sync_snapshot_with_scope(
                             snapshot, scope, false, window, cx,
                         );
+                        this.sync_summary = Some(summary);
                         let msg = if applied.is_empty() {
                             "下载成功 · 远端未包含所选同步范围的数据，本地保持不变".to_string()
                         } else {
                             format!("下载成功 · 已应用：{}", applied.join(" / "))
                         };
                         this.push_sync_log(SyncLogLevel::Down, msg);
+                        this.push_sync_log(
+                            SyncLogLevel::Info,
+                            format!("结果摘要：{}", summary.label()),
+                        );
                         this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
                     }
                     Err(err) => {
@@ -7737,25 +7758,49 @@ impl ApilogueApp {
         let task = cx.background_spawn(async move {
             let client = apilogue_sync::WebDavClient::new(&cfg)?;
             let remote = apilogue_sync::fetch_remote(&client)?;
+            let base = remote
+                .as_ref()
+                .map(|b| b.snapshot.clone())
+                .unwrap_or_default();
             let merged = apilogue_sync::merge_snapshot_for_upload(
                 remote.as_ref().map(|b| &b.snapshot),
                 &snapshot,
                 scope,
             );
-            apilogue_sync::sync_auto_with_remote(&client, &merged, local_mtime, remote, policy)
+            let outcome = apilogue_sync::sync_auto_with_remote(
+                &client,
+                &merged,
+                local_mtime,
+                remote,
+                policy,
+            )?;
+            let summary = match &outcome {
+                apilogue_sync::SyncOutcome::Uploaded(_) => {
+                    apilogue_sync::summarize_snapshot_diff(&base, &merged, scope)
+                }
+                _ => apilogue_sync::SyncChangeSummary::default(),
+            };
+            Ok((outcome, summary))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
-                    Ok(apilogue_sync::SyncOutcome::UpToDate(_)) => {
+                    Ok((apilogue_sync::SyncOutcome::UpToDate(_), _)) => {
+                        let summary = apilogue_sync::SyncChangeSummary::default();
+                        this.sync_summary = Some(summary);
                         this.push_sync_log(
                             SyncLogLevel::Info,
                             format!("本地与远端一致，无需同步（范围：{scope_label}）"),
                         );
+                        this.push_sync_log(
+                            SyncLogLevel::Info,
+                            format!("结果摘要：{}", summary.label()),
+                        );
                         this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
                     }
-                    Ok(apilogue_sync::SyncOutcome::Uploaded(manifest)) => {
+                    Ok((apilogue_sync::SyncOutcome::Uploaded(manifest), summary)) => {
+                        this.sync_summary = Some(summary);
                         this.push_sync_log(
                             SyncLogLevel::Up,
                             format!(
@@ -7763,12 +7808,20 @@ impl ApilogueApp {
                                 manifest.size
                             ),
                         );
+                        this.push_sync_log(
+                            SyncLogLevel::Info,
+                            format!("结果摘要：{}", summary.label()),
+                        );
                         this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
                     }
-                    Ok(apilogue_sync::SyncOutcome::Downloaded(remote)) => {
+                    Ok((apilogue_sync::SyncOutcome::Downloaded(remote), _)) => {
+                        let local = this.build_sync_snapshot(cx);
+                        let summary =
+                            apilogue_sync::summarize_snapshot_diff(&local, &remote, scope);
                         let applied = this.apply_sync_snapshot_with_scope(
                             remote, scope, false, window, cx,
                         );
+                        this.sync_summary = Some(summary);
                         let detail = if applied.is_empty() {
                             "远端未包含所选同步范围的数据，本地保持不变".to_string()
                         } else {
@@ -7778,9 +7831,22 @@ impl ApilogueApp {
                             SyncLogLevel::Down,
                             format!("双向同步：远端较新，已下载（范围：{scope_label}）· {detail}"),
                         );
+                        this.push_sync_log(
+                            SyncLogLevel::Info,
+                            format!("结果摘要：{}", summary.label()),
+                        );
                         this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
                     }
-                    Ok(apilogue_sync::SyncOutcome::ConflictKept(remote)) => {
+                    Ok((apilogue_sync::SyncOutcome::ConflictKept(remote), _)) => {
+                        let summary = apilogue_sync::SyncChangeSummary {
+                            conflicts: 1,
+                            ..Default::default()
+                        };
+                        this.sync_summary = Some(summary);
+                        this.push_sync_log(
+                            SyncLogLevel::Info,
+                            format!("结果摘要：{}", summary.label()),
+                        );
                         let path = this
                             .data_dir
                             .join(format!("sync-conflict-{}.json", now_unix_ms()));
@@ -7815,7 +7881,20 @@ impl ApilogueApp {
                         }
                     }
                     Err(err) => {
+                        let is_conflict =
+                            matches!(&err, apilogue_sync::SyncError::Conflict);
                         let msg = err.to_string();
+                        if is_conflict {
+                            let summary = apilogue_sync::SyncChangeSummary {
+                                conflicts: 1,
+                                ..Default::default()
+                            };
+                            this.sync_summary = Some(summary);
+                            this.push_sync_log(
+                                SyncLogLevel::Info,
+                                format!("结果摘要：{}", summary.label()),
+                            );
+                        }
                         this.push_sync_log(SyncLogLevel::Error, format!("同步失败：{msg}"));
                         this.sync_status = SyncStatus::Error(msg);
                     }

@@ -848,6 +848,63 @@ fn status_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                         ),
                 ),
         )
+        .child(if let Some(summary) = app.sync_summary {
+            summary_strip(t, summary)
+        } else {
+            div().into_any_element()
+        })
+        .into_any_element()
+}
+
+fn summary_chip(t: &Tokens, label: &'static str, value: usize, fg: Rgba, bg: Rgba) -> Div {
+    row()
+        .flex_1()
+        .justify_center()
+        .h(px(30.))
+        .gap(px(4.))
+        .rounded(px(7.))
+        .bg(bg)
+        .child(normal(label, 10.5, t.text_faint))
+        .child(mono(value.to_string(), 12., fg, FontWeight::BOLD))
+}
+
+/// Result summary of the latest sync (DAV-05): added / updated / removed /
+/// conflicts, shown under the status card buttons.
+fn summary_strip(t: &Tokens, summary: apilogue_sync::SyncChangeSummary) -> AnyElement {
+    row()
+        .px(px(16.))
+        .pb(px(12.))
+        .gap(px(6.))
+        .child(summary_chip(
+            t,
+            "新增",
+            summary.added,
+            t.accent_text,
+            t.accent_soft,
+        ))
+        .child(summary_chip(t, "更新", summary.updated, t.text, t.panel_2))
+        .child(summary_chip(
+            t,
+            "删除",
+            summary.removed,
+            t.text_muted,
+            t.panel_2,
+        ))
+        .child(summary_chip(
+            t,
+            "冲突",
+            summary.conflicts,
+            if summary.conflicts > 0 {
+                t.danger_text
+            } else {
+                t.text_faint
+            },
+            if summary.conflicts > 0 {
+                t.danger_soft
+            } else {
+                t.bg_2
+            },
+        ))
         .into_any_element()
 }
 
