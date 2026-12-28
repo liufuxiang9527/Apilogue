@@ -1,6 +1,8 @@
 //! 03 · WebDAV 同步设置（真实连接测试 / 上传 / 下载 / 双向同步）
 
-use crate::app::{ApilogueApp, SettingsTab, SyncDirection, SyncLogLevel, SyncStatus};
+use crate::app::{
+    ApilogueApp, SettingsTab, SyncDirection, SyncLogLevel, SyncScopeItem, SyncStatus,
+};
 use crate::icons::{icon, Ic};
 use crate::screens::settings_common::{page_head, settings_page};
 use crate::theme::Tokens;
@@ -21,7 +23,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
         .child(page_head(
             &t,
             "WebDAV 同步",
-            "将工作区请求配置、集合、环境与全局变量同步到自托管 WebDAV 服务器，不依赖任何云端账号",
+            "按勾选范围将集合、环境、全局变量等同步到自托管 WebDAV 服务器，不依赖任何云端账号",
             Some(status_pill(&t, app)),
         ))
         .child(
@@ -241,40 +243,6 @@ fn check_off(t: &Tokens) -> Div {
         .border_color(t.line_3)
 }
 
-fn opt_on(t: &Tokens, label: &'static str, count: String) -> Div {
-    row()
-        .flex_none()
-        .h(px(30.))
-        .px(px(10.))
-        .gap(px(7.))
-        .rounded(px(8.))
-        .bg(t.accent_soft)
-        .border_1()
-        .border_color(t.accent_line)
-        .child(check_on(t))
-        .child(normal(label, 12., t.text))
-        .child(mono(count, 10., t.accent_text, FontWeight::MEDIUM))
-}
-
-fn opt_off(t: &Tokens, label: &'static str, hint: Option<&'static str>) -> Div {
-    let mut el = row()
-        .flex_none()
-        .h(px(30.))
-        .px(px(10.))
-        .gap(px(7.))
-        .rounded(px(8.))
-        .bg(t.input)
-        .border_1()
-        .border_color(t.line)
-        .opacity(0.68)
-        .child(check_off(t))
-        .child(normal(label, 12., t.text_muted));
-    if let Some(hint) = hint {
-        el = el.child(txt(hint, 10., t.text_faint, FontWeight::MEDIUM));
-    }
-    el
-}
-
 fn dir_chip(
     t: &Tokens,
     cx: &mut Context<ApilogueApp>,
@@ -308,6 +276,50 @@ fn dir_chip(
         .into_any_element()
 }
 
+fn scope_chip(
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+    item: SyncScopeItem,
+    id: &'static str,
+    label: &'static str,
+    count: String,
+    active: bool,
+    hint: Option<&'static str>,
+) -> AnyElement {
+    let base = row()
+        .flex_none()
+        .h(px(30.))
+        .px(px(10.))
+        .gap(px(7.))
+        .rounded(px(8.))
+        .cursor_pointer();
+    let el = if active {
+        base.bg(t.accent_soft)
+            .border_1()
+            .border_color(t.accent_line)
+            .child(check_on(t))
+            .child(normal(label, 12., t.text))
+            .child(mono(count, 10., t.accent_text, FontWeight::MEDIUM))
+    } else {
+        let mut el = base
+            .bg(t.input)
+            .border_1()
+            .border_color(t.line)
+            .child(check_off(t))
+            .child(normal(label, 12., t.text_muted));
+        if !count.is_empty() {
+            el = el.child(txt(count, 10., t.text_faint, FontWeight::MEDIUM));
+        }
+        if let Some(hint) = hint {
+            el = el.child(txt(hint, 10., t.text_faint, FontWeight::MEDIUM));
+        }
+        el
+    };
+    el.id(id)
+        .on_click(cx.listener(move |this, _, _, cx| this.toggle_sync_scope_item(item, cx)))
+        .into_any_element()
+}
+
 fn scope_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let globals_enabled = if app.viewing_global {
         app.env_rows.iter().filter(|r| r.enabled).count()
@@ -315,12 +327,13 @@ fn scope_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
         app.globals.iter().filter(|g| g.enabled).count()
     };
     let direction = app.sync_direction;
+    let scope = app.current_sync_scope();
     card(t)
         .child(card_head(
             t,
             Ic::Layers,
             "同步范围与策略",
-            "设置修改后立即生效",
+            format!("当前范围：{}", scope.label()),
         ))
         .child(
             row()
@@ -328,11 +341,64 @@ fn scope_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 .gap(px(8.))
                 .px(px(16.))
                 .pt(px(10.))
-                .child(opt_on(t, "集合", app.collections.len().to_string()))
-                .child(opt_on(t, "环境", app.environments.len().to_string()))
-                .child(opt_on(t, "全局变量", globals_enabled.to_string()))
-                .child(opt_on(t, "工作区配置", "1".to_string()))
-                .child(opt_off(t, "历史记录", Some("默认不同步"))),
+                .child(scope_chip(
+                    t,
+                    cx,
+                    SyncScopeItem::Collections,
+                    "sync-scope-collections",
+                    "集合",
+                    app.collections.len().to_string(),
+                    app.sync_scope_collections,
+                    None,
+                ))
+                .child(scope_chip(
+                    t,
+                    cx,
+                    SyncScopeItem::Environments,
+                    "sync-scope-environments",
+                    "环境",
+                    app.environments.len().to_string(),
+                    app.sync_scope_environments,
+                    None,
+                ))
+                .child(scope_chip(
+                    t,
+                    cx,
+                    SyncScopeItem::Globals,
+                    "sync-scope-globals",
+                    "全局变量",
+                    globals_enabled.to_string(),
+                    app.sync_scope_globals,
+                    None,
+                ))
+                .child(scope_chip(
+                    t,
+                    cx,
+                    SyncScopeItem::Settings,
+                    "sync-scope-settings",
+                    "工作区设置",
+                    if app.sync_scope_settings {
+                        "已开启".to_string()
+                    } else {
+                        String::new()
+                    },
+                    app.sync_scope_settings,
+                    Some("默认不同步"),
+                ))
+                .child(scope_chip(
+                    t,
+                    cx,
+                    SyncScopeItem::History,
+                    "sync-scope-history",
+                    "历史记录",
+                    if app.sync_scope_history {
+                        format!("{} 条", app.history.len())
+                    } else {
+                        String::new()
+                    },
+                    app.sync_scope_history,
+                    Some("默认不同步"),
+                )),
         )
         .child(
             row()
@@ -417,7 +483,7 @@ fn scope_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 .child(icon(Ic::Shield, t.text_faint, 13.))
                 .child(
                     div().flex_1().min_w(px(0.)).child(paragraph(
-                        "双向同步会先比较 SHA-256 内容哈希：一致则跳过；本地较新（按 state.json 修改时间与远端更新时间比较）则上传，远端较新则下载；时间相同且内容不同会提示冲突，请改用「仅上传」或「仅下载」。集合同步包含集合树与全部已保存请求。",
+                        "只同步勾选的模块（默认：集合 / 环境 / 全局变量；工作区设置与历史记录默认不同步）。上传时未勾选模块保留远端原值；下载时未勾选模块保留本地内容，远端缺失的模块不会清空本地；至少需勾选一项。双向同步会先比较 SHA-256 内容哈希：一致则跳过；本地较新（按 state.json 修改时间与远端更新时间比较）则上传，远端较新则下载；时间相同且内容不同会提示冲突，请改用「仅上传」或「仅下载」。WebDAV 配置、主题与缓存始终不同步。",
                         11.,
                         t.text_muted,
                     )),
@@ -459,7 +525,7 @@ fn layout_card(t: &Tokens) -> AnyElement {
         .child(tree_line(vec![
             ("└─ ".into(), faint, false),
             ("workspace.json".into(), t.accent_text, true),
-            ("     # 工作区 · 集合 · 环境 · 全局变量".into(), faint, false),
+            ("     # 按勾选范围：集合 · 环境 · 全局变量 · 设置 · 历史".into(), faint, false),
         ]));
 
     card(t)
@@ -486,7 +552,7 @@ fn same_format_tip(t: &Tokens) -> AnyElement {
                 .gap(px(2.))
                 .child(semibold("上传 / 下载 / 双向同步", 12., t.text))
                 .child(paragraph(
-                    "上传先写 workspace.json 再写 manifest.json；下载按 manifest 的 SHA-256 校验数据完整性；同步内容为工作区配置、集合、环境与全局变量，历史记录与 WebDAV 配置不参与同步。",
+                    "上传先写 workspace.json 再写 manifest.json（仅包含勾选的同步范围）；下载按 manifest 的 SHA-256 校验数据完整性；WebDAV 配置、主题与缓存始终不同步；历史记录可能包含请求快照，请在确认文件安全后开启。",
                     11.,
                     t.text_muted,
                 )),

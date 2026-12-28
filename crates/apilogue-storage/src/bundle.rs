@@ -511,6 +511,7 @@ mod tests {
                 remote_dir: "Apilogue".into(),
                 username: "alice".into(),
                 password: "dav-password".into(),
+                ..WebDavData::default()
             },
             environments: vec![EnvironmentData {
                 id: "dev".into(),

@@ -280,6 +280,13 @@ pub struct WebDavData {
     pub remote_dir: String,
     pub username: String,
     pub password: String,
+    /// DAV-04 sync scope flags. Collections, environments and globals are on
+    /// by default; workspace settings and history are opt-in.
+    pub sync_collections: bool,
+    pub sync_environments: bool,
+    pub sync_globals: bool,
+    pub sync_settings: bool,
+    pub sync_history: bool,
 }
 
 impl Default for WebDavData {
@@ -289,6 +296,11 @@ impl Default for WebDavData {
             remote_dir: "Apilogue".into(),
             username: String::new(),
             password: String::new(),
+            sync_collections: true,
+            sync_environments: true,
+            sync_globals: true,
+            sync_settings: false,
+            sync_history: false,
         }
     }
 }
@@ -890,6 +902,11 @@ mod tests {
                 remote_dir: "Apilogue".into(),
                 username: "alice".into(),
                 password: "app-password".into(),
+                sync_collections: true,
+                sync_environments: true,
+                sync_globals: true,
+                sync_settings: true,
+                sync_history: true,
             },
             collections: vec![CollectionData {
                 id: "col-users".into(),
@@ -1623,5 +1640,33 @@ mod tests {
         let loaded = load_state(&dir).unwrap();
         assert_eq!(loaded.cookies.len(), MAX_COOKIES);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webdav_sync_scope_defaults_and_roundtrip() {
+        let defaults = WebDavData::default();
+        assert!(defaults.sync_collections);
+        assert!(defaults.sync_environments);
+        assert!(defaults.sync_globals);
+        assert!(!defaults.sync_settings);
+        assert!(!defaults.sync_history);
+
+        // Legacy state files without the new fields keep the default scope.
+        let legacy: WebDavData = serde_json::from_str(
+            r#"{"base_url":"https://dav.example.com/dav/","remote_dir":"Apilogue","username":"alice","password":"pw"}"#,
+        )
+        .unwrap();
+        assert!(legacy.sync_collections && legacy.sync_environments && legacy.sync_globals);
+        assert!(!legacy.sync_settings && !legacy.sync_history);
+
+        let custom = WebDavData {
+            sync_settings: true,
+            sync_history: true,
+            sync_globals: false,
+            ..WebDavData::default()
+        };
+        let json = serde_json::to_string(&custom).unwrap();
+        let parsed: WebDavData = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, custom);
     }
 }

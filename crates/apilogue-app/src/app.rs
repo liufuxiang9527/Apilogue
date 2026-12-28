@@ -247,6 +247,16 @@ pub enum SyncDirection {
     Download,
 }
 
+/// Toggleable modules of the WebDAV sync scope (DAV-04).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SyncScopeItem {
+    Collections,
+    Environments,
+    Globals,
+    Settings,
+    History,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SyncStatus {
     Idle,
@@ -1537,6 +1547,12 @@ pub struct ApilogueApp {
     pub webdav_user_input: Entity<InputState>,
     pub webdav_pass_input: Entity<InputState>,
     pub sync_direction: SyncDirection,
+    /// DAV-04 WebDAV sync scope selection (persisted in `WebDavData`).
+    pub sync_scope_collections: bool,
+    pub sync_scope_environments: bool,
+    pub sync_scope_globals: bool,
+    pub sync_scope_settings: bool,
+    pub sync_scope_history: bool,
     pub sync_status: SyncStatus,
     pub sync_logs: Vec<SyncLogEntry>,
     /// Collections + saved requests shown in the sidebar tree (source of truth).
@@ -2729,6 +2745,11 @@ impl ApilogueApp {
             webdav_user_input,
             webdav_pass_input,
             sync_direction: SyncDirection::Both,
+            sync_scope_collections: saved_webdav.sync_collections,
+            sync_scope_environments: saved_webdav.sync_environments,
+            sync_scope_globals: saved_webdav.sync_globals,
+            sync_scope_settings: saved_webdav.sync_settings,
+            sync_scope_history: saved_webdav.sync_history,
             sync_status: SyncStatus::Idle,
             sync_logs: Vec::new(),
             collections,
@@ -6020,6 +6041,11 @@ impl ApilogueApp {
                     .update(cx, |s, cx| s.set_value(webdav.username, window, cx));
                 self.webdav_pass_input
                     .update(cx, |s, cx| s.set_value(webdav.password, window, cx));
+                self.sync_scope_collections = webdav.sync_collections;
+                self.sync_scope_environments = webdav.sync_environments;
+                self.sync_scope_globals = webdav.sync_globals;
+                self.sync_scope_settings = webdav.sync_settings;
+                self.sync_scope_history = webdav.sync_history;
                 let snapshot = apilogue_sync::SyncSnapshot {
                     url: state.url.clone(),
                     method: state.method.clone(),
@@ -6045,6 +6071,8 @@ impl ApilogueApp {
                     script_memory_limit_mb: state.script_memory_limit_mb,
                     scripts_enabled: state.scripts_enabled,
                     runner_stop_on_script_error: state.runner_stop_on_script_error,
+                    includes_settings: true,
+                    history: None,
                 };
                 self.apply_sync_snapshot(snapshot, window, cx);
                 if globals_empty {
@@ -7041,11 +7069,44 @@ impl ApilogueApp {
             },
             username: self.webdav_user_input.read(cx).value().trim().to_string(),
             password: self.webdav_pass_input.read(cx).value().to_string(),
+            sync_collections: self.sync_scope_collections,
+            sync_environments: self.sync_scope_environments,
+            sync_globals: self.sync_scope_globals,
+            sync_settings: self.sync_scope_settings,
+            sync_history: self.sync_scope_history,
         }
     }
 
     pub fn set_sync_direction(&mut self, direction: SyncDirection, cx: &mut Context<Self>) {
         self.sync_direction = direction;
+        cx.notify();
+    }
+
+    /// Current WebDAV sync scope (DAV-04).
+    pub fn current_sync_scope(&self) -> apilogue_sync::SyncScope {
+        apilogue_sync::SyncScope {
+            collections: self.sync_scope_collections,
+            environments: self.sync_scope_environments,
+            globals: self.sync_scope_globals,
+            settings: self.sync_scope_settings,
+            history: self.sync_scope_history,
+        }
+    }
+
+    /// Toggle one module of the WebDAV sync scope and persist it (DAV-04).
+    pub fn toggle_sync_scope_item(&mut self, item: SyncScopeItem, cx: &mut Context<Self>) {
+        match item {
+            SyncScopeItem::Collections => {
+                self.sync_scope_collections = !self.sync_scope_collections
+            }
+            SyncScopeItem::Environments => {
+                self.sync_scope_environments = !self.sync_scope_environments
+            }
+            SyncScopeItem::Globals => self.sync_scope_globals = !self.sync_scope_globals,
+            SyncScopeItem::Settings => self.sync_scope_settings = !self.sync_scope_settings,
+            SyncScopeItem::History => self.sync_scope_history = !self.sync_scope_history,
+        }
+        self.persist(cx);
         cx.notify();
     }
 
@@ -7107,6 +7168,8 @@ impl ApilogueApp {
             script_memory_limit_mb: self.script_memory_limit_setting(cx).0,
             scripts_enabled: self.scripts_enabled,
             runner_stop_on_script_error: self.runner_stop_on_script_error,
+            includes_settings: true,
+            history: Some(self.history.clone()),
         }
     }
 
@@ -7116,128 +7179,201 @@ impl ApilogueApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(method) = Method::from_name(&snapshot.method) {
-            self.method = method;
+        self.apply_sync_snapshot_with_scope(
+            snapshot,
+            apilogue_sync::SyncScope::ALL,
+            true,
+            window,
+            cx,
+        );
+    }
+
+    /// Apply a remote snapshot according to `scope` (DAV-04). `fallback_empty`
+    /// preserves the legacy bundle-replace behaviour where empty modules fall
+    /// back to the built-in defaults; WebDAV downloads skip empty modules so
+    /// partial syncs never reset local data. Returns the applied module labels.
+    fn apply_sync_snapshot_with_scope(
+        &mut self,
+        snapshot: apilogue_sync::SyncSnapshot,
+        scope: apilogue_sync::SyncScope,
+        fallback_empty: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<&'static str> {
+        let mut plan = apilogue_sync::sync_apply_plan(&snapshot, scope);
+        if fallback_empty {
+            plan.collections = scope.collections;
+            plan.environments = scope.environments;
+            plan.globals = scope.globals;
+            plan.settings = scope.settings && snapshot.includes_settings;
+            plan.history = scope.history && snapshot.history.is_some();
         }
-        self.url_input
-            .update(cx, |s, cx| s.set_value(snapshot.url, window, cx));
-        self.headers_input
-            .update(cx, |s, cx| s.set_value(snapshot.headers_text, window, cx));
-        self.request_body_kind = resolve_body_kind(&snapshot.body_mode, &snapshot.body_text);
-        self.body_input
-            .update(cx, |s, cx| s.set_value(snapshot.body_text, window, cx));
-        self.binary_path_input
-            .update(cx, |s, cx| s.set_value(snapshot.binary_path.clone(), window, cx));
-        let snapshot_fields = snapshot.form_fields.clone();
-        self.rebuild_form_rows(&snapshot_fields, window, cx);
-        self.pre_script_input.update(cx, |s, cx| {
-            s.set_value(snapshot.pre_request_script.clone(), window, cx)
-        });
-        self.test_script_input.update(cx, |s, cx| {
-            s.set_value(snapshot.test_script.clone(), window, cx)
-        });
-        self.auth_kind = AuthKind::from_id(&snapshot.auth.kind);
-        self.auth_location = AuthLocation::from_id(&snapshot.auth.api_key_in);
-        let auth = snapshot.auth;
-        self.auth_token_input
-            .update(cx, |s, cx| s.set_value(auth.token, window, cx));
-        self.auth_user_input
-            .update(cx, |s, cx| s.set_value(auth.username, window, cx));
-        self.auth_pass_input
-            .update(cx, |s, cx| s.set_value(auth.password, window, cx));
-        self.auth_key_name_input
-            .update(cx, |s, cx| s.set_value(auth.api_key_name, window, cx));
-        self.auth_key_value_input
-            .update(cx, |s, cx| s.set_value(auth.api_key_value, window, cx));
-        self.timeout_ms = snapshot.timeout_ms.max(1);
-        let timeout_text = self.timeout_ms.to_string();
-        self.timeout_input
-            .update(cx, |s, cx| s.set_value(timeout_text, window, cx));
-        self.follow_redirects = snapshot.follow_redirects;
-        let max_redirects = snapshot.max_redirects.clamp(1, 50);
-        self.max_redirects = max_redirects;
-        self.max_redirects_input
-            .update(cx, |s, cx| s.set_value(max_redirects.to_string(), window, cx));
-        self.verify_tls = snapshot.verify_tls;
-        self.proxy_input
-            .update(cx, |s, cx| s.set_value(snapshot.proxy.clone(), window, cx));
-        self.http_version = RequestHttpVersion::from_id(&snapshot.http_version);
-        self.environments = if snapshot.environments.is_empty() {
-            default_environments()
-        } else {
-            snapshot.environments
-        };
-        self.globals = if snapshot.globals.is_empty() {
-            default_globals()
-        } else {
-            snapshot.globals
-        };
-        self.active_environment = if self
-            .environments
-            .iter()
-            .any(|e| e.id == snapshot.active_environment)
-        {
-            snapshot.active_environment
-        } else {
-            self.environments[0].id.clone()
-        };
-        self.viewing_global = false;
-        self.collections = if snapshot.collections.is_empty() {
-            default_collections()
-        } else {
-            snapshot.collections.clone()
-        };
-        self.script_timeout_ms = snapshot.script_timeout_ms.clamp(50, 600_000);
-        self.script_timeout_input.update(cx, |s, cx| {
-            s.set_value(self.script_timeout_ms.to_string(), window, cx)
-        });
-        self.script_memory_limit_mb = snapshot.script_memory_limit_mb.min(4096);
-        self.script_memory_limit_input.update(cx, |s, cx| {
-            s.set_value(self.script_memory_limit_mb.to_string(), window, cx)
-        });
-        self.scripts_enabled = snapshot.scripts_enabled;
-        self.runner_stop_on_script_error = snapshot.runner_stop_on_script_error;
-        let valid_ids: Vec<String> = self
-            .collections
-            .iter()
-            .flat_map(|c| c.requests.iter().map(|r| r.id.clone()))
-            .collect();
-        self.open_tabs.retain(|id| valid_ids.contains(id));
-        let keep_active = self
-            .active_request
-            .as_deref()
-            .map(|a| valid_ids.iter().any(|id| id == a))
-            .unwrap_or(false);
-        if !keep_active {
-            self.active_request = self
-                .open_tabs
-                .first()
-                .cloned()
-                .or_else(|| first_request_id(&self.collections));
+        let labels = plan.labels();
+        if !plan.any() {
+            return labels;
         }
-        if let Some(id) = &self.active_request {
-            if !self.open_tabs.contains(id) {
-                self.open_tabs.push(id.clone());
+        if plan.history {
+            if let Some(history) = &snapshot.history {
+                self.history = history.clone();
             }
         }
-        self.rename_target = None;
-        self.dirty = false;
-        let active_req = self
-            .active_request
-            .as_deref()
-            .and_then(|id| request_in(&self.collections, id))
-            .cloned();
-        if let Some(req) = active_req {
-            self.load_request_into_editor(&req, window, cx);
-        } else {
-            self.description_input
-                .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        if plan.settings {
+            if let Some(method) = Method::from_name(&snapshot.method) {
+                self.method = method;
+            }
+            self.url_input
+                .update(cx, |s, cx| s.set_value(snapshot.url.clone(), window, cx));
+            self.headers_input
+                .update(cx, |s, cx| s.set_value(snapshot.headers_text.clone(), window, cx));
+            self.request_body_kind = resolve_body_kind(&snapshot.body_mode, &snapshot.body_text);
+            self.body_input
+                .update(cx, |s, cx| s.set_value(snapshot.body_text.clone(), window, cx));
+            self.binary_path_input
+                .update(cx, |s, cx| s.set_value(snapshot.binary_path.clone(), window, cx));
+            self.rebuild_form_rows(&snapshot.form_fields, window, cx);
+            self.pre_script_input.update(cx, |s, cx| {
+                s.set_value(snapshot.pre_request_script.clone(), window, cx)
+            });
+            self.test_script_input.update(cx, |s, cx| {
+                s.set_value(snapshot.test_script.clone(), window, cx)
+            });
+            self.auth_kind = AuthKind::from_id(&snapshot.auth.kind);
+            self.auth_location = AuthLocation::from_id(&snapshot.auth.api_key_in);
+            self.auth_token_input.update(cx, |s, cx| {
+                s.set_value(snapshot.auth.token.clone(), window, cx)
+            });
+            self.auth_user_input.update(cx, |s, cx| {
+                s.set_value(snapshot.auth.username.clone(), window, cx)
+            });
+            self.auth_pass_input.update(cx, |s, cx| {
+                s.set_value(snapshot.auth.password.clone(), window, cx)
+            });
+            self.auth_key_name_input.update(cx, |s, cx| {
+                s.set_value(snapshot.auth.api_key_name.clone(), window, cx)
+            });
+            self.auth_key_value_input.update(cx, |s, cx| {
+                s.set_value(snapshot.auth.api_key_value.clone(), window, cx)
+            });
+            self.timeout_ms = snapshot.timeout_ms.max(1);
+            let timeout_text = self.timeout_ms.to_string();
+            self.timeout_input
+                .update(cx, |s, cx| s.set_value(timeout_text, window, cx));
+            self.follow_redirects = snapshot.follow_redirects;
+            let max_redirects = snapshot.max_redirects.clamp(1, 50);
+            self.max_redirects = max_redirects;
+            self.max_redirects_input
+                .update(cx, |s, cx| s.set_value(max_redirects.to_string(), window, cx));
+            self.verify_tls = snapshot.verify_tls;
+            self.proxy_input
+                .update(cx, |s, cx| s.set_value(snapshot.proxy.clone(), window, cx));
+            self.http_version = RequestHttpVersion::from_id(&snapshot.http_version);
+            self.script_timeout_ms = snapshot.script_timeout_ms.clamp(50, 600_000);
+            self.script_timeout_input.update(cx, |s, cx| {
+                s.set_value(self.script_timeout_ms.to_string(), window, cx)
+            });
+            self.script_memory_limit_mb = snapshot.script_memory_limit_mb.min(4096);
+            self.script_memory_limit_input.update(cx, |s, cx| {
+                s.set_value(self.script_memory_limit_mb.to_string(), window, cx)
+            });
+            self.scripts_enabled = snapshot.scripts_enabled;
+            self.runner_stop_on_script_error = snapshot.runner_stop_on_script_error;
+            self.viewing_global = false;
+        }
+        if plan.environments {
+            self.environments = if snapshot.environments.is_empty() {
+                default_environments()
+            } else {
+                snapshot.environments.clone()
+            };
+        }
+        if plan.globals {
+            self.globals = if snapshot.globals.is_empty() {
+                default_globals()
+            } else {
+                snapshot.globals.clone()
+            };
+        }
+        if plan.collections {
+            self.collections = if snapshot.collections.is_empty() {
+                default_collections()
+            } else {
+                snapshot.collections.clone()
+            };
+        }
+        if plan.settings || plan.environments {
+            let env_exists =
+                |envs: &[EnvironmentData], id: &str| envs.iter().any(|e| e.id == id);
+            let preferred = if plan.settings {
+                Some(snapshot.active_environment.as_str())
+            } else {
+                None
+            };
+            if let Some(pref) = preferred {
+                if env_exists(&self.environments, pref) {
+                    self.active_environment = pref.to_string();
+                } else if !env_exists(&self.environments, &self.active_environment) {
+                    self.active_environment = self
+                        .environments
+                        .first()
+                        .map(|e| e.id.clone())
+                        .unwrap_or_default();
+                }
+            } else if !env_exists(&self.environments, &self.active_environment) {
+                self.active_environment = self
+                    .environments
+                    .first()
+                    .map(|e| e.id.clone())
+                    .unwrap_or_default();
+            }
+        }
+        if plan.collections {
+            let valid_ids: Vec<String> = self
+                .collections
+                .iter()
+                .flat_map(|c| c.requests.iter().map(|r| r.id.clone()))
+                .collect();
+            self.open_tabs.retain(|id| valid_ids.contains(id));
+            let keep_active = self
+                .active_request
+                .as_deref()
+                .map(|a| valid_ids.iter().any(|id| id == a))
+                .unwrap_or(false);
+            if !keep_active {
+                self.active_request = self
+                    .open_tabs
+                    .first()
+                    .cloned()
+                    .or_else(|| first_request_id(&self.collections));
+            }
+            if let Some(id) = &self.active_request {
+                if !self.open_tabs.contains(id) {
+                    self.open_tabs.push(id.clone());
+                }
+            }
+            self.rename_target = None;
+        }
+        if plan.settings || plan.collections {
+            self.dirty = false;
+            if plan.collections {
+                let active_req = self
+                    .active_request
+                    .as_deref()
+                    .and_then(|id| request_in(&self.collections, id))
+                    .cloned();
+                if let Some(req) = active_req {
+                    self.load_request_into_editor(&req, window, cx);
+                } else {
+                    self.description_input
+                        .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                }
+            }
+            self.rebuild_param_rows_from_url(window, cx);
+            self.rebuild_path_rows_from_url(window, cx);
+            self.warnings.clear();
         }
         self.rebuild_env_rows(window, cx);
-        self.rebuild_param_rows_from_url(window, cx);
-        self.rebuild_path_rows_from_url(window, cx);
-        self.warnings.clear();
         self.persist(cx);
+        labels
     }
 
     pub fn webdav_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -7276,14 +7412,39 @@ impl ApilogueApp {
         .detach();
     }
 
+    /// Reject sync actions when every module of the scope is unchecked.
+    fn sync_scope_empty_guard(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.current_sync_scope().any() {
+            return false;
+        }
+        let msg = "请至少勾选一项同步内容（集合 / 环境 / 全局变量 / 工作区设置 / 历史记录）";
+        self.push_sync_log(SyncLogLevel::Error, msg);
+        self.sync_status = SyncStatus::Error("未选择同步范围".into());
+        cx.notify();
+        true
+    }
+
     pub fn webdav_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync_scope_empty_guard(cx) {
+            return;
+        }
         let cfg = self.webdav_config(cx);
+        let scope = self.current_sync_scope();
+        let scope_label = scope.label();
         let snapshot = self.build_sync_snapshot(cx);
         self.sync_status = SyncStatus::Busy("正在上传到远端…".into());
         cx.notify();
         let task = cx.background_spawn(async move {
             let client = apilogue_sync::WebDavClient::new(&cfg)?;
-            apilogue_sync::upload(&client, &snapshot)
+            // Merge unselected modules from the remote first so a scoped
+            // upload never clobbers data owned by other devices (DAV-04).
+            let remote = apilogue_sync::fetch_remote(&client)?;
+            let merged = apilogue_sync::merge_snapshot_for_upload(
+                remote.as_ref().map(|b| &b.snapshot),
+                &snapshot,
+                scope,
+            );
+            apilogue_sync::upload(&client, &merged)
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -7294,7 +7455,7 @@ impl ApilogueApp {
                         this.push_sync_log(
                             SyncLogLevel::Up,
                             format!(
-                                "上传成功 · {} B · SHA-256 {hash}… · 设备 {}",
+                                "上传成功（范围：{scope_label}） · {} B · SHA-256 {hash}… · 设备 {}",
                                 manifest.size, manifest.device
                             ),
                         );
@@ -7313,7 +7474,11 @@ impl ApilogueApp {
     }
 
     pub fn webdav_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync_scope_empty_guard(cx) {
+            return;
+        }
         let cfg = self.webdav_config(cx);
+        let scope = self.current_sync_scope();
         self.sync_status = SyncStatus::Busy("正在从远端下载…".into());
         cx.notify();
         let task = cx.background_spawn(async move {
@@ -7325,11 +7490,15 @@ impl ApilogueApp {
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(snapshot) => {
-                        this.apply_sync_snapshot(snapshot, window, cx);
-                        this.push_sync_log(
-                            SyncLogLevel::Down,
-                            "下载成功 · 已应用远端配置（工作区 / 集合 / 环境 / 全局变量）",
+                        let applied = this.apply_sync_snapshot_with_scope(
+                            snapshot, scope, false, window, cx,
                         );
+                        let msg = if applied.is_empty() {
+                            "下载成功 · 远端未包含所选同步范围的数据，本地保持不变".to_string()
+                        } else {
+                            format!("下载成功 · 已应用：{}", applied.join(" / "))
+                        };
+                        this.push_sync_log(SyncLogLevel::Down, msg);
                         this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
                     }
                     Err(err) => {
@@ -7345,7 +7514,12 @@ impl ApilogueApp {
     }
 
     pub fn webdav_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync_scope_empty_guard(cx) {
+            return;
+        }
         let cfg = self.webdav_config(cx);
+        let scope = self.current_sync_scope();
+        let scope_label = scope.label();
         let snapshot = self.build_sync_snapshot(cx);
         let local_mtime =
             apilogue_sync::file_modified_millis(&apilogue_storage::state_path(&self.data_dir));
@@ -7353,28 +7527,47 @@ impl ApilogueApp {
         cx.notify();
         let task = cx.background_spawn(async move {
             let client = apilogue_sync::WebDavClient::new(&cfg)?;
-            apilogue_sync::sync_auto(&client, &snapshot, local_mtime)
+            let remote = apilogue_sync::fetch_remote(&client)?;
+            let merged = apilogue_sync::merge_snapshot_for_upload(
+                remote.as_ref().map(|b| &b.snapshot),
+                &snapshot,
+                scope,
+            );
+            apilogue_sync::sync_auto_with_remote(&client, &merged, local_mtime, remote)
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(apilogue_sync::SyncOutcome::UpToDate(_)) => {
-                        this.push_sync_log(SyncLogLevel::Info, "本地与远端一致，无需同步");
+                        this.push_sync_log(
+                            SyncLogLevel::Info,
+                            format!("本地与远端一致，无需同步（范围：{scope_label}）"),
+                        );
                         this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
                     }
                     Ok(apilogue_sync::SyncOutcome::Uploaded(manifest)) => {
                         this.push_sync_log(
                             SyncLogLevel::Up,
-                            format!("双向同步：本地较新，已上传（{} B）", manifest.size),
+                            format!(
+                                "双向同步：本地较新，已上传（范围：{scope_label}，{} B）",
+                                manifest.size
+                            ),
                         );
                         this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
                     }
                     Ok(apilogue_sync::SyncOutcome::Downloaded(remote)) => {
-                        this.apply_sync_snapshot(remote, window, cx);
+                        let applied = this.apply_sync_snapshot_with_scope(
+                            remote, scope, false, window, cx,
+                        );
+                        let detail = if applied.is_empty() {
+                            "远端未包含所选同步范围的数据，本地保持不变".to_string()
+                        } else {
+                            format!("已应用：{}", applied.join(" / "))
+                        };
                         this.push_sync_log(
                             SyncLogLevel::Down,
-                            "双向同步：远端较新，已下载并应用",
+                            format!("双向同步：远端较新，已下载（范围：{scope_label}）· {detail}"),
                         );
                         this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
                     }

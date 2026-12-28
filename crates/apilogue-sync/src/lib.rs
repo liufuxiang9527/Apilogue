@@ -4,12 +4,15 @@
 //! Remote layout (under `<base>/<remote_dir>/`):
 //! ```text
 //! manifest.json   # schema_version, app_version, updated_at, device, size, sha256
-//! workspace.json  # SyncSnapshot: workspace request + collections + environments + globals
+//! workspace.json  # SyncSnapshot: selected modules (collections / environments / globals / settings / history)
 //! ```
-//! History, theme and the WebDAV connection settings are intentionally not synced.
+//! The sync scope (DAV-04) defaults to collections, environments and globals;
+//! workspace settings and history are opt-in. Theme and the WebDAV connection
+//! settings are never synced.
 
 use apilogue_storage::{
-    AuthData, CollectionData, EnvironmentData, FormFieldData, VariableData, WebDavData,
+    AuthData, CollectionData, EnvironmentData, FormFieldData, HistoryEntry, VariableData,
+    WebDavData,
 };
 use reqwest::blocking::Client;
 use reqwest::header::CONTENT_TYPE;
@@ -23,7 +26,7 @@ use url::Url;
 
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const DATA_FILE: &str = "workspace.json";
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 4;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 5;
 
 /* ----------------------------- data ----------------------------- */
 
@@ -58,6 +61,13 @@ pub struct SyncSnapshot {
     pub script_memory_limit_mb: u32,
     pub scripts_enabled: bool,
     pub runner_stop_on_script_error: bool,
+    /// Whether the workspace settings block above is part of this snapshot
+    /// (DAV-04). Snapshots written before schema 5 always carried settings, so
+    /// the default is `true`.
+    pub includes_settings: bool,
+    /// Request history when history sync is enabled (DAV-04); `None` when the
+    /// module was not part of the snapshot (also for legacy snapshots).
+    pub history: Option<Vec<HistoryEntry>>,
 }
 
 impl Default for SyncSnapshot {
@@ -87,8 +97,179 @@ impl Default for SyncSnapshot {
             script_memory_limit_mb: 64,
             scripts_enabled: true,
             runner_stop_on_script_error: false,
+            includes_settings: true,
+            history: None,
         }
     }
+}
+
+/// Which modules participate in a WebDAV sync (DAV-04). Default: collections,
+/// environments and globals; workspace settings and history are opt-in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncScope {
+    pub collections: bool,
+    pub environments: bool,
+    pub globals: bool,
+    /// Workspace request config, script constraints and active environment.
+    pub settings: bool,
+    /// Request history (may contain request snapshots with credentials).
+    pub history: bool,
+}
+
+impl SyncScope {
+    pub const DEFAULT: SyncScope = SyncScope {
+        collections: true,
+        environments: true,
+        globals: true,
+        settings: false,
+        history: false,
+    };
+    pub const ALL: SyncScope = SyncScope {
+        collections: true,
+        environments: true,
+        globals: true,
+        settings: true,
+        history: true,
+    };
+
+    pub fn any(&self) -> bool {
+        self.collections || self.environments || self.globals || self.settings || self.history
+    }
+
+    /// Human-readable list of selected modules (used in sync logs / toasts).
+    pub fn label(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.collections {
+            parts.push("集合");
+        }
+        if self.environments {
+            parts.push("环境");
+        }
+        if self.globals {
+            parts.push("全局变量");
+        }
+        if self.settings {
+            parts.push("工作区设置");
+        }
+        if self.history {
+            parts.push("历史记录");
+        }
+        if parts.is_empty() {
+            "无".into()
+        } else {
+            parts.join(" / ")
+        }
+    }
+}
+
+/// Modules of a downloaded snapshot that should be applied locally (DAV-04).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct SyncApplyPlan {
+    pub collections: bool,
+    pub environments: bool,
+    pub globals: bool,
+    pub settings: bool,
+    pub history: bool,
+}
+
+impl SyncApplyPlan {
+    pub fn any(&self) -> bool {
+        self.collections || self.environments || self.globals || self.settings || self.history
+    }
+
+    pub fn labels(&self) -> Vec<&'static str> {
+        let mut parts = Vec::new();
+        if self.collections {
+            parts.push("集合");
+        }
+        if self.environments {
+            parts.push("环境");
+        }
+        if self.globals {
+            parts.push("全局变量");
+        }
+        if self.settings {
+            parts.push("工作区设置");
+        }
+        if self.history {
+            parts.push("历史记录");
+        }
+        parts
+    }
+}
+
+/// Decide which modules of a remote snapshot apply under `scope`. Empty
+/// collections / environments / globals and snapshots without a settings
+/// block are treated as "not included" so partial syncs never wipe or reset
+/// local data owned by another module selection.
+pub fn sync_apply_plan(snapshot: &SyncSnapshot, scope: SyncScope) -> SyncApplyPlan {
+    SyncApplyPlan {
+        collections: scope.collections && !snapshot.collections.is_empty(),
+        environments: scope.environments && !snapshot.environments.is_empty(),
+        globals: scope.globals && !snapshot.globals.is_empty(),
+        settings: scope.settings && snapshot.includes_settings,
+        history: scope.history && snapshot.history.is_some(),
+    }
+}
+
+fn copy_settings_block(dst: &mut SyncSnapshot, src: &SyncSnapshot) {
+    dst.url = src.url.clone();
+    dst.method = src.method.clone();
+    dst.headers_text = src.headers_text.clone();
+    dst.body_text = src.body_text.clone();
+    dst.body_mode = src.body_mode.clone();
+    dst.form_fields = src.form_fields.clone();
+    dst.binary_path = src.binary_path.clone();
+    dst.pre_request_script = src.pre_request_script.clone();
+    dst.test_script = src.test_script.clone();
+    dst.auth = src.auth.clone();
+    dst.timeout_ms = src.timeout_ms;
+    dst.follow_redirects = src.follow_redirects;
+    dst.max_redirects = src.max_redirects;
+    dst.verify_tls = src.verify_tls;
+    dst.proxy = src.proxy.clone();
+    dst.http_version = src.http_version.clone();
+    dst.active_environment = src.active_environment.clone();
+    dst.script_timeout_ms = src.script_timeout_ms;
+    dst.script_memory_limit_mb = src.script_memory_limit_mb;
+    dst.scripts_enabled = src.scripts_enabled;
+    dst.runner_stop_on_script_error = src.runner_stop_on_script_error;
+    dst.includes_settings = true;
+}
+
+/// Merge the local snapshot into the existing remote snapshot according to
+/// `scope` (DAV-04). Selected modules are taken from `local`; unselected
+/// modules keep the remote values (or stay empty when the remote does not
+/// exist yet), so partial uploads never clobber data owned by other devices.
+pub fn merge_snapshot_for_upload(
+    remote: Option<&SyncSnapshot>,
+    local: &SyncSnapshot,
+    scope: SyncScope,
+) -> SyncSnapshot {
+    let mut out = match remote {
+        Some(remote) => remote.clone(),
+        None => {
+            let mut empty = SyncSnapshot::default();
+            empty.includes_settings = false;
+            empty
+        }
+    };
+    if scope.collections {
+        out.collections = local.collections.clone();
+    }
+    if scope.environments {
+        out.environments = local.environments.clone();
+    }
+    if scope.globals {
+        out.globals = local.globals.clone();
+    }
+    if scope.settings {
+        copy_settings_block(&mut out, local);
+    }
+    if scope.history {
+        out.history = local.history.clone();
+    }
+    out
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -464,9 +645,22 @@ pub fn sync_auto(
     local: &SyncSnapshot,
     local_modified_at: u64,
 ) -> Result<SyncOutcome, SyncError> {
+    let remote = fetch_remote(client)?;
+    sync_auto_with_remote(client, local, local_modified_at, remote)
+}
+
+/// Same as [`sync_auto`] but reuses an already fetched remote bundle. Scoped
+/// syncs (DAV-04) need it to merge unselected modules into the local snapshot
+/// before comparing hashes without downloading the remote a second time.
+pub fn sync_auto_with_remote(
+    client: &WebDavClient,
+    local: &SyncSnapshot,
+    local_modified_at: u64,
+    remote: Option<RemoteBundle>,
+) -> Result<SyncOutcome, SyncError> {
     let local_bytes = snapshot_bytes(local)?;
     let local_hash = sha256_hex(&local_bytes);
-    let Some(remote) = fetch_remote(client)? else {
+    let Some(remote) = remote else {
         return upload(client, local).map(SyncOutcome::Uploaded);
     };
     if remote.manifest.sha256 == local_hash {
@@ -681,6 +875,7 @@ mod tests {
             remote_dir: "Apilogue".into(),
             username: user.into(),
             password: pass.into(),
+            ..WebDavData::default()
         }
     }
 
@@ -921,6 +1116,191 @@ mod tests {
         assert!(snapshot.pre_request_script.is_empty());
         assert!(snapshot.test_script.is_empty());
         assert_eq!(snapshot.timeout_ms, 30_000);
+        // Legacy snapshots always carried workspace settings and no history.
+        assert!(snapshot.includes_settings);
+        assert_eq!(snapshot.history, None);
+    }
+
+    fn history_entry(url: &str) -> HistoryEntry {
+        HistoryEntry {
+            method: "GET".into(),
+            url: url.into(),
+            status: Some(200),
+            elapsed_ms: Some(12),
+            ok: true,
+            time: "12-28 10:00".into(),
+            request: None,
+        }
+    }
+
+    #[test]
+    fn scope_merge_keeps_unselected_modules_from_remote() {
+        let mut local = sample_snapshot("local");
+        local.url = "{{base_url}}/v1/local".into();
+        local.timeout_ms = 12_345;
+        local.active_environment = "local-env".into();
+        local.history = Some(vec![history_entry("https://local.example.com")]);
+        let mut remote = sample_snapshot("remote");
+        remote.url = "{{base_url}}/v1/remote".into();
+        remote.timeout_ms = 45_000;
+        remote.active_environment = "remote-env".into();
+        remote.history = Some(vec![history_entry("https://remote.example.com")]);
+
+        let only_collections = SyncScope {
+            collections: true,
+            environments: false,
+            globals: false,
+            settings: false,
+            history: false,
+        };
+        let merged = merge_snapshot_for_upload(Some(&remote), &local, only_collections);
+        assert_eq!(merged.collections, local.collections);
+        assert_eq!(merged.environments, remote.environments);
+        assert_eq!(merged.globals, remote.globals);
+        assert_eq!(merged.url, remote.url);
+        assert_eq!(merged.timeout_ms, remote.timeout_ms);
+        assert_eq!(merged.history, remote.history);
+        assert!(merged.includes_settings);
+
+        let only_environments = SyncScope {
+            collections: false,
+            environments: true,
+            globals: false,
+            settings: false,
+            history: false,
+        };
+        let merged = merge_snapshot_for_upload(Some(&remote), &local, only_environments);
+        assert_eq!(merged.collections, remote.collections);
+        assert_eq!(merged.environments, local.environments);
+        assert_eq!(merged.globals, remote.globals);
+        assert_eq!(merged.url, remote.url);
+
+        let settings_and_history = SyncScope {
+            collections: false,
+            environments: false,
+            globals: false,
+            settings: true,
+            history: true,
+        };
+        let merged = merge_snapshot_for_upload(Some(&remote), &local, settings_and_history);
+        assert_eq!(merged.collections, remote.collections);
+        assert_eq!(merged.environments, remote.environments);
+        assert_eq!(merged.globals, remote.globals);
+        assert_eq!(merged.url, local.url);
+        assert_eq!(merged.timeout_ms, 12_345);
+        assert_eq!(merged.active_environment, "local-env");
+        assert_eq!(merged.history, local.history);
+        assert!(merged.includes_settings);
+
+        // First upload (no remote) with only collections selected leaves the
+        // other modules empty and marks settings as not included.
+        let fresh = merge_snapshot_for_upload(None, &local, only_collections);
+        assert_eq!(fresh.collections, local.collections);
+        assert!(fresh.environments.is_empty());
+        assert!(fresh.globals.is_empty());
+        assert!(!fresh.includes_settings);
+        assert_eq!(fresh.history, None);
+
+        // First upload with only settings + history selected.
+        let fresh = merge_snapshot_for_upload(None, &local, settings_and_history);
+        assert!(fresh.collections.is_empty());
+        assert_eq!(fresh.url, local.url);
+        assert!(fresh.includes_settings);
+        assert_eq!(fresh.history, local.history);
+
+        // Full scope replaces every module from local.
+        let all = merge_snapshot_for_upload(Some(&remote), &local, SyncScope::ALL);
+        assert_eq!(all, local);
+    }
+
+    #[test]
+    fn scope_plan_reports_applicable_modules_and_labels() {
+        let mut snapshot = sample_snapshot("plan");
+        snapshot.history = Some(vec![history_entry("https://example.com")]);
+        assert!(snapshot.includes_settings);
+        let plan = sync_apply_plan(&snapshot, SyncScope::DEFAULT);
+        assert!(plan.collections && plan.environments && plan.globals);
+        assert!(!plan.settings && !plan.history);
+        assert!(plan.any());
+        assert_eq!(plan.labels(), vec!["集合", "环境", "全局变量"]);
+
+        let plan = sync_apply_plan(&snapshot, SyncScope::ALL);
+        assert!(plan.settings && plan.history);
+        assert_eq!(
+            plan.labels(),
+            vec!["集合", "环境", "全局变量", "工作区设置", "历史记录"]
+        );
+
+        // Missing modules in the snapshot are skipped instead of applying empty data.
+        snapshot.environments.clear();
+        snapshot.globals.clear();
+        snapshot.collections.clear();
+        snapshot.includes_settings = false;
+        snapshot.history = None;
+        let plan = sync_apply_plan(&snapshot, SyncScope::ALL);
+        assert!(!plan.any());
+        assert!(plan.labels().is_empty());
+
+        assert_eq!(SyncScope::DEFAULT.label(), "集合 / 环境 / 全局变量");
+        assert_eq!(SyncScope::ALL.label(), "集合 / 环境 / 全局变量 / 工作区设置 / 历史记录");
+        let none = SyncScope {
+            collections: false,
+            environments: false,
+            globals: false,
+            settings: false,
+            history: false,
+        };
+        assert!(!none.any());
+        assert_eq!(none.label(), "无");
+    }
+
+    #[test]
+    fn scoped_sync_upload_merges_remote_and_skips_unchanged_selected_modules() {
+        let dav = spawn_mock_dav(false);
+        let client = WebDavClient::new(&config(&dav.base_url, "", "")).unwrap();
+        let mut remote = sample_snapshot("remote");
+        remote.history = Some(vec![history_entry("https://remote.example.com")]);
+        let first = upload(&client, &remote).unwrap();
+
+        let mut local = sample_snapshot("local");
+        local.history = Some(vec![history_entry("https://local.example.com")]);
+        let only_collections = SyncScope {
+            collections: true,
+            environments: false,
+            globals: false,
+            settings: false,
+            history: false,
+        };
+
+        // Local collections differ, local is newer → merged upload keeps the
+        // remote settings / environments / history.
+        let remote_bundle = fetch_remote(&client).unwrap().unwrap();
+        let merged =
+            merge_snapshot_for_upload(Some(&remote_bundle.snapshot), &local, only_collections);
+        let outcome =
+            sync_auto_with_remote(&client, &merged, first.updated_at + 100, Some(remote_bundle))
+                .unwrap();
+        match outcome {
+            SyncOutcome::Uploaded(m) => {
+                let after = download(&client).unwrap();
+                assert_eq!(after.collections, local.collections);
+                assert_eq!(after.environments, remote.environments);
+                assert_eq!(after.url, remote.url);
+                assert_eq!(after.history, remote.history);
+                assert_ne!(m.sha256, first.sha256);
+            }
+            other => panic!("expected upload, got {other:?}"),
+        }
+
+        // Selected collections now match the remote → up to date even though
+        // local settings / history differ from the remote ones.
+        let remote_bundle = fetch_remote(&client).unwrap().unwrap();
+        let merged =
+            merge_snapshot_for_upload(Some(&remote_bundle.snapshot), &local, only_collections);
+        assert!(matches!(
+            sync_auto_with_remote(&client, &merged, 1, Some(remote_bundle)).unwrap(),
+            SyncOutcome::UpToDate(_)
+        ));
     }
 
     #[test]
