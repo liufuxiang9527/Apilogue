@@ -664,6 +664,8 @@ pub struct AppStateData {
     pub update_channel: String,
     /// DATA-12 storage cleanup policy (limits / retention days / log caps).
     pub cleanup: CleanupPolicyData,
+    /// DATA-05 automatic local backup snapshots (`.apilogue` files).
+    pub auto_backup: AutoBackupData,
     /// AUTO-04: mirror collections / environments / globals into the
     /// Git-friendly `<data_dir>/git/` directory on every save (local only).
     pub git_friendly_store: bool,
@@ -711,7 +713,53 @@ impl Default for AppStateData {
             runner_stop_on_script_error: false,
             update_channel: "stable".into(),
             cleanup: CleanupPolicyData::default(),
+            auto_backup: AutoBackupData::default(),
             git_friendly_store: false,
+        }
+    }
+}
+
+/// Automatic local backup settings (DATA-05): periodically write `.apilogue`
+/// bundle snapshots into `<data_dir>/backups/` on save and prune old files.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AutoBackupData {
+    /// Off by default (user opts in from Settings → 数据与备份).
+    pub enabled: bool,
+    /// Minimum minutes between automatic backups (1–1440, default 30).
+    pub interval_minutes: u32,
+    /// Maximum number of backup files to keep (1–100, default 10).
+    pub max_files: u32,
+    /// Include request history in the backup bundle (default true).
+    pub include_history: bool,
+    /// Include plaintext credentials (default false = credentials scrubbed).
+    pub include_credentials: bool,
+    /// Unix milliseconds of the last successful automatic/manual backup.
+    pub last_backup_ms: u64,
+}
+
+impl Default for AutoBackupData {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_minutes: 30,
+            max_files: 10,
+            include_history: true,
+            include_credentials: false,
+            last_backup_ms: 0,
+        }
+    }
+}
+
+impl AutoBackupData {
+    pub fn normalized(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            interval_minutes: self.interval_minutes.clamp(1, 1440),
+            max_files: self.max_files.clamp(1, 100),
+            include_history: self.include_history,
+            include_credentials: self.include_credentials,
+            last_backup_ms: self.last_backup_ms,
         }
     }
 }

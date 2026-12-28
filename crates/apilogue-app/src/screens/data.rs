@@ -1,6 +1,9 @@
 //! 数据与备份设置（DATA-12）：存储用量、清理策略、按时间/条数清理与手动清空。
 
-use crate::app::{ApilogueApp, MainScreen, SettingsTab, View};
+use crate::app::{
+    auto_backup_directory, format_backup_stamp, list_backup_files, ApilogueApp, MainScreen,
+    SettingsTab, View,
+};
 use crate::icons::{icon, Ic};
 use crate::screens::settings_common::{page_head, settings_page};
 use crate::theme::Tokens;
@@ -49,6 +52,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                                 .gap(px(12.))
                                 .child(overview_card(app, &t, cx))
                                 .child(policy_card(app, &t, cx))
+                                .child(auto_backup_card(app, &t, cx))
                                 .child(manual_card(app, &t, cx)),
                         ),
                 )
@@ -382,6 +386,260 @@ fn policy_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
         .into_any_element()
 }
 
+fn auto_backup_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let enabled = app.auto_backup.enabled;
+    let backup_dir = auto_backup_directory(&app.data_dir);
+    let files = list_backup_files(&backup_dir);
+
+    let enabled_toggle = row()
+        .id("data-auto-backup-toggle")
+        .items_start()
+        .gap(px(10.))
+        .p(px(10.))
+        .rounded(px(9.))
+        .bg(if enabled { t.accent_soft } else { t.panel_2 })
+        .border_1()
+        .border_color(if enabled { t.accent_line } else { t.line })
+        .cursor_pointer()
+        .hover(move |s| s.border_color(t.accent_line))
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_backup_enabled(cx)))
+        .child(checkbox_box(enabled, t))
+        .child(
+            col()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(2.))
+                .child(semibold(
+                    if enabled {
+                        "已启用自动备份（.apilogue 配置快照）"
+                    } else {
+                        "启用自动备份（.apilogue 配置快照）"
+                    },
+                    12.,
+                    if enabled { t.accent_text } else { t.text },
+                ))
+                .child(paragraph(
+                    "开启后每次调用保存（Ctrl+S、发送请求、修改环境 / 设置等）都会检查间隔，距上次备份超过间隔时在 <data_dir>/backups/ 生成一份带 UTC 时间戳的 .apilogue 备份，并自动删除超出保留数量的最旧文件。",
+                    10.5,
+                    t.text_muted,
+                )),
+        )
+        .child(icon(
+            if enabled { Ic::Cloud } else { Ic::Download },
+            if enabled { t.accent_text } else { t.text_faint },
+            14.,
+        ));
+
+    let include_history = app.auto_backup.include_history;
+    let include_credentials = app.auto_backup.include_credentials;
+    let history_toggle = row()
+        .id("data-auto-backup-history")
+        .flex_1()
+        .min_w(px(0.))
+        .items_start()
+        .gap(px(8.))
+        .p(px(9.))
+        .rounded(px(9.))
+        .bg(t.panel_2)
+        .border_1()
+        .border_color(t.line)
+        .cursor_pointer()
+        .hover(move |s| s.border_color(t.accent_line))
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_backup_history(cx)))
+        .child(checkbox_box(include_history, t))
+        .child(
+            col()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(2.))
+                .child(semibold("包含历史记录", 11.5, t.text))
+                .child(paragraph(
+                    "默认包含最多 50 条请求历史（受清理策略裁剪）；关闭后备份只含集合 / 环境 / 全局变量与设置。",
+                    10.,
+                    t.text_muted,
+                )),
+        );
+    let credentials_toggle = row()
+        .id("data-auto-backup-credentials")
+        .flex_1()
+        .min_w(px(0.))
+        .items_start()
+        .gap(px(8.))
+        .p(px(9.))
+        .rounded(px(9.))
+        .bg(if include_credentials {
+            t.danger_soft
+        } else {
+            t.panel_2
+        })
+        .border_1()
+        .border_color(if include_credentials {
+            t.danger_text
+        } else {
+            t.line
+        })
+        .cursor_pointer()
+        .hover(move |s| s.border_color(t.accent_line))
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_backup_credentials(cx)))
+        .child(checkbox_box(include_credentials, t))
+        .child(
+            col()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(2.))
+                .child(semibold(
+                    "包含凭据（明文）",
+                    11.5,
+                    if include_credentials {
+                        t.danger_text
+                    } else {
+                        t.text
+                    },
+                ))
+                .child(paragraph(
+                    "默认剔除 Auth Token / 密码 / API Key 字面量与 Secret 变量值（模板保留）；开启后备份文件包含明文凭据，请妥善保管 backups/ 目录。",
+                    10.,
+                    if include_credentials {
+                        t.danger_text
+                    } else {
+                        t.text_muted
+                    },
+                )),
+        );
+
+    let last_text = if app.auto_backup.last_backup_ms > 0 {
+        format!(
+            "最近备份：{} UTC",
+            format_backup_stamp(app.auto_backup.last_backup_ms)
+        )
+    } else {
+        "最近备份：尚未备份".to_string()
+    };
+    let mut recent = col().gap(px(3.));
+    if files.is_empty() {
+        recent = recent.child(normal("backups/ 目录暂无备份文件", 10.5, t.text_faint));
+    } else {
+        for path in files.iter().rev().take(3) {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+            recent = recent.child(
+                row()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(mono(name, 10., t.text_2, FontWeight::MEDIUM))
+                    .child(normal(readable_bytes(size), 10., t.text_faint)),
+            );
+        }
+    }
+
+    let mut body = col()
+        .px(px(16.))
+        .pt(px(12.))
+        .pb(px(16.))
+        .gap(px(10.))
+        .child(enabled_toggle)
+        .child(
+            row()
+                .items_start()
+                .gap(px(12.))
+                .child(policy_field(
+                    t,
+                    "备份间隔（分钟，1–1440）",
+                    "默认 30 分钟；保存时距上次备份不足间隔则跳过。",
+                    &app.auto_backup_interval_input,
+                ))
+                .child(policy_field(
+                    t,
+                    "最多保留备份文件（1–100）",
+                    "默认 10 个；超出后自动删除最旧的备份。",
+                    &app.auto_backup_max_files_input,
+                )),
+        )
+        .child(row().items_start().gap(px(10.)).child(history_toggle).child(credentials_toggle))
+        .child(
+            col()
+                .gap(px(4.))
+                .child(normal("备份目录", 10.5, t.text_faint))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .p(px(8.))
+                        .rounded(px(7.))
+                        .bg(t.bg_2)
+                        .border_1()
+                        .border_color(t.line)
+                        .child(
+                            paragraph(backup_dir.display().to_string(), 10.5, t.text_2)
+                                .font_family(MONO_FONT)
+                                .line_height(relative(1.45)),
+                        ),
+                )
+                .child(
+                    row()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(normal(last_text, 10.5, t.text_muted))
+                        .child(normal(
+                            format!("当前 {} 个备份文件", files.len()),
+                            10.5,
+                            t.text_faint,
+                        )),
+                )
+                .child(recent),
+        );
+    if let Some((ok, msg)) = &app.auto_backup_feedback {
+        let (ic, fg, bg) = if *ok {
+            (Ic::Check, t.ok_text, t.ok_soft)
+        } else {
+            (Ic::Alert, t.danger_text, t.danger_soft)
+        };
+        body = body.child(
+            row()
+                .items_start()
+                .gap(px(7.))
+                .p(px(9.))
+                .rounded(px(8.))
+                .bg(bg)
+                .child(icon(ic, fg, 12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(paragraph(msg.clone(), 10.5, fg)),
+                ),
+        );
+    }
+    body = body.child(
+        row()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(
+                button(t, BtnKind::Secondary, Some(Ic::Download), "立即备份", 30., true)
+                    .id("data-backup-now")
+                    .on_click(cx.listener(|this, _, _, cx| this.backup_now(cx))),
+            )
+            .child(normal(
+                "「立即备份」不受启用开关与间隔限制；自动备份使用当前勾选内容与保留数量。",
+                10.5,
+                t.text_faint,
+            )),
+    );
+
+    card(t)
+        .child(card_head(
+            t,
+            Ic::Cloud,
+            "自动备份（配置数据包快照）",
+            "DATA-05 · backups/ 本地目录",
+        ))
+        .child(body)
+        .into_any_element()
+}
+
 fn manual_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let action_btn = |id: &'static str, label: String, action: fn(&mut ApilogueApp, &mut Context<ApilogueApp>)| {
         let label_static: SharedString = label.into();
@@ -592,6 +850,9 @@ fn files_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
     let crash_size = std::fs::metadata(apilogue_storage::crash_log_path(&app.data_dir))
         .map(|meta| readable_bytes(meta.len()))
         .unwrap_or_else(|_| "无".to_string());
+    let backup_dir = auto_backup_directory(&app.data_dir);
+    let backup_count = list_backup_files(&backup_dir).len();
+    let backup_size = readable_bytes(dir_size(&backup_dir));
     card(t)
         .child(card_head(
             t,
@@ -626,6 +887,15 @@ fn files_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
                     },
                 ))
                 .child(files_row(t, "崩溃日志", crash_size))
+                .child(files_row(
+                    t,
+                    "自动备份",
+                    if backup_count > 0 {
+                        format!("backups/ · {backup_count} 个文件 · {backup_size}")
+                    } else {
+                        "backups/ · 无备份".to_string()
+                    },
+                ))
                 .child(div().w_full().h(px(1.)).bg(t.line))
                 .child(paragraph(
                     "清理策略只裁剪 state.json 中对应列表与当前会话日志；草稿 / 布局 / Git 镜像 / 崩溃日志文件不会自动删除，可在导入页或系统文件管理器中处理。",

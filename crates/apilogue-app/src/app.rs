@@ -14,7 +14,7 @@ use apilogue_core::{
 };
 use apilogue_storage::{
     apply_bundle_with_selection, bundle_from_state, bundle_to_json, enforce_retention,
-    parse_bundle_json, AppStateData, AuthData, BundleApplySummary, BundleData,
+    parse_bundle_json, AppStateData, AuthData, AutoBackupData, BundleApplySummary, BundleData,
     BundleExportOptions, BundleImportMode, BundleSelection, CleanupPolicyData, CollectionData,
     CookieData, EnvironmentData, FolderData, FormFieldData, HistoryEntry, NetworkSettingsData,
     PathVarData, RequestData, RequestDraftData, ResponseExampleData, ResponseLayout,
@@ -26,7 +26,7 @@ use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::*;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -1765,6 +1765,11 @@ pub struct ApilogueApp {
     pub cleanup_runner_log_input: Entity<InputState>,
     pub cleanup_sync_log_input: Entity<InputState>,
     pub cleanup_feedback: Option<(bool, String)>,
+    /// DATA-05 automatic `.apilogue` backup settings (Data & Backup page).
+    pub auto_backup: AutoBackupData,
+    pub auto_backup_interval_input: Entity<InputState>,
+    pub auto_backup_max_files_input: Entity<InputState>,
+    pub auto_backup_feedback: Option<(bool, String)>,
     pub sync_direction: SyncDirection,
     /// DAV-04 WebDAV sync scope selection (persisted in `WebDavData`).
     pub sync_scope_collections: bool,
@@ -2700,6 +2705,18 @@ impl ApilogueApp {
                 .placeholder("50")
         });
 
+        let auto_backup = saved.auto_backup.normalized();
+        let auto_backup_interval_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(auto_backup.interval_minutes.to_string())
+                .placeholder("30")
+        });
+        let auto_backup_max_files_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(auto_backup.max_files.to_string())
+                .placeholder("10")
+        });
+
         let mut form_subs = Vec::new();
         let auth_completion_inputs: Vec<(Entity<InputState>, CompletionTarget)> = vec![
             (auth_token_input.clone(), CompletionTarget::AuthToken),
@@ -2770,6 +2787,8 @@ impl ApilogueApp {
             &cleanup_snapshot_days_input,
             &cleanup_runner_log_input,
             &cleanup_sync_log_input,
+            &auto_backup_interval_input,
+            &auto_backup_max_files_input,
         ] {
             form_subs.push(cx.subscribe_in(
                 input,
@@ -3110,6 +3129,10 @@ impl ApilogueApp {
             cleanup_runner_log_input,
             cleanup_sync_log_input,
             cleanup_feedback: None,
+            auto_backup,
+            auto_backup_interval_input,
+            auto_backup_max_files_input,
+            auto_backup_feedback: None,
             sync_direction: SyncDirection::Both,
             sync_scope_collections: saved_webdav.sync_collections,
             sync_scope_environments: saved_webdav.sync_environments,
@@ -7969,6 +7992,123 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    /// Parse automatic backup inputs (DATA-05), preserving toggle flags and
+    /// last backup timestamp.
+    pub fn auto_backup_setting(&self, cx: &App) -> (AutoBackupData, Vec<String>) {
+        let mut warnings = Vec::new();
+        let raw_interval = self
+            .auto_backup_interval_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let (interval_minutes, warning) =
+            parse_cleanup_limit(&raw_interval, 1, 1440, 30, "自动备份间隔（分钟）");
+        warnings.extend(warning);
+        let raw_max = self
+            .auto_backup_max_files_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let (max_files, warning) =
+            parse_cleanup_limit(&raw_max, 1, 100, 10, "自动备份保留文件数");
+        warnings.extend(warning);
+        (
+            AutoBackupData {
+                enabled: self.auto_backup.enabled,
+                interval_minutes,
+                max_files,
+                include_history: self.auto_backup.include_history,
+                include_credentials: self.auto_backup.include_credentials,
+                last_backup_ms: self.auto_backup.last_backup_ms,
+            }
+            .normalized(),
+            warnings,
+        )
+    }
+
+    pub fn toggle_auto_backup_enabled(&mut self, cx: &mut Context<Self>) {
+        self.auto_backup.enabled = !self.auto_backup.enabled;
+        if self.auto_backup.enabled {
+            // Force an immediate first backup on enable.
+            self.auto_backup.last_backup_ms = 0;
+        }
+        self.persist(cx);
+        if self.auto_backup.enabled {
+            let ok = self
+                .auto_backup_feedback
+                .as_ref()
+                .map(|(ok, _)| *ok)
+                .unwrap_or(false);
+            if ok {
+                self.push_toast(ToastTone::Success, "已启用自动备份并创建首个备份", cx);
+            } else {
+                self.push_toast(ToastTone::Info, "已启用自动备份", cx);
+            }
+        } else {
+            self.auto_backup_feedback =
+                Some((true, "已关闭自动备份；已有 backups/ 目录文件保留".into()));
+            self.push_toast(ToastTone::Info, "已关闭自动备份", cx);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_auto_backup_history(&mut self, cx: &mut Context<Self>) {
+        self.auto_backup.include_history = !self.auto_backup.include_history;
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_auto_backup_credentials(&mut self, cx: &mut Context<Self>) {
+        self.auto_backup.include_credentials = !self.auto_backup.include_credentials;
+        self.persist(cx);
+        if self.auto_backup.include_credentials {
+            self.push_toast(
+                ToastTone::Info,
+                "自动备份将包含明文凭据，请妥善保管 backups/ 目录",
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    /// Manually create one `.apilogue` backup snapshot now (works even when
+    /// automatic backup is disabled).
+    pub fn backup_now(&mut self, cx: &mut Context<Self>) {
+        let state = self.current_state_data(cx);
+        let now = now_unix_ms() as u64;
+        let settings = self.auto_backup.normalized();
+        match write_backup_bundle(
+            &state,
+            &self.data_dir,
+            settings.include_history,
+            settings.include_credentials,
+            now,
+            settings.max_files,
+        ) {
+            Ok(path) => {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.display().to_string());
+                let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+                self.auto_backup.last_backup_ms = now;
+                self.auto_backup_feedback = Some((
+                    true,
+                    format!("已创建备份 backups/{name}（{} 字节，保留最近 {} 个）", size, settings.max_files),
+                ));
+                self.persist(cx);
+                self.push_toast(ToastTone::Success, "已创建配置备份", cx);
+            }
+            Err(err) => {
+                self.auto_backup_feedback = Some((false, format!("创建备份失败：{err}")));
+                self.push_toast(ToastTone::Error, "创建配置备份失败", cx);
+            }
+        }
+        cx.notify();
+    }
+
     pub fn webdav_config(&self, cx: &App) -> WebDavData {
         let dir = self.webdav_dir_input.read(cx).value().trim().to_string();
         WebDavData {
@@ -10807,6 +10947,8 @@ impl ApilogueApp {
         self.dirty = false;
         let (cleanup_policy, _) = self.cleanup_policy_setting(cx);
         self.cleanup_policy = cleanup_policy.clone();
+        let (auto_backup, _) = self.auto_backup_setting(cx);
+        self.auto_backup = auto_backup.clone();
         let mut environments = self.environments.clone();
         let mut globals = self.globals.clone();
         if self.viewing_global {
@@ -10892,6 +11034,7 @@ impl ApilogueApp {
             runner_stop_on_script_error: self.runner_stop_on_script_error,
             update_channel: self.update_channel.id().to_string(),
             cleanup: cleanup_policy,
+            auto_backup,
             git_friendly_store: self.git_friendly_store,
         }
     }
@@ -10914,7 +11057,47 @@ impl ApilogueApp {
     }
 
     pub fn persist(&mut self, cx: &App) {
-        let state = self.current_state_data(cx);
+        let mut state = self.current_state_data(cx);
+        // DATA-05: periodic local backup snapshots written on save.
+        if self.auto_backup.enabled {
+            let settings = self.auto_backup.normalized();
+            let now = now_unix_ms() as u64;
+            let interval_ms = settings.interval_minutes as u64 * 60_000;
+            let due = settings.last_backup_ms == 0
+                || now.saturating_sub(settings.last_backup_ms) >= interval_ms;
+            if due {
+                match write_backup_bundle(
+                    &state,
+                    &self.data_dir,
+                    settings.include_history,
+                    settings.include_credentials,
+                    now,
+                    settings.max_files,
+                ) {
+                    Ok(path) => {
+                        let name = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.display().to_string());
+                        let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+                        self.auto_backup.last_backup_ms = now;
+                        state.auto_backup = self.auto_backup.normalized();
+                        self.auto_backup_feedback = Some((
+                            true,
+                            format!(
+                                "已自动备份到 backups/{name}（{} 字节，保留最近 {} 个）",
+                                size, settings.max_files
+                            ),
+                        ));
+                    }
+                    Err(err) => {
+                        self.auto_backup_feedback =
+                            Some((false, format!("自动备份失败：{err}")));
+                        eprintln!("apilogue: automatic backup failed: {err}");
+                    }
+                }
+            }
+        }
         if let Err(err) = apilogue_storage::save_state(&self.data_dir, &state) {
             eprintln!("apilogue: failed to save local state: {err}");
         }
@@ -22291,6 +22474,111 @@ mod tests {
     }
 
     #[test]
+    fn auto_backup_writes_scrubbed_bundle_prunes_old_files_and_formats_stamp() {
+        use super::{
+            auto_backup_directory, format_backup_stamp, list_backup_files, prune_auto_backups,
+            write_backup_bundle,
+        };
+        use apilogue_storage::{
+            AppStateData, AuthData, AutoBackupData, CollectionData, EnvironmentData, VariableData,
+        };
+
+        let normalized = AutoBackupData {
+            enabled: true,
+            interval_minutes: 0,
+            max_files: 999,
+            ..AutoBackupData::default()
+        }
+        .normalized();
+        assert!(normalized.enabled);
+        assert_eq!(normalized.interval_minutes, 1);
+        assert_eq!(normalized.max_files, 100);
+        assert!(normalized.include_history);
+        assert!(!normalized.include_credentials);
+
+        assert_eq!(format_backup_stamp(0), "19700101-000000");
+        assert_eq!(format_backup_stamp(1_800_000_000_000).len(), 15);
+
+        let dir = std::env::temp_dir().join(format!(
+            "apilogue-auto-backup-test-{}-{}",
+            std::process::id(),
+            1_800_000_000_000u64
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut state = AppStateData::default();
+        state.collections = vec![CollectionData {
+            id: "col-backup".into(),
+            name: "Backup Test".into(),
+            auth: AuthData {
+                kind: "bearer".into(),
+                token: "literal-backup-token".into(),
+                ..AuthData::default()
+            },
+            ..CollectionData::default()
+        }];
+        state.environments = vec![EnvironmentData {
+            id: "dev".into(),
+            name: "Dev".into(),
+            variables: vec![VariableData {
+                key: "secret".into(),
+                value: "super-secret-value".into(),
+                description: String::new(),
+                secret: true,
+                enabled: true,
+            }],
+        }];
+        state.auth = AuthData {
+            kind: "bearer".into(),
+            token: "workspace-token".into(),
+            ..AuthData::default()
+        };
+        state.auto_backup.enabled = true;
+
+        let base = 1_800_000_000_000u64;
+        let first = write_backup_bundle(&state, &dir, true, false, base, 2).unwrap();
+        assert!(first.exists());
+        assert_eq!(first.extension().and_then(|e| e.to_str()), Some("apilogue"));
+        let content = std::fs::read_to_string(&first).unwrap();
+        assert!(content.ends_with('\n'));
+        assert!(!content.contains("literal-backup-token"));
+        assert!(!content.contains("super-secret-value"));
+        assert!(!content.contains("workspace-token"));
+
+        // Same timestamp gets a numeric suffix instead of overwriting.
+        let second = write_backup_bundle(&state, &dir, true, true, base, 2).unwrap();
+        assert_ne!(first, second);
+        assert!(second
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("-2.apilogue"));
+        let content_credentials = std::fs::read_to_string(&second).unwrap();
+        assert!(content_credentials.contains("super-secret-value"));
+        assert!(content_credentials.contains("literal-backup-token"));
+
+        // Third backup with max_files=2 removes the oldest file.
+        let third = write_backup_bundle(&state, &dir, false, false, base + 1000, 2).unwrap();
+        let files = list_backup_files(&auto_backup_directory(&dir));
+        assert_eq!(files.len(), 2);
+        assert!(!first.exists());
+        assert!(second.exists());
+        assert!(third.exists());
+        let third_content = std::fs::read_to_string(&third).unwrap();
+        assert!(third_content.contains("\"format\": \"apilogue-bundle\""));
+        assert!(third_content.contains("\"history\": []"));
+
+        let fourth = write_backup_bundle(&state, &dir, false, false, base + 2000, 5).unwrap();
+        assert_eq!(
+            prune_auto_backups(&auto_backup_directory(&dir), 1).unwrap(),
+            2
+        );
+        let final_files = list_backup_files(&auto_backup_directory(&dir));
+        assert_eq!(final_files.len(), 1);
+        assert_eq!(final_files[0], fourth);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cleanup_limit_parser_clamps_and_falls_back_with_warnings() {
         use super::parse_cleanup_limit;
         assert_eq!(
@@ -22851,6 +23139,128 @@ pub fn parse_cleanup_limit(
 
 /// Maximum response-body characters stored in one saved example (MOCK-01).
 pub const RESPONSE_EXAMPLE_BODY_LIMIT: usize = 20_000;
+
+/// Local directory holding automatic / manual `.apilogue` backups (DATA-05).
+pub fn auto_backup_directory(data_dir: &Path) -> PathBuf {
+    data_dir.join("backups")
+}
+
+/// UTC timestamp used in backup file names (`YYYYMMDD-HHMMSS`).
+pub fn format_backup_stamp(now_ms: u64) -> String {
+    let seconds = (now_ms / 1000) as i64;
+    let dt = time::OffsetDateTime::from_unix_timestamp(seconds)
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH)
+        .to_offset(time::UtcOffset::UTC);
+    let format = time::macros::format_description!(
+        "[year][month][day]-[hour][minute][second]"
+    );
+    dt.format(&format)
+        .unwrap_or_else(|_| "00000000-000000".to_string())
+}
+
+/// Sortable backup file names (oldest first) inside `dir`.
+pub fn list_backup_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .map(|name| {
+                        let name = name.to_string_lossy();
+                        name.starts_with("apilogue-backup-") && name.ends_with(".apilogue")
+                    })
+                    .unwrap_or(false)
+        })
+        .collect();
+    files.sort_by_key(|path| backup_file_sort_key(path));
+    files
+}
+
+fn backup_file_sort_key(path: &Path) -> (String, u32) {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let stem = name
+        .strip_prefix("apilogue-backup-")
+        .unwrap_or(&name)
+        .strip_suffix(".apilogue")
+        .unwrap_or(&name);
+    // Stamp is `YYYYMMDD-HHMMSS` (15 chars); an optional `-N` suffix breaks
+    // same-second ties and sorts after the unsuffixed file.
+    if stem.len() >= 15 && stem.is_char_boundary(15) && stem.as_bytes()[8] == b'-' {
+        let stamp = &stem[..15];
+        let rest = &stem[15..];
+        let suffix = rest
+            .strip_prefix('-')
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(0);
+        return (stamp.to_string(), suffix.saturating_sub(1));
+    }
+    (stem.to_string(), 0)
+}
+
+/// Delete oldest backups beyond `max_files` (DATA-05 retention). Returns the
+/// number of files removed.
+pub fn prune_auto_backups(dir: &Path, max_files: usize) -> std::io::Result<usize> {
+    let max_files = max_files.max(1);
+    let files = list_backup_files(dir);
+    if files.len() <= max_files {
+        return Ok(0);
+    }
+    let mut removed = 0;
+    for path in files.iter().take(files.len() - max_files) {
+        match std::fs::remove_file(path) {
+            Ok(_) => removed += 1,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(removed)
+}
+
+/// Write one `.apilogue` backup snapshot into `<data_dir>/backups/` and prune
+/// old files. `include_credentials = false` uses the same credential scrubbing
+/// as normal `.apilogue` export.
+pub fn write_backup_bundle(
+    state: &AppStateData,
+    data_dir: &Path,
+    include_history: bool,
+    include_credentials: bool,
+    now_ms: u64,
+    max_files: u32,
+) -> Result<PathBuf, String> {
+    let mut bundle = bundle_from_state(
+        state,
+        BundleExportOptions {
+            include_history,
+            include_credentials,
+        },
+    );
+    bundle.app_version = APP_VERSION.to_string();
+    let json = bundle_to_json(&bundle)?;
+    let dir = auto_backup_directory(data_dir);
+    std::fs::create_dir_all(&dir)
+        .map_err(|err| format!("无法创建备份目录 {}：{err}", dir.display()))?;
+    let stamp = format_backup_stamp(now_ms);
+    let mut name = format!("apilogue-backup-{stamp}.apilogue");
+    let mut suffix = 2;
+    while dir.join(&name).exists() {
+        name = format!("apilogue-backup-{stamp}-{suffix}.apilogue");
+        suffix += 1;
+    }
+    let path = dir.join(&name);
+    apilogue_storage::atomic_write(&path, json.as_bytes())
+        .map_err(|err| format!("无法写入备份文件 {}：{err}", path.display()))?;
+    prune_auto_backups(&dir, max_files.max(1) as usize)
+        .map_err(|err| format!("无法清理过期备份：{err}"))?;
+    Ok(path)
+}
 
 /// Build a stored response example, clipping the body to
 /// `RESPONSE_EXAMPLE_BODY_LIMIT` characters and marking `body_clipped`.
