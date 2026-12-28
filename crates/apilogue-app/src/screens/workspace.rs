@@ -979,6 +979,15 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
                             }))
                             .child(icon_btn(Ic::Terminal, t.text_muted, 13., 24., t.panel_2)),
                     )
+                    .child(
+                        div()
+                            .id("smart-paste-open")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.smart_paste_new_request(window, cx)
+                            }))
+                            .child(icon_btn(Ic::Clipboard, t.text_muted, 13., 24., t.panel_2)),
+                    )
                     .child({
                         let has_cookies = !app.cookies.is_empty();
                         let mut open = div()
@@ -8040,9 +8049,9 @@ pub fn curl_import_modal(
                 .child(
                     col()
                         .gap(px(2.))
-                        .child(bold("导入 cURL", 14., t.text))
+                        .child(bold("导入 / 粘贴请求", 14., t.text))
                         .child(normal(
-                            "粘贴 curl 命令，自动解析方法 / URL / Headers / Body / 认证",
+                            "粘贴 cURL 命令、HTTP 报文或完整 URL，自动解析为请求",
                             11.,
                             t.text_muted,
                         )),
@@ -8104,7 +8113,7 @@ pub fn curl_import_modal(
             .child(icon(Ic::Info, t.text_faint, 12.))
             .child(
                 div().flex_1().min_w(px(0.)).child(paragraph(
-                    "支持 -X / -H / --data-raw / --data / --url / -u / -L / --max-time / -G / --json；续行符 \\、`、^ 均可识别；导入后会作为新请求保存到当前集合。",
+                    "智能识别（IO-17）：cURL（-X / -H / --data-raw / --data / --data-urlencode / --data-binary / -F / --url / -u / -L / --max-time / -G / --json，续行符 \\、`、^ 均可）、原始 HTTP 报文（请求行 + 头 + 空行 + 体，Host 非 :443 默认 http）或完整 http/https URL；导入后会作为新请求保存到当前集合。也可点击侧栏剪贴板按钮直接粘贴新建，或把内容粘到地址栏自动识别。",
                     10.5,
                     t.text_faint,
                 )),

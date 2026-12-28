@@ -5,10 +5,12 @@ use crate::screens;
 use crate::theme::{tokens, ThemeMode, Tokens};
 use crate::ui::*;
 use apilogue_core::{
-    build_url_with_query, export_postman_collection, export_postman_environment,
-    parse_postman_environment, parse_query, Body, FormField, KeyValue, Method, PostmanAuth,
-    PostmanBody, PostmanCollection, PostmanEnvValue, PostmanEnvironment, PostmanFormField,
-    PostmanRequest, PostmanVariable, RequestSpec, SnippetBody, SnippetLanguage, SnippetRequest,
+    build_url_with_query, detect_pasted_request, export_postman_collection,
+    export_postman_environment, looks_like_curl_command, looks_like_http_message,
+    parse_postman_environment, parse_query, Body, FormField, KeyValue, Method, PasteSource,
+    PastedBody, PastedRequest, PostmanAuth, PostmanBody, PostmanCollection, PostmanEnvValue,
+    PostmanEnvironment, PostmanFormField, PostmanRequest, PostmanVariable, RequestSpec,
+    SnippetBody, SnippetLanguage, SnippetRequest,
 };
 use apilogue_storage::{
     apply_bundle, bundle_from_state, bundle_to_json, parse_bundle_json, AppStateData, AuthData,
@@ -2189,6 +2191,10 @@ impl ApilogueApp {
                     }
                 }
                 InputEvent::Change => {
+                    let pasted = url_comp.read(cx).value().to_string();
+                    if this.try_convert_pasted_url(&pasted, window, cx) {
+                        return;
+                    }
                     this.mark_dirty(cx);
                     this.on_url_changed(window, cx);
                     this.refresh_completion_input(&url_comp, CompletionTarget::Url, cx);
@@ -2497,7 +2503,7 @@ impl ApilogueApp {
         let curl_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(10)
-                .placeholder("粘贴 cURL 命令，例如：\ncurl -X POST 'https://api.example.com/v1/users' \\\n  -H 'Content-Type: application/json' \\\n  --data-raw '{\"name\":\"林知夏\"}'")
+                .placeholder("粘贴 cURL 命令、HTTP 报文或完整 URL，例如：\ncurl -X POST 'https://api.example.com/v1/users' \\\n  -H 'Content-Type: application/json' \\\n  --data-raw '{\"name\":\"林知夏\"}'\n\nPOST /v1/users HTTP/1.1\nHost: api.example.com\nContent-Type: application/json\n\n{\"name\":\"林知夏\"}")
         });
         let curl_sub = cx.subscribe_in(
             &curl_input,
@@ -5183,10 +5189,11 @@ impl ApilogueApp {
         cx.notify();
     }
 
-    /// Parse the pasted cURL command and add it as a new saved request.
+    /// Parse the pasted cURL command / HTTP message / URL and add it as a new
+    /// saved request (IO-17 smart paste extends the original cURL importer).
     pub fn submit_curl_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.curl_input.read(cx).value().to_string();
-        let parsed = match apilogue_core::parse_curl(&text) {
+        let parsed = match detect_pasted_request(&text) {
             Ok(parsed) => parsed,
             Err(err) => {
                 self.curl_error = Some(err);
@@ -5194,83 +5201,54 @@ impl ApilogueApp {
                 return;
             }
         };
-        let id = new_id("req");
-        let name = curl_name_from_url(&parsed.url);
-        let headers_text = parsed
-            .headers
-            .iter()
-            .filter(|h| h.enabled)
-            .map(|h| format!("{}: {}", h.name, h.value))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let auth = match &parsed.basic_auth {
-            Some((user, pass)) => AuthData {
-                kind: "basic".into(),
-                username: user.clone(),
-                password: pass.clone(),
-                ..AuthData::default()
-            },
-            None => AuthData::default(),
-        };
-        let (body_mode, form_fields, binary_path, body_text) = if !parsed.form_fields.is_empty() {
-            (
-                "form_data".to_string(),
-                parsed
-                    .form_fields
-                    .iter()
-                    .map(|f| FormFieldData::new(f.name.clone(), f.value.clone(), f.is_file, true))
-                    .collect(),
-                String::new(),
-                String::new(),
-            )
-        } else if !parsed.urlencoded_fields.is_empty() {
-            (
-                "urlencoded".to_string(),
-                parsed
-                    .urlencoded_fields
-                    .iter()
-                    .map(|f| FormFieldData::new(f.name.clone(), f.value.clone(), false, true))
-                    .collect(),
-                String::new(),
-                String::new(),
-            )
-        } else if let Some(path) = parsed.binary_path.clone() {
-            ("binary".to_string(), Vec::new(), path, String::new())
-        } else {
-            let text = parsed.body.clone().unwrap_or_default();
-            let mode = if text.is_empty() { "none" } else { "raw" };
-            (
-                mode.to_string(),
-                Vec::new(),
-                String::new(),
-                text,
-            )
-        };
-        let request = RequestData {
-            id: id.clone(),
-            name,
-            folder_id: None,
-            description: String::new(),
-            method: parsed.method.clone(),
-            url: parsed.url.clone(),
-            path_vars: Vec::new(),
-            headers_text,
-            body_text,
-            body_mode,
-            form_fields,
-            binary_path,
-            pre_request_script: String::new(),
-            test_script: String::new(),
-            auth,
-            timeout_ms: parsed.timeout_ms.unwrap_or(30_000).max(1),
-            follow_redirects: parsed.follow_redirects,
-            max_redirects: 10,
-            verify_tls: true,
-            proxy: String::new(),
-            http_version: "auto".into(),
-            favorite: false,
-        };
+        let id = self.add_pasted_request(&parsed);
+        self.show_curl_import = false;
+        self.curl_error = None;
+        self.open_request(id, window, cx);
+        self.push_toast(
+            ToastTone::Success,
+            format!("已从「{}」导入请求", parsed.source.label()),
+            cx,
+        );
+    }
 
+    /// Read the clipboard and create a new request from a cURL command, raw
+    /// HTTP message or complete URL (IO-17 smart paste).
+    pub fn smart_paste_new_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.push_toast(
+                ToastTone::Error,
+                "剪贴板为空或没有文本内容".to_string(),
+                cx,
+            );
+            return;
+        };
+        let parsed = match detect_pasted_request(&text) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                self.push_toast(
+                    ToastTone::Error,
+                    format!("无法识别剪贴板内容：{err}"),
+                    cx,
+                );
+                return;
+            }
+        };
+        let id = self.add_pasted_request(&parsed);
+        self.open_request(id, window, cx);
+        self.push_toast(
+            ToastTone::Success,
+            format!("已从「{}」新建请求", parsed.source.label()),
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Append a request built from `parsed` to the active collection (or the
+    /// first collection) and return its id.
+    fn add_pasted_request(&mut self, parsed: &PastedRequest) -> String {
+        let id = new_id("req");
+        let request = request_data_from_pasted(parsed, id.clone());
         let mut target = self
             .active_request
             .as_deref()
@@ -5294,9 +5272,94 @@ impl ApilogueApp {
             }
             self.collapsed_collections.retain(|c| c != &cid);
         }
-        self.show_curl_import = false;
-        self.curl_error = None;
-        self.open_request(id, window, cx);
+        id
+    }
+
+    /// IO-17: when a cURL command or raw HTTP message is pasted into the URL
+    /// field, fill the active request instead of keeping the raw text as URL.
+    fn try_convert_pasted_url(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let single_line = !trimmed.contains('\n') && !trimmed.contains('\r');
+        let candidate = !single_line
+            || looks_like_curl_command(trimmed)
+            || looks_like_http_message(trimmed);
+        if !candidate {
+            return false;
+        }
+        let Ok(parsed) = detect_pasted_request(trimmed) else {
+            return false;
+        };
+        if parsed.source == PasteSource::Url {
+            return false;
+        }
+        self.apply_pasted_request_to_editor(&parsed, window, cx);
+        self.push_toast(
+            ToastTone::Success,
+            format!("已识别为「{}」并填充当前请求", parsed.source.label()),
+            cx,
+        );
+        true
+    }
+
+    /// Fill the current request editor from a detected pasted request,
+    /// replacing method / URL / headers / body / auth / timeout / redirects.
+    fn apply_pasted_request_to_editor(
+        &mut self,
+        parsed: &PastedRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.var_completion = None;
+        self.method = Method::from_name(&parsed.method).unwrap_or(Method::Get);
+        let url = parsed.url.clone();
+        self.url_input
+            .update(cx, |s, cx| s.set_value(url, window, cx));
+        let headers_text = pasted_headers_text(parsed);
+        self.headers_input
+            .update(cx, |s, cx| s.set_value(headers_text, window, cx));
+        let (body_mode, form_fields, binary_path, body_text) = pasted_body_fields(parsed);
+        let body_kind = resolve_body_kind(&body_mode, &body_text);
+        self.body_input
+            .update(cx, |s, cx| s.set_value(body_text, window, cx));
+        self.request_body_kind = body_kind;
+        self.binary_path_input
+            .update(cx, |s, cx| s.set_value(binary_path, window, cx));
+        self.rebuild_form_rows(&form_fields, window, cx);
+        let auth = pasted_auth(parsed);
+        self.auth_kind = AuthKind::from_id(&auth.kind);
+        self.auth_location = AuthLocation::from_id(&auth.api_key_in);
+        self.auth_token_input
+            .update(cx, |s, cx| s.set_value(auth.token.clone(), window, cx));
+        self.auth_user_input
+            .update(cx, |s, cx| s.set_value(auth.username.clone(), window, cx));
+        self.auth_pass_input
+            .update(cx, |s, cx| s.set_value(auth.password.clone(), window, cx));
+        self.auth_key_name_input
+            .update(cx, |s, cx| s.set_value(auth.api_key_name.clone(), window, cx));
+        self.auth_key_value_input
+            .update(cx, |s, cx| s.set_value(auth.api_key_value.clone(), window, cx));
+        if let Some(ms) = parsed.timeout_ms {
+            let ms = ms.max(1);
+            self.timeout_ms = ms;
+            self.timeout_input
+                .update(cx, |s, cx| s.set_value(ms.to_string(), window, cx));
+        }
+        self.follow_redirects = parsed.follow_redirects;
+        self.rebuild_param_rows_from_url(window, cx);
+        self.rebuild_path_rows_from_url(window, cx);
+        self.script_snippet_notice = None;
+        self.body_format_feedback = None;
+        self.curl_copied = false;
+        self.mark_dirty(cx);
+        cx.notify();
     }
 
     /* ----------------------------- postman import ----------------------------- */
@@ -11797,6 +11860,88 @@ fn curl_name_from_url(url: &str) -> String {
     "cURL 导入".to_string()
 }
 
+/// Rebuild the `Headers` textarea contents from a detected pasted request (IO-17).
+fn pasted_headers_text(parsed: &PastedRequest) -> String {
+    parsed
+        .headers
+        .iter()
+        .filter(|h| h.enabled)
+        .map(|h| format!("{}: {}", h.name, h.value))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn pasted_auth(parsed: &PastedRequest) -> AuthData {
+    match &parsed.basic_auth {
+        Some((user, pass)) => AuthData {
+            kind: "basic".into(),
+            username: user.clone(),
+            password: pass.clone(),
+            ..AuthData::default()
+        },
+        None => AuthData::default(),
+    }
+}
+
+/// Map the parsed body into storage fields: `(body_mode, form_fields,
+/// binary_path, body_text)`.
+fn pasted_body_fields(parsed: &PastedRequest) -> (String, Vec<FormFieldData>, String, String) {
+    match &parsed.body {
+        PastedBody::None => ("none".into(), Vec::new(), String::new(), String::new()),
+        PastedBody::Raw(text) => ("raw".into(), Vec::new(), String::new(), text.clone()),
+        PastedBody::Form(fields) => (
+            "form_data".into(),
+            fields
+                .iter()
+                .map(|f| FormFieldData::new(f.name.clone(), f.value.clone(), f.is_file, true))
+                .collect(),
+            String::new(),
+            String::new(),
+        ),
+        PastedBody::UrlEncoded(fields) => (
+            "urlencoded".into(),
+            fields
+                .iter()
+                .map(|f| {
+                    FormFieldData::new(f.name.clone(), f.value.clone(), false, f.enabled)
+                })
+                .collect(),
+            String::new(),
+            String::new(),
+        ),
+        PastedBody::Binary(path) => ("binary".into(), Vec::new(), path.clone(), String::new()),
+    }
+}
+
+/// Build a `RequestData` from a detected cURL / HTTP / URL paste (IO-17).
+fn request_data_from_pasted(parsed: &PastedRequest, id: String) -> RequestData {
+    let (body_mode, form_fields, binary_path, body_text) = pasted_body_fields(parsed);
+    RequestData {
+        id,
+        name: curl_name_from_url(&parsed.url),
+        folder_id: None,
+        description: String::new(),
+        method: parsed.method.clone(),
+        url: parsed.url.clone(),
+        path_vars: Vec::new(),
+        headers_text: pasted_headers_text(parsed),
+        body_text,
+        body_mode,
+        form_fields,
+        binary_path,
+        pre_request_script: String::new(),
+        test_script: String::new(),
+        auth: pasted_auth(parsed),
+        timeout_ms: parsed.timeout_ms.unwrap_or(30_000).max(1),
+        follow_redirects: parsed.follow_redirects,
+        max_redirects: 10,
+        verify_tls: true,
+        proxy: String::new(),
+        http_version: "auto".into(),
+        favorite: false,
+    }
+}
+
 /// Maximum executed jobs per collection run (protects against infinite loops
 /// created with `setNextRequest`).
 pub const RUNNER_MAX_JOBS: usize = 10_000;
@@ -15621,6 +15766,7 @@ mod tests {
     // and shadow the built-in `#[test]` attribute.
     use super::{
         apply_auth, apply_mutations_to_maps, auth_data_to_postman, build_response_search,
+        request_data_from_pasted,
         build_runner_html_report, build_runner_junit_report, build_runner_report,
         collection_to_postman, compose_script, curl_name_from_url, default_collections,
         default_open_tabs, describe_auth, collection_matches_filter, describe_bundle_summary,
@@ -16311,6 +16457,87 @@ mod tests {
         assert!(!APP_VERSION.is_empty());
         assert!(!APP_COMMIT.is_empty());
         assert!(!APP_BUILD_NUMBER.is_empty());
+    }
+
+    #[test]
+    fn smart_paste_builds_requests_from_curl_http_and_url() {
+        let curl = apilogue_core::detect_pasted_request(
+            "curl -X PUT 'https://api.example.com/v1/items/42?x=1' -H 'X-Token: abc' -u ada:secret --data-raw '{\"ok\":true}'",
+        )
+        .unwrap();
+        let req = request_data_from_pasted(&curl, "req-paste".into());
+        assert_eq!(req.id, "req-paste");
+        assert_eq!(req.name, "42");
+        assert_eq!(req.method, "PUT");
+        assert_eq!(req.url, "https://api.example.com/v1/items/42?x=1");
+        assert_eq!(req.headers_text, "X-Token: abc");
+        assert_eq!(req.body_mode, "raw");
+        assert_eq!(req.body_text, "{\"ok\":true}");
+        assert_eq!(req.auth.kind, "basic");
+        assert_eq!(req.auth.username, "ada");
+        assert_eq!(req.auth.password, "secret");
+        assert_eq!(req.timeout_ms, 30_000);
+        assert!(!req.follow_redirects);
+
+        let http = apilogue_core::detect_pasted_request(
+            "POST /v1/users HTTP/1.1\r\nHost: api.example.com:8080\r\nContent-Type: application/json\r\nContent-Length: 9\r\nAuthorization: Bearer t\r\n\r\n{\"a\": 1}",
+        )
+        .unwrap();
+        let req = request_data_from_pasted(&http, "req-http".into());
+        assert_eq!(req.name, "users");
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.url, "http://api.example.com:8080/v1/users");
+        assert_eq!(
+            req.headers_text,
+            "Content-Type: application/json\nAuthorization: Bearer t"
+        );
+        assert_eq!(req.body_mode, "raw");
+        assert_eq!(req.body_text, "{\"a\": 1}");
+        assert_eq!(req.auth.kind, "none");
+        assert!(req.follow_redirects);
+
+        let form = apilogue_core::detect_pasted_request(
+            "curl https://api.example.com/upload -F file=@a.png -F note=hi",
+        )
+        .unwrap();
+        let req = request_data_from_pasted(&form, "req-form".into());
+        assert_eq!(req.name, "upload");
+        assert_eq!(req.body_mode, "form_data");
+        assert_eq!(req.form_fields.len(), 2);
+        assert!(req.form_fields[0].is_file);
+        assert_eq!(req.form_fields[0].key, "file");
+        assert_eq!(req.form_fields[0].value, "a.png");
+        assert_eq!(req.form_fields[1].key, "note");
+        assert!(!req.form_fields[1].is_file);
+
+        let encoded = apilogue_core::detect_pasted_request(
+            "curl https://api.example.com/token --data-urlencode grant_type=password --data-urlencode username=ada",
+        )
+        .unwrap();
+        let req = request_data_from_pasted(&encoded, "req-encoded".into());
+        assert_eq!(req.body_mode, "urlencoded");
+        assert_eq!(req.form_fields.len(), 2);
+        assert_eq!(req.form_fields[0].key, "grant_type");
+
+        let binary = apilogue_core::detect_pasted_request(
+            "curl -X PUT https://api.example.com/blob --data-binary @payload.bin -L --max-time 45",
+        )
+        .unwrap();
+        let req = request_data_from_pasted(&binary, "req-binary".into());
+        assert_eq!(req.body_mode, "binary");
+        assert_eq!(req.binary_path, "payload.bin");
+        assert!(req.follow_redirects);
+        assert_eq!(req.timeout_ms, 45_000);
+
+        let url = apilogue_core::detect_pasted_request("https://api.example.com/v1/orders?page=2")
+            .unwrap();
+        let req = request_data_from_pasted(&url, "req-url".into());
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.name, "orders");
+        assert_eq!(req.body_mode, "none");
+        assert!(req.body_text.is_empty());
+        assert!(req.headers_text.is_empty());
+        assert_eq!(req.auth.kind, "none");
     }
 
     #[test]

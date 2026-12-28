@@ -62,6 +62,7 @@ pub enum Ic {
     Swap,
     SplitRows,
     SplitColumns,
+    Clipboard,
     LogoA,
 }
 
@@ -104,6 +105,7 @@ impl Ic {
             Ic::Info => r#"<circle cx="12" cy="12" r="9.5"/><path d="M12 16v-4M12 8h.01"/>"#,
             Ic::File => r#"<path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"/>"#,
             Ic::Terminal => r#"<path d="m4 17 6-6-6-6M12 19h8"/>"#,
+            Ic::Clipboard => r#"<rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>"#,
             Ic::ArrowRight => r#"<path d="M5 12h14M12 5l7 7-7 7"/>"#,
             Ic::History => r#"<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3.5 2"/>"#,
             Ic::Layers => r#"<path d="m12 2 10 5-10 5L2 7Z"/><path d="m2 17 10 5 10-5M2 12l10 5 10-5"/>"#,

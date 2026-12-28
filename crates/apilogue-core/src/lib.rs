@@ -14,6 +14,7 @@ mod format;
 mod markdown;
 mod model;
 mod openapi;
+mod paste;
 mod path;
 mod postman;
 mod postman_env;
@@ -34,6 +35,10 @@ pub use format::{
 pub use markdown::{parse_inline, parse_markdown, InlineSpan, MarkdownBlock};
 pub use model::{guess_content_type, human_size, Body, FormField, KeyValue, Method, RequestSpec};
 pub use openapi::parse_openapi_document;
+pub use paste::{
+    detect_pasted_request, looks_like_curl_command, looks_like_http_message, PasteSource,
+    PastedBody, PastedRequest,
+};
 pub use path::{
     encode_path_segment, extract_path_variables, substitute_path_variables,
 };
