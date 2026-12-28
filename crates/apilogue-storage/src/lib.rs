@@ -414,6 +414,20 @@ pub struct AuthData {
     pub api_key_value: String,
     /// `header` | `query`.
     pub api_key_in: String,
+    /// SEC-06 OAuth 2.0 token endpoint URL.
+    pub oauth_token_url: String,
+    /// OAuth 2.0 client id.
+    pub oauth_client_id: String,
+    /// OAuth 2.0 client secret (encrypted at rest).
+    pub oauth_client_secret: String,
+    /// OAuth 2.0 scope (space separated).
+    pub oauth_scope: String,
+    /// Cached access token (encrypted at rest; empty = not fetched).
+    pub oauth_access_token: String,
+    /// Cached refresh token (encrypted at rest).
+    pub oauth_refresh_token: String,
+    /// Unix milliseconds when the cached access token expires (0 = no expiry).
+    pub oauth_expires_at_ms: u64,
 }
 
 impl Default for AuthData {
@@ -426,6 +440,13 @@ impl Default for AuthData {
             api_key_name: "X-API-Key".into(),
             api_key_value: "{{token}}".into(),
             api_key_in: "header".into(),
+            oauth_token_url: String::new(),
+            oauth_client_id: String::new(),
+            oauth_client_secret: String::new(),
+            oauth_scope: String::new(),
+            oauth_access_token: String::new(),
+            oauth_refresh_token: String::new(),
+            oauth_expires_at_ms: 0,
         }
     }
 }
@@ -1995,8 +2016,15 @@ mod tests {
         let dir = temp_dir("secrets-at-rest");
         let mut state = sample_state();
         state.auth = AuthData {
-            kind: "bearer".into(),
+            kind: "oauth2".into(),
             token: "literal-bearer-token".into(),
+            oauth_token_url: "https://auth.example.com/token".into(),
+            oauth_client_id: "client-1".into(),
+            oauth_client_secret: "oauth-client-secret-value".into(),
+            oauth_scope: "read".into(),
+            oauth_access_token: "oauth-access-token-secret".into(),
+            oauth_refresh_token: "oauth-refresh-token-secret".into(),
+            oauth_expires_at_ms: 1_800_000_000_000,
             ..AuthData::default()
         };
         state.webdav.password = "webdav-plain-password".into();
@@ -2062,6 +2090,9 @@ mod tests {
             "collection-secret-value",
             "api-key-secret-value",
             "history-token-secret",
+            "oauth-client-secret-value",
+            "oauth-access-token-secret",
+            "oauth-refresh-token-secret",
         ] {
             assert!(!raw.contains(secret), "plaintext secret leaked: {secret}");
         }

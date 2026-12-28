@@ -267,6 +267,9 @@ fn scrub_auth(auth: &mut AuthData) {
         &mut auth.token,
         &mut auth.password,
         &mut auth.api_key_value,
+        &mut auth.oauth_client_secret,
+        &mut auth.oauth_access_token,
+        &mut auth.oauth_refresh_token,
     ] {
         if !field.trim().is_empty() && !is_template_reference(field) {
             field.clear();

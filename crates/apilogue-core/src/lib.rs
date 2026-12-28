@@ -13,6 +13,7 @@ mod dotenv;
 mod format;
 mod markdown;
 mod model;
+mod oauth;
 mod openapi;
 mod paste;
 mod path;
@@ -34,6 +35,10 @@ pub use format::{
 };
 pub use markdown::{parse_inline, parse_markdown, InlineSpan, MarkdownBlock};
 pub use model::{guess_content_type, human_size, Body, FormField, KeyValue, Method, RequestSpec};
+pub use oauth::{
+    build_oauth_token_request, oauth_token_needs_refresh, parse_oauth_token_response,
+    OAuthTokenData, OAuthTokenRequest,
+};
 pub use openapi::parse_openapi_document;
 pub use paste::{
     detect_pasted_request, looks_like_curl_command, looks_like_http_message, PasteSource,

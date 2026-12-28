@@ -243,14 +243,28 @@ fn unprotect_value(value: &mut String, vault: &platform::Vault) {
 }
 
 fn protect_auth(auth: &mut crate::AuthData, vault: &platform::Vault) -> Result<(), String> {
-    for field in [&mut auth.token, &mut auth.password, &mut auth.api_key_value] {
+    for field in [
+        &mut auth.token,
+        &mut auth.password,
+        &mut auth.api_key_value,
+        &mut auth.oauth_client_secret,
+        &mut auth.oauth_access_token,
+        &mut auth.oauth_refresh_token,
+    ] {
         protect_value(field, vault)?;
     }
     Ok(())
 }
 
 fn unprotect_auth(auth: &mut crate::AuthData, vault: &platform::Vault) {
-    for field in [&mut auth.token, &mut auth.password, &mut auth.api_key_value] {
+    for field in [
+        &mut auth.token,
+        &mut auth.password,
+        &mut auth.api_key_value,
+        &mut auth.oauth_client_secret,
+        &mut auth.oauth_access_token,
+        &mut auth.oauth_refresh_token,
+    ] {
         unprotect_value(field, vault);
     }
 }

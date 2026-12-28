@@ -190,6 +190,8 @@ pub enum AuthKind {
     Bearer,
     Basic,
     ApiKey,
+    /// OAuth 2.0 client-credentials / refresh-token token cache (SEC-06).
+    OAuth2,
     /// Use the owning collection's auth (COL-06).
     Inherit,
 }
@@ -201,6 +203,7 @@ impl AuthKind {
             AuthKind::Bearer => "bearer",
             AuthKind::Basic => "basic",
             AuthKind::ApiKey => "api_key",
+            AuthKind::OAuth2 => "oauth2",
             AuthKind::Inherit => "inherit",
         }
     }
@@ -210,6 +213,7 @@ impl AuthKind {
             "bearer" => AuthKind::Bearer,
             "basic" => AuthKind::Basic,
             "api_key" => AuthKind::ApiKey,
+            "oauth2" | "oauth_2" | "oauth" => AuthKind::OAuth2,
             "inherit" => AuthKind::Inherit,
             _ => AuthKind::None,
         }
@@ -221,6 +225,7 @@ impl AuthKind {
             AuthKind::Bearer => Some("Bearer"),
             AuthKind::Basic => Some("Basic"),
             AuthKind::ApiKey => Some("API Key"),
+            AuthKind::OAuth2 => Some("OAuth2"),
             AuthKind::Inherit => Some("继承"),
         }
     }
@@ -1530,6 +1535,14 @@ pub struct ApilogueApp {
     pub collection_auth_pass_input: Entity<InputState>,
     pub collection_auth_key_name_input: Entity<InputState>,
     pub collection_auth_key_value_input: Entity<InputState>,
+    /// SEC-06 OAuth 2.0 fields for collection-level auth.
+    pub collection_oauth_token_url_input: Entity<InputState>,
+    pub collection_oauth_client_id_input: Entity<InputState>,
+    pub collection_oauth_client_secret_input: Entity<InputState>,
+    pub collection_oauth_scope_input: Entity<InputState>,
+    pub collection_oauth_access_token: String,
+    pub collection_oauth_refresh_token: String,
+    pub collection_oauth_expires_at_ms: u64,
     /// Editable collection variable rows inside the config modal (COL-06).
     pub collection_var_rows: Vec<EnvVarRow>,
     /// MOCK-04 / MOCK-05: collection documentation preview modal + feedback.
@@ -1744,6 +1757,17 @@ pub struct ApilogueApp {
     pub auth_pass_input: Entity<InputState>,
     pub auth_key_name_input: Entity<InputState>,
     pub auth_key_value_input: Entity<InputState>,
+    /// SEC-06 OAuth 2.0 client / token configuration inputs.
+    pub oauth_token_url_input: Entity<InputState>,
+    pub oauth_client_id_input: Entity<InputState>,
+    pub oauth_client_secret_input: Entity<InputState>,
+    pub oauth_scope_input: Entity<InputState>,
+    /// Cached OAuth 2.0 token state mirrored from the request auth.
+    pub oauth_access_token: String,
+    pub oauth_refresh_token: String,
+    pub oauth_expires_at_ms: u64,
+    /// OAuth 2.0 feedback (shared by request & collection auth panels).
+    pub oauth_feedback: Option<(bool, String)>,
     /// Request settings tab state.
     pub timeout_input: Entity<InputState>,
     pub timeout_ms: u64,
@@ -2230,6 +2254,15 @@ impl ApilogueApp {
         let collection_auth_key_value_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Key 值，支持 {{变量}}")
         });
+        let collection_oauth_token_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Token 端点 URL，例如 https://auth.example.com/oauth/token")
+        });
+        let collection_oauth_client_id_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Client ID"));
+        let collection_oauth_client_secret_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Client Secret（可选）"));
+        let collection_oauth_scope_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Scope（可选，空格分隔）"));
         let mut collection_field_subs = Vec::new();
         collection_field_subs.push(cx.subscribe_in(
             &collection_description_input,
@@ -2246,6 +2279,10 @@ impl ApilogueApp {
             &collection_auth_pass_input,
             &collection_auth_key_name_input,
             &collection_auth_key_value_input,
+            &collection_oauth_token_url_input,
+            &collection_oauth_client_id_input,
+            &collection_oauth_client_secret_input,
+            &collection_oauth_scope_input,
         ] {
             collection_field_subs.push(cx.subscribe_in(
                 input,
@@ -2601,6 +2638,26 @@ impl ApilogueApp {
                 .default_value(saved_auth.api_key_value.clone())
                 .placeholder("Key 值，支持 {{变量}}")
         });
+        let oauth_token_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_auth.oauth_token_url.clone())
+                .placeholder("Token 端点 URL，例如 https://auth.example.com/oauth/token")
+        });
+        let oauth_client_id_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_auth.oauth_client_id.clone())
+                .placeholder("Client ID")
+        });
+        let oauth_client_secret_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_auth.oauth_client_secret.clone())
+                .placeholder("Client Secret（可选）")
+        });
+        let oauth_scope_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_auth.oauth_scope.clone())
+                .placeholder("Scope（可选，空格分隔）")
+        });
         let timeout_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_timeout.to_string())
@@ -2767,6 +2824,24 @@ impl ApilogueApp {
                         this.accept_variable_completion(window, cx);
                     }
                     _ => {}
+                },
+            ));
+        }
+        for input in [
+            &oauth_token_url_input,
+            &oauth_client_id_input,
+            &oauth_client_secret_input,
+            &oauth_scope_input,
+        ] {
+            form_subs.push(cx.subscribe_in(
+                input,
+                window,
+                |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.oauth_feedback = None;
+                        this.mark_dirty(cx);
+                        cx.notify();
+                    }
                 },
             ));
         }
@@ -3000,6 +3075,13 @@ impl ApilogueApp {
             collection_auth_pass_input,
             collection_auth_key_name_input,
             collection_auth_key_value_input,
+            collection_oauth_token_url_input,
+            collection_oauth_client_id_input,
+            collection_oauth_client_secret_input,
+            collection_oauth_scope_input,
+            collection_oauth_access_token: String::new(),
+            collection_oauth_refresh_token: String::new(),
+            collection_oauth_expires_at_ms: 0,
             collection_var_rows: Vec::new(),
             import_source: ImportSource::Postman,
             import_path_input,
@@ -3134,6 +3216,14 @@ impl ApilogueApp {
             auth_pass_input,
             auth_key_name_input,
             auth_key_value_input,
+            oauth_token_url_input,
+            oauth_client_id_input,
+            oauth_client_secret_input,
+            oauth_scope_input,
+            oauth_access_token: saved_auth.oauth_access_token.clone(),
+            oauth_refresh_token: saved_auth.oauth_refresh_token.clone(),
+            oauth_expires_at_ms: saved_auth.oauth_expires_at_ms,
+            oauth_feedback: None,
             timeout_input,
             timeout_ms: saved_timeout,
             follow_redirects: saved_follow,
@@ -3282,6 +3372,116 @@ impl ApilogueApp {
         self.auth_location = location;
         self.mark_dirty(cx);
         cx.notify();
+    }
+
+    /// SEC-06: manually fetch an OAuth 2.0 token for the request auth (or the
+    /// inherited collection auth) using client_credentials / refresh_token.
+    pub fn fetch_oauth_token(&mut self, cx: &mut Context<Self>) {
+        let active_cid = self.active_collection().map(|c| c.id.clone());
+        let vars = self.variable_map_for(active_cid.as_deref(), cx);
+        let now_ms = now_unix_ms() as u64;
+        if self.auth_kind == AuthKind::Inherit {
+            let mut auth = self
+                .active_collection()
+                .map(|c| concrete_auth(&c.auth))
+                .unwrap_or_default();
+            match fetch_oauth_token_for(&mut auth, &vars, now_ms) {
+                Ok(()) => {
+                    if let Some(cid) = active_cid.as_deref() {
+                        if let Some(col) = self.collections.iter_mut().find(|c| c.id == cid) {
+                            col.auth.oauth_access_token = auth.oauth_access_token.clone();
+                            col.auth.oauth_refresh_token = auth.oauth_refresh_token.clone();
+                            col.auth.oauth_expires_at_ms = auth.oauth_expires_at_ms;
+                        }
+                    }
+                    self.oauth_feedback = Some((
+                        true,
+                        format!(
+                            "集合授权（继承）：{}",
+                            oauth_token_status_text(
+                                &auth.oauth_access_token,
+                                auth.oauth_expires_at_ms
+                            )
+                        ),
+                    ));
+                    self.persist(cx);
+                    self.push_toast(ToastTone::Success, "已获取 OAuth2 令牌", cx);
+                }
+                Err(err) => {
+                    self.oauth_feedback = Some((false, format!("获取 OAuth2 令牌失败：{err}")));
+                    self.push_toast(ToastTone::Error, "获取 OAuth2 令牌失败", cx);
+                }
+            }
+            cx.notify();
+            return;
+        }
+        let mut auth = self.editor_auth_data(cx);
+        match fetch_oauth_token_for(&mut auth, &vars, now_ms) {
+            Ok(()) => {
+                self.oauth_access_token = auth.oauth_access_token.clone();
+                self.oauth_refresh_token = auth.oauth_refresh_token.clone();
+                self.oauth_expires_at_ms = auth.oauth_expires_at_ms;
+                self.oauth_feedback = Some((
+                    true,
+                    oauth_token_status_text(
+                        &self.oauth_access_token,
+                        self.oauth_expires_at_ms,
+                    ),
+                ));
+                self.mark_dirty(cx);
+                self.persist(cx);
+                self.push_toast(ToastTone::Success, "已获取 OAuth2 令牌", cx);
+            }
+            Err(err) => {
+                self.oauth_feedback = Some((false, format!("获取 OAuth2 令牌失败：{err}")));
+                self.push_toast(ToastTone::Error, "获取 OAuth2 令牌失败", cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// SEC-06: clear the cached OAuth 2.0 access / refresh tokens (request or
+    /// inherited collection auth).
+    pub fn clear_oauth_token(&mut self, cx: &mut Context<Self>) {
+        let active_cid = self.active_collection().map(|c| c.id.clone());
+        if self.auth_kind == AuthKind::Inherit {
+            if let Some(cid) = active_cid.as_deref() {
+                if let Some(col) = self.collections.iter_mut().find(|c| c.id == cid) {
+                    col.auth.oauth_access_token.clear();
+                    col.auth.oauth_refresh_token.clear();
+                    col.auth.oauth_expires_at_ms = 0;
+                }
+            }
+            self.oauth_feedback = Some((true, "已清除集合授权缓存的 OAuth2 访问令牌与刷新令牌".into()));
+            self.persist(cx);
+        } else {
+            self.oauth_access_token.clear();
+            self.oauth_refresh_token.clear();
+            self.oauth_expires_at_ms = 0;
+            self.oauth_feedback = Some((true, "已清除缓存的 OAuth2 访问令牌与刷新令牌".into()));
+            self.mark_dirty(cx);
+            self.persist(cx);
+        }
+        self.push_toast(ToastTone::Info, "已清除 OAuth2 令牌缓存", cx);
+        cx.notify();
+    }
+
+    /// Write a refreshed OAuth token cache back to the editor or collection.
+    fn store_refreshed_oauth(&mut self, auth: &AuthData, cx: &App) {
+        if self.auth_kind == AuthKind::Inherit {
+            if let Some(cid) = self.active_collection().map(|c| c.id.clone()) {
+                if let Some(col) = self.collections.iter_mut().find(|c| c.id == cid) {
+                    col.auth.oauth_access_token = auth.oauth_access_token.clone();
+                    col.auth.oauth_refresh_token = auth.oauth_refresh_token.clone();
+                    col.auth.oauth_expires_at_ms = auth.oauth_expires_at_ms;
+                }
+            }
+        } else {
+            self.oauth_access_token = auth.oauth_access_token.clone();
+            self.oauth_refresh_token = auth.oauth_refresh_token.clone();
+            self.oauth_expires_at_ms = auth.oauth_expires_at_ms;
+        }
+        let _ = cx;
     }
 
     pub fn toggle_follow_redirects(&mut self, cx: &mut Context<Self>) {
@@ -3511,7 +3711,51 @@ impl ApilogueApp {
             api_key_name: self.auth_key_name_input.read(cx).value().to_string(),
             api_key_value: self.auth_key_value_input.read(cx).value().to_string(),
             api_key_in: self.auth_location.id().to_string(),
+            oauth_token_url: self.oauth_token_url_input.read(cx).value().to_string(),
+            oauth_client_id: self.oauth_client_id_input.read(cx).value().to_string(),
+            oauth_client_secret: self.oauth_client_secret_input.read(cx).value().to_string(),
+            oauth_scope: self.oauth_scope_input.read(cx).value().to_string(),
+            oauth_access_token: self.oauth_access_token.clone(),
+            oauth_refresh_token: self.oauth_refresh_token.clone(),
+            oauth_expires_at_ms: self.oauth_expires_at_ms,
         }
+    }
+
+    /// Load an `AuthData` snapshot (including OAuth 2.0 fields + cache) into
+    /// the editor auth inputs and cached token state.
+    fn set_editor_auth_from_data(
+        &mut self,
+        auth: &AuthData,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.auth_kind = AuthKind::from_id(&auth.kind);
+        self.auth_location = AuthLocation::from_id(&auth.api_key_in);
+        self.auth_token_input
+            .update(cx, |s, cx| s.set_value(auth.token.clone(), window, cx));
+        self.auth_user_input
+            .update(cx, |s, cx| s.set_value(auth.username.clone(), window, cx));
+        self.auth_pass_input
+            .update(cx, |s, cx| s.set_value(auth.password.clone(), window, cx));
+        self.auth_key_name_input
+            .update(cx, |s, cx| s.set_value(auth.api_key_name.clone(), window, cx));
+        self.auth_key_value_input
+            .update(cx, |s, cx| s.set_value(auth.api_key_value.clone(), window, cx));
+        self.oauth_token_url_input.update(cx, |s, cx| {
+            s.set_value(auth.oauth_token_url.clone(), window, cx)
+        });
+        self.oauth_client_id_input.update(cx, |s, cx| {
+            s.set_value(auth.oauth_client_id.clone(), window, cx)
+        });
+        self.oauth_client_secret_input.update(cx, |s, cx| {
+            s.set_value(auth.oauth_client_secret.clone(), window, cx)
+        });
+        self.oauth_scope_input
+            .update(cx, |s, cx| s.set_value(auth.oauth_scope.clone(), window, cx));
+        self.oauth_access_token = auth.oauth_access_token.clone();
+        self.oauth_refresh_token = auth.oauth_refresh_token.clone();
+        self.oauth_expires_at_ms = auth.oauth_expires_at_ms;
+        self.oauth_feedback = None;
     }
 
     /// Auth that will actually be applied for the active editor request:
@@ -3629,18 +3873,8 @@ impl ApilogueApp {
             .update(cx, |s, cx| s.set_value(req.test_script.clone(), window, cx));
         self.description_input
             .update(cx, |s, cx| s.set_value(req.description.clone(), window, cx));
-        self.auth_kind = AuthKind::from_id(&req.auth.kind);
-        self.auth_location = AuthLocation::from_id(&req.auth.api_key_in);
-        self.auth_token_input
-            .update(cx, |s, cx| s.set_value(req.auth.token.clone(), window, cx));
-        self.auth_user_input
-            .update(cx, |s, cx| s.set_value(req.auth.username.clone(), window, cx));
-        self.auth_pass_input
-            .update(cx, |s, cx| s.set_value(req.auth.password.clone(), window, cx));
-        self.auth_key_name_input
-            .update(cx, |s, cx| s.set_value(req.auth.api_key_name.clone(), window, cx));
-        self.auth_key_value_input
-            .update(cx, |s, cx| s.set_value(req.auth.api_key_value.clone(), window, cx));
+        let req_auth = req.auth.clone();
+        self.set_editor_auth_from_data(&req_auth, window, cx);
         let timeout_ms = req.timeout_ms.max(1);
         self.timeout_ms = timeout_ms;
         self.timeout_input
@@ -4123,6 +4357,22 @@ impl ApilogueApp {
         self.collection_auth_key_value_input.update(cx, |s, cx| {
             s.set_value(collection_auth.api_key_value.clone(), window, cx)
         });
+        self.collection_oauth_token_url_input.update(cx, |s, cx| {
+            s.set_value(collection_auth.oauth_token_url.clone(), window, cx)
+        });
+        self.collection_oauth_client_id_input.update(cx, |s, cx| {
+            s.set_value(collection_auth.oauth_client_id.clone(), window, cx)
+        });
+        self.collection_oauth_client_secret_input.update(cx, |s, cx| {
+            s.set_value(collection_auth.oauth_client_secret.clone(), window, cx)
+        });
+        self.collection_oauth_scope_input.update(cx, |s, cx| {
+            s.set_value(collection_auth.oauth_scope.clone(), window, cx)
+        });
+        self.collection_oauth_access_token = collection_auth.oauth_access_token.clone();
+        self.collection_oauth_refresh_token = collection_auth.oauth_refresh_token.clone();
+        self.collection_oauth_expires_at_ms = collection_auth.oauth_expires_at_ms;
+        self.oauth_feedback = None;
         self.rebuild_collection_var_rows(&col.variables, window, cx);
     }
 
@@ -4302,7 +4552,87 @@ impl ApilogueApp {
             return;
         }
         self.collection_auth_kind = kind;
+        self.oauth_feedback = None;
         cx.notify();
+    }
+
+    /// SEC-06: fetch a token for the collection-level OAuth2 config in the
+    /// collection configuration modal.
+    pub fn fetch_collection_oauth_token(&mut self, cx: &mut Context<Self>) {
+        let mut auth = AuthData {
+            kind: AuthKind::OAuth2.id().to_string(),
+            oauth_token_url: self
+                .collection_oauth_token_url_input
+                .read(cx)
+                .value()
+                .to_string(),
+            oauth_client_id: self
+                .collection_oauth_client_id_input
+                .read(cx)
+                .value()
+                .to_string(),
+            oauth_client_secret: self
+                .collection_oauth_client_secret_input
+                .read(cx)
+                .value()
+                .to_string(),
+            oauth_scope: self.collection_oauth_scope_input.read(cx).value().to_string(),
+            oauth_access_token: self.collection_oauth_access_token.clone(),
+            oauth_refresh_token: self.collection_oauth_refresh_token.clone(),
+            oauth_expires_at_ms: self.collection_oauth_expires_at_ms,
+            ..AuthData::default()
+        };
+        let vars = self.variable_map_for(self.collected_target_collection().as_deref(), cx);
+        let now_ms = now_unix_ms() as u64;
+        match fetch_oauth_token_for(&mut auth, &vars, now_ms) {
+            Ok(()) => {
+                self.collection_oauth_access_token = auth.oauth_access_token.clone();
+                self.collection_oauth_refresh_token = auth.oauth_refresh_token.clone();
+                self.collection_oauth_expires_at_ms = auth.oauth_expires_at_ms;
+                self.oauth_feedback = Some((
+                    true,
+                    oauth_token_status_text(&self.collection_oauth_access_token, self.collection_oauth_expires_at_ms),
+                ));
+                if let Some(col) = self.collected_target_collection().and_then(|cid| {
+                    self.collections.iter_mut().find(|c| c.id == cid)
+                }) {
+                    col.auth.oauth_access_token = auth.oauth_access_token;
+                    col.auth.oauth_refresh_token = auth.oauth_refresh_token;
+                    col.auth.oauth_expires_at_ms = auth.oauth_expires_at_ms;
+                }
+                self.push_toast(ToastTone::Success, "已获取 OAuth2 令牌", cx);
+            }
+            Err(err) => {
+                self.oauth_feedback = Some((false, format!("获取 OAuth2 令牌失败：{err}")));
+                self.push_toast(ToastTone::Error, "获取 OAuth2 令牌失败", cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// SEC-06: clear the cached OAuth2 tokens for the collection config.
+    pub fn clear_collection_oauth_token(&mut self, cx: &mut Context<Self>) {
+        self.collection_oauth_access_token.clear();
+        self.collection_oauth_refresh_token.clear();
+        self.collection_oauth_expires_at_ms = 0;
+        if let Some(col) = self.collected_target_collection().and_then(|cid| {
+            self.collections.iter_mut().find(|c| c.id == cid)
+        }) {
+            col.auth.oauth_access_token.clear();
+            col.auth.oauth_refresh_token.clear();
+            col.auth.oauth_expires_at_ms = 0;
+        }
+        self.oauth_feedback = Some((true, "已清除缓存的 OAuth2 访问令牌与刷新令牌".into()));
+        self.push_toast(ToastTone::Info, "已清除 OAuth2 令牌缓存", cx);
+        cx.notify();
+    }
+
+    /// Collection id targeted by the open collection config modal.
+    fn collected_target_collection(&self) -> Option<String> {
+        match &self.script_target {
+            Some(ScriptTarget::Collection(id)) => Some(id.clone()),
+            _ => None,
+        }
     }
 
     pub fn set_collection_auth_location(
@@ -4430,6 +4760,29 @@ impl ApilogueApp {
                         .value()
                         .to_string(),
                     api_key_in: self.collection_auth_location.id().to_string(),
+                    oauth_token_url: self
+                        .collection_oauth_token_url_input
+                        .read(cx)
+                        .value()
+                        .to_string(),
+                    oauth_client_id: self
+                        .collection_oauth_client_id_input
+                        .read(cx)
+                        .value()
+                        .to_string(),
+                    oauth_client_secret: self
+                        .collection_oauth_client_secret_input
+                        .read(cx)
+                        .value()
+                        .to_string(),
+                    oauth_scope: self
+                        .collection_oauth_scope_input
+                        .read(cx)
+                        .value()
+                        .to_string(),
+                    oauth_access_token: self.collection_oauth_access_token.clone(),
+                    oauth_refresh_token: self.collection_oauth_refresh_token.clone(),
+                    oauth_expires_at_ms: self.collection_oauth_expires_at_ms,
                 };
                 let variables = self.current_collection_variables(cx);
                 if let Some(col) = self.collections.iter_mut().find(|c| c.id == cid) {
@@ -5608,8 +5961,8 @@ impl ApilogueApp {
         let auth_location = AuthLocation::from_id(&auth.api_key_in);
         match AuthKind::from_id(&auth.kind) {
             AuthKind::None | AuthKind::Inherit => {}
-            AuthKind::Bearer => {
-                let token = auth.token.trim().to_string();
+            AuthKind::Bearer | AuthKind::OAuth2 => {
+                let token = auth_applied_token(&auth).trim().to_string();
                 if !token.is_empty() && !header_exists(&headers, "authorization") {
                     headers.push(KeyValue::new("Authorization", format!("Bearer {token}")));
                 }
@@ -5954,18 +6307,7 @@ impl ApilogueApp {
             .update(cx, |s, cx| s.set_value(binary_path, window, cx));
         self.rebuild_form_rows(&form_fields, window, cx);
         let auth = pasted_auth(parsed);
-        self.auth_kind = AuthKind::from_id(&auth.kind);
-        self.auth_location = AuthLocation::from_id(&auth.api_key_in);
-        self.auth_token_input
-            .update(cx, |s, cx| s.set_value(auth.token.clone(), window, cx));
-        self.auth_user_input
-            .update(cx, |s, cx| s.set_value(auth.username.clone(), window, cx));
-        self.auth_pass_input
-            .update(cx, |s, cx| s.set_value(auth.password.clone(), window, cx));
-        self.auth_key_name_input
-            .update(cx, |s, cx| s.set_value(auth.api_key_name.clone(), window, cx));
-        self.auth_key_value_input
-            .update(cx, |s, cx| s.set_value(auth.api_key_value.clone(), window, cx));
+        self.set_editor_auth_from_data(&auth, window, cx);
         if let Some(ms) = parsed.timeout_ms {
             let ms = ms.max(1);
             self.timeout_ms = ms;
@@ -8581,15 +8923,7 @@ impl ApilogueApp {
             binary_path: self.binary_path_input.read(cx).value().to_string(),
             pre_request_script: self.pre_script_input.read(cx).value().to_string(),
             test_script: self.test_script_input.read(cx).value().to_string(),
-            auth: AuthData {
-                kind: self.auth_kind.id().to_string(),
-                token: self.auth_token_input.read(cx).value().to_string(),
-                username: self.auth_user_input.read(cx).value().to_string(),
-                password: self.auth_pass_input.read(cx).value().to_string(),
-                api_key_name: self.auth_key_name_input.read(cx).value().to_string(),
-                api_key_value: self.auth_key_value_input.read(cx).value().to_string(),
-                api_key_in: self.auth_location.id().to_string(),
-            },
+            auth: self.editor_auth_data(cx),
             timeout_ms,
             follow_redirects: self.follow_redirects,
             max_redirects: self.max_redirects_setting(cx).0,
@@ -8691,23 +9025,8 @@ impl ApilogueApp {
             self.test_script_input.update(cx, |s, cx| {
                 s.set_value(snapshot.test_script.clone(), window, cx)
             });
-            self.auth_kind = AuthKind::from_id(&snapshot.auth.kind);
-            self.auth_location = AuthLocation::from_id(&snapshot.auth.api_key_in);
-            self.auth_token_input.update(cx, |s, cx| {
-                s.set_value(snapshot.auth.token.clone(), window, cx)
-            });
-            self.auth_user_input.update(cx, |s, cx| {
-                s.set_value(snapshot.auth.username.clone(), window, cx)
-            });
-            self.auth_pass_input.update(cx, |s, cx| {
-                s.set_value(snapshot.auth.password.clone(), window, cx)
-            });
-            self.auth_key_name_input.update(cx, |s, cx| {
-                s.set_value(snapshot.auth.api_key_name.clone(), window, cx)
-            });
-            self.auth_key_value_input.update(cx, |s, cx| {
-                s.set_value(snapshot.auth.api_key_value.clone(), window, cx)
-            });
+            let snapshot_auth = snapshot.auth.clone();
+            self.set_editor_auth_from_data(&snapshot_auth, window, cx);
             self.timeout_ms = snapshot.timeout_ms.max(1);
             let timeout_text = self.timeout_ms.to_string();
             self.timeout_input
@@ -11319,15 +11638,7 @@ impl ApilogueApp {
             active_environment: self.active_environment.clone(),
             environments,
             globals,
-            auth: AuthData {
-                kind: self.auth_kind.id().to_string(),
-                token: self.auth_token_input.read(cx).value().to_string(),
-                username: self.auth_user_input.read(cx).value().to_string(),
-                password: self.auth_pass_input.read(cx).value().to_string(),
-                api_key_name: self.auth_key_name_input.read(cx).value().to_string(),
-                api_key_value: self.auth_key_value_input.read(cx).value().to_string(),
-                api_key_in: self.auth_location.id().to_string(),
-            },
+            auth: self.editor_auth_data(cx),
             timeout_ms: self.timeout_setting(cx).0,
             follow_redirects: self.follow_redirects,
             max_redirects: self.max_redirects_setting(cx).0,
@@ -11555,15 +11866,7 @@ impl ApilogueApp {
             pre_request_script: self.pre_script_input.read(cx).value().to_string(),
             test_script: self.test_script_input.read(cx).value().to_string(),
             description: self.description_input.read(cx).value().to_string(),
-            auth: AuthData {
-                kind: self.auth_kind.id().to_string(),
-                token: self.auth_token_input.read(cx).value().to_string(),
-                username: self.auth_user_input.read(cx).value().to_string(),
-                password: self.auth_pass_input.read(cx).value().to_string(),
-                api_key_name: self.auth_key_name_input.read(cx).value().to_string(),
-                api_key_value: self.auth_key_value_input.read(cx).value().to_string(),
-                api_key_in: self.auth_location.id().to_string(),
-            },
+            auth: self.editor_auth_data(cx),
             timeout_ms: self.timeout_setting(cx).0,
             follow_redirects: self.follow_redirects,
             max_redirects: self.max_redirects_setting(cx).0,
@@ -13053,7 +13356,7 @@ impl ApilogueApp {
             &mut spec,
             AuthKind::from_id(&effective_auth.kind),
             AuthLocation::from_id(&effective_auth.api_key_in),
-            &effective_auth.token,
+            auth_applied_token(&effective_auth),
             &effective_auth.username,
             &effective_auth.password,
             &effective_auth.api_key_name,
@@ -13354,12 +13657,57 @@ impl ApilogueApp {
         }
         let path_values = self.current_path_values(cx);
         spec.url = substitute_request_path_vars(&raw_url, &path_values, &vars, &mut pre_warnings);
-        let effective_auth = self.effective_editor_auth(cx);
+        let mut effective_auth = self.effective_editor_auth(cx);
+        // SEC-06: refresh expired / missing OAuth2 tokens automatically before
+        // applying the Authorization header.
+        if AuthKind::from_id(&effective_auth.kind) == AuthKind::OAuth2 {
+            let now_ms = now_unix_ms() as u64;
+            if apilogue_core::oauth_token_needs_refresh(
+                &effective_auth.oauth_access_token,
+                effective_auth.oauth_expires_at_ms,
+                now_ms,
+            ) {
+                match fetch_oauth_token_for(&mut effective_auth, &vars, now_ms) {
+                    Ok(()) => {
+                        self.store_refreshed_oauth(&effective_auth, cx);
+                        self.oauth_feedback = Some((
+                            true,
+                            format!(
+                                "已自动刷新 OAuth2 令牌：{}",
+                                oauth_token_status_text(
+                                    &effective_auth.oauth_access_token,
+                                    effective_auth.oauth_expires_at_ms
+                                )
+                            ),
+                        ));
+                        self.persist(cx);
+                    }
+                    Err(err) => {
+                        let message = format!("OAuth2 Token 获取失败：{err}");
+                        self.oauth_feedback = Some((false, message.clone()));
+                        self.warnings = pre_warnings;
+                        let method_str = self.method.as_str().to_string();
+                        self.push_history(
+                            method_str,
+                            raw_url,
+                            None,
+                            None,
+                            false,
+                            Some(history_request.clone()),
+                        );
+                        self.response = ResponseState::Error(message);
+                        self.persist(cx);
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+        }
         apply_auth(
             &mut spec,
             AuthKind::from_id(&effective_auth.kind),
             AuthLocation::from_id(&effective_auth.api_key_in),
-            &effective_auth.token,
+            auth_applied_token(&effective_auth),
             &effective_auth.username,
             &effective_auth.password,
             &effective_auth.api_key_name,
@@ -17058,6 +17406,12 @@ fn auth_reference_texts(auth: &AuthData) -> Vec<&str> {
         AuthKind::Bearer => vec![auth.token.as_str()],
         AuthKind::Basic => vec![auth.username.as_str(), auth.password.as_str()],
         AuthKind::ApiKey => vec![auth.api_key_name.as_str(), auth.api_key_value.as_str()],
+        AuthKind::OAuth2 => vec![
+            auth.oauth_token_url.as_str(),
+            auth.oauth_client_id.as_str(),
+            auth.oauth_client_secret.as_str(),
+            auth.oauth_scope.as_str(),
+        ],
         AuthKind::None | AuthKind::Inherit => Vec::new(),
     }
 }
@@ -17192,6 +17546,17 @@ pub fn describe_auth(auth: &AuthData) -> String {
                 "API Key".to_string()
             } else {
                 format!("API Key（{name}）")
+            }
+        }
+        AuthKind::OAuth2 => {
+            if auth.oauth_access_token.trim().is_empty() {
+                "OAuth2（未获取令牌）".to_string()
+            } else if auth.oauth_expires_at_ms > 0
+                && now_unix_ms() as u64 + 30_000 >= auth.oauth_expires_at_ms
+            {
+                "OAuth2（令牌已过期）".to_string()
+            } else {
+                "OAuth2（已缓存令牌）".to_string()
             }
         }
         AuthKind::None | AuthKind::Inherit => "无授权".to_string(),
@@ -17506,7 +17871,7 @@ fn build_snippet_request(
         &mut spec,
         AuthKind::from_id(&auth.kind),
         AuthLocation::from_id(&auth.api_key_in),
-        &auth.token,
+        auth_applied_token(auth),
         &auth.username,
         &auth.password,
         &auth.api_key_name,
@@ -17806,7 +18171,7 @@ fn execute_runner_request(
         &mut spec,
         AuthKind::from_id(&auth.kind),
         AuthLocation::from_id(&auth.api_key_in),
-        &auth.token,
+        auth_applied_token(auth),
         &auth.username,
         &auth.password,
         &auth.api_key_name,
@@ -18131,7 +18496,14 @@ pub fn curl_request_contains_credentials(request: &apilogue_core::CurlRequest) -
 }
 
 fn auth_data_has_literal_credentials(auth: &AuthData) -> bool {
-    [&auth.token, &auth.password, &auth.api_key_value]
+    [
+        &auth.token,
+        &auth.password,
+        &auth.api_key_value,
+        &auth.oauth_client_secret,
+        &auth.oauth_access_token,
+        &auth.oauth_refresh_token,
+    ]
         .iter()
         .any(|v| {
             let t = v.trim();
@@ -18283,6 +18655,9 @@ fn redact_auth_for_export(auth: &mut AuthData) -> bool {
         &mut auth.token,
         &mut auth.password,
         &mut auth.api_key_value,
+        &mut auth.oauth_client_secret,
+        &mut auth.oauth_access_token,
+        &mut auth.oauth_refresh_token,
     ] {
         let next = redact_secret_text_for_export(field);
         if next != *field {
@@ -22974,6 +23349,77 @@ mod tests {
     }
 
     #[test]
+    fn oauth2_apply_auth_uses_access_token_and_warns_when_empty() {
+        use super::{apply_auth, AuthKind, AuthLocation};
+        use apilogue_core::{KeyValue, Method, RequestSpec};
+        use std::collections::BTreeMap;
+
+        let vars = BTreeMap::new();
+        assert_eq!(AuthKind::from_id("oauth2"), AuthKind::OAuth2);
+        assert_eq!(AuthKind::from_id("oauth"), AuthKind::OAuth2);
+        assert_eq!(AuthKind::OAuth2.id(), "oauth2");
+        assert_eq!(AuthKind::OAuth2.badge(), Some("OAuth2"));
+
+        let mut spec = RequestSpec::new(Method::Get, "https://api.example.com/me");
+        spec.headers.clear();
+        let mut warnings = Vec::new();
+        apply_auth(
+            &mut spec,
+            AuthKind::OAuth2,
+            AuthLocation::Header,
+            "tok-123",
+            "",
+            "",
+            "",
+            "",
+            &vars,
+            &mut warnings,
+        );
+        assert!(warnings.is_empty());
+        assert_eq!(
+            spec.headers,
+            vec![KeyValue::new("Authorization", "Bearer tok-123")]
+        );
+
+        let mut spec = RequestSpec::new(Method::Get, "https://api.example.com/me");
+        spec.headers.clear();
+        let mut warnings = Vec::new();
+        apply_auth(
+            &mut spec,
+            AuthKind::OAuth2,
+            AuthLocation::Header,
+            "",
+            "",
+            "",
+            "",
+            "",
+            &vars,
+            &mut warnings,
+        );
+        assert!(spec.headers.is_empty());
+        assert!(warnings.iter().any(|w| w.contains("OAuth2 访问令牌为空")));
+
+        let mut spec = RequestSpec::new(Method::Get, "https://api.example.com/me");
+        spec.headers = vec![KeyValue::new("Authorization", "Token manual")];
+        let mut warnings = Vec::new();
+        apply_auth(
+            &mut spec,
+            AuthKind::OAuth2,
+            AuthLocation::Header,
+            "tok-123",
+            "",
+            "",
+            "",
+            "",
+            &vars,
+            &mut warnings,
+        );
+        assert_eq!(spec.headers.len(), 1);
+        assert_eq!(spec.headers[0].value, "Token manual");
+        assert!(warnings.iter().any(|w| w.contains("Authorization")));
+    }
+
+    #[test]
     fn history_redaction_strips_body_only_for_sensitive_headers_when_enabled() {
         use super::redact_history_request;
         use apilogue_storage::{FormFieldData, RequestData};
@@ -23825,6 +24271,89 @@ fn resolve_field(
     (resolved.text, complete)
 }
 
+/// Token value used when applying `auth` onto a request (SEC-06): OAuth2 uses
+/// the cached access token while other kinds use the standard token field.
+fn auth_applied_token(auth: &AuthData) -> &str {
+    if AuthKind::from_id(&auth.kind) == AuthKind::OAuth2 {
+        &auth.oauth_access_token
+    } else {
+        &auth.token
+    }
+}
+
+/// Human-readable cache state for the OAuth2 token panel.
+pub fn oauth_token_status_text(access_token: &str, expires_at_ms: u64) -> String {
+    if access_token.trim().is_empty() {
+        return "OAuth2 尚未获取访问令牌；发送前或点击「获取 Token」会自动获取".into();
+    }
+    if expires_at_ms == 0 {
+        return "已缓存访问令牌（服务端未返回有效期）".into();
+    }
+    let now_ms = now_unix_ms() as u64;
+    if now_ms.saturating_add(30_000) >= expires_at_ms {
+        format!(
+            "访问令牌已过期（有效期至 {} UTC），发送请求时会自动刷新",
+            format_backup_stamp(expires_at_ms)
+        )
+    } else {
+        format!(
+            "已缓存访问令牌 · 有效期至 {} UTC",
+            format_backup_stamp(expires_at_ms)
+        )
+    }
+}
+
+/// SEC-06: request a new OAuth2 access token (client_credentials or
+/// refresh_token grant) using the blocking HTTP transport and update `auth`.
+fn fetch_oauth_token_for(
+    auth: &mut AuthData,
+    vars: &BTreeMap<String, String>,
+    now_ms: u64,
+) -> Result<(), String> {
+    let token_url = apilogue_core::resolve_template(auth.oauth_token_url.trim(), vars).text;
+    let client_id =
+        apilogue_core::resolve_template(auth.oauth_client_id.trim(), vars).text;
+    let client_secret =
+        apilogue_core::resolve_template(auth.oauth_client_secret.trim(), vars).text;
+    let scope = apilogue_core::resolve_template(auth.oauth_scope.trim(), vars).text;
+    let request = apilogue_core::build_oauth_token_request(
+        &token_url,
+        &client_id,
+        &client_secret,
+        &scope,
+        &auth.oauth_refresh_token,
+        &auth.oauth_access_token,
+        auth.oauth_expires_at_ms,
+        now_ms,
+    )?;
+    let mut spec = RequestSpec::new(Method::Post, request.url.clone());
+    spec.headers = vec![
+        KeyValue::new("Accept", "application/json"),
+        KeyValue::new("Content-Type", "application/x-www-form-urlencoded"),
+    ];
+    spec.body = Some(apilogue_core::Body::Raw {
+        content_type: "application/x-www-form-urlencoded".into(),
+        content: request.body.clone(),
+    });
+    spec.timeout_ms = Some(15_000);
+    spec.follow_redirects = true;
+    let (prepared, _) = apilogue_core::prepare(&spec, &BTreeMap::new())
+        .map_err(|err| format!("构造 Token 请求失败：{err}"))?;
+    let response = apilogue_http::send(&prepared)
+        .map_err(|err| format!("请求 Token 端点失败：{err}"))?;
+    let data = apilogue_core::parse_oauth_token_response(
+        response.status,
+        &response.body_text,
+        now_ms,
+    )?;
+    auth.oauth_access_token = data.access_token;
+    if let Some(refresh_token) = data.refresh_token {
+        auth.oauth_refresh_token = refresh_token;
+    }
+    auth.oauth_expires_at_ms = data.expires_at_ms.unwrap_or(0);
+    Ok(())
+}
+
 /// Apply the Authorization tab configuration onto the request spec.
 /// Existing manual `Authorization` headers take precedence (with a warning).
 #[allow(clippy::too_many_arguments)]
@@ -23872,6 +24401,23 @@ fn apply_auth(
             } else {
                 spec.headers
                     .push(KeyValue::new("Authorization", format!("Basic {encoded}")));
+            }
+        }
+        AuthKind::OAuth2 => {
+            let (token, complete) =
+                resolve_field(token, "OAuth2 访问令牌", vars, warnings);
+            if !complete {
+                warnings.push("OAuth2 访问令牌存在未定义变量，未添加 Authorization".into());
+                return;
+            }
+            let token = token.trim();
+            if token.is_empty() {
+                warnings.push("OAuth2 访问令牌为空，请先在「授权」标签获取 Token".into());
+            } else if has_header(&spec.headers, "authorization") {
+                warnings.push("Headers 中已存在 Authorization，本次未应用授权配置".into());
+            } else {
+                spec.headers
+                    .push(KeyValue::new("Authorization", format!("Bearer {token}")));
             }
         }
         AuthKind::ApiKey => {

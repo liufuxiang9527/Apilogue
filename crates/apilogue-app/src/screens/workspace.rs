@@ -4,8 +4,8 @@ use crate::app::{
     charset_key_label, collection_matches_filter, describe_auth, env_viewer_value,
     environment_variable_counts, favorite_first_order, folder_matches_filter,
     format_raw_headers, hex_dump, history_matches, html_preview_text, json_path_child,
-    locate_response_match, redact_sensitive_url, request_matches_filter,
-    response_search_analysis, ApilogueApp,
+    locate_response_match, oauth_token_status_text, redact_sensitive_url,
+    request_matches_filter, response_search_analysis, ApilogueApp,
     AuthKind, AuthLocation, BodyMode, CollectionModalTab, ContextMenuTarget, DragItem,
     MainScreen, RESPONSE_CHARSET_OPTIONS, PendingAction, RenameTarget, RequestBodyKind,
     RequestHttpVersion, RequestTab, ResponseFieldCopy, ResponseState, ResponseTab,
@@ -3744,6 +3744,7 @@ fn auth_kind_chip(
         AuthKind::Bearer => "auth-bearer",
         AuthKind::Basic => "auth-basic",
         AuthKind::ApiKey => "auth-apikey",
+        AuthKind::OAuth2 => "auth-oauth2",
         AuthKind::Inherit => "auth-inherit",
     };
     let base = row()
@@ -3815,7 +3816,8 @@ fn auth_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::None, "无授权"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::Bearer, "Bearer Token"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::Basic, "Basic Auth"))
-                .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::ApiKey, "API Key")),
+                .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::ApiKey, "API Key"))
+                .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::OAuth2, "OAuth 2.0")),
         );
 
     match app.auth_kind {
@@ -3974,6 +3976,122 @@ fn auth_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                     &t,
                     "支持 {{变量}}；Header 方式追加到请求头，Query 方式追加到 URL 查询参数；若 Headers 中已存在同名头则跳过并提示。",
                 ));
+        }
+        AuthKind::OAuth2 => {
+            let status = oauth_token_status_text(&app.oauth_access_token, app.oauth_expires_at_ms);
+            form = form
+                .child(
+                    col()
+                        .gap(px(6.))
+                        .child(field_label(&t, "Token 端点 URL"))
+                        .child(
+                            div()
+                                .w(px(520.))
+                                .max_w(px(520.))
+                                .child(form_input(&app.oauth_token_url_input, &t, true)),
+                        ),
+                )
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Client ID"))
+                                .child(form_input(&app.oauth_client_id_input, &t, true)),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Client Secret"))
+                                .child(form_input(&app.oauth_client_secret_input, &t, true)),
+                        ),
+                )
+                .child(
+                    col()
+                        .gap(px(6.))
+                        .child(field_label(&t, "Scope（可选）"))
+                        .child(form_input(&app.oauth_scope_input, &t, true)),
+                )
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(10.))
+                        .px(px(12.))
+                        .py(px(10.))
+                        .rounded(px(9.))
+                        .bg(t.panel)
+                        .border_1()
+                        .border_color(t.line)
+                        .child(icon(Ic::Lock, t.accent_text, 15.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(8.))
+                                .child(semibold("令牌缓存（加密保存在 state.json）", 12., t.text_2))
+                                .child(paragraph(status, 11., t.text_muted))
+                                .child(
+                                    row()
+                                        .gap(px(8.))
+                                        .child(
+                                            button(
+                                                &t,
+                                                BtnKind::Soft,
+                                                Some(Ic::Refresh),
+                                                "获取 Token",
+                                                30.,
+                                                true,
+                                            )
+                                            .id("req-oauth-fetch")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.fetch_oauth_token(cx)
+                                            })),
+                                        )
+                                        .child(
+                                            button(
+                                                &t,
+                                                BtnKind::Secondary,
+                                                Some(Ic::Trash),
+                                                "清除令牌",
+                                                30.,
+                                                true,
+                                            )
+                                            .id("req-oauth-clear")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.clear_oauth_token(cx)
+                                            })),
+                                        ),
+                                ),
+                        ),
+                )
+                .child(hint_text(
+                    &t,
+                    "支持 {{变量}}；有刷新令牌且访问令牌为空 / 过期时使用 refresh_token 授权，否则使用 client_credentials；发送请求时发现访问令牌为空或将在 30 秒内过期会自动刷新；若 Headers 中已包含 Authorization 则跳过授权配置并提示。",
+                ));
+            if let Some((ok, msg)) = &app.oauth_feedback {
+                let fg = if *ok { t.ok_text } else { t.danger_text };
+                form = form.child(
+                    row()
+                        .items_start()
+                        .gap(px(7.))
+                        .p(px(9.))
+                        .rounded(px(8.))
+                        .bg(if *ok { t.ok_soft } else { t.danger_soft })
+                        .child(icon(if *ok { Ic::Check } else { Ic::Alert }, fg, 12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(paragraph(msg.clone(), 11., fg)),
+                        ),
+                );
+            }
         }
     }
 
@@ -8793,7 +8911,8 @@ fn collection_auth_pane(
                 .child(kind_chip(AuthKind::None, "无授权"))
                 .child(kind_chip(AuthKind::Bearer, "Bearer Token"))
                 .child(kind_chip(AuthKind::Basic, "Basic Auth"))
-                .child(kind_chip(AuthKind::ApiKey, "API Key")),
+                .child(kind_chip(AuthKind::ApiKey, "API Key"))
+                .child(kind_chip(AuthKind::OAuth2, "OAuth 2.0")),
         );
 
     match app.collection_auth_kind {
@@ -8883,6 +9002,124 @@ fn collection_auth_pane(
                     &t,
                     "支持 {{变量}}；Header 方式追加到请求头，Query 方式追加到 URL 查询参数。",
                 ));
+        }
+        AuthKind::OAuth2 => {
+            let status = oauth_token_status_text(
+                &app.collection_oauth_access_token,
+                app.collection_oauth_expires_at_ms,
+            );
+            form = form
+                .child(
+                    col()
+                        .gap(px(6.))
+                        .child(field_label(&t, "Token 端点 URL"))
+                        .child(form_input(&app.collection_oauth_token_url_input, &t, true)),
+                )
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Client ID"))
+                                .child(form_input(&app.collection_oauth_client_id_input, &t, true)),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Client Secret"))
+                                .child(form_input(
+                                    &app.collection_oauth_client_secret_input,
+                                    &t,
+                                    true,
+                                )),
+                        ),
+                )
+                .child(
+                    col()
+                        .gap(px(6.))
+                        .child(field_label(&t, "Scope（可选）"))
+                        .child(form_input(&app.collection_oauth_scope_input, &t, true)),
+                )
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(10.))
+                        .px(px(12.))
+                        .py(px(10.))
+                        .rounded(px(9.))
+                        .bg(t.panel)
+                        .border_1()
+                        .border_color(t.line)
+                        .child(icon(Ic::Lock, t.accent_text, 15.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(8.))
+                                .child(semibold("令牌缓存（加密保存在 state.json）", 12., t.text_2))
+                                .child(paragraph(status, 11., t.text_muted))
+                                .child(
+                                    row()
+                                        .gap(px(8.))
+                                        .child(
+                                            button(
+                                                &t,
+                                                BtnKind::Soft,
+                                                Some(Ic::Refresh),
+                                                "获取 Token",
+                                                30.,
+                                                true,
+                                            )
+                                            .id("cauth-oauth-fetch")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.fetch_collection_oauth_token(cx)
+                                            })),
+                                        )
+                                        .child(
+                                            button(
+                                                &t,
+                                                BtnKind::Secondary,
+                                                Some(Ic::Trash),
+                                                "清除令牌",
+                                                30.,
+                                                true,
+                                            )
+                                            .id("cauth-oauth-clear")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.clear_collection_oauth_token(cx)
+                                            })),
+                                        ),
+                                ),
+                        ),
+                )
+                .child(hint_text(
+                    &t,
+                    "继承集合授权的请求（以及集合运行器）发送时会使用缓存的 OAuth2 访问令牌；令牌为空或过期时，请求发送前自动刷新（提前 30 秒）；集合变量可在 Token URL / Client ID / Scope 中引用。",
+                ));
+            if let Some((ok, msg)) = &app.oauth_feedback {
+                let fg = if *ok { t.ok_text } else { t.danger_text };
+                form = form.child(
+                    row()
+                        .items_start()
+                        .gap(px(7.))
+                        .p(px(9.))
+                        .rounded(px(8.))
+                        .bg(if *ok { t.ok_soft } else { t.danger_soft })
+                        .child(icon(if *ok { Ic::Check } else { Ic::Alert }, fg, 12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(paragraph(msg.clone(), 11., fg)),
+                        ),
+                );
+            }
         }
     }
 
