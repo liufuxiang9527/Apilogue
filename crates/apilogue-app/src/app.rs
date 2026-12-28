@@ -1317,6 +1317,10 @@ pub struct ApilogueApp {
     pub runner_keep_session_variables: bool,
     runner_var_baseline: Option<RunnerVarBaseline>,
     runner_reset_applied_iteration: usize,
+    /// Runner-local variables (`pm.variables`), isolated per iteration and
+    /// never persisted to environment / global / collection variables (RUN-15).
+    runner_local_vars: BTreeMap<String, String>,
+    runner_local_iteration: usize,
     pub runner_run_id: u64,
     pub runner_running_request: Option<String>,
     pub runner_results: Vec<RunResult>,
@@ -2549,6 +2553,8 @@ impl ApilogueApp {
             runner_keep_session_variables: saved_runner.keep_session_variables,
             runner_var_baseline: None,
             runner_reset_applied_iteration: 0,
+            runner_local_vars: BTreeMap::new(),
+            runner_local_iteration: 0,
             runner_run_id: 0,
             runner_running_request: None,
             runner_results: Vec::new(),
@@ -6294,6 +6300,8 @@ impl ApilogueApp {
         self.runner_current_attempt = 1;
         self.runner_var_baseline = Some(self.capture_runner_var_baseline());
         self.runner_reset_applied_iteration = 0;
+        self.runner_local_vars.clear();
+        self.runner_local_iteration = 0;
         self.runner_run_id = self.runner_run_id.wrapping_add(1);
         self.runner_iterations = iterations;
         self.runner_total = iterations * collection.requests.len();
@@ -6512,6 +6520,11 @@ impl ApilogueApp {
             self.runner_status = RunnerStatus::Stopped;
             return;
         }
+        // RUN-15: `pm.variables` local scope is isolated per iteration.
+        if self.runner_local_iteration != self.runner_iteration {
+            self.runner_local_iteration = self.runner_iteration;
+            self.runner_local_vars.clear();
+        }
         // RUN-04: reset script-modified variables once at the start of each new
         // iteration.
         if self.runner_reset_variables
@@ -6545,6 +6558,11 @@ impl ApilogueApp {
         for (key, value) in &iteration_data {
             vars.insert(key.clone(), value.clone());
         }
+        // RUN-15: local runner variables override env / collection / globals /
+        // iteration data, without persisting them.
+        for (key, value) in &self.runner_local_vars {
+            vars.insert(key.clone(), value.clone());
+        }
         if let Ok(base) = std::env::var("APILOGUE_BASE_URL") {
             let base = base.trim();
             if !base.is_empty() {
@@ -6553,6 +6571,7 @@ impl ApilogueApp {
         }
         let mut script_vars = self.script_variables_for(Some(&collection.id), cx);
         script_vars.iteration_data = iteration_data;
+        script_vars.local = self.runner_local_vars.clone();
         let mutation_cid = collection.id.clone();
         cx.notify();
         let (collection_pre_script, collection_test_script) =
@@ -6592,6 +6611,24 @@ impl ApilogueApp {
                     return;
                 }
                 if !output.mutations.is_empty() {
+                    // RUN-15: track local (`pm.variables`) mutations for the
+                    // rest of this runner iteration without persisting them.
+                    for m in &output.mutations {
+                        if m.scope == "variables" {
+                            let key = m.key.trim().to_string();
+                            if key.is_empty() {
+                                continue;
+                            }
+                            match &m.value {
+                                Some(value) => {
+                                    this.runner_local_vars.insert(key, value.clone());
+                                }
+                                None => {
+                                    this.runner_local_vars.remove(&key);
+                                }
+                            }
+                        }
+                    }
                     this.apply_script_mutations(
                         &output.mutations,
                         Some(&mutation_cid),
@@ -10586,6 +10623,7 @@ impl ApilogueApp {
         let (script_run_timeout_ms, script_timeout_warning) = self.script_timeout_setting(cx);
         let (script_memory_mb, script_memory_warning) = self.script_memory_limit_setting(cx);
         let script_memory_bytes = script_memory_mb as usize * 1024 * 1024;
+        let mut request_local_vars: BTreeMap<String, String> = BTreeMap::new();
         let pre_script = compose_script(&[&collection_pre_script, &request_pre_script]);
         if scripts_enabled && !pre_script.trim().is_empty() {
             let script_req = self.script_request_snapshot(cx);
@@ -10607,6 +10645,22 @@ impl ApilogueApp {
             );
             if let Some(jar) = &outcome.cookie_jar {
                 self.apply_script_cookie_jar(jar);
+            }
+            for m in &outcome.mutations {
+                if m.scope == "variables" {
+                    let key = m.key.trim().to_string();
+                    if key.is_empty() {
+                        continue;
+                    }
+                    match &m.value {
+                        Some(value) => {
+                            request_local_vars.insert(key, value.clone());
+                        }
+                        None => {
+                            request_local_vars.remove(&key);
+                        }
+                    }
+                }
             }
             self.script_logs.extend(outcome.logs);
             self.test_results.extend(outcome.tests);
@@ -10702,6 +10756,11 @@ impl ApilogueApp {
         spec.http_version = self.http_version.id().to_string();
 
         let mut vars = self.variable_map_for(active_cid.as_deref(), cx);
+        // RUN-15: `pm.variables.set` from the pre-request script feeds template
+        // resolution and the Tests script of this request only.
+        for (key, value) in &request_local_vars {
+            vars.insert(key.clone(), value.clone());
+        }
         // Developer/demo override, e.g. point {{base_url}} at a local test server.
         if let Ok(base) = std::env::var("APILOGUE_BASE_URL") {
             let base = base.trim();
@@ -10797,7 +10856,8 @@ impl ApilogueApp {
                                     response_time_ms: data.elapsed_ms as u64,
                                     response_size: data.body_bytes_len,
                                 };
-                                let vars = this.script_variables_for(script_cid.as_deref(), cx);
+                                let mut vars = this.script_variables_for(script_cid.as_deref(), cx);
+                                vars.local = request_local_vars.clone();
                                 let mut script_options = script_options_for_jar(
                                     &this.cookies,
                                     this.cookie_jar_enabled,
@@ -11760,14 +11820,20 @@ fn apply_mutations_to_maps(
             "environment" => match &m.value {
                 Some(value) => {
                     script_vars.environment.insert(key.clone(), value.clone());
-                    vars.insert(key, value.clone());
+                    if !script_vars.local.contains_key(&key) {
+                        vars.insert(key, value.clone());
+                    }
                 }
                 None => {
                     script_vars.environment.remove(&key);
-                    if let Some(value) = script_vars.collection.get(&key) {
+                    if script_vars.local.contains_key(&key) {
+                        // Local scope still wins.
+                    } else if let Some(value) = script_vars.collection.get(&key) {
                         vars.insert(key, value.clone());
                     } else if let Some(global) = script_vars.globals.get(&key) {
                         vars.insert(key, global.clone());
+                    } else if let Some(data) = script_vars.iteration_data.get(&key) {
+                        vars.insert(key, data.clone());
                     } else {
                         vars.remove(&key);
                     }
@@ -11776,15 +11842,21 @@ fn apply_mutations_to_maps(
             "collection" => match &m.value {
                 Some(value) => {
                     script_vars.collection.insert(key.clone(), value.clone());
-                    if !script_vars.environment.contains_key(&key) {
+                    if !script_vars.environment.contains_key(&key)
+                        && !script_vars.local.contains_key(&key)
+                    {
                         vars.insert(key, value.clone());
                     }
                 }
                 None => {
                     script_vars.collection.remove(&key);
-                    if !script_vars.environment.contains_key(&key) {
+                    if !script_vars.environment.contains_key(&key)
+                        && !script_vars.local.contains_key(&key)
+                    {
                         if let Some(global) = script_vars.globals.get(&key) {
                             vars.insert(key, global.clone());
+                        } else if let Some(data) = script_vars.iteration_data.get(&key) {
+                            vars.insert(key, data.clone());
                         } else {
                             vars.remove(&key);
                         }
@@ -11796,6 +11868,7 @@ fn apply_mutations_to_maps(
                     script_vars.globals.insert(key.clone(), value.clone());
                     if !script_vars.environment.contains_key(&key)
                         && !script_vars.collection.contains_key(&key)
+                        && !script_vars.local.contains_key(&key)
                     {
                         vars.insert(key, value.clone());
                     }
@@ -11804,7 +11877,32 @@ fn apply_mutations_to_maps(
                     script_vars.globals.remove(&key);
                     if !script_vars.environment.contains_key(&key)
                         && !script_vars.collection.contains_key(&key)
+                        && !script_vars.local.contains_key(&key)
                     {
+                        vars.remove(&key);
+                    }
+                }
+            },
+            // RUN-15: `pm.variables.set` lives only in the local scope for the
+            // current request / runner iteration and never pollutes persisted
+            // environment / global / collection variables.
+            "variables" => match &m.value {
+                Some(value) => {
+                    script_vars.local.insert(key.clone(), value.clone());
+                    vars.insert(key, value.clone());
+                }
+                None => {
+                    script_vars.local.remove(&key);
+                    if let Some(fallback) = script_vars
+                        .iteration_data
+                        .get(&key)
+                        .or_else(|| script_vars.environment.get(&key))
+                        .or_else(|| script_vars.collection.get(&key))
+                        .or_else(|| script_vars.globals.get(&key))
+                        .cloned()
+                    {
+                        vars.insert(key, fallback);
+                    } else {
                         vars.remove(&key);
                     }
                 }
@@ -18294,6 +18392,121 @@ mod tests {
             output.next_request,
             Some(apilogue_script::NextRequestDirective::Name("查询".into()))
         );
+    }
+
+    #[test]
+    fn runner_local_variables_flow_into_templates_and_tests_without_persisting() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // Pure mutation priority / fallback for the local scope.
+        let mut vars = BTreeMap::from([("x".to_string(), "env".to_string())]);
+        let mut script_vars = apilogue_script::ScriptVariables {
+            environment: BTreeMap::from([("x".to_string(), "env".to_string())]),
+            ..Default::default()
+        };
+        apply_mutations_to_maps(
+            &[apilogue_script::VariableMutation {
+                scope: "variables".into(),
+                key: "x".into(),
+                value: Some("local".into()),
+            }],
+            &mut vars,
+            &mut script_vars,
+        );
+        assert_eq!(vars.get("x").map(String::as_str), Some("local"));
+        assert_eq!(script_vars.local.get("x").map(String::as_str), Some("local"));
+        apply_mutations_to_maps(
+            &[apilogue_script::VariableMutation {
+                scope: "variables".into(),
+                key: "x".into(),
+                value: None,
+            }],
+            &mut vars,
+            &mut script_vars,
+        );
+        assert_eq!(vars.get("x").map(String::as_str), Some("env"));
+        assert!(!script_vars.local.contains_key("x"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .ok();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = b"ok";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+            head
+        });
+        let request = RequestData {
+            id: "r-local".into(),
+            name: "本地变量".into(),
+            method: "GET".into(),
+            url: format!("http://{addr}/items/{{{{local_id}}}}"),
+            pre_request_script:
+                r#"pm.variables.set("local_id", "42"); pm.environment.set("shared", "kept");"#
+                    .into(),
+            test_script:
+                r#"pm.test("local visible in tests", () => { pm.expect(pm.variables.get("local_id")).to.equal("42"); pm.expect(pm.environment.get("local_id")).to.be.undefined; });"#
+                    .into(),
+            ..RequestData::default()
+        };
+        let script_vars = apilogue_script::ScriptVariables {
+            environment: BTreeMap::new(),
+            globals: BTreeMap::new(),
+            collection: BTreeMap::new(),
+            iteration_data: BTreeMap::new(),
+            local: BTreeMap::new(),
+        };
+        let output = execute_runner_request(
+            request,
+            String::new(),
+            String::new(),
+            1,
+            BTreeMap::new(),
+            script_vars,
+            Vec::new(),
+            false,
+            5_000,
+            64 * 1024 * 1024,
+            true,
+            false,
+        );
+        let captured = server.join().expect("mock thread");
+        assert!(output.result.ok, "error={:?}", output.result.error);
+        assert_eq!(output.result.tests.len(), 1);
+        assert!(
+            output.result.tests[0].passed,
+            "{:?}",
+            output.result.tests[0].error
+        );
+        assert!(
+            captured.starts_with("GET /items/42 "),
+            "captured={captured}"
+        );
+        let local_mutation = output
+            .mutations
+            .iter()
+            .find(|m| m.scope == "variables" && m.key == "local_id")
+            .expect("local mutation");
+        assert_eq!(local_mutation.value.as_deref(), Some("42"));
+        assert!(output.mutations.iter().any(|m| {
+            m.scope == "environment" && m.key == "shared" && m.value.as_deref() == Some("kept")
+        }));
+        assert!(!output
+            .mutations
+            .iter()
+            .any(|m| m.scope == "environment" && m.key == "local_id"));
     }
 
     #[test]
