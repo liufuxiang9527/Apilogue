@@ -896,6 +896,55 @@ pub struct VariableReferenceInfo {
     pub has_cycle: bool,
 }
 
+/// Snapshot of the final concrete request produced for preview (REQ-21):
+/// variables, path variables, auth and Cookie Jar already applied.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RequestPreview {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body_display: String,
+    pub body_bytes_len: usize,
+    pub body_is_binary: bool,
+    pub body_truncated: bool,
+    pub warnings: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Plain-text form of [`RequestPreview`] used by the modal's copy action.
+pub fn format_request_preview_text(preview: &RequestPreview) -> String {
+    if let Some(err) = &preview.error {
+        return format!("请求无法准备：{err}");
+    }
+    let mut out = String::new();
+    out.push_str(&preview.method);
+    out.push(' ');
+    out.push_str(&preview.url);
+    out.push('\n');
+    for (name, value) in &preview.headers {
+        out.push_str(name);
+        out.push_str(": ");
+        out.push_str(value);
+        out.push('\n');
+    }
+    if !preview.headers.is_empty() {
+        out.push('\n');
+    }
+    if !preview.body_display.is_empty() {
+        out.push_str(&preview.body_display);
+        out.push('\n');
+    }
+    if !preview.warnings.is_empty() {
+        out.push_str("\n警告：\n");
+        for w in &preview.warnings {
+            out.push_str("- ");
+            out.push_str(w);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Built-in Postman-style dynamic variable names offered by autocomplete (ENV-06).
 pub const DYNAMIC_VARIABLE_NAMES: &[&str] = &[
     "$guid",
@@ -1177,6 +1226,9 @@ pub struct ApilogueApp {
     pub var_completion_scroll: ScrollHandle,
     /// Environment page scope-resolution probe input (ENV-11, session only).
     pub scope_probe_input: Entity<InputState>,
+    /// Final request preview modal (REQ-21, session only).
+    pub show_request_preview: bool,
+    pub request_preview: Option<RequestPreview>,
     /// Editable Path Variables rows (derived from `:name` in the URL path, REQ-04).
     pub path_rows: Vec<PathRow>,
     /// Editable Query Params rows (two-way synced with `url_input`).
@@ -2269,6 +2321,8 @@ impl ApilogueApp {
             var_completion: None,
             var_completion_scroll: ScrollHandle::new(),
             scope_probe_input,
+            show_request_preview: false,
+            request_preview: None,
             path_rows: Vec::new(),
             param_rows: Vec::new(),
             auth_kind,
@@ -5383,6 +5437,8 @@ impl ApilogueApp {
         self.show_env_menu = false;
         self.show_env_batch = false;
         self.var_completion = None;
+        self.show_request_preview = false;
+        self.request_preview = None;
         self.show_cookies = false;
         self.show_snippets = false;
         self.confirm_dialog = None;
@@ -9128,6 +9184,8 @@ impl ApilogueApp {
         self.show_env_menu = false;
         self.show_env_batch = false;
         self.var_completion = None;
+        self.show_request_preview = false;
+        self.request_preview = None;
         self.show_charset_menu = false;
         self.show_snapshots = false;
         self.show_compare = false;
@@ -9184,6 +9242,7 @@ impl ApilogueApp {
             || self.show_tab_menu
             || self.show_env_menu
             || self.show_env_batch
+            || self.show_request_preview
             || self.context_menu.is_some()
             || self.response_field_menu.is_some()
             || self.rename_target.is_some()
@@ -9543,6 +9602,188 @@ impl ApilogueApp {
     /// Prepare and execute the current request on GPUI's background executor.
     /// Pre-request scripts run first (and may mutate variables); Tests scripts
     /// run after the response arrives and record assertions / console output.
+    /// Build the final resolved request for preview without sending it (REQ-21).
+    pub fn build_request_preview(&self, cx: &App) -> RequestPreview {
+        let raw_url = self.url_input.read(cx).value().to_string();
+        let headers_text = self.headers_input.read(cx).value().to_string();
+        let body_text = self.body_input.read(cx).value().to_string();
+        let (headers, mut pre_warnings) = parse_headers_text(&headers_text);
+
+        let mut spec = RequestSpec::new(self.method, raw_url.clone());
+        spec.headers = headers;
+        let form_fields = self.form_spec_fields(cx);
+        let binary_path = self.binary_path_input.read(cx).value().trim().to_string();
+        spec.body = match self.request_body_kind {
+            RequestBodyKind::None => None,
+            RequestBodyKind::Raw => {
+                if body_text.trim().is_empty() {
+                    None
+                } else {
+                    let content_type = if serde_json::from_str::<serde_json::Value>(&body_text).is_ok()
+                    {
+                        "application/json".to_string()
+                    } else {
+                        "text/plain; charset=utf-8".to_string()
+                    };
+                    Some(Body::Raw {
+                        content_type,
+                        content: body_text,
+                    })
+                }
+            }
+            RequestBodyKind::FormData => {
+                if form_fields
+                    .iter()
+                    .any(|f| f.enabled && !f.name.trim().is_empty())
+                {
+                    Some(Body::FormData { fields: form_fields })
+                } else {
+                    None
+                }
+            }
+            RequestBodyKind::UrlEncoded => {
+                if form_fields
+                    .iter()
+                    .any(|f| f.enabled && !f.name.trim().is_empty())
+                {
+                    Some(Body::UrlEncoded { fields: form_fields })
+                } else {
+                    None
+                }
+            }
+            RequestBodyKind::Binary => Some(Body::Binary {
+                content_type: apilogue_core::guess_content_type(&binary_path).to_string(),
+                path: binary_path,
+            }),
+        };
+        let (timeout_ms, timeout_warning) = self.timeout_setting(cx);
+        spec.timeout_ms = Some(timeout_ms);
+        spec.follow_redirects = self.follow_redirects;
+
+        let active_cid = self.active_collection().map(|c| c.id.clone());
+        let mut vars = self.variable_map_for(active_cid.as_deref(), cx);
+        if let Ok(base) = std::env::var("APILOGUE_BASE_URL") {
+            let base = base.trim();
+            if !base.is_empty() {
+                vars.insert("base_url".to_string(), base.to_string());
+            }
+        }
+        if let Some(w) = timeout_warning {
+            pre_warnings.push(w);
+        }
+        let path_values = self.current_path_values(cx);
+        spec.url = substitute_request_path_vars(&raw_url, &path_values, &vars, &mut pre_warnings);
+        let effective_auth = self.effective_editor_auth(cx);
+        apply_auth(
+            &mut spec,
+            AuthKind::from_id(&effective_auth.kind),
+            AuthLocation::from_id(&effective_auth.api_key_in),
+            &effective_auth.token,
+            &effective_auth.username,
+            &effective_auth.password,
+            &effective_auth.api_key_name,
+            &effective_auth.api_key_value,
+            &vars,
+            &mut pre_warnings,
+        );
+
+        match apilogue_core::prepare(&spec, &vars) {
+            Ok((mut prepared, mut warnings)) => {
+                warnings.extend(pre_warnings);
+                if self.cookie_jar_enabled {
+                    apply_cookie_jar_to_headers(
+                        &mut prepared.headers,
+                        &self.cookies,
+                        &prepared.url,
+                        now_unix(),
+                    );
+                }
+                let (body_display, body_bytes_len, body_is_binary, body_truncated) =
+                    match prepared.body.as_ref() {
+                        None => (String::new(), 0, false, false),
+                        Some(bytes) => {
+                            let len = bytes.len();
+                            if let Ok(text) = std::str::from_utf8(bytes) {
+                                let looks_binary = text
+                                    .chars()
+                                    .any(|c| c == '\0' || (c.is_control() && !matches!(c, '\n' | '\r' | '\t')));
+                                if !looks_binary {
+                                    const MAX_PREVIEW_CHARS: usize = 12_000;
+                                    let total = text.chars().count();
+                                    let truncated = total > MAX_PREVIEW_CHARS;
+                                    let display: String = text.chars().take(MAX_PREVIEW_CHARS).collect();
+                                    (
+                                        if truncated {
+                                            format!("{display}\n… 已截断（仅显示前 {MAX_PREVIEW_CHARS} / {total} 字符）")
+                                        } else {
+                                            display
+                                        },
+                                        len,
+                                        false,
+                                        truncated,
+                                    )
+                                } else {
+                                    (hex_dump(bytes, 4096), len, true, len > 4096)
+                                }
+                            } else {
+                                (hex_dump(bytes, 4096), len, true, len > 4096)
+                            }
+                        }
+                    };
+                RequestPreview {
+                    method: self.method.as_str().to_string(),
+                    url: prepared.url,
+                    headers: prepared.headers,
+                    body_display,
+                    body_bytes_len,
+                    body_is_binary,
+                    body_truncated,
+                    warnings,
+                    error: None,
+                }
+            }
+            Err(err) => RequestPreview {
+                method: self.method.as_str().to_string(),
+                url: spec.url,
+                headers: Vec::new(),
+                body_display: String::new(),
+                body_bytes_len: 0,
+                body_is_binary: false,
+                body_truncated: false,
+                warnings: pre_warnings,
+                error: Some(err.to_string()),
+            },
+        }
+    }
+
+    pub fn open_request_preview(&mut self, cx: &mut Context<Self>) {
+        self.request_preview = Some(self.build_request_preview(cx));
+        self.show_request_preview = true;
+        self.show_tab_menu = false;
+        self.show_env_menu = false;
+        self.context_menu = None;
+        self.response_field_menu = None;
+        self.var_completion = None;
+        cx.notify();
+    }
+
+    pub fn close_request_preview(&mut self, cx: &mut Context<Self>) {
+        if self.show_request_preview {
+            self.show_request_preview = false;
+            self.request_preview = None;
+            cx.notify();
+        }
+    }
+
+    pub fn copy_request_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(preview) = &self.request_preview else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(format_request_preview_text(preview)));
+        self.push_toast(ToastTone::Success, "已复制最终请求预览", cx);
+        cx.notify();
+    }
+
     pub fn send_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.response, ResponseState::Loading) {
             return;
@@ -9883,6 +10124,8 @@ impl ApilogueApp {
         self.show_env_batch = false;
         self.env_batch_error = None;
         self.var_completion = None;
+        self.show_request_preview = false;
+        self.request_preview = None;
         cx.notify();
     }
 
@@ -10282,6 +10525,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let request_preview_modal = if self.show_request_preview {
+            Some(screens::workspace::request_preview_modal(self, &t, cx))
+        } else {
+            None
+        };
         let snippets_modal = if self.show_snippets {
             Some(screens::snippets::snippet_modal(self, &t, cx))
         } else {
@@ -10383,6 +10631,9 @@ impl Render for ApilogueApp {
                         } else if this.confirm_dialog.is_some() {
                             cx.stop_propagation();
                             this.close_confirm(cx);
+                        } else if this.show_request_preview {
+                            cx.stop_propagation();
+                            this.close_request_preview(cx);
                         } else if this.show_find_replace {
                             cx.stop_propagation();
                             this.close_find_replace(cx);
@@ -10506,6 +10757,9 @@ impl Render for ApilogueApp {
             root = root.child(modal);
         }
         if let Some(modal) = env_batch_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = request_preview_modal {
             root = root.child(modal);
         }
         if let Some(modal) = snippets_modal {
@@ -13942,8 +14196,9 @@ mod tests {
         collection_variable_references, diff_response_bodies, effective_request_auth,
         ensure_import_folder, env_viewer_value, environment_variable_counts,
         execute_runner_request, expand_variable_references, favorite_first_order,
-        detect_variable_completion, filter_variable_completions, request_variable_names,
-        resolve_scope_precedence, template_variable_names, variable_counts, VariableCompletionItem,
+        detect_variable_completion, filter_variable_completions, format_request_preview_text,
+        request_variable_names, resolve_scope_precedence, template_variable_names, variable_counts,
+        RequestPreview, VariableCompletionItem,
         find_replace_matches, find_replace_matches_checked, apply_find_replace,
         apply_find_replace_checked, FindCategory,
         folder_matches_filter, folder_path_names, format_raw_headers, header_exists, hex_dump,
@@ -16882,6 +17137,39 @@ mod tests {
         assert!(overridden.is_empty());
 
         assert!(resolve_scope_precedence(None, None, None).is_none());
+    }
+
+    #[test]
+    fn request_preview_text_includes_request_line_headers_body_and_warnings() {
+        let preview = RequestPreview {
+            method: "POST".into(),
+            url: "https://api.example.com/v1/users?page=1".into(),
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("X-Tenant-Id".into(), "acme".into()),
+            ],
+            body_display: "{\"name\":\"林知夏\"}".into(),
+            body_bytes_len: 24,
+            body_is_binary: false,
+            body_truncated: false,
+            warnings: vec!["Header `X-Test` 中的变量 `nope` 未定义".into()],
+            error: None,
+        };
+        let text = format_request_preview_text(&preview);
+        assert!(text.starts_with("POST https://api.example.com/v1/users?page=1\n"));
+        assert!(text.contains("Content-Type: application/json\n"));
+        assert!(text.contains("X-Tenant-Id: acme\n\n"));
+        assert!(text.contains("{\"name\":\"林知夏\"}\n"));
+        assert!(text.contains("警告：\n- Header `X-Test` 中的变量 `nope` 未定义\n"));
+
+        let failed = RequestPreview {
+            error: Some("URL 缺少协议".into()),
+            ..RequestPreview::default()
+        };
+        assert_eq!(
+            format_request_preview_text(&failed),
+            "请求无法准备：URL 缺少协议"
+        );
     }
 
     #[test]

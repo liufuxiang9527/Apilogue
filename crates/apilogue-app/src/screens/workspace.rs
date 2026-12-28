@@ -2202,6 +2202,22 @@ fn request_panel(
                 )
                 .child(
                     row()
+                        .id("req-preview-final")
+                        .h(px(24.))
+                        .px(px(8.))
+                        .gap(px(5.))
+                        .rounded(px(6.))
+                        .bg(t.panel)
+                        .border_1()
+                        .border_color(t.line)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.panel_2))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_request_preview(cx)))
+                        .child(icon(Ic::Eye, t.text_muted, 12.))
+                        .child(normal("最终请求", 11., t.text_muted)),
+                )
+                .child(
+                    row()
                         .id("req-copy-curl")
                         .h(px(24.))
                         .px(px(8.))
@@ -7485,6 +7501,276 @@ fn kv_line(
 }
 
 /// Modal overlay for pasting a cURL command (REQ-18).
+/// Final request preview modal (REQ-21): resolved URL, headers, body and
+/// warnings without sending the request or running Pre-request scripts.
+pub fn request_preview_modal(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let Some(preview) = &app.request_preview else {
+        return div().into_any_element();
+    };
+    let wrap_mono = |text: String, color: Rgba| -> Div {
+        div()
+            .child(text)
+            .text_size(px(11.5))
+            .text_color(color)
+            .font_family(MONO_FONT)
+            .line_height(relative(1.5))
+    };
+    let header = row()
+        .justify_between()
+        .items_center()
+        .px(px(16.))
+        .pt(px(14.))
+        .pb(px(10.))
+        .child(
+            row()
+                .gap(px(10.))
+                .items_center()
+                .child(icon_box(Ic::Eye, t.accent_text, 16., 32., 9., t.accent_soft))
+                .child(
+                    col()
+                        .gap(px(2.))
+                        .child(bold("最终请求预览", 14., t.text))
+                        .child(normal(
+                            "变量、路径变量、授权与 Cookie Jar 已应用；不会发送请求，也不执行 Pre-request 脚本",
+                            11.,
+                            t.text_muted,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .id("req-preview-close-x")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.close_request_preview(cx)))
+                .child(icon_btn(Ic::Close, t.text_muted, 12., 24., t.panel_2)),
+        );
+
+    let mut content = col().px(px(16.)).pt(px(4.)).gap(px(12.));
+    if let Some(err) = &preview.error {
+        content = content.child(
+            col()
+                .gap(px(4.))
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(9.))
+                .bg(t.danger_soft)
+                .border_1()
+                .border_color(alpha_hex(0xf87171, 0.28))
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(icon(Ic::Alert, t.danger_text, 13.))
+                        .child(semibold("请求无法准备", 11.5, t.danger_text)),
+                )
+                .child(paragraph(err.clone(), 11.5, t.danger_text)),
+        );
+    } else {
+        content = content.child(
+            col()
+                .gap(px(5.))
+                .child(section_label("URL", t.text_faint))
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(8.))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(9.))
+                        .bg(t.code_bg)
+                        .border_1()
+                        .border_color(t.line)
+                        .child(tag(
+                            &t,
+                            core_method_color(&t, CoreMethod::from_name(&preview.method).unwrap_or(CoreMethod::Get)),
+                            t.panel,
+                            preview.method.clone(),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(wrap_mono(preview.url.clone(), t.text)),
+                        ),
+                ),
+        );
+        let mut headers_box = col()
+            .id("req-preview-headers")
+            .max_h(px(176.))
+            .overflow_y_scroll()
+            .px(px(10.))
+            .py(px(6.))
+            .gap(px(2.))
+            .rounded(px(9.))
+            .bg(t.code_bg)
+            .border_1()
+            .border_color(t.line);
+        if preview.headers.is_empty() {
+            headers_box = headers_box.child(normal("无请求头", 11., t.text_faint));
+        } else {
+            for (name, value) in &preview.headers {
+                headers_box = headers_box.child(
+                    row()
+                        .items_start()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(150.))
+                                .child(wrap_mono(format!("{name}:"), t.accent_text)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(wrap_mono(value.clone(), t.text_2)),
+                        ),
+                );
+            }
+        }
+        content = content.child(
+            col()
+                .gap(px(5.))
+                .child(section_label(
+                    &format!("Headers · {}", preview.headers.len()),
+                    t.text_faint,
+                ))
+                .child(headers_box),
+        );
+        let body_label = if preview.body_bytes_len == 0 {
+            "Body · 无请求体".to_string()
+        } else if preview.body_is_binary {
+            format!("Body · {} 字节 · 二进制 Hex 预览", preview.body_bytes_len)
+        } else {
+            format!("Body · {} 字节 · 文本", preview.body_bytes_len)
+        };
+        let mut body_box = div()
+            .id("req-preview-body")
+            .max_h(px(220.))
+            .overflow_y_scroll()
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(9.))
+            .bg(t.code_bg)
+            .border_1()
+            .border_color(t.line);
+        if preview.body_display.is_empty() {
+            body_box = body_box.child(normal("无请求体", 11., t.text_faint));
+        } else {
+            body_box = body_box.child(wrap_mono(preview.body_display.clone(), t.text));
+        }
+        content = content.child(
+            col()
+                .gap(px(5.))
+                .child(section_label(&body_label, t.text_faint))
+                .child(body_box),
+        );
+    }
+    if !preview.warnings.is_empty() {
+        let mut warn_box = col()
+            .gap(px(3.))
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(9.))
+            .bg(t.warn_soft)
+            .border_1()
+            .border_color(t.line)
+            .child(
+                row()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(icon(Ic::Alert, t.warn_text, 12.))
+                    .child(semibold(
+                        format!("警告 · {}", preview.warnings.len()),
+                        11.,
+                        t.warn_text,
+                    )),
+            );
+        for warning in &preview.warnings {
+            warn_box = warn_box.child(paragraph(format!("· {warning}"), 10.5, t.warn_text));
+        }
+        content = content.child(warn_box);
+    }
+
+    let footer = row()
+        .justify_between()
+        .items_center()
+        .px(px(16.))
+        .pt(px(12.))
+        .pb(px(14.))
+        .gap(px(8.))
+        .child(normal(
+            "预览不会写入历史记录，也不会改变当前响应。",
+            10.5,
+            t.text_faint,
+        ))
+        .child(
+            row()
+                .gap(px(8.))
+                .child(
+                    button(&t, BtnKind::Secondary, Some(Ic::Copy), "复制预览", 32., false)
+                        .id("req-preview-copy")
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_request_preview(cx))),
+                )
+                .child(
+                    button(&t, BtnKind::Primary, None, "关闭", 32., false)
+                        .id("req-preview-close")
+                        .on_click(cx.listener(|this, _, _, cx| this.close_request_preview(cx))),
+                ),
+        );
+
+    let panel = col()
+        .id("req-preview-panel")
+        .w(px(760.))
+        .max_h(px(720.))
+        .rounded(px(14.))
+        .bg(t.panel)
+        .border_1()
+        .border_color(t.line)
+        .overflow_hidden()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .child(header)
+        .child(
+            div()
+                .id("req-preview-scroll")
+                .max_h(px(560.))
+                .overflow_y_scroll()
+                .child(content.pb(px(12.))),
+        )
+        .child(footer);
+
+    div()
+        .id("req-preview-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x040912a6))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.close_request_preview(cx)),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| this.close_request_preview(cx)),
+        )
+        .child(panel)
+        .into_any_element()
+}
+
 pub fn curl_import_modal(
     app: &ApilogueApp,
     t: &Tokens,
