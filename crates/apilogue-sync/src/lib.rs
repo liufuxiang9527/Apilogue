@@ -446,6 +446,13 @@ fn map_transport(e: reqwest::Error) -> SyncError {
     }
 }
 
+/// Parse a `Retry-After` header expressed as delay-seconds (DAV-22). HTTP-date
+/// values are not evaluated and fall back to the exponential backoff.
+fn retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers.get("retry-after")?.to_str().ok()?.trim();
+    raw.parse::<u64>().ok().map(|secs| secs.saturating_mul(1000))
+}
+
 fn snapshot_bytes(snapshot: &SyncSnapshot) -> Result<Vec<u8>, SyncError> {
     serde_json::to_vec_pretty(snapshot)
         .map_err(|e| SyncError::InvalidManifest(format!("无法序列化本地数据：{e}")))
@@ -600,6 +607,44 @@ impl WebDavClient {
         }
     }
 
+    /// Send a request, retrying HTTP 429 / 503 up to two extra times. Honors
+    /// `Retry-After` seconds when present (capped at 30s), otherwise backs off
+    /// exponentially (500ms, 1s). Applied to every WebDAV operation so
+    /// rate-limited servers (e.g. Nutstore frequency limits) recover
+    /// transparently (DAV-22).
+    fn send_with_retry(
+        &self,
+        builder: reqwest::blocking::RequestBuilder,
+    ) -> Result<reqwest::blocking::Response, SyncError> {
+        const MAX_ATTEMPTS: u32 = 3;
+        const MAX_WAIT_MS: u64 = 30_000;
+        let mut builder = builder;
+        for attempt in 1..=MAX_ATTEMPTS {
+            let retry_builder = if attempt < MAX_ATTEMPTS {
+                builder.try_clone()
+            } else {
+                None
+            };
+            let resp = builder.send().map_err(map_transport)?;
+            let status = resp.status().as_u16();
+            if (status == 429 || status == 503) && attempt < MAX_ATTEMPTS {
+                if let Some(next) = retry_builder {
+                    let wait_ms = retry_after_ms(resp.headers())
+                        .unwrap_or_else(|| 500u64 << (attempt - 1))
+                        .min(MAX_WAIT_MS);
+                    drop(resp);
+                    if wait_ms > 0 {
+                        std::thread::sleep(Duration::from_millis(wait_ms));
+                    }
+                    builder = next;
+                    continue;
+                }
+            }
+            return Ok(resp);
+        }
+        unreachable!("retry loop always returns")
+    }
+
     /// Probe `<remote_dir>/` with PROPFIND Depth: 0.
     /// 200/207 → directory exists; 404 → server reachable but directory missing.
     pub fn test_connection(&self) -> Result<ConnectionInfo, SyncError> {
@@ -607,13 +652,12 @@ impl WebDavClient {
         let method = Method::from_bytes(b"PROPFIND")
             .map_err(|e| SyncError::Config(format!("无法构造 PROPFIND：{e}")))?;
         let body = r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>"#;
-        let resp = self
-            .request(method, url)
-            .header("Depth", "0")
-            .header(CONTENT_TYPE, "application/xml; charset=utf-8")
-            .body(body)
-            .send()
-            .map_err(map_transport)?;
+        let resp = self.send_with_retry(
+            self.request(method, url)
+                .header("Depth", "0")
+                .header(CONTENT_TYPE, "application/xml; charset=utf-8")
+                .body(body),
+        )?;
         let status = resp.status().as_u16();
         match status {
             200 | 207 => Ok(ConnectionInfo {
@@ -649,10 +693,13 @@ impl WebDavClient {
                 }
                 url
             };
-            let resp = self
-                .request(Method::from_bytes(b"MKCOL").map_err(|e| SyncError::Config(e.to_string()))?, url)
-                .send()
-                .map_err(map_transport)?;
+            let resp = self.send_with_retry(
+                self.request(
+                    Method::from_bytes(b"MKCOL")
+                        .map_err(|e| SyncError::Config(e.to_string()))?,
+                    url,
+                ),
+            )?;
             match resp.status().as_u16() {
                 200 | 201 | 204 | 405 => {}
                 401 | 403 => return Err(SyncError::Auth),
@@ -669,12 +716,11 @@ impl WebDavClient {
 
     fn put(&self, name: &str, bytes: &[u8]) -> Result<(), SyncError> {
         let url = self.url_for(&[name], false)?;
-        let resp = self
-            .request(Method::PUT, url)
-            .header(CONTENT_TYPE, "application/json; charset=utf-8")
-            .body(bytes.to_vec())
-            .send()
-            .map_err(map_transport)?;
+        let resp = self.send_with_retry(
+            self.request(Method::PUT, url)
+                .header(CONTENT_TYPE, "application/json; charset=utf-8")
+                .body(bytes.to_vec()),
+        )?;
         match resp.status().as_u16() {
             200 | 201 | 204 => Ok(()),
             401 | 403 => Err(SyncError::Auth),
@@ -687,10 +733,7 @@ impl WebDavClient {
 
     fn get(&self, name: &str) -> Result<Option<Vec<u8>>, SyncError> {
         let url = self.url_for(&[name], false)?;
-        let resp = self
-            .request(Method::GET, url)
-            .send()
-            .map_err(map_transport)?;
+        let resp = self.send_with_retry(self.request(Method::GET, url))?;
         match resp.status().as_u16() {
             200 => resp
                 .bytes()
@@ -834,6 +877,10 @@ mod tests {
     struct MockDav {
         base_url: String,
         state: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        /// Remaining `429` responses (with `Retry-After: 0`) per PUT path.
+        rate_limit: Arc<Mutex<HashMap<String, usize>>>,
+        /// Total PUT attempts per path (including throttled ones).
+        put_attempts: Arc<Mutex<HashMap<String, usize>>>,
         stop: Arc<AtomicBool>,
     }
 
@@ -918,8 +965,13 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let state: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
         let dirs: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let rate_limit: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let put_attempts: Arc<Mutex<HashMap<String, usize>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let state_bg = state.clone();
+        let rate_limit_bg = rate_limit.clone();
+        let put_attempts_bg = put_attempts.clone();
         let stop_bg = stop.clone();
         let expected_auth = format!(
             "Basic {}",
@@ -960,6 +1012,25 @@ mod tests {
                                 }
                             }
                             "PUT" => {
+                                {
+                                    let mut attempts = put_attempts_bg.lock().unwrap();
+                                    *attempts.entry(path.clone()).or_insert(0) += 1;
+                                    let mut limits = rate_limit_bg.lock().unwrap();
+                                    if let Some(remaining) = limits.get_mut(&path) {
+                                        if *remaining > 0 {
+                                            *remaining -= 1;
+                                            drop(limits);
+                                            drop(attempts);
+                                            respond(
+                                                &mut stream,
+                                                "429 Too Many Requests",
+                                                &[("Retry-After", "0")],
+                                                b"slow down",
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                }
                                 state_bg.lock().unwrap().insert(path, body);
                                 respond(&mut stream, "201 Created", &[], b"");
                             }
@@ -988,6 +1059,8 @@ mod tests {
         MockDav {
             base_url: format!("http://{addr}/dav/"),
             state,
+            rate_limit,
+            put_attempts,
             stop,
         }
     }
@@ -1246,6 +1319,73 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
         };
         assert!(WebDavClient::new(&valid_cfg).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_after_backoff_retries_rate_limited_requests() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after", "2".parse().unwrap());
+        assert_eq!(retry_after_ms(&headers), Some(2_000));
+        headers.insert("retry-after", "0".parse().unwrap());
+        assert_eq!(retry_after_ms(&headers), Some(0));
+        headers.insert("retry-after", "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap());
+        assert_eq!(retry_after_ms(&headers), None);
+        assert_eq!(retry_after_ms(&reqwest::header::HeaderMap::new()), None);
+
+        let dav = spawn_mock_dav(false);
+        let client = WebDavClient::new(&config(&dav.base_url, "", "")).unwrap();
+        let snapshot = sample_snapshot("retry");
+        let workspace_path = "/dav/Apilogue/workspace.json".to_string();
+        dav.rate_limit
+            .lock()
+            .unwrap()
+            .insert(workspace_path.clone(), 2);
+        let manifest = upload(&client, &snapshot).unwrap();
+        assert_eq!(manifest.sha256.len(), 64);
+        assert!(dav.state.lock().unwrap().contains_key(&workspace_path));
+        assert_eq!(
+            dav.put_attempts.lock().unwrap().get(&workspace_path),
+            Some(&3),
+            "two throttled attempts followed by one success"
+        );
+
+        // Exhausting the two retries surfaces the HTTP 429 as a readable error.
+        dav.state.lock().unwrap().clear();
+        dav.put_attempts.lock().unwrap().clear();
+        dav.rate_limit
+            .lock()
+            .unwrap()
+            .insert(workspace_path.clone(), 10);
+        let err = upload(&client, &snapshot).unwrap_err();
+        assert_eq!(
+            err,
+            SyncError::Status {
+                action: "上传文件",
+                status: 429
+            }
+        );
+        assert_eq!(
+            dav.put_attempts.lock().unwrap().get(&workspace_path),
+            Some(&3)
+        );
+    }
+
+    #[test]
+    fn unicode_and_special_remote_dir_are_percent_encoded() {
+        let cfg = WebDavData {
+            base_url: "https://dav.example.com/dav/".into(),
+            remote_dir: "团队/项目 A?x#y".into(),
+            ..WebDavData::default()
+        };
+        let client = WebDavClient::new(&cfg).unwrap();
+        assert_eq!(
+            client.url_for(&[], true).unwrap().as_str(),
+            "https://dav.example.com/dav/%E5%9B%A2%E9%98%9F/%E9%A1%B9%E7%9B%AE%20A%3Fx%23y/"
+        );
+        assert_eq!(
+            client.url_for(&["workspace.json"], false).unwrap().as_str(),
+            "https://dav.example.com/dav/%E5%9B%A2%E9%98%9F/%E9%A1%B9%E7%9B%AE%20A%3Fx%23y/workspace.json"
+        );
     }
 
     #[test]

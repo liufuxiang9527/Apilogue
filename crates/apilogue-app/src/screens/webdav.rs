@@ -687,7 +687,7 @@ fn same_format_tip(t: &Tokens) -> AnyElement {
                 .gap(px(2.))
                 .child(semibold("上传 / 下载 / 双向同步", 12., t.text))
                 .child(paragraph(
-                    "上传先写 workspace.json 再写 manifest.json（仅包含勾选的同步范围）；下载按 manifest 的 SHA-256 校验数据完整性；WebDAV 配置、主题与缓存始终不同步；历史记录可能包含请求快照，请在确认文件安全后开启。",
+                    "上传先写 workspace.json 再写 manifest.json（仅包含勾选的同步范围）；下载按 manifest 的 SHA-256 校验数据完整性；429 / 503 限流按 Retry-After 退避并最多重试 2 次；中文与特殊字符目录 / 文件名自动百分号编码，固定小写文件名适配大小写敏感服务器；WebDAV 配置、主题与缓存始终不同步；历史记录可能包含请求快照，请在确认文件安全后开启。",
                     11.,
                     t.text_muted,
                 )),
@@ -877,7 +877,8 @@ fn caps_card(t: &Tokens) -> AnyElement {
                 .child(cap("MKCOL"))
                 .child(cap("PUT"))
                 .child(cap("GET"))
-                .child(cap("SHA-256")),
+                .child(cap("SHA-256"))
+                .child(cap("429 重试")),
         )
         .into_any_element()
 }
