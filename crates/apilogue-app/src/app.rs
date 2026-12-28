@@ -5384,6 +5384,7 @@ impl ApilogueApp {
         }
 
         let mut warnings = col_data.warnings.clone();
+        warnings.extend(postman_script_compat(col_data).warnings);
         let mut scripts = 0usize;
         let mut folders: Vec<FolderData> = Vec::new();
         let mut folder_paths: Vec<(Vec<String>, String)> = Vec::new();
@@ -15089,8 +15090,9 @@ mod tests {
         execute_runner_request, expand_variable_references, favorite_first_order,
         detect_variable_completion, filter_variable_completions, format_request_preview_text,
         apply_runner_var_baseline, parse_script_memory_limit_mb, parse_script_timeout_ms,
-        request_variable_names, resolve_runner_next, resolve_scope_precedence, runner_script_error,
-        saved_runner_response, template_variable_names, variable_counts, RequestPreview,
+        postman_script_compat, request_variable_names, resolve_runner_next,
+        resolve_scope_precedence, runner_script_error, saved_runner_response,
+        template_variable_names, variable_counts, RequestPreview,
         RunnerAdvance, RunnerVarBaseline, RUNNER_SAVED_BODY_LIMIT, VariableCompletionItem,
         find_replace_matches, find_replace_matches_checked, apply_find_replace,
         apply_find_replace_checked, FindCategory,
@@ -15650,6 +15652,47 @@ mod tests {
         assert!(html.contains("class=\"skip-row\""));
         assert!(html.contains(">跳过<"));
         assert!(html.contains("跳过 &lt;请求&gt;"));
+    }
+
+    #[test]
+    fn postman_script_compat_collects_collection_and_request_scripts() {
+        let json = r##"{
+          "info": {"name": "兼容测试", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+          "event": [
+            {"listen": "prerequest", "script": {"exec": ["pm.environment.set('a', '1');"]}},
+            {"listen": "test", "script": {"exec": ["pm.test('ok', () => pm.expect(1).to.equal(1));"]}}
+          ],
+          "item": [
+            {"name": "请求一", "request": {"method": "GET", "url": "https://example.com/a"}, "event": [
+              {"listen": "prerequest", "script": {"exec": ["const _ = require('lodash/get');", "require('left-pad');"]}},
+              {"listen": "test", "script": {"exec": ["const CryptoJS = require('crypto-js');", "CryptoJS.AES.encrypt('x', 'k');"]}}
+            ]}
+          ]
+        }"##;
+        let collection = parse_postman_collection(json).expect("parse collection");
+        let report = postman_script_compat(&collection);
+        assert_eq!(report.scripts_scanned, 4);
+        let modules: Vec<(&str, bool)> = report
+            .require_modules
+            .iter()
+            .map(|m| (m.name.as_str(), m.supported))
+            .collect();
+        assert_eq!(
+            modules,
+            vec![
+                ("lodash/get", true),
+                ("left-pad", false),
+                ("crypto-js", true)
+            ]
+        );
+        assert_eq!(report.warnings.len(), 2);
+        assert!(report.warnings.iter().any(|w| w.contains("请求一 · Pre-request")
+            && w.contains("left-pad")));
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.contains("请求一 · Tests") && w.contains("CryptoJS.AES")));
+        assert_eq!(report.issues_count(), 2);
     }
 
     #[test]
@@ -18687,6 +18730,47 @@ fn sanitize_file_stem(name: &str, fallback: &str) -> String {
     } else {
         stem.to_string()
     }
+}
+
+/// Collect scripts from a parsed Postman collection and run the sandbox
+/// compatibility scan (SCR-21 / IO-14).
+pub fn postman_script_compat(
+    collection: &PostmanCollection,
+) -> apilogue_script::ScriptCompatibilityReport {
+    let mut scripts: Vec<(String, String)> = Vec::new();
+    if !collection.pre_request_script.trim().is_empty() {
+        scripts.push((
+            "集合 Pre-request".to_string(),
+            collection.pre_request_script.clone(),
+        ));
+    }
+    if !collection.test_script.trim().is_empty() {
+        scripts.push((
+            "集合 Tests".to_string(),
+            collection.test_script.clone(),
+        ));
+    }
+    for request in &collection.requests {
+        let name = if request.name.trim().is_empty() {
+            "(未命名请求)".to_string()
+        } else {
+            request.name.trim().to_string()
+        };
+        if !request.pre_request_script.trim().is_empty() {
+            scripts.push((
+                format!("{name} · Pre-request"),
+                request.pre_request_script.clone(),
+            ));
+        }
+        if !request.test_script.trim().is_empty() {
+            scripts.push((format!("{name} · Tests"), request.test_script.clone()));
+        }
+    }
+    let pairs: Vec<(&str, &str)> = scripts
+        .iter()
+        .map(|(location, source)| (location.as_str(), source.as_str()))
+        .collect();
+    apilogue_script::analyze_script_compatibility(&pairs)
 }
 
 fn postman_collection_file_name(name: &str) -> String {

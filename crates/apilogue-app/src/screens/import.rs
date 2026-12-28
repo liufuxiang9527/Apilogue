@@ -1,6 +1,6 @@
 //! 05 · 导入与迁移（Postman Collection v2.0 / v2.1 真实解析、预览与导入）
 
-use crate::app::{ApilogueApp, ImportDone, ImportSource};
+use crate::app::{postman_script_compat, ApilogueApp, ImportDone, ImportSource};
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
 use crate::ui::*;
@@ -491,14 +491,57 @@ fn compat_card(collection: &PostmanCollection, t: &Tokens) -> AnyElement {
         true,
         t,
     ));
+    let script_report = postman_script_compat(collection);
+    let script_ok = !script_report.has_issues();
+    let mut script_summary = if script_report.scripts_scanned == 0 {
+        "无脚本".to_string()
+    } else if script_report.require_modules.is_empty() {
+        format!(
+            "已扫描 {} 段，未使用 require()",
+            script_report.scripts_scanned
+        )
+    } else {
+        format!(
+            "已扫描 {} 段 · require 支持 {}/{}",
+            script_report.scripts_scanned,
+            script_report.supported_require_count(),
+            script_report.require_modules.len()
+        )
+    };
+    if !script_ok {
+        script_summary.push_str(&format!(" · 不兼容 {} 项", script_report.warnings.len()));
+    }
     body = body.child(compat_row(
-        Ic::Check,
-        t.ok,
-        format!("脚本：Pre-request / Tests 共 {scripts} 段 — 请求与集合脚本原文保留"),
-        Some("真实执行".into()),
+        if script_ok { Ic::Check } else { Ic::Alert },
+        if script_ok { t.ok } else { t.warn },
+        format!("脚本：Pre-request / Tests 共 {scripts} 段 — 请求与集合脚本原文保留（{script_summary}）"),
+        Some(if script_ok { "兼容".into() } else { "需关注".into() }),
         true,
         t,
     ));
+    for warning in script_report.warnings.iter().take(4) {
+        body = body.child(compat_row(
+            Ic::Alert,
+            t.warn,
+            warning.clone(),
+            None,
+            false,
+            t,
+        ));
+    }
+    if script_report.warnings.len() > 4 {
+        body = body.child(compat_row(
+            Ic::Alert,
+            t.warn,
+            format!(
+                "另有 {} 项脚本兼容性提示将在导入结果中保留",
+                script_report.warnings.len() - 4
+            ),
+            None,
+            false,
+            t,
+        ));
+    }
     let var_note = if collection.variables.is_empty() {
         "无集合变量".to_string()
     } else {

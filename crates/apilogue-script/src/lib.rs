@@ -589,6 +589,278 @@ fn native_send_request(
     }
 }
 
+/* ----------------------------- script compatibility (SCR-21 / IO-14) ----------------------------- */
+
+/// Built-in `require()` modules supported by the embedded sandbox.
+pub const SUPPORTED_REQUIRE_MODULES: &[&str] = &[
+    "crypto-js",
+    "cryptojs",
+    "lodash",
+    "moment",
+    "uuid",
+    "cheerio",
+    "xml2js",
+    "ajv",
+    "tv4",
+];
+
+/// Unsupported APIs / methods recognized by the compatibility scanner.
+const UNSUPPORTED_SCRIPT_APIS: &[(&str, &str)] = &[
+    ("CryptoJS.AES", "CryptoJS.AES（暂未兼容）"),
+    ("CryptoJS.TripleDES", "CryptoJS.TripleDES（暂未兼容）"),
+    ("pm.visualizer", "pm.visualizer（暂未兼容）"),
+    ("pm.vault", "pm.vault（暂未兼容）"),
+    ("pm.execution.runRequest", "pm.execution.runRequest（暂未兼容）"),
+];
+
+/// Whether `require(name)` is accepted by the sandbox.
+pub fn require_module_supported(name: &str) -> bool {
+    let key = name.trim().to_ascii_lowercase();
+    matches!(
+        key.as_str(),
+        "crypto-js"
+            | "cryptojs"
+            | "lodash"
+            | "lodash/index"
+            | "_"
+            | "moment"
+            | "uuid"
+            | "uuid/v4"
+            | "cheerio"
+            | "xml2js"
+            | "ajv"
+            | "tv4"
+    ) || key.starts_with("lodash/")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequireModuleUsage {
+    pub name: String,
+    pub supported: bool,
+    pub location: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnsupportedScriptApi {
+    pub name: String,
+    pub location: String,
+}
+
+/// Static compatibility report for Postman / Apilogue scripts before import
+/// (SCR-21 / IO-14). It inspects `require()` module names and known
+/// unsupported sandbox APIs; comments and string contents are ignored for API
+/// detection while `require('...')` literals are resolved.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScriptCompatibilityReport {
+    pub scripts_scanned: usize,
+    pub total_chars: usize,
+    pub require_modules: Vec<RequireModuleUsage>,
+    pub unsupported_apis: Vec<UnsupportedScriptApi>,
+    pub warnings: Vec<String>,
+}
+
+impl ScriptCompatibilityReport {
+    pub fn has_issues(&self) -> bool {
+        !self.warnings.is_empty()
+    }
+
+    pub fn supported_require_count(&self) -> usize {
+        self.require_modules.iter().filter(|m| m.supported).count()
+    }
+
+    pub fn unsupported_require_count(&self) -> usize {
+        self.require_modules.iter().filter(|m| !m.supported).count()
+    }
+
+    pub fn issues_count(&self) -> usize {
+        self.unsupported_require_count() + self.unsupported_apis.len()
+    }
+}
+
+/// Mask out comments and string contents while keeping the exact character
+/// length (quotes are kept so `require('...')` arguments can be read from the
+/// original source at the same indices).
+fn mask_js_source(source: &str) -> Vec<char> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = chars.clone();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            let start = i;
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            for k in start..i {
+                out[k] = ' ';
+            }
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            let start = i;
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            let end = (i + 2).min(chars.len());
+            for k in start..end {
+                if out[k] != '\n' {
+                    out[k] = ' ';
+                }
+            }
+            i = end;
+            continue;
+        }
+        if c == '"' || c == '\'' || c == '`' {
+            let quote = c;
+            let mut j = i + 1;
+            while j < chars.len() {
+                if chars[j] == '\\' && j + 1 < chars.len() {
+                    out[j] = ' ';
+                    out[j + 1] = ' ';
+                    j += 2;
+                    continue;
+                }
+                if chars[j] == quote {
+                    break;
+                }
+                if chars[j] != '\n' {
+                    out[j] = ' ';
+                }
+                j += 1;
+            }
+            i = if j < chars.len() { j + 1 } else { j };
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn is_js_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '$'
+}
+
+fn extract_require_modules(original: &[char], mask: &[char]) -> Vec<String> {
+    let needle: Vec<char> = "require".chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + needle.len() <= mask.len() {
+        if mask[i..].starts_with(&needle)
+            && (i == 0 || !is_js_ident_char(mask[i - 1]))
+            && (i + needle.len() >= mask.len() || !is_js_ident_char(mask[i + needle.len()]))
+        {
+            let mut j = i + needle.len();
+            while j < mask.len() && mask[j].is_whitespace() {
+                j += 1;
+            }
+            if j < mask.len() && mask[j] == '(' {
+                j += 1;
+                while j < mask.len() && mask[j].is_whitespace() {
+                    j += 1;
+                }
+                if j < mask.len() && (mask[j] == '\'' || mask[j] == '"' || mask[j] == '`') {
+                    let quote = mask[j];
+                    let start = j + 1;
+                    j += 1;
+                    while j < mask.len() {
+                        if original[j] == '\\' && j + 1 < mask.len() {
+                            j += 2;
+                            continue;
+                        }
+                        if original[j] == quote {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if j < mask.len() {
+                        let raw: String = original[start..j].iter().collect();
+                        if quote != '`' || !raw.contains("${") {
+                            let name = raw.trim().to_string();
+                            if !name.is_empty() && !out.contains(&name) {
+                                out.push(name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn contains_api_usage(code: &str, api: &str) -> bool {
+    let chars: Vec<char> = code.chars().collect();
+    let needle: Vec<char> = api.chars().collect();
+    if needle.is_empty() || chars.len() < needle.len() {
+        return false;
+    }
+    for i in 0..=(chars.len() - needle.len()) {
+        if chars[i..].starts_with(&needle) {
+            let before_ok = i == 0 || !is_js_ident_char(chars[i - 1]);
+            let after_ok = i + needle.len() >= chars.len()
+                || !is_js_ident_char(chars[i + needle.len()]);
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Analyze scripts for compatibility with the embedded sandbox. Each entry is
+/// `(location label, script source)`; empty scripts are skipped.
+pub fn analyze_script_compatibility(scripts: &[(&str, &str)]) -> ScriptCompatibilityReport {
+    let mut report = ScriptCompatibilityReport::default();
+    for (location, source) in scripts {
+        if source.trim().is_empty() {
+            continue;
+        }
+        report.scripts_scanned += 1;
+        report.total_chars += source.chars().count();
+        let original: Vec<char> = source.chars().collect();
+        let mask = mask_js_source(source);
+        let code: String = mask.iter().collect();
+        for module in extract_require_modules(&original, &mask) {
+            if report
+                .require_modules
+                .iter()
+                .any(|m| m.name.eq_ignore_ascii_case(&module))
+            {
+                continue;
+            }
+            let supported = require_module_supported(&module);
+            if !supported {
+                report.warnings.push(format!(
+                    "脚本「{location}」使用了暂不支持的模块 require('{module}')"
+                ));
+            }
+            report.require_modules.push(RequireModuleUsage {
+                name: module,
+                supported,
+                location: (*location).to_string(),
+            });
+        }
+        for (api, label) in UNSUPPORTED_SCRIPT_APIS {
+            if report.unsupported_apis.iter().any(|a| a.name == *api) {
+                continue;
+            }
+            if contains_api_usage(&code, api) {
+                report.unsupported_apis.push(UnsupportedScriptApi {
+                    name: (*api).to_string(),
+                    location: (*location).to_string(),
+                });
+                report.warnings.push(format!(
+                    "脚本「{location}」调用了暂未兼容的 API {label}"
+                ));
+            }
+        }
+    }
+    report
+}
+
 /* ----------------------------- tests ----------------------------- */
 
 #[cfg(test)]
@@ -1197,6 +1469,101 @@ mod tests {
             "#,
         );
         assert!(out.tests[0].passed, "{:?}", out.tests[0].error);
+    }
+
+    #[test]
+    fn script_compatibility_scan_reports_require_modules_and_unsupported_apis() {
+        let a = r#"
+            // require("comment-only") should be ignored
+            const note = "require('also-ignored')";
+            const get = require('lodash/get');
+            const Crypto = require("crypto-js");
+            pm.execution.setNextRequest("next");
+            require('left-pad');
+            CryptoJS.AES.encrypt("x", "k");
+            pm.visualizer.set(template, data);
+        "#;
+        let b = r#"
+            const xml2js = require("xml2js");
+            const cheerio = require('cheerio');
+            const ajv = require("ajv");
+            const tv4 = require("tv4");
+            pm.sendRequest("http://example.com");
+            require('left-pad');
+            pm.execution.skipRequest();
+        "#;
+        let report = analyze_script_compatibility(&[
+            ("请求 A · Pre-request", a),
+            ("请求 B · Tests", b),
+        ]);
+        assert_eq!(report.scripts_scanned, 2);
+        assert_eq!(
+            report.total_chars,
+            a.chars().count() + b.chars().count()
+        );
+        let modules: Vec<(&str, bool)> = report
+            .require_modules
+            .iter()
+            .map(|m| (m.name.as_str(), m.supported))
+            .collect();
+        assert_eq!(
+            modules,
+            vec![
+                ("lodash/get", true),
+                ("crypto-js", true),
+                ("left-pad", false),
+                ("xml2js", true),
+                ("cheerio", true),
+                ("ajv", true),
+                ("tv4", true),
+            ]
+        );
+        assert!(!report
+            .require_modules
+            .iter()
+            .any(|m| m.name.contains("ignored")));
+        assert_eq!(
+            report
+                .unsupported_apis
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["CryptoJS.AES", "pm.visualizer"]
+        );
+        assert_eq!(report.warnings.len(), 3);
+        assert!(report.warnings[0].contains("请求 A · Pre-request"));
+        assert!(report.warnings[0].contains("left-pad"));
+        assert!(report.warnings.iter().any(|w| w.contains("CryptoJS.AES")));
+        assert!(report.warnings.iter().any(|w| w.contains("pm.visualizer")));
+        assert!(report.has_issues());
+        assert_eq!(report.supported_require_count(), 6);
+        assert_eq!(report.unsupported_require_count(), 1);
+        assert_eq!(report.issues_count(), 3);
+    }
+
+    #[test]
+    fn script_compatibility_scan_handles_clean_and_empty_scripts() {
+        let report = analyze_script_compatibility(&[
+            ("集合 Pre-request", "pm.environment.get('x');"),
+            ("空脚本", "   \n  "),
+        ]);
+        assert_eq!(report.scripts_scanned, 1);
+        assert!(!report.has_issues());
+        assert!(report.require_modules.is_empty());
+        assert!(report.unsupported_apis.is_empty());
+        assert!(report.warnings.is_empty());
+
+        let empty = analyze_script_compatibility(&[]);
+        assert_eq!(empty, ScriptCompatibilityReport::default());
+        assert!(!empty.has_issues());
+        assert_eq!(empty.issues_count(), 0);
+
+        assert!(require_module_supported("lodash"));
+        assert!(require_module_supported("lodash/get"));
+        assert!(require_module_supported("crypto-js"));
+        assert!(require_module_supported("uuid/v4"));
+        assert!(!require_module_supported("left-pad"));
+        assert!(!require_module_supported("axios"));
     }
 
     #[test]
