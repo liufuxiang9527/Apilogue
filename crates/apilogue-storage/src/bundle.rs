@@ -130,6 +130,60 @@ pub enum BundleImportMode {
     Copy,
 }
 
+/// Which collections / environments inside a bundle should be imported
+/// (IO-13 incremental configuration import). Empty lists mean "none selected".
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BundleSelection {
+    pub collections: Vec<String>,
+    pub environments: Vec<String>,
+}
+
+impl BundleSelection {
+    /// Select every collection and environment contained in `bundle`.
+    pub fn all(bundle: &BundleData) -> Self {
+        Self {
+            collections: bundle.collections.iter().map(|c| c.id.clone()).collect(),
+            environments: bundle.environments.iter().map(|e| e.id.clone()).collect(),
+        }
+    }
+
+    pub fn selects_collection(&self, id: &str) -> bool {
+        self.collections.iter().any(|selected| selected == id)
+    }
+
+    pub fn selects_environment(&self, id: &str) -> bool {
+        self.environments.iter().any(|selected| selected == id)
+    }
+
+    /// Whether every collection and environment in the bundle is selected.
+    pub fn selects_all(&self, bundle: &BundleData) -> bool {
+        bundle
+            .collections
+            .iter()
+            .all(|c| self.selects_collection(&c.id))
+            && bundle
+                .environments
+                .iter()
+                .all(|e| self.selects_environment(&e.id))
+    }
+
+    /// Whether at least one importable item is selected. A bundle containing
+    /// only globals / settings has no dependents and is always importable.
+    pub fn has_importable_selection(&self, bundle: &BundleData) -> bool {
+        if bundle.collections.is_empty() && bundle.environments.is_empty() {
+            return true;
+        }
+        bundle
+            .collections
+            .iter()
+            .any(|c| self.selects_collection(&c.id))
+            || bundle
+                .environments
+                .iter()
+                .any(|e| self.selects_environment(&e.id))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BundleApplySummary {
     pub collections_added: usize,
@@ -141,6 +195,9 @@ pub struct BundleApplySummary {
     pub globals_skipped: usize,
     pub history_added: usize,
     pub settings_replaced: bool,
+    /// True when Replace only applied the selected subset instead of replacing
+    /// the whole local configuration (IO-13).
+    pub partial_selection: bool,
 }
 
 fn now_millis() -> u64 {
@@ -323,10 +380,31 @@ pub fn apply_bundle(
     mode: BundleImportMode,
     next_id: &mut dyn FnMut(&str) -> String,
 ) -> BundleApplySummary {
+    let selection = BundleSelection::all(bundle);
+    apply_bundle_with_selection(state, bundle, mode, &selection, next_id)
+}
+
+/// Apply only the selected collections / environments of a validated bundle
+/// (IO-13 incremental import). Merge and Copy simply ignore unselected items.
+/// Replace with a full selection keeps the classic whole-configuration replace;
+/// Replace with a partial selection replaces matching local items by id (or
+/// appends new ones) and leaves unselected local items, globals, history and
+/// settings untouched.
+pub fn apply_bundle_with_selection(
+    state: &mut AppStateData,
+    bundle: &BundleData,
+    mode: BundleImportMode,
+    selection: &BundleSelection,
+    next_id: &mut dyn FnMut(&str) -> String,
+) -> BundleApplySummary {
     let mut summary = BundleApplySummary::default();
     match mode {
         BundleImportMode::Merge => {
-            for collection in &bundle.collections {
+            for collection in bundle
+                .collections
+                .iter()
+                .filter(|c| selection.selects_collection(&c.id))
+            {
                 if state.collections.iter().any(|c| c.id == collection.id) {
                     summary.collections_skipped += 1;
                     continue;
@@ -335,7 +413,11 @@ pub fn apply_bundle(
                 summary.requests_added += collection.requests.len();
                 state.collections.push(collection.clone());
             }
-            for env in &bundle.environments {
+            for env in bundle
+                .environments
+                .iter()
+                .filter(|e| selection.selects_environment(&e.id))
+            {
                 if state.environments.iter().any(|e| e.id == env.id) {
                     summary.environments_skipped += 1;
                     continue;
@@ -361,59 +443,107 @@ pub fn apply_bundle(
             state.history.truncate(MAX_HISTORY);
         }
         BundleImportMode::Replace => {
-            state.collections = bundle.collections.clone();
-            state.environments = bundle.environments.clone();
-            state.globals = bundle.globals.clone();
-            let s = &bundle.settings;
-            state.theme = s.theme.clone();
-            state.method = s.method.clone();
-            state.url = s.url.clone();
-            state.headers_text = s.headers_text.clone();
-            state.body_text = s.body_text.clone();
-            state.body_mode = s.body_mode.clone();
-            state.form_fields = s.form_fields.clone();
-            state.binary_path = s.binary_path.clone();
-            state.pre_request_script = s.pre_request_script.clone();
-            state.test_script = s.test_script.clone();
-            state.auth = s.auth.clone();
-            state.timeout_ms = s.timeout_ms.max(1);
-            state.follow_redirects = s.follow_redirects;
-            state.max_redirects = s.max_redirects.clamp(1, 50);
-            state.verify_tls = s.verify_tls;
-            state.proxy = s.proxy.clone();
-            state.http_version = s.http_version.clone();
-            state.webdav = s.webdav.clone();
-            state.open_tabs = s.open_tabs.clone();
-            state.active_request = s.active_request.clone();
-            state.script_timeout_ms = s.script_timeout_ms.clamp(50, 600_000);
-            state.script_memory_limit_mb = s.script_memory_limit_mb.min(4096);
-            state.scripts_enabled = s.scripts_enabled;
-            state.runner_stop_on_script_error = s.runner_stop_on_script_error;
-            state.active_environment = if state
-                .environments
-                .iter()
-                .any(|e| e.id == s.active_environment)
-            {
-                s.active_environment.clone()
-            } else {
-                state
+            if selection.selects_all(bundle) {
+                state.collections = bundle.collections.clone();
+                state.environments = bundle.environments.clone();
+                state.globals = bundle.globals.clone();
+                let s = &bundle.settings;
+                state.theme = s.theme.clone();
+                state.method = s.method.clone();
+                state.url = s.url.clone();
+                state.headers_text = s.headers_text.clone();
+                state.body_text = s.body_text.clone();
+                state.body_mode = s.body_mode.clone();
+                state.form_fields = s.form_fields.clone();
+                state.binary_path = s.binary_path.clone();
+                state.pre_request_script = s.pre_request_script.clone();
+                state.test_script = s.test_script.clone();
+                state.auth = s.auth.clone();
+                state.timeout_ms = s.timeout_ms.max(1);
+                state.follow_redirects = s.follow_redirects;
+                state.max_redirects = s.max_redirects.clamp(1, 50);
+                state.verify_tls = s.verify_tls;
+                state.proxy = s.proxy.clone();
+                state.http_version = s.http_version.clone();
+                state.webdav = s.webdav.clone();
+                state.open_tabs = s.open_tabs.clone();
+                state.active_request = s.active_request.clone();
+                state.script_timeout_ms = s.script_timeout_ms.clamp(50, 600_000);
+                state.script_memory_limit_mb = s.script_memory_limit_mb.min(4096);
+                state.scripts_enabled = s.scripts_enabled;
+                state.runner_stop_on_script_error = s.runner_stop_on_script_error;
+                state.active_environment = if state
                     .environments
-                    .first()
-                    .map(|e| e.id.clone())
-                    .unwrap_or_default()
-            };
-            if bundle.includes_history {
-                summary.history_added = bundle.history.len();
-                state.history = bundle.history.clone();
+                    .iter()
+                    .any(|e| e.id == s.active_environment)
+                {
+                    s.active_environment.clone()
+                } else {
+                    state
+                        .environments
+                        .first()
+                        .map(|e| e.id.clone())
+                        .unwrap_or_default()
+                };
+                if bundle.includes_history {
+                    summary.history_added = bundle.history.len();
+                    state.history = bundle.history.clone();
+                }
+                summary.collections_added = bundle.collections.len();
+                summary.requests_added = bundle.collections.iter().map(|c| c.requests.len()).sum();
+                summary.environments_added = bundle.environments.len();
+                summary.globals_added = bundle.globals.len();
+                summary.settings_replaced = true;
+            } else {
+                summary.partial_selection = true;
+                for collection in bundle
+                    .collections
+                    .iter()
+                    .filter(|c| selection.selects_collection(&c.id))
+                {
+                    summary.collections_added += 1;
+                    summary.requests_added += collection.requests.len();
+                    if let Some(pos) = state
+                        .collections
+                        .iter()
+                        .position(|c| c.id == collection.id)
+                    {
+                        state.collections[pos] = collection.clone();
+                    } else {
+                        state.collections.push(collection.clone());
+                    }
+                }
+                for env in bundle
+                    .environments
+                    .iter()
+                    .filter(|e| selection.selects_environment(&e.id))
+                {
+                    summary.environments_added += 1;
+                    if let Some(pos) = state.environments.iter().position(|e| e.id == env.id) {
+                        state.environments[pos] = env.clone();
+                    } else {
+                        state.environments.push(env.clone());
+                    }
+                }
+                if !state
+                    .environments
+                    .iter()
+                    .any(|e| e.id == state.active_environment)
+                {
+                    state.active_environment = state
+                        .environments
+                        .first()
+                        .map(|e| e.id.clone())
+                        .unwrap_or_default();
+                }
             }
-            summary.collections_added = bundle.collections.len();
-            summary.requests_added = bundle.collections.iter().map(|c| c.requests.len()).sum();
-            summary.environments_added = bundle.environments.len();
-            summary.globals_added = bundle.globals.len();
-            summary.settings_replaced = true;
         }
         BundleImportMode::Copy => {
-            for collection in &bundle.collections {
+            for collection in bundle
+                .collections
+                .iter()
+                .filter(|c| selection.selects_collection(&c.id))
+            {
                 let mut copy = collection.clone();
                 copy.id = next_id("col");
                 let base = format!("{}（副本）", collection.name);
@@ -444,7 +574,11 @@ pub fn apply_bundle(
                 summary.requests_added += copy.requests.len();
                 state.collections.push(copy);
             }
-            for env in &bundle.environments {
+            for env in bundle
+                .environments
+                .iter()
+                .filter(|e| selection.selects_environment(&e.id))
+            {
                 let mut copy = env.clone();
                 copy.id = next_id("env");
                 let base = format!("{}（副本）", env.name);
@@ -888,6 +1022,171 @@ mod tests {
         let summary = apply_bundle(&mut state, &bundle, BundleImportMode::Merge, &mut next_id);
         assert_eq!(summary.history_added, 1);
         assert_eq!(state.history.len(), MAX_HISTORY);
+    }
+
+    #[test]
+    fn incremental_selection_imports_only_chosen_collections_and_environments() {
+        let mut bundle = bundle_from_state(
+            &sample_state(),
+            BundleExportOptions {
+                include_history: true,
+                include_credentials: true,
+            },
+        );
+        bundle.collections.push(CollectionData {
+            id: "col-extra".into(),
+            name: "额外服务".into(),
+            pre_request_script: String::new(),
+            test_script: String::new(),
+            folders: Vec::new(),
+            requests: vec![request("req-extra", AuthData::default())],
+            ..Default::default()
+        });
+        bundle.environments.push(EnvironmentData {
+            id: "prod".into(),
+            name: "生产环境".into(),
+            variables: Vec::new(),
+        });
+        bundle.settings.theme = "bundle-theme".into();
+        bundle.settings.url = "{{base_url}}/bundle".into();
+        bundle.globals.push(VariableData {
+            key: "bundle_global".into(),
+            value: "from-bundle".into(),
+            description: String::new(),
+            secret: false,
+            enabled: true,
+        });
+
+        let partial = BundleSelection {
+            collections: vec!["col-extra".into()],
+            environments: vec!["prod".into()],
+        };
+        assert!(!partial.selects_all(&bundle));
+        assert!(partial.has_importable_selection(&bundle));
+        assert!(BundleSelection::all(&bundle).selects_all(&bundle));
+        assert!(!BundleSelection::default().has_importable_selection(&bundle));
+
+        let mut next_id = |prefix: &str| format!("{prefix}-new");
+        let mut merge_state = sample_state();
+        merge_state.history.clear();
+        let summary = apply_bundle_with_selection(
+            &mut merge_state,
+            &bundle,
+            BundleImportMode::Merge,
+            &partial,
+            &mut next_id,
+        );
+        assert_eq!(summary.collections_added, 1);
+        assert_eq!(summary.collections_skipped, 0);
+        assert_eq!(summary.requests_added, 1);
+        assert_eq!(summary.environments_added, 1);
+        assert_eq!(summary.environments_skipped, 0);
+        assert_eq!(summary.globals_added, 1);
+        assert_eq!(summary.history_added, 1);
+        assert!(!summary.partial_selection);
+        assert_eq!(
+            merge_state
+                .collections
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["col-users", "col-extra"]
+        );
+        assert_eq!(merge_state.environments.len(), 2);
+        assert_eq!(merge_state.theme, "daylight");
+
+        let mut copy_state = sample_state();
+        let summary = apply_bundle_with_selection(
+            &mut copy_state,
+            &bundle,
+            BundleImportMode::Copy,
+            &partial,
+            &mut next_id,
+        );
+        assert_eq!(summary.collections_added, 1);
+        assert_eq!(summary.requests_added, 1);
+        assert_eq!(summary.environments_added, 1);
+        assert_eq!(summary.globals_added, 2);
+        assert_eq!(copy_state.globals.len(), 3);
+        assert_eq!(copy_state.collections.len(), 2);
+        assert_eq!(copy_state.collections[1].name, "额外服务（副本）");
+        assert_eq!(copy_state.environments.len(), 2);
+        assert_eq!(copy_state.environments[1].name, "生产环境（副本）");
+        assert_eq!(copy_state.theme, "daylight");
+
+        // Partial Replace overlays selected ids in place (or appends new ones)
+        // and leaves unselected local items, settings, globals and history alone.
+        let mut replace_state = sample_state();
+        replace_state.theme = "local-theme".into();
+        replace_state.url = "{{base_url}}/local".into();
+        replace_state.collections[0].name = "本地旧名称".into();
+        replace_state.environments[0].name = "本地旧环境".into();
+        replace_state.collections.push(CollectionData {
+            id: "col-local".into(),
+            name: "本地保留集合".into(),
+            ..Default::default()
+        });
+        replace_state.environments.push(EnvironmentData {
+            id: "local-env".into(),
+            name: "本地保留环境".into(),
+            variables: Vec::new(),
+        });
+        let before_globals = replace_state.globals.clone();
+        let before_history = replace_state.history.clone();
+        let replace_selection = BundleSelection {
+            collections: vec!["col-users".into(), "col-extra".into()],
+            environments: vec!["dev".into()],
+        };
+        let summary = apply_bundle_with_selection(
+            &mut replace_state,
+            &bundle,
+            BundleImportMode::Replace,
+            &replace_selection,
+            &mut next_id,
+        );
+        assert!(summary.partial_selection);
+        assert!(!summary.settings_replaced);
+        assert_eq!(summary.collections_added, 2);
+        assert_eq!(summary.requests_added, 2);
+        assert_eq!(summary.environments_added, 1);
+        assert_eq!(summary.globals_added, 0);
+        assert_eq!(summary.history_added, 0);
+        assert_eq!(replace_state.theme, "local-theme");
+        assert_eq!(replace_state.url, "{{base_url}}/local");
+        assert_eq!(replace_state.globals, before_globals);
+        assert_eq!(replace_state.history, before_history);
+        // Existing id replaced in place, new id appended, unselected kept.
+        assert_eq!(
+            replace_state
+                .collections
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["col-users", "col-local", "col-extra"]
+        );
+        assert_eq!(replace_state.collections[0].name, "用户服务");
+        assert_eq!(
+            replace_state
+                .environments
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["dev", "local-env"]
+        );
+        assert_eq!(replace_state.environments[0].name, "开发环境");
+        assert_eq!(replace_state.active_environment, "dev");
+
+        // A bundle with only globals is importable even with no checkable items.
+        let mut globals_only = BundleData::default();
+        globals_only.globals.push(VariableData {
+            key: "g".into(),
+            value: "v".into(),
+            description: String::new(),
+            secret: false,
+            enabled: true,
+        });
+        assert!(BundleSelection::default().has_importable_selection(&globals_only));
+        assert!(BundleSelection::default().selects_all(&globals_only));
     }
 }
 

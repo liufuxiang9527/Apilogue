@@ -13,12 +13,12 @@ use apilogue_core::{
     SnippetBody, SnippetLanguage, SnippetRequest,
 };
 use apilogue_storage::{
-    apply_bundle, bundle_from_state, bundle_to_json, parse_bundle_json, AppStateData, AuthData,
-    BundleApplySummary, BundleData, BundleExportOptions, BundleImportMode, CollectionData,
-    CookieData, EnvironmentData, FolderData, FormFieldData, HistoryEntry, PathVarData,
-    RequestData, RequestDraftData, ResponseLayout, ResponseSnapshotData, ResponseViewData,
-    RunnerConfigData, SnapshotResponseData, TrashEntry, TrashKind, VariableData, WebDavData,
-    WorkspaceLayoutData, MAX_COOKIES, MAX_HISTORY,
+    apply_bundle_with_selection, bundle_from_state, bundle_to_json, parse_bundle_json,
+    AppStateData, AuthData, BundleApplySummary, BundleData, BundleExportOptions, BundleImportMode,
+    BundleSelection, CollectionData, CookieData, EnvironmentData, FolderData, FormFieldData,
+    HistoryEntry, PathVarData, RequestData, RequestDraftData, ResponseLayout,
+    ResponseSnapshotData, ResponseViewData, RunnerConfigData, SnapshotResponseData, TrashEntry,
+    TrashKind, VariableData, WebDavData, WorkspaceLayoutData, MAX_COOKIES, MAX_HISTORY,
 };
 use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -323,11 +323,13 @@ pub struct ImportDone {
     pub first_request_id: Option<String>,
 }
 
-/// Parsed `.apilogue` bundle waiting for the user to choose an import mode.
+/// Parsed `.apilogue` bundle waiting for the user to choose an import mode
+/// and, for incremental import (IO-13), which collections / environments to apply.
 #[derive(Clone, Debug)]
 pub struct BundlePending {
     pub file_name: String,
     pub bundle: BundleData,
+    pub selection: BundleSelection,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -6018,7 +6020,12 @@ impl ApilogueApp {
                             }
                             Ok(bundle) => {
                                 this.bundle_feedback = None;
-                                this.pending_bundle = Some(BundlePending { file_name, bundle });
+                                let selection = BundleSelection::all(&bundle);
+                                this.pending_bundle = Some(BundlePending {
+                                    file_name,
+                                    bundle,
+                                    selection,
+                                });
                             }
                         },
                     }
@@ -6034,19 +6041,84 @@ impl ApilogueApp {
         cx.notify();
     }
 
-    /// Apply the previewed bundle using the chosen import mode (IO-11).
+    /// Toggle one collection in the bundle import selection (IO-13).
+    pub fn toggle_bundle_collection(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(pending) = &mut self.pending_bundle {
+            if let Some(collection) = pending.bundle.collections.get(index) {
+                let id = collection.id.clone();
+                if let Some(pos) = pending.selection.collections.iter().position(|x| *x == id) {
+                    pending.selection.collections.remove(pos);
+                } else {
+                    pending.selection.collections.push(id);
+                }
+            }
+        }
+        self.bundle_feedback = None;
+        cx.notify();
+    }
+
+    /// Toggle one environment in the bundle import selection (IO-13).
+    pub fn toggle_bundle_environment(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(pending) = &mut self.pending_bundle {
+            if let Some(env) = pending.bundle.environments.get(index) {
+                let id = env.id.clone();
+                if let Some(pos) = pending
+                    .selection
+                    .environments
+                    .iter()
+                    .position(|x| *x == id)
+                {
+                    pending.selection.environments.remove(pos);
+                } else {
+                    pending.selection.environments.push(id);
+                }
+            }
+        }
+        self.bundle_feedback = None;
+        cx.notify();
+    }
+
+    /// Select all or clear all collections / environments in the bundle modal.
+    pub fn set_all_bundle_items(&mut self, selected: bool, cx: &mut Context<Self>) {
+        if let Some(pending) = &mut self.pending_bundle {
+            pending.selection = if selected {
+                BundleSelection::all(&pending.bundle)
+            } else {
+                BundleSelection::default()
+            };
+        }
+        self.bundle_feedback = None;
+        cx.notify();
+    }
+
+    /// Apply the previewed bundle using the chosen import mode (IO-11) and
+    /// only the selected collections / environments (IO-13).
     pub fn apply_pending_bundle(
         &mut self,
         mode: BundleImportMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(pending) = self.pending_bundle.take() else {
+        let Some(pending) = self.pending_bundle.as_ref() else {
             return;
         };
+        if !pending.selection.has_importable_selection(&pending.bundle) {
+            self.bundle_feedback = Some((false, "请至少选择一个集合或环境再导入".into()));
+            self.push_toast(ToastTone::Error, "请至少选择一个集合或环境", cx);
+            cx.notify();
+            return;
+        }
+        let pending = self.pending_bundle.take().unwrap();
         let bundle = pending.bundle;
+        let selection = pending.selection;
         let mut state = self.current_state_data(cx);
-        let summary = apply_bundle(&mut state, &bundle, mode, &mut |prefix| new_id(prefix));
+        let summary = apply_bundle_with_selection(
+            &mut state,
+            &bundle,
+            mode,
+            &selection,
+            &mut |prefix| new_id(prefix),
+        );
         match mode {
             BundleImportMode::Merge | BundleImportMode::Copy => {
                 self.collections = state.collections;
@@ -18519,6 +18591,7 @@ mod tests {
             globals_skipped: 1,
             history_added: 4,
             settings_replaced: true,
+            partial_selection: false,
         };
         let merge = describe_bundle_summary(apilogue_storage::BundleImportMode::Merge, &summary);
         assert!(merge.contains("集合 +2（跳过 1）"));
@@ -18534,6 +18607,14 @@ mod tests {
         assert!(replace.contains("覆盖本地配置"));
         assert!(replace.contains("工作区设置已恢复"));
         assert!(replace.contains("历史 4 条"));
+        let mut partial = summary.clone();
+        partial.partial_selection = true;
+        partial.settings_replaced = false;
+        let partial_msg =
+            describe_bundle_summary(apilogue_storage::BundleImportMode::Replace, &partial);
+        assert!(partial_msg.contains("按增量选择"));
+        assert!(partial_msg.contains("未选中的本地集合与环境"));
+        assert!(!partial_msg.contains("工作区设置已恢复"));
     }
 
     #[test]
@@ -21229,6 +21310,14 @@ fn describe_bundle_summary(mode: BundleImportMode, summary: &BundleApplySummary)
             summary.globals_added
         ),
         BundleImportMode::Replace => {
+            if summary.partial_selection {
+                return format!(
+                    "已按增量选择覆盖本地配置：集合 {}（{} 个请求），环境 {}；未选中的本地集合与环境、全局变量、历史与设置保持不变",
+                    summary.collections_added,
+                    summary.requests_added,
+                    summary.environments_added
+                );
+            }
             let mut msg = format!(
                 "已用配置数据包覆盖本地配置：集合 {}（{} 个请求），环境 {}，全局变量 {}",
                 summary.collections_added,

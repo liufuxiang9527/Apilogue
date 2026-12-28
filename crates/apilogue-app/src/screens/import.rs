@@ -1583,6 +1583,244 @@ pub fn bundle_import_modal(
             },
         ));
 
+    // IO-13: per-collection / per-environment checkboxes for incremental import.
+    let total_cols = bundle.collections.len();
+    let total_envs = bundle.environments.len();
+    let selected_cols = bundle
+        .collections
+        .iter()
+        .filter(|c| pending.selection.selects_collection(&c.id))
+        .count();
+    let selected_envs = bundle
+        .environments
+        .iter()
+        .filter(|e| pending.selection.selects_environment(&e.id))
+        .count();
+    let all_selected = pending.selection.selects_all(bundle);
+    let has_any_items = total_cols + total_envs > 0;
+
+    let mut col_rows: Vec<AnyElement> = Vec::new();
+    for (idx, collection) in bundle.collections.iter().enumerate() {
+        let checked = pending.selection.selects_collection(&collection.id);
+        let mut r = row()
+            .id(SharedString::from(format!("bundle-pick-col-{idx}")))
+            .w_full()
+            .flex_none()
+            .gap(px(8.))
+            .px(px(8.))
+            .py(px(6.))
+            .rounded(px(7.))
+            .border_1()
+            .cursor_pointer()
+            .hover(move |s| s.border_color(t.accent_line))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_bundle_collection(idx, cx)))
+            .child(checkbox_box(checked, &t))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .gap(px(2.))
+                    .child(semibold(
+                        collection.name.clone(),
+                        11.5,
+                        if checked { t.text } else { t.text_muted },
+                    ))
+                    .child(mono(
+                        format!("{} 个请求 · {}", collection.requests.len(), collection.id),
+                        9.5,
+                        t.text_faint,
+                        FontWeight::NORMAL,
+                    )),
+            );
+        if checked {
+            r = r.bg(t.accent_soft).border_color(t.accent_line);
+        } else {
+            r = r.bg(t.bg_2).border_color(t.line);
+        }
+        col_rows.push(r.into_any_element());
+    }
+
+    let mut env_rows: Vec<AnyElement> = Vec::new();
+    for (idx, env) in bundle.environments.iter().enumerate() {
+        let checked = pending.selection.selects_environment(&env.id);
+        let mut r = row()
+            .id(SharedString::from(format!("bundle-pick-env-{idx}")))
+            .w_full()
+            .flex_none()
+            .gap(px(8.))
+            .px(px(8.))
+            .py(px(6.))
+            .rounded(px(7.))
+            .border_1()
+            .cursor_pointer()
+            .hover(move |s| s.border_color(t.accent_line))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_bundle_environment(idx, cx)))
+            .child(checkbox_box(checked, &t))
+            .child(
+                col()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .gap(px(2.))
+                    .child(semibold(
+                        env.name.clone(),
+                        11.5,
+                        if checked { t.text } else { t.text_muted },
+                    ))
+                    .child(mono(
+                        format!("{} 个变量 · {}", env.variables.len(), env.id),
+                        9.5,
+                        t.text_faint,
+                        FontWeight::NORMAL,
+                    )),
+            );
+        if checked {
+            r = r.bg(t.accent_soft).border_color(t.accent_line);
+        } else {
+            r = r.bg(t.bg_2).border_color(t.line);
+        }
+        env_rows.push(r.into_any_element());
+    }
+
+    let pick_panel = |label: &'static str,
+                      count_text: String,
+                      list_id: &'static str,
+                      rows: Vec<AnyElement>,
+                      empty_text: &'static str|
+     -> AnyElement {
+        let mut list = col()
+            .id(list_id)
+            .w_full()
+            .max_h(px(128.))
+            .overflow_y_scroll()
+            .gap(px(4.));
+        if rows.is_empty() {
+            list = list.items_center().py(px(10.)).child(normal(empty_text, 10.5, t.text_faint));
+        } else {
+            for r in rows {
+                list = list.child(r);
+            }
+        }
+        col()
+            .flex_1()
+            .min_w(px(0.))
+            .gap(px(5.))
+            .child(
+                row()
+                    .justify_between()
+                    .child(semibold(label, 10.5, t.text_muted))
+                    .child(mono(
+                        count_text,
+                        9.5,
+                        t.text_faint,
+                        FontWeight::NORMAL,
+                    )),
+            )
+            .child(list)
+            .into_any_element()
+    };
+
+    let (hint_icon, hint_color, hint_text) = if !has_any_items {
+        (
+            Ic::Info,
+            t.text_muted,
+            "数据包不含集合或环境，将仅导入全局变量 / 设置。".to_string(),
+        )
+    } else if !pending.selection.has_importable_selection(bundle) {
+        (
+            Ic::Alert,
+            t.warn_text,
+            "尚未选择任何集合或环境：请至少勾选一项后再导入。".to_string(),
+        )
+    } else if all_selected {
+        (
+            Ic::Check,
+            t.text_faint,
+            "已勾选全部集合与环境：三种导入方式都作用于完整数据包。".to_string(),
+        )
+    } else {
+        (
+            Ic::Info,
+            t.accent_text,
+            "增量模式：合并 / 另存为副本仅处理勾选项；覆盖本地在部分勾选时只覆盖所选项目，保留其余本地集合、环境、设置、全局变量与历史。".to_string(),
+        )
+    };
+
+    let selection_section = col()
+        .gap(px(7.))
+        .p(px(10.))
+        .rounded(px(9.))
+        .bg(t.panel_2)
+        .border_1()
+        .border_color(t.line)
+        .child(
+            row()
+                .justify_between()
+                .child(
+                    row()
+                        .gap(px(7.))
+                        .child(icon(Ic::Layers, t.accent_text, 13.))
+                        .child(semibold("增量导入 · 选择要导入的项目", 11.5, t.text))
+                        .child(mono(
+                            format!("集合 {selected_cols}/{total_cols} · 环境 {selected_envs}/{total_envs}"),
+                            9.5,
+                            t.text_muted,
+                            FontWeight::NORMAL,
+                        )),
+                )
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .child(
+                            button(&t, BtnKind::Ghost, None, "全选", 24., true)
+                                .id("bundle-select-all")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_all_bundle_items(true, cx)
+                                })),
+                        )
+                        .child(
+                            button(&t, BtnKind::Ghost, None, "清空", 24., true)
+                                .id("bundle-select-none")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_all_bundle_items(false, cx)
+                                })),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .items_start()
+                .gap(px(10.))
+                .child(pick_panel(
+                    "集合",
+                    format!("已选 {selected_cols}/{total_cols}"),
+                    "bundle-pick-cols-scroll",
+                    col_rows,
+                    "数据包不含集合",
+                ))
+                .child(pick_panel(
+                    "环境",
+                    format!("已选 {selected_envs}/{total_envs}"),
+                    "bundle-pick-envs-scroll",
+                    env_rows,
+                    "数据包不含环境",
+                )),
+        )
+        .child(
+            row()
+                .items_start()
+                .gap(px(6.))
+                .px(px(2.))
+                .child(icon(hint_icon, hint_color, 11.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(paragraph(hint_text, 10., hint_color)),
+                ),
+        );
+
     let modes = col()
         .gap(px(6.))
         .p(px(10.))
@@ -1597,7 +1835,7 @@ pub fn bundle_import_modal(
                 .child(icon(Ic::Layers, t.accent_text, 13.))
                 .child(
                     div().flex_1().min_w(px(0.)).child(paragraph(
-                        "合并导入：追加 id 不冲突的集合与环境，跳过重复项，保留本地工作区设置；数据包含历史时追加不重复的历史。",
+                        "合并导入：追加 id 不冲突的已选集合与环境，跳过重复项，保留本地工作区设置；数据包含历史时追加不重复的历史。",
                         11.,
                         t.text_muted,
                     )),
@@ -1610,7 +1848,7 @@ pub fn bundle_import_modal(
                 .child(icon(Ic::Copy, t.accent_text, 13.))
                 .child(
                     div().flex_1().min_w(px(0.)).child(paragraph(
-                        "另存为副本：为导入的集合与环境生成新 id 与「（副本）」名称，请求/文件夹 id 重新生成；全局变量重名自动加后缀；不改本地设置。",
+                        "另存为副本：为已选的集合与环境生成新 id 与「（副本）」名称，请求/文件夹 id 重新生成；全局变量重名自动加后缀；不改本地设置。",
                         11.,
                         t.text_muted,
                     )),
@@ -1623,13 +1861,14 @@ pub fn bundle_import_modal(
                 .child(icon(Ic::Alert, t.warn_text, 13.))
                 .child(
                     div().flex_1().min_w(px(0.)).child(paragraph(
-                        "覆盖本地：用数据包完全替换集合、环境、全局变量、工作区设置与外观主题；仅当数据包含历史记录时替换本地历史。",
+                        "覆盖本地：全部勾选时用数据包完全替换集合、环境、全局变量、工作区设置与外观主题（仅当数据包含历史记录时替换本地历史）；部分勾选时只覆盖所选集合 / 环境，其余本地内容保持不变。",
                         11.,
                         t.text_muted,
                     )),
                 ),
         );
 
+    let replace_label = if all_selected { "覆盖本地" } else { "覆盖所选" };
     let footer = row()
         .justify_between()
         .gap(px(8.))
@@ -1652,7 +1891,7 @@ pub fn bundle_import_modal(
                         })),
                 )
                 .child(
-                    button(&t, BtnKind::DangerSoft, Some(Ic::Alert), "覆盖本地", 32., false)
+                    button(&t, BtnKind::DangerSoft, Some(Ic::Alert), replace_label, 32., false)
                         .id("bundle-apply-replace")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.apply_pending_bundle(BundleImportMode::Replace, window, cx)
@@ -1667,6 +1906,39 @@ pub fn bundle_import_modal(
                 ),
         );
 
+    let mut body = col()
+        .px(px(16.))
+        .pt(px(8.))
+        .gap(px(10.))
+        .child(stats)
+        .child(meta);
+    if let Some((ok, msg)) = &app.bundle_feedback {
+        let (ic, fg, bg, border) = if *ok {
+            (Ic::Check, t.ok_text, t.ok_soft, alpha_hex(0x34d399, 0.28))
+        } else {
+            (Ic::Alert, t.danger_text, t.danger_soft, alpha_hex(0xf87171, 0.28))
+        };
+        body = body.child(
+            row()
+                .items_start()
+                .gap(px(7.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .child(icon(ic, fg, 12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(paragraph(msg.clone(), 10.5, fg)),
+                ),
+        );
+    }
+    body = body.child(selection_section).child(modes);
+
     div()
         .absolute()
         .inset_0()
@@ -1676,22 +1948,14 @@ pub fn bundle_import_modal(
         .bg(rgba(0x040912a6))
         .child(
             col()
-                .w(px(690.))
+                .w(px(760.))
                 .rounded(px(14.))
                 .bg(t.panel)
                 .border_1()
                 .border_color(t.line)
                 .overflow_hidden()
                 .child(header)
-                .child(
-                    col()
-                        .px(px(16.))
-                        .pt(px(8.))
-                        .gap(px(10.))
-                        .child(stats)
-                        .child(meta)
-                        .child(modes),
-                )
+                .child(body)
                 .child(footer),
         )
         .into_any_element()

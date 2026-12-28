@@ -19,9 +19,9 @@ pub use diagnostics::{
     CRASH_MARKER_FILE,
 };
 pub use bundle::{
-    apply_bundle, bundle_from_state, bundle_to_json, parse_bundle_json, BundleApplySummary,
-    BundleData, BundleExportOptions, BundleImportMode, BundleSettings, BUNDLE_FORMAT,
-    BUNDLE_VERSION,
+    apply_bundle, apply_bundle_with_selection, bundle_from_state, bundle_to_json,
+    parse_bundle_json, BundleApplySummary, BundleData, BundleExportOptions, BundleImportMode,
+    BundleSelection, BundleSettings, BUNDLE_FORMAT, BUNDLE_VERSION,
 };
 
 pub const STATE_FILE: &str = "state.json";
