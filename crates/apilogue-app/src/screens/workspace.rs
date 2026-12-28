@@ -7196,6 +7196,28 @@ fn success_panel(
         ))
         .child(response_tools(app, &t, cx, search_summary));
 
+    let security_banner: Option<AnyElement> = data.redirect_security_note.as_ref().map(|note| {
+        row()
+            .flex_none()
+            .mb(px(8.))
+            .px(px(10.))
+            .py(px(7.))
+            .gap(px(7.))
+            .items_start()
+            .rounded(px(8.))
+            .bg(t.warn_soft)
+            .border_1()
+            .border_color(t.warn)
+            .child(icon(Ic::Alert, t.warn_text, 13.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(paragraph(note.clone(), 11., t.warn_text)),
+            )
+            .into_any_element()
+    });
+
     let raw_headers = format_raw_headers(
         &data.http_version,
         data.status,
@@ -7450,7 +7472,7 @@ fn success_panel(
         .child(div().flex_1())
         .child(normal(format!("{} 个响应头", data.headers.len()), 11., t.text_faint));
 
-    col()
+    let mut panel = col()
         .flex_1()
         .min_h(px(0.))
         .w_full()
@@ -7460,7 +7482,11 @@ fn success_panel(
         .border_t_1()
         .border_color(t.line)
         .child(head)
-        .child(sub)
+        .child(sub);
+    if let Some(banner) = security_banner {
+        panel = panel.child(banner);
+    }
+    panel
         .child(editor)
         .child(strip)
         .into_any_element()

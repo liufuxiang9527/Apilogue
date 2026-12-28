@@ -68,6 +68,10 @@ pub struct HttpResponseData {
     pub download_ms: u64,
     /// Every redirect hop that was followed (empty when disabled or none).
     pub redirects: Vec<RedirectHop>,
+    /// Security warning emitted when a followed redirect targets a local /
+    /// private / link-local address or `.local` / `.internal` hostname
+    /// (SEC-09). `None` when no such redirect happened.
+    pub redirect_security_note: Option<String>,
     /// Every `Set-Cookie` observed on redirect hops and the final response,
     /// tagged with the response URL that produced it (REQ-15).
     pub set_cookies: Vec<SetCookieRecord>,
@@ -211,6 +215,55 @@ fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
+/// Whether `url` points at localhost, a private / loopback / link-local IP or a
+/// `.local` / `.internal` hostname (SEC-09 redirect SSRF hint).
+fn is_local_or_private_host(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .map(is_local_or_private_ip)
+        .unwrap_or(false)
+}
+
+fn is_local_or_private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+            {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_local_or_private_ip(std::net::IpAddr::V4(v4));
+            }
+            false
+        }
+    }
+}
+
 fn header_size(
     http_version: &str,
     status: u16,
@@ -251,6 +304,7 @@ pub fn send_with_limit(
     let mut current_url = req.url.clone();
     let mut body = req.body.clone();
     let mut redirects: Vec<RedirectHop> = Vec::new();
+    let mut redirect_security_note: Option<String> = None;
     let mut set_cookies: Vec<SetCookieRecord> = Vec::new();
     let http_client = client_for(req)?;
     let max_redirects = req.max_redirects.max(1);
@@ -315,7 +369,18 @@ pub fn send_with_limit(
                 let target = base.join(&location).map_err(|e| {
                     HttpError::Redirect(format!("无效的 Location `{location}`：{e}"))
                 })?;
+                if !matches!(target.scheme(), "http" | "https") {
+                    return Err(HttpError::Redirect(format!(
+                        "拒绝重定向到不支持的协议 `{}`（仅允许 http / https）",
+                        target.scheme()
+                    )));
+                }
                 let target_url = target.to_string();
+                if redirect_security_note.is_none() && is_local_or_private_host(&target) {
+                    redirect_security_note = Some(format!(
+                        "重定向目标为本地 / 内网地址：{target_url}（请注意 SSRF 风险）"
+                    ));
+                }
                 let hop_ms = hop_start.elapsed().as_millis() as u64;
                 redirects.push(RedirectHop {
                     status: status_code,
@@ -433,6 +498,7 @@ pub fn send_with_limit(
             ttfb_ms: ttfb.as_millis() as u64,
             download_ms: hop_total.saturating_sub(ttfb).as_millis() as u64,
             redirects,
+            redirect_security_note,
             set_cookies,
             headers: response_headers,
             body_text,
@@ -983,6 +1049,93 @@ mod tests {
         assert!(matches!(err, HttpError::Redirect(_)), "{err:?}");
         assert!(err.to_string().contains("超过最大重定向次数（1）"), "{err}");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn private_redirects_emit_security_note_and_unsafe_redirect_schemes_are_rejected() {
+        // Redirect to another loopback port → response carries a SEC-09 note.
+        let final_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let final_addr = final_listener.local_addr().unwrap();
+        let final_handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = final_listener.accept() {
+                let _ = read_request(&mut stream);
+                let _ = stream.write_all(&raw_response("HTTP/1.1 200 OK", &[], b"ok"));
+                let _ = stream.flush();
+            }
+        });
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let location = format!("http://{final_addr}/private-target");
+        let redirect_handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = redirect_listener.accept() {
+                let _ = read_request(&mut stream);
+                let _ = stream.write_all(&raw_response(
+                    "HTTP/1.1 302 Found",
+                    &[("Location", location.as_str())],
+                    b"",
+                ));
+                let _ = stream.flush();
+            }
+        });
+        let req = base_request(Method::Get, format!("http://{redirect_addr}/start"));
+        let data = send(&req).unwrap();
+        assert_eq!(data.status, 200);
+        assert_eq!(data.redirects.len(), 1);
+        let note = data
+            .redirect_security_note
+            .as_deref()
+            .expect("private redirect note");
+        assert!(note.contains("重定向目标为本地 / 内网地址"), "{note}");
+        assert!(note.contains("/private-target"), "{note}");
+        redirect_handle.join().unwrap();
+        final_handle.join().unwrap();
+
+        // Redirect response with a dangerous scheme is blocked explicitly.
+        let unsafe_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let unsafe_addr = unsafe_listener.local_addr().unwrap();
+        let unsafe_handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = unsafe_listener.accept() {
+                let _ = read_request(&mut stream);
+                let _ = stream.write_all(&raw_response(
+                    "HTTP/1.1 302 Found",
+                    &[("Location", "file:///etc/passwd")],
+                    b"",
+                ));
+                let _ = stream.flush();
+            }
+        });
+        let req = base_request(Method::Get, format!("http://{unsafe_addr}/start"));
+        let err = send(&req).unwrap_err();
+        assert!(matches!(err, HttpError::Redirect(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("拒绝重定向到不支持的协议"), "{msg}");
+        assert!(msg.contains("file"), "{msg}");
+        unsafe_handle.join().unwrap();
+
+        // Host/address classification helpers.
+        for url in [
+            "http://localhost/a",
+            "http://foo.localhost/a",
+            "http://10.0.0.8/a",
+            "http://192.168.1.20/a",
+            "http://172.16.5.4/a",
+            "http://[::1]/a",
+            "http://169.254.169.254/latest",
+            "http://100.64.1.2/a",
+            "http://service.internal/a",
+        ] {
+            let parsed = reqwest::Url::parse(url).unwrap();
+            assert!(is_local_or_private_host(&parsed), "{url}");
+        }
+        for url in [
+            "https://example.com/a",
+            "http://8.8.8.8/a",
+            "http://172.32.0.1/a",
+            "http://[2001:4860:4860::8888]/",
+        ] {
+            let parsed = reqwest::Url::parse(url).unwrap();
+            assert!(!is_local_or_private_host(&parsed), "{url}");
+        }
     }
 
     #[test]

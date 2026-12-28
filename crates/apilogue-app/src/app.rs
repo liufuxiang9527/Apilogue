@@ -17042,6 +17042,7 @@ mod tests {
             ttfb_ms: 20,
             download_ms: 8,
             redirects: Vec::new(),
+            redirect_security_note: None,
             set_cookies: Vec::new(),
             headers: vec![("content-type".into(), "application/json".into())],
             body_text: "ok".into(),
