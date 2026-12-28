@@ -1631,6 +1631,14 @@ pub struct ApilogueApp {
     pub data_dir_mode: apilogue_storage::DataDirMode,
     /// DATA-10: last data-directory action feedback (session only).
     pub data_dir_feedback: Option<(bool, String)>,
+    /// DATA-11: exclusive single-instance write lock for the active data dir.
+    pub instance_lock: Option<apilogue_storage::InstanceLock>,
+    /// DATA-11: holder metadata when another instance owns the write lock.
+    pub instance_lock_holder: Option<apilogue_storage::InstanceLockInfo>,
+    /// DATA-11: I/O error while acquiring the write lock (read-only fallback).
+    pub instance_lock_error: Option<String>,
+    /// DATA-11: last write-lock action feedback (session only).
+    pub lock_feedback: Option<(bool, String)>,
     /// Whether the response body was copied since the last send.
     pub copied: bool,
     /// Response search query (highlights Body lines in success state, RES-19).
@@ -1915,6 +1923,15 @@ impl ApilogueApp {
             _ => View::Main(MainScreen::Workspace),
         };
         let (data_dir, data_dir_mode) = apilogue_storage::default_data_dir_with_mode();
+        // DATA-11: acquire the exclusive write lock for this data directory;
+        // when another instance owns it we start in read-only mode.
+        let (instance_lock, instance_lock_holder, instance_lock_error) =
+            match apilogue_storage::InstanceLock::acquire(&data_dir) {
+                Ok(lock) => (Some(lock), None, None),
+                Err(apilogue_storage::LockError::Locked { info }) => (None, info, None),
+                Err(apilogue_storage::LockError::Io(err)) => (None, None, Some(err)),
+            };
+        let writable_at_startup = instance_lock.is_some();
         let pending_crash_notice = apilogue_storage::take_crash_notice(&data_dir);
         let saved = apilogue_storage::load_state(&data_dir).unwrap_or_default();
         let saved_layout = apilogue_storage::load_layout(&data_dir);
@@ -1989,7 +2006,7 @@ impl ApilogueApp {
                 && restore_draft(&mut collections, &draft)
             {
                 restored_draft = true;
-            } else {
+            } else if writable_at_startup {
                 apilogue_storage::clear_draft(&data_dir);
             }
         }
@@ -3045,6 +3062,10 @@ impl ApilogueApp {
             data_dir,
             data_dir_mode,
             data_dir_feedback: None,
+            instance_lock,
+            instance_lock_holder,
+            instance_lock_error,
+            lock_feedback: None,
             copied: false,
             response_search_input,
             response_search_case_sensitive: false,
@@ -3231,6 +3252,16 @@ impl ApilogueApp {
         if let Some(notice) = pending_crash_notice {
             app.push_toast(ToastTone::Error, notice, cx);
         }
+        if app.instance_lock.is_none() {
+            let message = if let Some(holder) = &app.instance_lock_holder {
+                format!("数据目录被 PID {} 占用，已进入只读模式", holder.pid)
+            } else if app.instance_lock_error.is_some() {
+                "无法获取数据目录写锁，已进入只读模式".to_string()
+            } else {
+                "无法获取数据目录写锁，已进入只读模式".to_string()
+            };
+            app.push_toast(ToastTone::Error, message, cx);
+        }
         app
     }
 
@@ -3348,6 +3379,9 @@ impl ApilogueApp {
     }
 
     fn persist_script_settings(&mut self, cx: &App) {
+        if self.instance_lock.is_none() {
+            return;
+        }
         let (timeout_ms, _) = self.script_timeout_setting(cx);
         let (memory_mb, _) = self.script_memory_limit_setting(cx);
         self.script_timeout_ms = timeout_ms;
@@ -3498,6 +3532,10 @@ impl ApilogueApp {
     }
 
     fn save_active_draft(&self) {
+        // DATA-11: a read-only instance (lock held elsewhere) never writes.
+        if self.instance_lock.is_none() {
+            return;
+        }
         let Some(id) = self.active_request.as_deref() else {
             return;
         };
@@ -3652,7 +3690,9 @@ impl ApilogueApp {
         }
         self.dirty = false;
         self.curl_copied = false;
-        apilogue_storage::clear_draft(&self.data_dir);
+        if self.instance_lock.is_some() {
+            apilogue_storage::clear_draft(&self.data_dir);
+        }
     }
 
     /// Apply the user's choice in the unsaved-changes prompt and run the
@@ -8082,6 +8122,13 @@ impl ApilogueApp {
     /// Manually create one `.apilogue` backup snapshot now (works even when
     /// automatic backup is disabled).
     pub fn backup_now(&mut self, cx: &mut Context<Self>) {
+        if self.instance_lock.is_none() {
+            self.auto_backup_feedback =
+                Some((false, "只读模式：未持有数据目录写锁，无法创建备份".into()));
+            self.push_toast(ToastTone::Error, "只读模式下无法创建备份", cx);
+            cx.notify();
+            return;
+        }
         let state = self.current_state_data(cx);
         let now = now_unix_ms() as u64;
         let settings = self.auto_backup.normalized();
@@ -8123,6 +8170,58 @@ impl ApilogueApp {
             apilogue_storage::current_exe_dir().as_deref(),
             &apilogue_storage::platform_data_dir(),
         );
+    }
+
+    /// DATA-11: try to take the exclusive instance write lock for `data_dir`.
+    fn acquire_instance_lock(&mut self) -> bool {
+        match apilogue_storage::InstanceLock::acquire(&self.data_dir) {
+            Ok(lock) => {
+                self.instance_lock = Some(lock);
+                self.instance_lock_holder = None;
+                self.instance_lock_error = None;
+                self.lock_feedback = Some((true, "已获取数据目录写锁，本地写入可用".into()));
+                true
+            }
+            Err(apilogue_storage::LockError::Locked { info }) => {
+                self.instance_lock = None;
+                let detail = info
+                    .as_ref()
+                    .map(|info| format!("（PID {}）", info.pid))
+                    .unwrap_or_default();
+                self.instance_lock_error = Some("数据目录已被其他实例占用".into());
+                self.lock_feedback = Some((
+                    false,
+                    format!("数据目录已被其他 Apilogue 实例{detail}占用，仍处于只读模式；关闭该实例后重试"),
+                ));
+                self.instance_lock_holder = info;
+                false
+            }
+            Err(apilogue_storage::LockError::Io(err)) => {
+                self.instance_lock = None;
+                self.instance_lock_holder = None;
+                self.instance_lock_error = Some(err.clone());
+                self.lock_feedback =
+                    Some((false, format!("无法获取数据目录写锁：{err}；仍处于只读模式")));
+                false
+            }
+        }
+    }
+
+    /// DATA-11: retry acquiring the instance write lock after the holder exits.
+    pub fn retry_instance_lock(&mut self, cx: &mut Context<Self>) {
+        if self.instance_lock.is_some() {
+            self.lock_feedback = Some((true, "当前实例已持有数据目录写锁".into()));
+            self.push_toast(ToastTone::Info, "已持有数据目录写锁", cx);
+            cx.notify();
+            return;
+        }
+        if self.acquire_instance_lock() {
+            self.persist(cx);
+            self.push_toast(ToastTone::Success, "已获取数据目录写锁，恢复正常写入", cx);
+        } else {
+            self.push_toast(ToastTone::Error, "数据目录仍被占用，保持只读模式", cx);
+        }
+        cx.notify();
     }
 
     /// DATA-10: switch the active data directory, migrating existing local
@@ -8185,20 +8284,41 @@ impl ApilogueApp {
                 return;
             }
         }
+        // Release the old directory's write lock and take the new one.
+        self.instance_lock = None;
+        self.instance_lock_holder = None;
+        self.instance_lock_error = None;
+        self.lock_feedback = None;
         self.data_dir = target.clone();
+        let writable = self.acquire_instance_lock();
         self.refresh_data_dir_mode();
         self.auto_backup_feedback = None;
         self.cleanup_feedback = None;
-        self.persist(cx);
-        self.data_dir_feedback = Some((
-            true,
-            format!(
-                "已切换数据目录到 {}，并迁移 {copied} 个文件（原目录 {} 保留为备份）",
-                target.display(),
-                previous.display()
-            ),
-        ));
-        self.push_toast(ToastTone::Success, "数据目录已切换", cx);
+        if writable {
+            self.persist(cx);
+        }
+        let mut message = format!(
+            "已切换数据目录到 {}，并迁移 {copied} 个文件（原目录 {} 保留为备份）",
+            target.display(),
+            previous.display()
+        );
+        if !writable {
+            message.push_str("；目标目录写锁被占用，当前只读");
+        }
+        self.data_dir_feedback = Some((writable, message));
+        self.push_toast(
+            if writable {
+                ToastTone::Success
+            } else {
+                ToastTone::Info
+            },
+            if writable {
+                "数据目录已切换"
+            } else {
+                "数据目录已切换（只读）"
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -8830,6 +8950,9 @@ impl ApilogueApp {
     /// DAV-06: persist the first-sync wizard confirmation flag without touching
     /// the editor or draft state.
     fn persist_initial_sync_flag(&mut self, confirmed: bool) {
+        if self.instance_lock.is_none() {
+            return;
+        }
         self.webdav_initial_sync_confirmed = confirmed;
         if let Some(mut state) = apilogue_storage::load_state(&self.data_dir) {
             state.webdav.initial_sync_confirmed = confirmed;
@@ -11264,12 +11387,20 @@ impl ApilogueApp {
 
     /// Persist layout-only state without touching unsaved request edits (COL-11).
     pub fn persist_layout(&self) {
+        if self.instance_lock.is_none() {
+            return;
+        }
         if let Err(err) = apilogue_storage::save_layout(&self.data_dir, &self.layout_data()) {
             eprintln!("apilogue: failed to save workspace layout: {err}");
         }
     }
 
     pub fn persist(&mut self, cx: &App) {
+        // DATA-11: without the exclusive write lock (another instance owns the
+        // data directory) all local writes are skipped (read-only mode).
+        if self.instance_lock.is_none() {
+            return;
+        }
         let mut state = self.current_state_data(cx);
         // DATA-05: periodic local backup snapshots written on save.
         if self.auto_backup.enabled {

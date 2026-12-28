@@ -52,6 +52,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                                 .gap(px(12.))
                                 .child(overview_card(app, &t, cx))
                                 .child(data_dir_card(app, &t, cx))
+                                .child(instance_lock_card(app, &t, cx))
                                 .child(policy_card(app, &t, cx))
                                 .child(auto_backup_card(app, &t, cx))
                                 .child(manual_card(app, &t, cx)),
@@ -433,6 +434,154 @@ fn data_dir_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
             Ic::Folder,
             "数据目录与便携模式",
             "DATA-10 · 本机设置",
+        ))
+        .child(body)
+        .into_any_element()
+}
+
+fn instance_lock_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let writable = app.instance_lock.is_some();
+    let lock_path = apilogue_storage::state_path(&app.data_dir)
+        .parent()
+        .map(|dir| dir.join(apilogue_storage::INSTANCE_LOCK_FILE))
+        .unwrap_or_else(|| app.data_dir.join(apilogue_storage::INSTANCE_LOCK_FILE));
+    let status_pill = if writable {
+        pill(t, Tone::Ok, Some(Ic::Lock), "已持有写锁")
+    } else {
+        pill(t, Tone::Warn, Some(Ic::Alert), "只读模式（未获得写锁）")
+    };
+    let detail = if writable {
+        let info = app.instance_lock.as_ref().map(|lock| lock.info());
+        match info {
+            Some(info) => format!(
+                "本进程 PID {} · 获取时间 {} UTC · 写锁文件 {}",
+                info.pid,
+                format_backup_stamp(info.acquired_at_ms),
+                lock_path.display()
+            ),
+            None => format!("本进程 PID {} · 写锁文件 {}", std::process::id(), lock_path.display()),
+        }
+    } else if let Some(holder) = &app.instance_lock_holder {
+        let since = if holder.acquired_at_ms > 0 {
+            format!(" · 获取时间 {} UTC", format_backup_stamp(holder.acquired_at_ms))
+        } else {
+            String::new()
+        };
+        format!(
+            "占用实例 PID {}{since} · 写锁文件 {}",
+            holder.pid,
+            lock_path.display()
+        )
+    } else if let Some(err) = &app.instance_lock_error {
+        format!("{} · 写锁文件 {}", err, lock_path.display())
+    } else {
+        format!("写锁文件 {}", lock_path.display())
+    };
+
+    let mut body = col()
+        .px(px(16.))
+        .pt(px(12.))
+        .pb(px(16.))
+        .gap(px(10.))
+        .child(
+            row()
+                .items_start()
+                .gap(px(10.))
+                .child(status_pill)
+                .child(
+                    div().flex_1().min_w(px(0.)).child(paragraph(
+                        if writable {
+                            "当前实例持有 <data_dir>/instance.lock 独占写锁，可正常保存 state.json、草稿、布局、备份与 Git 镜像。"
+                        } else {
+                            "另一个 Apilogue 实例正在使用同一数据目录：当前实例以只读模式运行，不会写入 state.json / 草稿 / 布局 / 备份 / Git 镜像，也不会覆盖对方数据。"
+                        },
+                        11.,
+                        if writable { t.text_muted } else { t.warn_text },
+                    )),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.))
+                .p(px(8.))
+                .rounded(px(7.))
+                .bg(t.bg_2)
+                .border_1()
+                .border_color(t.line)
+                .child(
+                    paragraph(detail, 10.5, t.text_2)
+                        .font_family(MONO_FONT)
+                        .line_height(relative(1.45)),
+                ),
+        );
+
+    if let Some((ok, msg)) = &app.lock_feedback {
+        let (ic, fg, bg) = if *ok {
+            (Ic::Check, t.ok_text, t.ok_soft)
+        } else {
+            (Ic::Alert, t.danger_text, t.danger_soft)
+        };
+        body = body.child(
+            row()
+                .items_start()
+                .gap(px(7.))
+                .p(px(9.))
+                .rounded(px(8.))
+                .bg(bg)
+                .child(icon(ic, fg, 12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(paragraph(msg.clone(), 10.5, fg)),
+                ),
+        );
+    }
+
+    body = body
+        .child(
+            row()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(
+                    button(
+                        t,
+                        if writable {
+                            BtnKind::Secondary
+                        } else {
+                            BtnKind::Primary
+                        },
+                        Some(Ic::Refresh),
+                        "重试获取写锁",
+                        30.,
+                        true,
+                    )
+                    .id("data-lock-retry")
+                    .on_click(cx.listener(|this, _, _, cx| this.retry_instance_lock(cx))),
+                )
+                .child(normal(
+                    if writable {
+                        "写锁随进程退出自动释放；同一数据目录同时只允许一个实例写入。"
+                    } else {
+                        "关闭占用该数据目录的实例后点击「重试获取写锁」，即可恢复写入并保存当前内存中的修改。"
+                    },
+                    10.5,
+                    t.text_faint,
+                )),
+        )
+        .child(paragraph(
+            "互斥规则：实例写锁防止多进程同时写同一数据目录；同一实例内的同步写入与本地编辑在 UI 线程串行落盘，WebDAV 下载应用远端前会先把未保存编辑保留为草稿 / 冲突副本，避免覆盖本地修改。",
+            10.5,
+            t.text_faint,
+        ));
+
+    card(t)
+        .child(card_head(
+            t,
+            Ic::Lock,
+            "单实例与写锁",
+            "DATA-11 · instance.lock",
         ))
         .child(body)
         .into_any_element()

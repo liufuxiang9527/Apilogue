@@ -9,7 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1091,6 +1091,116 @@ pub fn data_dir_mode_for(
     DataDirMode::Custom
 }
 
+/// Exclusive single-instance write-lock file kept in the data directory (DATA-11).
+pub const INSTANCE_LOCK_FILE: &str = "instance.lock";
+/// Holder metadata next to the lock file (kept separate because Windows
+/// byte-range locks block reads from other handles while held).
+pub const INSTANCE_OWNER_FILE: &str = "instance.json";
+
+/// Metadata written into `instance.lock` so a second instance can report the
+/// process currently holding the write lock (DATA-11).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct InstanceLockInfo {
+    pub pid: u32,
+    pub acquired_at_ms: u64,
+}
+
+/// Failure reason when acquiring the single-instance write lock (DATA-11).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LockError {
+    /// Another process (or handle) holds the exclusive lock.
+    Locked { info: Option<InstanceLockInfo> },
+    /// The lock file could not be created / opened / written.
+    Io(String),
+}
+
+impl std::fmt::Display for LockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LockError::Locked { info } => match info {
+                Some(info) if info.pid > 0 => write!(f, "数据目录已被进程 {} 占用", info.pid),
+                _ => write!(f, "数据目录已被其他实例占用"),
+            },
+            LockError::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+/// RAII handle holding the exclusive instance write lock for a data directory.
+/// The lock is released automatically when dropped or when the process exits.
+#[derive(Debug)]
+pub struct InstanceLock {
+    file: File,
+    path: PathBuf,
+    owner_path: PathBuf,
+    info: InstanceLockInfo,
+}
+
+impl InstanceLock {
+    /// Try to acquire the exclusive write lock for `data_dir` without blocking.
+    pub fn acquire(data_dir: &Path) -> Result<InstanceLock, LockError> {
+        fs::create_dir_all(data_dir).map_err(|err| LockError::Io(err.to_string()))?;
+        let path = data_dir.join(INSTANCE_LOCK_FILE);
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|err| LockError::Io(err.to_string()))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                let info = read_instance_lock_info(data_dir);
+                return Err(LockError::Locked { info });
+            }
+            Err(fs::TryLockError::Error(err)) => return Err(LockError::Io(err.to_string())),
+        }
+        let info = InstanceLockInfo {
+            pid: std::process::id(),
+            acquired_at_ms: current_unix_ms(),
+        };
+        let owner_path = data_dir.join(INSTANCE_OWNER_FILE);
+        let json = stable_pretty_json(&info).map_err(LockError::Io)?;
+        atomic_write(&owner_path, json.as_bytes()).map_err(|err| LockError::Io(err.to_string()))?;
+        Ok(InstanceLock {
+            file,
+            path,
+            owner_path,
+            info,
+        })
+    }
+
+    pub fn info(&self) -> &InstanceLockInfo {
+        &self.info
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // Remove holder metadata before unlocking so a new owner cannot have
+        // its metadata deleted by this instance.
+        let _ = fs::remove_file(&self.owner_path);
+        let _ = self.file.unlock();
+    }
+}
+
+/// Read the holder metadata from `<data_dir>/instance.json` (best effort).
+pub fn read_instance_lock_info(data_dir: &Path) -> Option<InstanceLockInfo> {
+    let mut file = File::open(data_dir.join(INSTANCE_OWNER_FILE)).ok()?;
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    serde_json::from_str::<InstanceLockInfo>(&text).ok()
+}
+
 /// Copy a data directory recursively into `to` (DATA-10 migration) and return
 /// the number of files copied. Skips the pointer file itself, and guards
 /// against copying a directory into its own subtree.
@@ -1115,7 +1225,10 @@ pub fn copy_data_dir(from: &Path, to: &Path) -> io::Result<usize> {
         };
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if name == DATA_LOCATION_FILE {
+            if name == DATA_LOCATION_FILE
+                || name == INSTANCE_LOCK_FILE
+                || name == INSTANCE_OWNER_FILE
+            {
                 continue;
             }
             let src = entry.path();
@@ -1798,6 +1911,61 @@ mod tests {
         assert_eq!(copy_data_dir(&missing, &fresh).unwrap(), 0);
         assert!(fresh.is_dir());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn instance_lock_is_exclusive_reports_holder_and_releases_on_drop() {
+        let dir = temp_dir("instance-lock");
+        let lock_path = dir.join(INSTANCE_LOCK_FILE);
+        assert_eq!(read_instance_lock_info(&dir), None);
+
+        let first = InstanceLock::acquire(&dir).unwrap();
+        assert_eq!(first.path(), lock_path.as_path());
+        assert_eq!(first.info().pid, std::process::id());
+        assert!(first.info().acquired_at_ms > 0);
+
+        assert!(lock_path.is_file());
+        let info = read_instance_lock_info(&dir).unwrap();
+        assert_eq!(info.pid, std::process::id());
+        assert_eq!(info, *first.info());
+        let owner_path = dir.join(INSTANCE_OWNER_FILE);
+        let text = fs::read_to_string(&owner_path).unwrap();
+        assert!(text.contains("\"pid\""));
+        assert!(text.ends_with('\n'));
+
+        // The lock file lives inside the directory and is created on demand.
+        let second = InstanceLock::acquire(&dir);
+        match second {
+            Err(LockError::Locked { info }) => {
+                let holder = info.expect("holder info should be readable");
+                assert_eq!(holder.pid, std::process::id());
+            }
+            other => panic!("expected Locked, got {other:?}"),
+        }
+        let rendered = LockError::Locked {
+            info: Some(info.clone()),
+        }
+        .to_string();
+        assert!(rendered.contains("占用"));
+
+        // Dropping the first handle releases the lock and allows re-acquiring.
+        drop(first);
+        assert!(!owner_path.exists());
+        assert_eq!(read_instance_lock_info(&dir), None);
+        let again = InstanceLock::acquire(&dir).unwrap();
+        assert_eq!(again.info().pid, std::process::id());
+        assert!(owner_path.is_file());
+        drop(again);
+
+        // A non-writable path (a file where the data dir should be) is an Io error.
+        let file_as_dir = temp_dir("instance-lock-file");
+        fs::create_dir_all(file_as_dir.parent().unwrap()).unwrap();
+        let _ = fs::remove_dir_all(&file_as_dir);
+        fs::write(&file_as_dir, "not a directory").unwrap();
+        let result = InstanceLock::acquire(&file_as_dir);
+        assert!(matches!(result, Err(LockError::Io(_))));
+        let _ = fs::remove_file(&file_as_dir);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
