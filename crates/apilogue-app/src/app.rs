@@ -1799,6 +1799,18 @@ pub struct ApilogueApp {
     /// Delay between consecutive runner requests in milliseconds (RUN-12).
     pub runner_delay_input: Entity<InputState>,
     pub runner_delay_ms: u64,
+    /// RUN-12: random delay upper bound (0 = fixed delay; otherwise uniform in
+    /// `runner_delay_ms..=runner_delay_random_max_ms`).
+    pub runner_delay_random_input: Entity<InputState>,
+    runner_delay_random_max_ms: u64,
+    /// RUN-12 stop conditions: max failed requests (0 = unlimited) and max
+    /// wall-clock run duration in ms (0 = unlimited).
+    pub runner_max_failures_input: Entity<InputState>,
+    pub runner_max_duration_input: Entity<InputState>,
+    runner_max_failures: u32,
+    runner_max_duration_ms: u64,
+    runner_failed_count: usize,
+    runner_started_at: Option<std::time::Instant>,
     /// Retry count for failed runner requests (0–10, RUN-08) and the current
     /// 1-based attempt for the running request.
     pub runner_retries_input: Entity<InputState>,
@@ -2694,6 +2706,9 @@ impl ApilogueApp {
         };
         let saved_runner_iterations = saved_runner.iterations.clamp(1, 50);
         let saved_runner_delay = saved_runner.delay_ms.min(60_000);
+        let saved_runner_delay_random = saved_runner.delay_random_max_ms.min(60_000);
+        let saved_runner_max_failures = saved_runner.max_failures.min(10_000);
+        let saved_runner_max_duration = saved_runner.max_duration_ms.min(86_400_000);
         let saved_runner_retries = saved_runner.retries.min(10);
         let runner_iterations_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -2716,6 +2731,48 @@ impl ApilogueApp {
         });
         let runner_delay_sub = cx.subscribe_in(
             &runner_delay_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::Blur => this.persist(cx),
+                _ => {}
+            },
+        );
+        let runner_delay_random_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_runner_delay_random.to_string())
+                .placeholder("0 = 固定")
+        });
+        let runner_delay_random_sub = cx.subscribe_in(
+            &runner_delay_random_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::Blur => this.persist(cx),
+                _ => {}
+            },
+        );
+        let runner_max_failures_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_runner_max_failures.to_string())
+                .placeholder("0 = 不限")
+        });
+        let runner_max_failures_sub = cx.subscribe_in(
+            &runner_max_failures_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::Blur => this.persist(cx),
+                _ => {}
+            },
+        );
+        let runner_max_duration_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_runner_max_duration.to_string())
+                .placeholder("0 = 不限")
+        });
+        let runner_max_duration_sub = cx.subscribe_in(
+            &runner_max_duration_input,
             window,
             |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
                 InputEvent::Change => cx.notify(),
@@ -3644,6 +3701,9 @@ impl ApilogueApp {
             import_sub,
             runner_iterations_sub,
             runner_delay_sub,
+            runner_delay_random_sub,
+            runner_max_failures_sub,
+            runner_max_duration_sub,
             runner_retries_sub,
             runner_data_sub,
             history_search_sub,
@@ -3777,6 +3837,14 @@ impl ApilogueApp {
             runner_iterations_input,
             runner_delay_input,
             runner_delay_ms: saved_runner_delay,
+            runner_delay_random_input,
+            runner_delay_random_max_ms: saved_runner_delay_random,
+            runner_max_failures_input,
+            runner_max_duration_input,
+            runner_max_failures: saved_runner_max_failures,
+            runner_max_duration_ms: saved_runner_max_duration,
+            runner_failed_count: 0,
+            runner_started_at: None,
             runner_retries_input,
             runner_retries: saved_runner_retries,
             runner_current_attempt: 1,
@@ -8781,8 +8849,24 @@ impl ApilogueApp {
             )
         };
         let delay_ms = parse_runner_delay(&self.runner_delay_input.read(cx).value());
+        let delay_random_raw =
+            parse_runner_delay(&self.runner_delay_random_input.read(cx).value());
+        let delay_random_max = if delay_random_raw > delay_ms {
+            delay_random_raw
+        } else {
+            0
+        };
+        let max_failures =
+            parse_runner_max_failures(&self.runner_max_failures_input.read(cx).value());
+        let max_duration_ms =
+            parse_runner_max_duration_ms(&self.runner_max_duration_input.read(cx).value());
         let retries = parse_runner_retries(&self.runner_retries_input.read(cx).value());
         self.runner_delay_ms = delay_ms;
+        self.runner_delay_random_max_ms = delay_random_max;
+        self.runner_max_failures = max_failures;
+        self.runner_max_duration_ms = max_duration_ms;
+        self.runner_failed_count = 0;
+        self.runner_started_at = Some(std::time::Instant::now());
         self.runner_retries = retries;
         self.runner_current_attempt = 1;
         self.runner_var_baseline = Some(self.capture_runner_var_baseline());
@@ -8810,8 +8894,18 @@ impl ApilogueApp {
                 info.file_name, info.rows
             ));
         }
-        if delay_ms > 0 {
+        if delay_random_max > delay_ms {
+            start_msg.push_str(&format!(
+                " · 请求间隔随机 {delay_ms}–{delay_random_max} ms"
+            ));
+        } else if delay_ms > 0 {
             start_msg.push_str(&format!(" · 请求间隔 {delay_ms} ms"));
+        }
+        if max_failures > 0 {
+            start_msg.push_str(&format!(" · 最大失败 {max_failures} 次"));
+        }
+        if max_duration_ms > 0 {
+            start_msg.push_str(&format!(" · 最大时长 {max_duration_ms} ms"));
         }
         start_msg.push_str(&format!(" · 环境 {}", self.active_env_name()));
         self.push_runner_log(RunnerLogKind::Info, start_msg);
@@ -8860,10 +8954,45 @@ impl ApilogueApp {
         self.runner_status = RunnerStatus::Stopped;
         self.runner_running_request = None;
         self.runner_current_attempt = 1;
+        self.runner_started_at = None;
         self.runner_run_id = self.runner_run_id.wrapping_add(1);
         self.push_runner_log(RunnerLogKind::Info, "已停止运行");
         self.restore_runner_vars_if_needed(window, cx);
         cx.notify();
+    }
+
+    /// RUN-12: elapsed wall-clock milliseconds since the run started.
+    fn runner_elapsed_ms(&self) -> u64 {
+        self.runner_started_at
+            .map(|started| started.elapsed().as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    /// RUN-12: current stop-condition reason (max failures / max duration).
+    fn runner_stop_limit_reason_now(&self) -> Option<String> {
+        runner_stop_limit_reason(
+            self.runner_max_failures,
+            self.runner_failed_count,
+            self.runner_max_duration_ms,
+            self.runner_elapsed_ms(),
+        )
+    }
+
+    /// RUN-12: delay before the next runner job, honoring the random delay
+    /// range and capping the wait to the remaining max-duration budget.
+    fn next_runner_job_delay(&self, run_id: u64) -> u64 {
+        let seed = (now_unix_ms() as u64)
+            ^ run_id.rotate_left(17)
+            ^ (self.runner_done as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut gap =
+            runner_job_delay_ms(self.runner_delay_ms, self.runner_delay_random_max_ms, seed);
+        if self.runner_max_duration_ms > 0 && self.runner_started_at.is_some() {
+            let remaining = self
+                .runner_max_duration_ms
+                .saturating_sub(self.runner_elapsed_ms());
+            gap = gap.min(remaining);
+        }
+        gap
     }
 
     fn capture_runner_var_baseline(&self) -> RunnerVarBaseline {
@@ -8914,6 +9043,7 @@ impl ApilogueApp {
         self.runner_status = RunnerStatus::Stopped;
         self.runner_running_request = None;
         self.runner_current_attempt = 1;
+        self.runner_started_at = None;
         self.runner_run_id = self.runner_run_id.wrapping_add(1);
         self.push_runner_log(kind, message);
         self.push_runner_summary_log();
@@ -8979,6 +9109,10 @@ impl ApilogueApp {
 
     fn run_next_runner_job(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.runner_status != RunnerStatus::Running {
+            return;
+        }
+        if let Some(reason) = self.runner_stop_limit_reason_now() {
+            self.stop_runner_with_reason(window, cx, RunnerLogKind::Fail, reason);
             return;
         }
         let Some(cid) = self.runner_active_collection_id() else {
@@ -9075,7 +9209,6 @@ impl ApilogueApp {
         }
         let request_id = request.id.clone();
         let run_id = self.runner_run_id;
-        let job_delay_ms = self.runner_delay_ms;
         self.runner_running_request = Some(request_id);
         let iteration_data = self
             .runner_data
@@ -9311,7 +9444,8 @@ impl ApilogueApp {
                     );
                     if this.runner_status == RunnerStatus::Running {
                         cx.notify();
-                        this.schedule_next_runner_job(window, job_delay_ms, run_id, cx);
+                        let next_delay = this.next_runner_job_delay(run_id);
+                        this.schedule_next_runner_job(window, next_delay, run_id, cx);
                     } else {
                         // Paused: resume_runner retries the same request.
                         cx.notify();
@@ -9319,6 +9453,9 @@ impl ApilogueApp {
                     return;
                 }
                 this.runner_current_attempt = 1;
+                if request_failed {
+                    this.runner_failed_count = this.runner_failed_count.saturating_add(1);
+                }
                 if stop_now {
                     this.stop_runner_with_reason(
                         window,
@@ -9335,6 +9472,10 @@ impl ApilogueApp {
                         RunnerLogKind::Fail,
                         "检测到请求失败，已按配置停止运行",
                     );
+                    return;
+                }
+                if let Some(reason) = this.runner_stop_limit_reason_now() {
+                    this.stop_runner_with_reason(window, cx, RunnerLogKind::Fail, reason);
                     return;
                 }
                 if this.runner_done >= RUNNER_MAX_JOBS {
@@ -9364,7 +9505,8 @@ impl ApilogueApp {
                         this.runner_iteration = iteration;
                         if this.runner_status == RunnerStatus::Running {
                             cx.notify();
-                            this.schedule_next_runner_job(window, job_delay_ms, run_id, cx);
+                            let next_delay = this.next_runner_job_delay(run_id);
+                            this.schedule_next_runner_job(window, next_delay, run_id, cx);
                         } else {
                             // Paused: the result is recorded; resume_runner schedules the next job.
                             cx.notify();
@@ -9372,6 +9514,7 @@ impl ApilogueApp {
                     }
                     RunnerAdvance::Finished => {
                         this.runner_status = RunnerStatus::Finished;
+                        this.runner_started_at = None;
                         this.push_runner_summary_log();
                         this.restore_runner_vars_if_needed(window, cx);
                         cx.notify();
@@ -13796,6 +13939,15 @@ impl ApilogueApp {
                     .trim()
                     .to_string(),
                 delay_ms: parse_runner_delay(&self.runner_delay_input.read(cx).value()),
+                delay_random_max_ms: parse_runner_delay(
+                    &self.runner_delay_random_input.read(cx).value(),
+                ),
+                max_failures: parse_runner_max_failures(
+                    &self.runner_max_failures_input.read(cx).value(),
+                ),
+                max_duration_ms: parse_runner_max_duration_ms(
+                    &self.runner_max_duration_input.read(cx).value(),
+                ),
                 retries: parse_runner_retries(&self.runner_retries_input.read(cx).value()),
                 continue_on_error: self.runner_continue_on_error,
                 save_responses: self.runner_save_responses,
@@ -23031,7 +23183,8 @@ mod tests {
         merge_variable_scopes,
         move_selection_index, next_response_match, next_tab_index, normalized_response_view,
         normalized_sidebar_width, parse_headers_text, parse_runner_delay, parse_runner_retries,
-        runner_should_retry,
+        parse_runner_max_duration_ms, parse_runner_max_failures, runner_job_delay_ms,
+        runner_stop_limit_reason, runner_should_retry,
         postman_auth_to_auth_data, postman_collection_file_name, postman_environment_file_name,
         request_in, request_matches_filter, response_match_ranges, response_search_analysis,
         restore_draft, restore_trashed_entry_into, search_workspace,
@@ -23682,6 +23835,47 @@ mod tests {
             ..failed.clone()
         };
         assert!(!runner_should_retry(&skipped, 1, 2));
+    }
+
+    #[test]
+    fn runner_limits_random_delay_and_stop_reasons() {
+        assert_eq!(parse_runner_max_failures("0"), 0);
+        assert_eq!(parse_runner_max_failures(" 3 "), 3);
+        assert_eq!(parse_runner_max_failures("-1"), 0);
+        assert_eq!(parse_runner_max_failures("999999"), 10_000);
+        assert_eq!(parse_runner_max_failures("abc"), 0);
+        assert_eq!(parse_runner_max_failures(""), 0);
+
+        assert_eq!(parse_runner_max_duration_ms("0"), 0);
+        assert_eq!(parse_runner_max_duration_ms(" 1500 "), 1500);
+        assert_eq!(parse_runner_max_duration_ms("-5"), 0);
+        assert_eq!(parse_runner_max_duration_ms("999999999999"), 86_400_000);
+        assert_eq!(parse_runner_max_duration_ms("abc"), 0);
+
+        // Fixed delay when the random upper bound is 0 / not above the minimum.
+        assert_eq!(runner_job_delay_ms(200, 0, 42), 200);
+        assert_eq!(runner_job_delay_ms(200, 120, 42), 200);
+        assert_eq!(runner_job_delay_ms(200, 200, 42), 200);
+        // Random range is inclusive and varies with the seed.
+        let mut seen = std::collections::BTreeSet::new();
+        for seed in 0..64u64 {
+            let delay = runner_job_delay_ms(100, 500, seed);
+            assert!((100..=500).contains(&delay), "delay {delay} out of range");
+            seen.insert(delay);
+        }
+        assert!(seen.len() > 8);
+        assert_eq!(runner_job_delay_ms(0, 30, 7) <= 30, true);
+
+        assert!(runner_stop_limit_reason(0, 10, 0, 999_999).is_none());
+        assert!(runner_stop_limit_reason(3, 2, 0, 0).is_none());
+        let reason = runner_stop_limit_reason(3, 3, 0, 0).unwrap();
+        assert!(reason.contains("最大失败次数（3）"));
+        assert!(runner_stop_limit_reason(0, 1, 1000, 999).is_none());
+        let reason = runner_stop_limit_reason(0, 1, 1000, 1000).unwrap();
+        assert!(reason.contains("最大执行时长（1000 ms）"));
+        // Max failures takes precedence when both limits are reached.
+        let reason = runner_stop_limit_reason(2, 4, 100, 9999).unwrap();
+        assert!(reason.contains("最大失败次数"));
     }
 
     #[test]
@@ -28282,6 +28476,64 @@ pub fn parse_runner_retries(text: &str) -> u32 {
         .ok()
         .map(|n| n.clamp(0, 10) as u32)
         .unwrap_or(0)
+}
+
+/// Parse the runner max failure count input (0 = unlimited, clamped to
+/// 0–10000; invalid or negative values fall back to 0, RUN-12).
+pub fn parse_runner_max_failures(text: &str) -> u32 {
+    text.trim()
+        .parse::<i64>()
+        .ok()
+        .map(|n| n.clamp(0, 10_000) as u32)
+        .unwrap_or(0)
+}
+
+/// Parse the runner max duration input in milliseconds (0 = unlimited, clamped
+/// to 0–86,400,000 ms = 24 h; invalid or negative values fall back to 0, RUN-12).
+pub fn parse_runner_max_duration_ms(text: &str) -> u64 {
+    text.trim()
+        .parse::<i64>()
+        .ok()
+        .map(|n| n.clamp(0, 86_400_000) as u64)
+        .unwrap_or(0)
+}
+
+/// SplitMix64 mixing step for deterministic random runner delays.
+fn runner_delay_hash(seed: u64) -> u64 {
+    let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// RUN-12: delay before the next runner job. When `random_max_ms` is greater
+/// than `delay_ms`, returns a value in `delay_ms..=random_max_ms` derived from
+/// `seed`; otherwise returns the fixed `delay_ms`.
+pub fn runner_job_delay_ms(delay_ms: u64, random_max_ms: u64, seed: u64) -> u64 {
+    if random_max_ms <= delay_ms {
+        return delay_ms;
+    }
+    let span = random_max_ms - delay_ms + 1;
+    delay_ms + runner_delay_hash(seed) % span
+}
+
+/// RUN-12: returns a Chinese stop reason when the run reached its configured
+/// max failure count or max wall-clock duration.
+pub fn runner_stop_limit_reason(
+    max_failures: u32,
+    failed_count: usize,
+    max_duration_ms: u64,
+    elapsed_ms: u64,
+) -> Option<String> {
+    if max_failures > 0 && failed_count >= max_failures as usize {
+        return Some(format!("已达到最大失败次数（{max_failures}），已停止运行"));
+    }
+    if max_duration_ms > 0 && elapsed_ms >= max_duration_ms {
+        return Some(format!(
+            "已超过最大执行时长（{max_duration_ms} ms），已停止运行"
+        ));
+    }
+    None
 }
 
 fn looks_like_openapi(text: &str) -> bool {

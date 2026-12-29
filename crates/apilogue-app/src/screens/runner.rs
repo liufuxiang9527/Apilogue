@@ -234,6 +234,33 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
         .text_size(px(11.5))
         .font_family(mono_family())
         .text_color(t.text);
+    let random_delay_input = Input::new(&app.runner_delay_random_input)
+        .appearance(false)
+        .bordered(false)
+        .focus_bordered(false)
+        .h(px(26.))
+        .w_full()
+        .text_size(px(11.5))
+        .font_family(mono_family())
+        .text_color(t.text);
+    let max_failures_input = Input::new(&app.runner_max_failures_input)
+        .appearance(false)
+        .bordered(false)
+        .focus_bordered(false)
+        .h(px(26.))
+        .w_full()
+        .text_size(px(11.5))
+        .font_family(mono_family())
+        .text_color(t.text);
+    let max_duration_input = Input::new(&app.runner_max_duration_input)
+        .appearance(false)
+        .bordered(false)
+        .focus_bordered(false)
+        .h(px(26.))
+        .w_full()
+        .text_size(px(11.5))
+        .font_family(mono_family())
+        .text_color(t.text);
 
     let top = row()
         .flex_none()
@@ -524,12 +551,63 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
         options_row = options_row.child(chip);
     }
 
+    // RUN-12: stop conditions (max failures / max duration) and random delay range.
+    let limits_row = row()
+        .flex_none()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.))
+        .child(normal("停止与延迟", 11., t.text_faint))
+        .child(
+            row()
+                .h(px(26.))
+                .px(px(9.))
+                .gap(px(5.))
+                .rounded(px(7.))
+                .bg(t.panel)
+                .border_1()
+                .border_color(t.line)
+                .child(normal("随机延迟上限", 11.5, t.text_muted))
+                .child(div().w(px(48.)).child(random_delay_input))
+                .child(normal("ms", 10.5, t.text_faint))
+                .child(normal("0 = 固定", 10., t.text_faint)),
+        )
+        .child(
+            row()
+                .h(px(26.))
+                .px(px(9.))
+                .gap(px(5.))
+                .rounded(px(7.))
+                .bg(t.panel)
+                .border_1()
+                .border_color(t.line)
+                .child(normal("最大失败", 11.5, t.text_muted))
+                .child(div().w(px(40.)).child(max_failures_input))
+                .child(normal("次", 10.5, t.text_faint))
+                .child(normal("0 = 不限", 10., t.text_faint)),
+        )
+        .child(
+            row()
+                .h(px(26.))
+                .px(px(9.))
+                .gap(px(5.))
+                .rounded(px(7.))
+                .bg(t.panel)
+                .border_1()
+                .border_color(t.line)
+                .child(normal("最大时长", 11.5, t.text_muted))
+                .child(div().w(px(62.)).child(max_duration_input))
+                .child(normal("ms", 10.5, t.text_faint))
+                .child(normal("0 = 不限", 10., t.text_faint)),
+        );
+
     col()
         .flex_none()
         .gap(px(8.))
         .child(top)
         .child(chips)
         .child(options_row)
+        .child(limits_row)
         .child(data_row)
         .into_any_element()
 }

@@ -764,6 +764,15 @@ pub struct RunnerConfigData {
     pub data_path: String,
     /// Delay between consecutive requests in milliseconds (0–60000).
     pub delay_ms: u64,
+    /// Random delay upper bound in milliseconds (RUN-12; 0 = fixed `delay_ms`,
+    /// otherwise each gap is chosen uniformly from `delay_ms..=delay_random_max_ms`).
+    pub delay_random_max_ms: u64,
+    /// Stop the run after this many failed (non-skipped) requests (RUN-12;
+    /// 0 = unlimited).
+    pub max_failures: u32,
+    /// Stop the run when elapsed wall-clock time reaches this limit in ms
+    /// (RUN-12; 0 = unlimited).
+    pub max_duration_ms: u64,
     /// Retry count for failed requests (0–10, RUN-08).
     pub retries: u32,
     /// Continue running after a failed request (RUN-04, default true).
@@ -783,6 +792,9 @@ impl Default for RunnerConfigData {
             iterations: 1,
             data_path: String::new(),
             delay_ms: 0,
+            delay_random_max_ms: 0,
+            max_failures: 0,
+            max_duration_ms: 0,
             retries: 0,
             continue_on_error: true,
             save_responses: false,
@@ -2108,6 +2120,9 @@ mod tests {
                 iterations: 3,
                 data_path: "C:\\tmp\\data.csv".into(),
                 delay_ms: 250,
+                delay_random_max_ms: 600,
+                max_failures: 5,
+                max_duration_ms: 120_000,
                 retries: 2,
                 continue_on_error: false,
                 save_responses: true,
