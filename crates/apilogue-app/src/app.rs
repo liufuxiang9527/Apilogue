@@ -1,6 +1,7 @@
 //! Application state + shared chrome (titlebar, status bar, overlay host).
 
 use crate::icons::{icon, Ic};
+use crate::launch::LaunchRequest;
 use crate::screens;
 use crate::theme::{tokens, ThemeMode, Tokens};
 use crate::ui::*;
@@ -1986,7 +1987,12 @@ pub struct ApilogueApp {
 }
 
 impl ApilogueApp {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        launch_request: Option<LaunchRequest>,
+        preacquired_lock: Option<apilogue_storage::InstanceLock>,
+    ) -> Self {
         // Optional developer switches for previewing a specific screen while the
         // prototype is still static (ignored when unset).
         let start = std::env::var("APILOGUE_START").unwrap_or_default();
@@ -2009,10 +2015,14 @@ impl ApilogueApp {
         // DATA-11: acquire the exclusive write lock for this data directory;
         // when another instance owns it we start in read-only mode.
         let (instance_lock, instance_lock_holder, instance_lock_error) =
-            match apilogue_storage::InstanceLock::acquire(&data_dir) {
-                Ok(lock) => (Some(lock), None, None),
-                Err(apilogue_storage::LockError::Locked { info }) => (None, info, None),
-                Err(apilogue_storage::LockError::Io(err)) => (None, None, Some(err)),
+            if let Some(lock) = preacquired_lock {
+                (Some(lock), None, None)
+            } else {
+                match apilogue_storage::InstanceLock::acquire(&data_dir) {
+                    Ok(lock) => (Some(lock), None, None),
+                    Err(apilogue_storage::LockError::Locked { info }) => (None, info, None),
+                    Err(apilogue_storage::LockError::Io(err)) => (None, None, Some(err)),
+                }
             };
         let writable_at_startup = instance_lock.is_some();
         let pending_crash_notice = apilogue_storage::take_crash_notice(&data_dir);
@@ -3198,7 +3208,9 @@ impl ApilogueApp {
             view,
             theme,
             show_update: start == "update",
-            show_onboarding: !onboarding_completed && start.is_empty(),
+            show_onboarding: !onboarding_completed
+                && start.is_empty()
+                && launch_request.is_none(),
             onboarding_completed,
             ui_scale,
             code_font_size,
@@ -3530,7 +3542,131 @@ impl ApilogueApp {
             };
             app.push_toast(ToastTone::Error, message, cx);
         }
+        // UX-19: apply a launch argument (file / cURL) for the first instance.
+        if let Some(request) = launch_request {
+            app.apply_launch_request(request, window, cx);
+        }
+        // UX-19: poll `<data_dir>/instance-request.json` for forwarded requests
+        // from later instances (single-instance wake-up + open file / import cURL).
+        let forward_path = crate::launch::forward_request_path(&app.data_dir);
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+                let Some(request) = crate::launch::take_forward_request(&forward_path) else {
+                    continue;
+                };
+                let alive = this
+                    .update_in(cx, |this, window, cx| {
+                        this.apply_launch_request(request, window, cx);
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
         app
+    }
+
+    /// UX-19: apply a command-line or forwarded launch request.
+    pub fn apply_launch_request(
+        &mut self,
+        request: LaunchRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_onboarding = false;
+        match request {
+            LaunchRequest::ImportCurl(text) => match detect_pasted_request(&text) {
+                Ok(parsed) => {
+                    let id = self.add_pasted_request(&parsed);
+                    self.go(View::Main(MainScreen::Workspace), cx);
+                    self.open_request(id, window, cx);
+                    self.push_toast(
+                        ToastTone::Success,
+                        format!("已从命令行导入请求（{}）", parsed.source.label()),
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    self.push_toast(
+                        ToastTone::Error,
+                        format!("无法识别命令行参数中的 cURL / URL：{err}"),
+                        cx,
+                    );
+                }
+            },
+            LaunchRequest::OpenBundle(path) => {
+                let file_name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.to_string_lossy().to_string());
+                let content = std::fs::read_to_string(&path);
+                self.go(View::Main(MainScreen::Import), cx);
+                match content {
+                    Err(err) => {
+                        let message = format!("读取配置数据包失败：{err}");
+                        self.bundle_feedback = Some((false, message.clone()));
+                        self.push_toast(ToastTone::Error, message, cx);
+                    }
+                    Ok(text) => match parse_bundle_json(&text) {
+                        Err(err) => {
+                            self.bundle_feedback = Some((false, err.clone()));
+                            self.push_toast(
+                                ToastTone::Error,
+                                format!("无法打开配置数据包：{err}"),
+                                cx,
+                            );
+                        }
+                        Ok(bundle) => {
+                            let selection = BundleSelection::all(&bundle);
+                            self.pending_bundle = Some(BundlePending {
+                                file_name: file_name.clone(),
+                                bundle,
+                                selection,
+                            });
+                            self.bundle_feedback = None;
+                            self.push_toast(
+                                ToastTone::Info,
+                                format!("已打开配置数据包：{file_name}"),
+                                cx,
+                            );
+                        }
+                    },
+                }
+            }
+            LaunchRequest::OpenCollection(path) => {
+                let file_name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.to_string_lossy().to_string());
+                let content = std::fs::read_to_string(&path);
+                let source = match &content {
+                    Ok(text)
+                        if looks_like_openapi(text) && !looks_like_postman_collection(text) =>
+                    {
+                        ImportSource::OpenApi
+                    }
+                    _ => ImportSource::Postman,
+                };
+                self.go(View::Main(MainScreen::Import), cx);
+                self.set_import_source(source, cx);
+                let path_text = path.to_string_lossy().to_string();
+                self.import_path_input.update(cx, |state, cx| {
+                    state.set_value(path_text.clone(), window, cx);
+                });
+                self.preview_postman_path(&path_text, cx);
+                self.push_toast(
+                    ToastTone::Info,
+                    format!("已打开集合文件：{file_name}"),
+                    cx,
+                );
+            }
+        }
+        cx.notify();
     }
 
     /* ----------------------------- auth / request settings ----------------------------- */

@@ -25,7 +25,8 @@ Apilogue/
 ├── draft.json                         # 当前未保存请求的自动草稿（保存成功后自动删除；Auth 字段加密）
 ├── layout.json                        # 工作区布局（侧栏宽度、折叠状态、侧栏页签、窗口位置与大小；与请求编辑解耦）
 ├── instance.lock                      # 单实例独占写锁文件（进程退出后保留空文件）
-├── instance.json                      # 当前写锁持有者元数据 {"pid": 1234, "acquired_at_ms": 179...}
+├── instance.json                      # 当前写锁持有者元数据 {"pid": 1234, "acquired_at_ms": 179...
+├── instance-request.json              # 第二实例转发的启动请求（打开文件 / 导入 cURL；主实例读取后立即删除）}
 ├── crash.log                          # 最近一次崩溃的 panic 报告（存在崩溃时才有）
 ├── crash.pending                      # 待提示崩溃标记（启动提示后自动删除）
 ├── credentials.key                    # 仅非 Windows 平台：ring AES-256-GCM 凭据密钥（Unix 0600）
@@ -56,7 +57,8 @@ Apilogue/
 | `draft.json` | 请求编辑器任意输入变更时（`mark_dirty`）写入；显式保存 / 丢弃后删除 | 同上稳定 JSON；`request.auth` 加密 | 只保留最后编辑的请求；下次启动自动恢复并标记未保存 |
 | `layout.json` | 折叠集合 / 文件夹、调整侧栏宽度、切换侧栏页签、窗口移动 / 缩放 / 最大化（约 300ms 防抖）时 | 同上稳定 JSON；含 `window { x, y, width, height, maximized }` | 独立于 `state.json`，拖拽 / 折叠 / 调整窗口不会触发请求保存或清空草稿；窗口离屏时启动会居中到主显示器 |
 | `state.json` 内 `history[].timestamp_ms` / `snapshots[].saved_at_ms` | 发送请求 / 保存快照时写入 Unix 毫秒 | 旧版记录为 `0` | 清理策略按天数清理时不会删除时间戳为 `0` 的旧记录 |
-| `instance.lock` / `instance.json` | 启动获取写锁时 / 正常退出释放时删除 `instance.json` | `instance.json` 为稳定 JSON `{ pid, acquired_at_ms }` | 第二实例无法获取锁时以只读模式启动，不写入任何本地文件；文件随进程退出释放 |
+| `instance.lock` / `instance.json` | 启动获取写锁时 / 正常退出释放时删除 `instance.json` | `instance.json` 为稳定 JSON `{ pid, acquired_at_ms }` | 第二实例无法获取锁时把启动请求写入 `instance-request.json`、唤起已有窗口并立即退出；仅当 I/O 异常等无法转发时才可能以只读模式启动；文件随进程退出释放 |
+| `instance-request.json` | 第二实例启动并成功转发打开文件 / cURL 请求时原子写入 | 临时 JSON `{ "request": { "kind": "OpenBundle|OpenCollection|ImportCurl", "value": ... } }` | 主实例每 250ms 轮询读取并立即删除，只执行一次；损坏内容会被消费忽略 |
 | `backups/apilogue-backup-<stamp>[-N].apilogue` | 开启自动备份后按间隔触发、点击「立即备份」；每次写入后按保留数量清理最旧文件 | UTC 时间戳 `YYYYMMDD-HHMMSS`；同一秒重复备份追加 `-2`、`-3`…；文件为 `.apilogue` 配置数据包（稳定 JSON） | 默认包含历史、不包含凭据；开启「包含凭据」才写入明文凭据；可用导入页「配置数据包」恢复 |
 | `git/collections/<id>.json` 等 | 开启「Git 友好存储」后每次保存 | 文件名按集合 / 环境 id 转小写白名单 `[a-z0-9._-]`、非法或空回退 `unnamed`、截断 80 字符、大小写冲突追加 `-2`；全部 2 空格缩进 + `\n` | 仅单向生成（不回写），凭据 / Secret / 敏感头 / URL 敏感参数已脱敏；不进入 `.apilogue` 或 WebDAV 同步 |
 | `crash.log` | 全局 panic hook | 纯文本：时间戳（Unix ms）/ Message / Location / Backtrace | 只保留最近一次；关于页可查看大小并导出诊断报告 |
@@ -87,7 +89,7 @@ Apilogue/
    - 直接把复制目录放到平台默认位置（Windows `%APPDATA%\Apilogue`）；或
    - 便携模式：把程序放到新目录，在同目录创建 `apilogue.portable`（或在数据与备份页点击「启用便携模式」），并将复制内容放到 `<exe_dir>/data/`；或
    - 启动时设置环境变量 `APILOGUE_DATA_DIR=<该目录>`。
-4. 启动后检查集合、环境、历史数量与备份目录；如同时迁移了 `instance.lock` / `instance.json` 可删除（应用会自动重建），避免旧 PID 元数据造成误解。
+4. 启动后检查集合、环境、历史数量与备份目录；如同时迁移了 `instance.lock` / `instance.json` / `instance-request.json` 可删除（应用会自动重建），避免旧 PID 元数据或遗留转发请求造成误解。
 
 > 不要直接复制包含 `sync-conflict-*.json` 的文件当作配置使用；它们是参考副本，需要手动合并或删除。
 

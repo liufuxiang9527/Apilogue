@@ -211,6 +211,10 @@
 
 > 非界面产物（AUTO-01 / AUTO-02 / AUTO-03）：CLI Runner `crates/apilogue-cli` 与 CI 模板 `docs/ci-examples/`（GitHub Actions / GitLab CI）无独立 UI 页面，仅命令行与报告文件；详见 README。
 
+### 03i 单实例与文件关联（UX-19）
+
+- 无新增界面元素；命令行传入 `.apilogue` 时复用「导入配置数据包」弹窗，传入 `.json/.yaml/.yml` 集合文件时进入导入页并显示解析预览，传入 cURL / HTTP / URL 时在工作区新建并打开请求并弹出 Toast 提示；第二实例不新建只读窗口，而是转发请求给已有实例并唤起其窗口后退出。
+
 ### 03h 拖拽体验（UX-20）
 
 - 文件拖入：导入页主内容区 / 滚动区在 OS 文件拖入时以 `accent_soft` 底色 + `accent` 描边高亮；导入页副标题提示支持把文件拖入本页解析。form-data 编辑区与 binary 输入行同样支持文件拖入（高亮风格一致），文件字段页脚提示「文件字段支持直接拖入文件」。

@@ -1,6 +1,7 @@
 mod app;
 mod docs;
 mod icons;
+mod launch;
 mod scale;
 mod screens;
 mod script_snippets;
@@ -43,9 +44,28 @@ fn install_crash_hook() {
 
 fn main() {
     install_crash_hook();
+    // UX-19: command-line file / cURL requests (also used by "open with" file
+    // associations and by a second instance forwarding to the running one).
+    let launch_args: Vec<String> = std::env::args().skip(1).collect();
+    let launch_request = launch::parse_launch_args(&launch_args);
     // UX-09: read the saved window placement before opening the window. The
     // data directory resolution matches `ApilogueApp::new`.
     let (startup_data_dir, _) = apilogue_storage::default_data_dir_with_mode();
+    // UX-19 single instance: when another process already owns the data-dir
+    // write lock, hand the request over and focus its window, then exit.
+    let preacquired_lock = match apilogue_storage::InstanceLock::acquire(&startup_data_dir) {
+        Ok(lock) => Some(lock),
+        Err(apilogue_storage::LockError::Locked { info }) => {
+            if let Some(request) = &launch_request {
+                let _ = launch::write_forward_request(&startup_data_dir, request);
+            }
+            if let Some(holder) = info {
+                launch::focus_existing_window(holder.pid);
+            }
+            return;
+        }
+        Err(apilogue_storage::LockError::Io(_)) => None,
+    };
     let saved_window = apilogue_storage::load_layout(&startup_data_dir).and_then(|l| l.window);
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
@@ -79,7 +99,11 @@ fn main() {
                     ..Default::default()
                 },
                 cx,
-                |window, cx| cx.new(|cx| ApilogueApp::new(window, cx)),
+                move |window, cx| {
+                    cx.new(move |cx| {
+                        ApilogueApp::new(window, cx, launch_request, preacquired_lock)
+                    })
+                },
             )
             .detach_and_log_err(cx);
         });
