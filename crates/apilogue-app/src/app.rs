@@ -693,6 +693,8 @@ pub enum ImportSource {
     Postman,
     OpenApi,
     Har,
+    /// IO-05: Postman "Export Data" backup dump or local Postman data directory.
+    PostmanBackup,
 }
 
 /// Parsed Postman collection waiting for import confirmation.
@@ -701,6 +703,9 @@ pub struct ImportPreview {
     pub source_name: String,
     pub source_path: String,
     pub collection: apilogue_core::PostmanCollection,
+    /// IO-05: present when the preview came from a Postman backup dump /
+    /// data directory (may contain multiple collections + environments + globals).
+    pub backup: Option<apilogue_core::PostmanDump>,
 }
 
 /// Summary shown after a Postman import finished.
@@ -713,6 +718,9 @@ pub struct ImportDone {
     pub scripts: usize,
     pub warnings: Vec<String>,
     pub first_request_id: Option<String>,
+    /// IO-05: summary came from a Postman backup dump (multiple collections /
+    /// environments / globals) rather than a single collection import.
+    pub backup: bool,
 }
 
 /// Stages of a background import parse (IO-16). Progress is displayed in the
@@ -4829,6 +4837,9 @@ impl ApilogueApp {
                     .unwrap_or_else(|| path.to_string_lossy().to_string());
                 let content = std::fs::read_to_string(&path);
                 let source = match &content {
+                    Ok(text) if apilogue_core::looks_like_postman_dump(text) => {
+                        ImportSource::PostmanBackup
+                    }
                     Ok(text) if looks_like_postman_collection(text) => ImportSource::Postman,
                     Ok(text) if looks_like_openapi(text) => ImportSource::OpenApi,
                     Ok(text) if apilogue_core::looks_like_har(text) => ImportSource::Har,
@@ -9012,6 +9023,9 @@ impl ApilogueApp {
                 ImportSource::Postman => "请先选择或填写 Postman Collection JSON 文件路径".into(),
                 ImportSource::OpenApi => "请先选择或填写 OpenAPI / Swagger 文件路径".into(),
                 ImportSource::Har => "请先选择或填写 HAR 抓包文件（.har / .json）路径".into(),
+                ImportSource::PostmanBackup => {
+                    "请先选择或填写 Postman 备份 JSON 文件或 Postman 数据目录路径".into()
+                }
             });
             cx.notify();
             return;
@@ -9038,32 +9052,66 @@ impl ApilogueApp {
         let bg_control = control.clone();
         let bg_path = path.clone();
         let task = cx.background_spawn(async move {
-            let outcome = match read_import_file_cancellable(&bg_path, &bg_control) {
-                None => ImportJobOutcome::Canceled,
-                Some(Err(err)) => ImportJobOutcome::Error(err),
-                Some(Ok(text)) => {
-                    if bg_control.is_canceled() {
-                        ImportJobOutcome::Canceled
-                    } else {
-                        bg_control.set_stage(ImportJobStage::Parsing, 28);
-                        let parsed = parse_import_document_text(source, &text);
+            let outcome = if source == ImportSource::PostmanBackup {
+                bg_control.set_stage(ImportJobStage::Parsing, 16);
+                if bg_control.is_canceled() {
+                    ImportJobOutcome::Canceled
+                } else {
+                    match crate::import_backup::load_postman_backup(std::path::Path::new(&bg_path)) {
+                        Ok(dump) => {
+                            if bg_control.is_canceled() {
+                                ImportJobOutcome::Canceled
+                            } else {
+                                bg_control.set_stage(ImportJobStage::Building, 88);
+                                let source_name = std::path::Path::new(&bg_path)
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| bg_path.clone());
+                                let collection =
+                                    crate::import_backup::synthetic_preview_collection(
+                                        &dump,
+                                        &source_name,
+                                    );
+                                ImportJobOutcome::Success {
+                                    source_name,
+                                    source_path: bg_path,
+                                    collection,
+                                    backup: Some(dump),
+                                }
+                            }
+                        }
+                        Err(err) => ImportJobOutcome::Error(err),
+                    }
+                }
+            } else {
+                match read_import_file_cancellable(&bg_path, &bg_control) {
+                    None => ImportJobOutcome::Canceled,
+                    Some(Err(err)) => ImportJobOutcome::Error(err),
+                    Some(Ok(text)) => {
                         if bg_control.is_canceled() {
                             ImportJobOutcome::Canceled
                         } else {
-                            match parsed {
-                                Ok(collection) => {
-                                    bg_control.set_stage(ImportJobStage::Building, 88);
-                                    let source_name = std::path::Path::new(&bg_path)
-                                        .file_name()
-                                        .map(|name| name.to_string_lossy().to_string())
-                                        .unwrap_or_else(|| bg_path.clone());
-                                    ImportJobOutcome::Success {
-                                        source_name,
-                                        source_path: bg_path,
-                                        collection,
+                            bg_control.set_stage(ImportJobStage::Parsing, 28);
+                            let parsed = parse_import_document_text(source, &text);
+                            if bg_control.is_canceled() {
+                                ImportJobOutcome::Canceled
+                            } else {
+                                match parsed {
+                                    Ok(collection) => {
+                                        bg_control.set_stage(ImportJobStage::Building, 88);
+                                        let source_name = std::path::Path::new(&bg_path)
+                                            .file_name()
+                                            .map(|name| name.to_string_lossy().to_string())
+                                            .unwrap_or_else(|| bg_path.clone());
+                                        ImportJobOutcome::Success {
+                                            source_name,
+                                            source_path: bg_path,
+                                            collection,
+                                            backup: None,
+                                        }
                                     }
+                                    Err(err) => ImportJobOutcome::Error(err),
                                 }
-                                Err(err) => ImportJobOutcome::Error(err),
                             }
                         }
                     }
@@ -9127,11 +9175,13 @@ impl ApilogueApp {
                         source_name,
                         source_path,
                         collection,
+                        backup,
                     } => {
                         this.import_preview = Some(ImportPreview {
                             source_name,
                             source_path,
                             collection,
+                            backup,
                         });
                         this.import_error = None;
                         this.import_done = None;
@@ -9278,12 +9328,39 @@ impl ApilogueApp {
             ImportSource::Postman => "选择 Postman Collection JSON",
             ImportSource::OpenApi => "选择 OpenAPI / Swagger 文档（.yaml / .yml / .json）",
             ImportSource::Har => "选择 HAR 抓包文件（.har / .json）",
+            ImportSource::PostmanBackup => "选择 Postman 备份 JSON 文件（Export Data）",
         };
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: Some(prompt.into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let text = path.to_string_lossy().to_string();
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.import_path_input
+                        .update(cx, |s, cx| s.set_value(text.clone(), window, cx));
+                    this.preview_postman_path(&text, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// IO-05: pick a local Postman data directory (scanned for backup dumps
+    /// and individual collection / environment JSON files).
+    pub fn pick_import_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择 Postman 数据目录（含 backup / storage 或备份 JSON）".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -9394,10 +9471,14 @@ impl ApilogueApp {
 
     /// Confirm the previewed Postman collection: create a new collection with
     /// its variables / auth / scripts and keep request scripts verbatim.
-    pub fn submit_import(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn submit_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(preview) = self.import_preview.clone() else {
             return;
         };
+        if let Some(dump) = preview.backup.clone() {
+            self.submit_postman_backup_import(&dump, &preview.source_name, window, cx);
+            return;
+        }
         if preview.collection.requests.is_empty() {
             self.import_error = Some("集合中没有可导入的请求".into());
             cx.notify();
@@ -9627,6 +9708,148 @@ impl ApilogueApp {
             scripts,
             warnings,
             first_request_id,
+            backup: false,
+        });
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// IO-05: import a Postman backup dump — every collection becomes a new
+    /// collection (reusing the single-collection import pipeline), every
+    /// backup environment is appended to the environment list, and global
+    /// variable blocks are merged into the global scope by key.
+    fn submit_postman_backup_import(
+        &mut self,
+        dump: &apilogue_core::PostmanDump,
+        source_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_viewed_scope(cx);
+        let mut total_requests = 0usize;
+        let mut total_variables = 0usize;
+        let mut total_scripts = 0usize;
+        let mut warnings: Vec<String> = Vec::new();
+        let mut first_request_id: Option<String> = None;
+        let mut names: Vec<String> = Vec::new();
+        for col in &dump.collections {
+            if col.requests.is_empty() {
+                warnings.push(format!("集合「{}」没有请求，已跳过", col.name));
+                continue;
+            }
+            self.import_preview = Some(ImportPreview {
+                source_name: col.name.clone(),
+                source_path: String::new(),
+                collection: col.clone(),
+                backup: None,
+            });
+            self.submit_import(window, cx);
+            if let Some(done) = self.import_done.take() {
+                total_requests += done.requests;
+                total_variables += done.variables;
+                total_scripts += done.scripts;
+                warnings.extend(done.warnings);
+                if first_request_id.is_none() {
+                    first_request_id = done.first_request_id;
+                }
+                names.push(done.collection_name);
+            }
+        }
+        warnings.extend(dump.warnings.iter().cloned());
+
+        let mut first_env_name: Option<String> = None;
+        let mut added_envs: Vec<EnvironmentData> = Vec::new();
+        for (index, env) in dump.environments.iter().enumerate() {
+            let base_name = if env.name.trim().is_empty() || env.name.trim() == "导入的环境" {
+                format!("导入环境 {}", index + 1)
+            } else {
+                env.name.trim().to_string()
+            };
+            let mut name = base_name.clone();
+            let mut suffix = 2;
+            while self.environments.iter().any(|e| e.name == name)
+                || added_envs.iter().any(|e| e.name == name)
+            {
+                name = format!("{base_name} ({suffix})");
+                suffix += 1;
+            }
+            let variables: Vec<VariableData> = env
+                .values
+                .iter()
+                .filter(|v| !v.key.trim().is_empty())
+                .map(|v| VariableData {
+                    key: v.key.trim().to_string(),
+                    value: v.value.clone(),
+                    description: "从 Postman 备份导入".into(),
+                    secret: v.secret,
+                    enabled: v.enabled,
+                })
+                .collect();
+            total_variables += variables.len();
+            if first_env_name.is_none() {
+                first_env_name = Some(name.clone());
+            }
+            added_envs.push(EnvironmentData {
+                id: new_id("env"),
+                name,
+                variables,
+            });
+        }
+        let had_environments = !self.environments.is_empty();
+        let first_added_env = added_envs.first().map(|env| env.id.clone());
+        self.environments.extend(added_envs);
+        if !had_environments {
+            if let Some(id) = first_added_env {
+                self.active_environment = id;
+            }
+        }
+
+        let mut global_merged = 0usize;
+        for block in &dump.globals {
+            for value in &block.values {
+                let key = value.key.trim();
+                if key.is_empty() {
+                    continue;
+                }
+                global_merged += 1;
+                if let Some(existing) = self.globals.iter_mut().find(|v| v.key == key) {
+                    existing.value = value.value.clone();
+                    existing.secret = value.secret;
+                    existing.enabled = value.enabled;
+                    existing.description = "从 Postman 备份导入".into();
+                } else {
+                    self.globals.push(VariableData {
+                        key: key.to_string(),
+                        value: value.value.clone(),
+                        description: "从 Postman 备份导入".into(),
+                        secret: value.secret,
+                        enabled: value.enabled,
+                    });
+                }
+            }
+        }
+        total_variables += global_merged;
+        self.viewing_global = false;
+        self.rebuild_env_rows(window, cx);
+        let collection_name = if names.is_empty() {
+            format!("{source_name}（仅环境 / 全局变量）")
+        } else if names.len() == 1 {
+            format!("{source_name}：{}", names[0])
+        } else {
+            format!("{source_name}（{} 个集合）", names.len())
+        };
+        self.import_preview = None;
+        self.import_error = None;
+        self.import_notice = None;
+        self.import_done = Some(ImportDone {
+            collection_name,
+            requests: total_requests,
+            env_name: first_env_name,
+            variables: total_variables,
+            scripts: total_scripts,
+            warnings,
+            first_request_id,
+            backup: true,
         });
         self.persist(cx);
         cx.notify();
@@ -31307,6 +31530,7 @@ enum ImportJobOutcome {
         source_name: String,
         source_path: String,
         collection: PostmanCollection,
+        backup: Option<apilogue_core::PostmanDump>,
     },
     Error(String),
     Canceled,
@@ -31318,7 +31542,9 @@ fn parse_import_document_text(
 ) -> Result<PostmanCollection, String> {
     match source {
         ImportSource::Postman => apilogue_core::parse_postman_collection(text).map_err(|err| {
-            if looks_like_openapi(text) {
+            if apilogue_core::looks_like_postman_dump(text) {
+                format!("{err}（检测到 Postman 数据备份文件，请切换到「Postman 备份」标签后再读取）")
+            } else if looks_like_openapi(text) {
                 format!("{err}（检测到 OpenAPI / Swagger 文档，请切换到「OpenAPI」标签后再读取）")
             } else if apilogue_core::looks_like_har(text) {
                 format!("{err}（检测到 HAR 抓包文件，请切换到「HAR 抓包」标签后再读取）")
@@ -31327,7 +31553,9 @@ fn parse_import_document_text(
             }
         }),
         ImportSource::OpenApi => apilogue_core::parse_openapi_document(text).map_err(|err| {
-            if looks_like_postman_collection(text) {
+            if apilogue_core::looks_like_postman_dump(text) {
+                format!("{err}（检测到 Postman 数据备份文件，请切换到「Postman 备份」标签后再读取）")
+            } else if looks_like_postman_collection(text) {
                 format!("{err}（检测到 Postman Collection，请切换到「Postman Collection」标签后再读取）")
             } else if apilogue_core::looks_like_har(text) {
                 format!("{err}（检测到 HAR 抓包文件，请切换到「HAR 抓包」标签后再读取）")
@@ -31336,7 +31564,9 @@ fn parse_import_document_text(
             }
         }),
         ImportSource::Har => apilogue_core::parse_har_document(text).map_err(|err| {
-            if looks_like_postman_collection(text) {
+            if apilogue_core::looks_like_postman_dump(text) {
+                format!("{err}（检测到 Postman 数据备份文件，请切换到「Postman 备份」标签后再读取）")
+            } else if looks_like_postman_collection(text) {
                 format!("{err}（检测到 Postman Collection，请切换到「Postman Collection」标签后再读取）")
             } else if looks_like_openapi(text) {
                 format!("{err}（检测到 OpenAPI / Swagger 文档，请切换到「OpenAPI」标签后再读取）")
@@ -31344,6 +31574,20 @@ fn parse_import_document_text(
                 err
             }
         }),
+        ImportSource::PostmanBackup => {
+            apilogue_core::parse_postman_dump(text).map_err(|err| {
+                if looks_like_postman_collection(text) {
+                    format!("{err}（检测到单个 Postman Collection，请切换到「Postman Collection」标签后再读取）")
+                } else if looks_like_openapi(text) {
+                    format!("{err}（检测到 OpenAPI / Swagger 文档，请切换到「OpenAPI」标签后再读取）")
+                } else if apilogue_core::looks_like_har(text) {
+                    format!("{err}（检测到 HAR 抓包文件，请切换到「HAR 抓包」标签后再读取）")
+                } else {
+                    err
+                }
+            })
+            .map(|dump| crate::import_backup::synthetic_preview_collection(&dump, "Postman 备份"))
+        }
     }
 }
 

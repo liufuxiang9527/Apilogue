@@ -21,10 +21,12 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
         .mb(px(12.))
         .child(
             col()
+                .flex_1()
+                .min_w(px(0.))
                 .child(bold("导入与迁移", 18., t.text))
                 .child(
-                    div().mt(px(4.)).child(normal(
-                        "导入 Postman Collection v2.0 / v2.1、OpenAPI 3.x / Swagger 2.0（YAML / JSON）或 HAR 1.2 浏览器抓包：先解析并预览兼容性，确认后写入本地集合并可随 WebDAV 同步；支持直接把文件拖入本页解析，右侧可导出集合与 .apilogue 数据包",
+                    div().mt(px(4.)).child(paragraph(
+                        "导入 Postman Collection v2.0 / v2.1、Postman 备份 / 数据目录（Export Data）、OpenAPI 3.x / Swagger 2.0（YAML / JSON）或 HAR 1.2 浏览器抓包：先解析并预览兼容性，确认后写入本地集合并可随 WebDAV 同步；支持直接把文件拖入本页解析，右侧可导出集合与 .apilogue 数据包",
                         12.,
                         t.text_muted,
                     )),
@@ -174,6 +176,7 @@ fn source_tab(
         ImportSource::Postman => "import-src-postman",
         ImportSource::OpenApi => "import-src-openapi",
         ImportSource::Har => "import-src-har",
+        ImportSource::PostmanBackup => "import-src-postman-backup",
     };
     let mut el = row()
         .id(id)
@@ -384,6 +387,10 @@ fn source_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
             "HAR 抓包文件（浏览器 Network → Export HAR，HAR 1.2）",
             "选择或粘贴 .har / .json 文件路径；按页面分组为文件夹，映射方法 / URL / Headers / JSON / 表单 / 文件字段请求体；过滤伪首部与 Content-Length 等传输头，确认前不会写入任何本地数据",
         ),
+        ImportSource::PostmanBackup => (
+            "Postman 备份 / 数据目录（Export Data 全量备份）",
+            "选择或粘贴 Postman 备份 JSON 文件，或 Postman 数据目录路径（自动扫描根目录、backup/ 与 storage/ 中的备份、集合与环境 JSON）；导入时每个集合新建为独立集合，环境追加到环境列表，全局变量按 key 合并到全局作用域，确认前不会写入任何本地数据",
+        ),
     };
 
     let mut card = col()
@@ -428,10 +435,21 @@ fn source_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                             this.pick_import_file(window, cx)
                         })),
                 )
+                .children(if app.import_source == ImportSource::PostmanBackup {
+                    Some(
+                        button(t, BtnKind::Secondary, Some(Ic::Folder), "选择目录…", 34., true)
+                            .id("import-pick-dir")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.pick_import_directory(window, cx)
+                            })),
+                    )
+                } else {
+                    None
+                })
                 .child(action_button),
         )
         .child(
-            div().child(normal(file_hint, 10.5, t.text_faint)),
+            div().child(paragraph(file_hint, 10.5, t.text_faint)),
         );
     if let Some(job) = &app.import_job {
         let stage_label = job.stage.label();
@@ -439,6 +457,7 @@ fn source_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
             ImportSource::Postman => "Postman Collection",
             ImportSource::OpenApi => "OpenAPI / Swagger",
             ImportSource::Har => "HAR 抓包",
+            ImportSource::PostmanBackup => "Postman 备份",
         };
         let filled = ((job.percent as usize * 40 + 99) / 100).clamp(1, 40);
         let mut bar = row().w_full().h(px(6.)).gap(px(3.));
@@ -553,6 +572,44 @@ fn error_box(err: &str, t: &Tokens) -> AnyElement {
                 .flex_1()
                 .min_w(px(0.))
                 .child(paragraph(err.to_string(), 11., t.danger_text)),
+        )
+        .into_any_element()
+}
+
+fn backup_summary(backup: &apilogue_core::PostmanDump, t: &Tokens) -> AnyElement {
+    row()
+        .mx(px(18.))
+        .mt(px(10.))
+        .p(px(11.))
+        .items_start()
+        .gap(px(9.))
+        .rounded(px(10.))
+        .bg(t.accent_soft)
+        .border_1()
+        .border_color(t.accent_line)
+        .child(icon(Ic::Package, t.accent_text, 14.))
+        .child(
+            col()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(3.))
+                .child(semibold(
+                    format!(
+                        "Postman 备份：{} 个集合 · {} 个环境 · {} 个全局变量块（共 {} 个请求）",
+                        backup.collections.len(),
+                        backup.environments.len(),
+                        backup.globals.len(),
+                        backup.total_requests()
+                    ),
+                    12.,
+                    t.accent_text,
+                ))
+                .child(paragraph(
+                    "导入时每个集合新建为独立集合（同名自动追加序号），环境追加到环境列表，全局变量按 key 合并到全局作用域；确认前不会写入本地数据。"
+                        .to_string(),
+                    10.5,
+                    t.text_muted,
+                )),
         )
         .into_any_element()
 }
@@ -916,7 +973,26 @@ fn done_view(done: &ImportDone, t: &Tokens, cx: &mut Context<ApilogueApp>) -> An
                     !done.warnings.is_empty(),
                 )),
         );
-    if let Some(env) = &done.env_name {
+    if done.backup {
+        card = card.child(
+            row()
+                .items_start()
+                .gap(px(6.))
+                .child(icon(Ic::Globe, t.accent_text, 13.))
+                .child(
+                    div().flex_1().min_w(px(0.)).child(paragraph(
+                        match &done.env_name {
+                            Some(env) => format!(
+                                "备份中的环境（首个「{env}」）已追加到环境列表，全局变量已按 key 合并到全局作用域；当前激活环境保持不变，可在环境与变量页继续编辑。"
+                            ),
+                            None => "备份中的全局变量已按 key 合并到全局作用域；当前激活环境保持不变，可在环境与变量页继续编辑。".to_string(),
+                        },
+                        11.5,
+                        t.text_2,
+                    )),
+                ),
+        );
+    } else if let Some(env) = &done.env_name {
         card = card.child(
             row()
                 .gap(px(6.))
@@ -1023,7 +1099,11 @@ fn footer(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
                 .on_click(cx.listener(|this, _, _, cx| this.clear_import(cx))),
         );
         if let Some(preview) = &app.import_preview {
-            let label = format!("导入 {} 个请求", preview.collection.requests.len());
+            let label = if preview.backup.is_some() {
+                format!("导入备份（{} 个请求）", preview.collection.requests.len())
+            } else {
+                format!("导入 {} 个请求", preview.collection.requests.len())
+            };
             row_el = row_el.child(
                 button(t, BtnKind::Primary, Some(Ic::Upload), &label, 32., false)
                     .id("import-submit")
@@ -1068,8 +1148,11 @@ fn dialog_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
         }
         if let Some(preview) = &app.import_preview {
             let collection = &preview.collection;
+            middle = middle.child(preview_summary(collection, t));
+            if let Some(backup) = &preview.backup {
+                middle = middle.child(backup_summary(backup, t));
+            }
             middle = middle
-                .child(preview_summary(collection, t))
                 .child(compat_card(collection, t))
                 .child(preview_box(collection, t))
                 .child(options(t));
@@ -1116,6 +1199,14 @@ fn dialog_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                     Ic::Wifi,
                     "HAR 抓包",
                     cx,
+                ))
+                .child(source_tab(
+                    app,
+                    t,
+                    ImportSource::PostmanBackup,
+                    Ic::Package,
+                    "Postman 备份",
+                    cx,
                 )),
         )
         .child(
@@ -1153,6 +1244,7 @@ fn side_head(t: &Tokens, ic: Ic, title: &'static str, right: Option<&'static str
 
 fn aside(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let preview = app.import_preview.as_ref().map(|p| &p.collection);
+    let backup_view = app.import_preview.as_ref().and_then(|p| p.backup.as_ref());
     let done = app.import_done.as_ref();
     let req_count = preview
         .map(|c| c.requests.len())
@@ -1183,24 +1275,42 @@ fn aside(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEle
             .into_any_element()
     };
 
+    let new_collections = preview.map(|_| {
+        backup_view
+            .map(|backup| backup.collections.len())
+            .unwrap_or(1)
+    });
+    let mut pkg_col = col()
+        .px(px(12.))
+        .pt(px(8.))
+        .child(pkg_row(Ic::Layers, "新集合", fmt(new_collections), false))
+        .child(pkg_row(Ic::File, "请求", fmt(req_count), false))
+        .child(pkg_row(Ic::Folder, "文件夹", fmt(folder_count), false))
+        .child(pkg_row(Ic::Braces, "脚本原文", fmt(script_count), false))
+        .child(pkg_row(Ic::Globe, "集合变量", fmt(var_count), false));
+    if let Some(backup) = backup_view {
+        pkg_col = pkg_col
+            .child(pkg_row(
+                Ic::Globe,
+                "环境",
+                fmt(Some(backup.environments.len())),
+                false,
+            ))
+            .child(pkg_row(
+                Ic::Database,
+                "全局变量块",
+                fmt(Some(backup.globals.len())),
+                false,
+            ));
+    }
     let pkg_card = card(t)
         .child(side_head(t, Ic::Package, "将导入的内容", Some("解析结果")))
-        .child(
-            col()
-                .px(px(12.))
-                .pt(px(8.))
-                .child(pkg_row(Ic::Layers, "新集合", fmt(Some(1)), false))
-                .child(pkg_row(Ic::File, "请求", fmt(req_count), false))
-                .child(pkg_row(Ic::Folder, "文件夹", fmt(folder_count), false))
-                .child(pkg_row(Ic::Braces, "脚本原文", fmt(script_count), false))
-                .child(pkg_row(Ic::Globe, "集合变量", fmt(var_count), false))
-                .child(pkg_row(
-                    Ic::Alert,
-                    "兼容性提示",
-                    fmt(warn_count),
-                    warn_count.unwrap_or(0) > 0,
-                )),
-        )
+        .child(pkg_col.child(pkg_row(
+            Ic::Alert,
+            "兼容性提示",
+            fmt(warn_count),
+            warn_count.unwrap_or(0) > 0,
+        )))
         .child(div().h(px(10.)));
 
     let rule = |lead: &'static str, rest: &'static str| -> AnyElement {

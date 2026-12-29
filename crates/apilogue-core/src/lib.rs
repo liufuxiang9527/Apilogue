@@ -20,6 +20,7 @@ mod openapi;
 mod paste;
 mod path;
 mod postman;
+mod postman_dump;
 mod postman_env;
 mod query;
 mod runner_data;
@@ -65,6 +66,7 @@ pub use postman::{
     export_postman_collection, parse_postman_collection, PostmanAuth, PostmanBody,
     PostmanCollection, PostmanFormField, PostmanRequest, PostmanVariable,
 };
+pub use postman_dump::{looks_like_postman_dump, parse_postman_dump, PostmanDump};
 pub use postman_env::{
     export_postman_environment, parse_postman_environment, PostmanEnvValue, PostmanEnvironment,
 };

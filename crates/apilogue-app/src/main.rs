@@ -2,6 +2,7 @@ mod app;
 mod docs;
 mod fonts;
 mod icons;
+mod import_backup;
 mod launch;
 mod oauth_flow;
 mod scale;
