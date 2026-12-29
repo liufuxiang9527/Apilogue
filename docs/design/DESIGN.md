@@ -211,6 +211,11 @@
 
 > 非界面产物（AUTO-01 / AUTO-02 / AUTO-03）：CLI Runner `crates/apilogue-cli` 与 CI 模板 `docs/ci-examples/`（GitHub Actions / GitLab CI）无独立 UI 页面，仅命令行与报告文件；详见 README。
 
+### 03m 代理自动配置 PAC（SEC-10）
+
+- 代理与网络页「全局 HTTP 代理」卡在绕过列表下方新增「PAC 自动配置（可选，留空自动读取系统 PAC）」输入行：输入框（绝对路径 / URL）右侧为 Secondary Folder「选择文件…」按钮（`network-pac-pick`），下方 10.5px `text_faint` 说明支持 PAC URL（5 秒超时，缓存 60 秒）/ 本地文件、优先级与 SOCKS 限制。
+- 右侧「当前生效配置」的系统代理模式显示「系统代理 / PAC / 环境变量」或「系统代理 + PAC / 环境变量」，新增「PAC 脚本」行（未配置显示「自动（系统 PAC，如已配置）」）；「规则与限制」更新代理优先级并新增「PAC 支持」条目。
+
 ### 03l 平台快捷键与右键菜单（UX-21）
 
 - 快捷键标签区分平台：Windows / Linux 显示 `Ctrl+…`，macOS 显示 `Cmd+…`（标题栏搜索 `Ctrl K`、状态栏提示、首次启动快捷键清单、查找替换页脚、自动备份说明均动态生成）；按键匹配使用 `Modifiers::secondary`。

@@ -313,6 +313,42 @@ fn proxy_card(
                     10.5,
                     t.text_faint,
                 )),
+        )
+        .child(
+            col()
+                .gap(px(6.))
+                .child(field(
+                    t,
+                    "PAC 自动配置（可选，留空自动读取系统 PAC）",
+                    row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(net_input(&app.network_pac_input, t, true)),
+                        )
+                        .child(
+                            button(
+                                t,
+                                BtnKind::Secondary,
+                                Some(Ic::Folder),
+                                "选择文件…",
+                                30.,
+                                true,
+                            )
+                            .id("network-pac-pick")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.pick_network_pac_file(window, cx)
+                            })),
+                        ),
+                ))
+                .child(paragraph(
+                    "支持 PAC 脚本 URL（http/https，5 秒超时，缓存 60 秒）或本地 .pac / .js 文件；留空时使用系统代理模式并读取 Windows 自动配置脚本（AutoConfigURL）。仅在系统代理模式生效：请求级代理 → 全局自定义代理 → PAC → 环境变量代理 → 系统代理，NO_PROXY / 绕过列表优先直连；支持 PROXY / HTTP / HTTPS / DIRECT 指令，SOCKS 暂不支持，PAC 失败时回退系统 / 环境代理并给出提示。WebDAV 同步复用同一代理解析。",
+                    10.5,
+                    t.text_faint,
+                )),
         );
 
     card(t)
@@ -543,7 +579,14 @@ fn effective_card(
 ) -> AnyElement {
     let custom = network.uses_custom_proxy();
     let (proxy_value, proxy_color) = if !custom {
-        ("系统代理 / 环境变量".to_string(), t.text_2)
+        (
+            if network.pac_url.trim().is_empty() {
+                "系统代理 / PAC / 环境变量".to_string()
+            } else {
+                "系统代理 + PAC / 环境变量".to_string()
+            },
+            t.text_2,
+        )
     } else {
         match proxy_result {
             Ok(Some(_)) => (
@@ -593,6 +636,20 @@ fn effective_card(
                 .child(info_row(t, "代理模式", mode_label.to_string(), mode_color))
                 .child(info_row(t, "全局代理", proxy_value, proxy_color))
                 .child(info_row(t, "绕过列表", bypass_text, t.text_2))
+                .child(info_row(
+                    t,
+                    "PAC 脚本",
+                    if network.pac_url.trim().is_empty() {
+                        "自动（系统 PAC，如已配置）".to_string()
+                    } else {
+                        format!("已配置 · {}", network.pac_url.trim())
+                    },
+                    if network.pac_url.trim().is_empty() {
+                        t.text_muted
+                    } else {
+                        t.accent_text
+                    },
+                ))
                 .child(info_row(t, "TLS 校验", tls_text, tls_color))
                 .child(info_row(
                     t,
@@ -641,10 +698,14 @@ fn effective_card(
 }
 
 fn rules_card(t: &Tokens) -> AnyElement {
-    let rules: [(&str, &str); 5] = [
+    let rules: [(&str, &str); 6] = [
         (
             "代理优先级",
-            "请求「设置」中的 HTTP 代理 > 全局自定义代理 > HTTPS_PROXY / HTTP_PROXY / ALL_PROXY 环境变量 > 系统代理。",
+            "请求「设置」中的 HTTP 代理 > 全局自定义代理 > PAC 自动配置（显式脚本或系统 AutoConfigURL）> HTTPS_PROXY / HTTP_PROXY / ALL_PROXY 环境变量 > 系统代理；NO_PROXY / 绕过列表命中时优先直连。",
+        ),
+        (
+            "PAC 支持",
+            "PAC 脚本从 http/https URL（5 秒超时，缓存 60 秒）或本地文件加载，在 QuickJS 沙箱执行（3 秒超时）；支持 PROXY / HTTP / HTTPS / DIRECT，SOCKS 暂不支持；失败回退系统 / 环境代理并给出警告；WebDAV 同步复用同一代理解析。",
         ),
         (
             "绕过匹配",

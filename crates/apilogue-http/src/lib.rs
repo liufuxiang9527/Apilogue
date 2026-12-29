@@ -290,6 +290,112 @@ pub fn resolve_proxy(
     ProxyChoice::System
 }
 
+/// SEC-10: PAC `FindProxyForURL` result decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PacDecision {
+    Direct,
+    /// Explicit proxy URL (`http://host:port` / `https://host:port`).
+    Proxy(String),
+}
+
+/// Parse the raw result of `FindProxyForURL` (`"PROXY host:port; DIRECT"`).
+/// Returns the first supported directive; `SOCKS*` and unknown directives are
+/// skipped with a readable error when nothing supported remains.
+pub fn parse_pac_result(result: &str) -> Result<PacDecision, String> {
+    let mut skipped: Vec<String> = Vec::new();
+    for raw in result.split(';') {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let mut parts = raw.split_whitespace();
+        let kind = parts.next().unwrap_or("").to_ascii_uppercase();
+        let addr = parts.next().unwrap_or("").trim();
+        match kind.as_str() {
+            "DIRECT" => return Ok(PacDecision::Direct),
+            "PROXY" | "HTTP" => {
+                if addr.is_empty() {
+                    skipped.push("PROXY 缺少 host:port".to_string());
+                } else {
+                    return Ok(PacDecision::Proxy(format!("http://{addr}")));
+                }
+            }
+            "HTTPS" => {
+                if addr.is_empty() {
+                    skipped.push("HTTPS 缺少 host:port".to_string());
+                } else {
+                    return Ok(PacDecision::Proxy(format!("https://{addr}")));
+                }
+            }
+            "SOCKS" | "SOCKS4" | "SOCKS5" => {
+                skipped.push("PAC 返回 SOCKS 代理（当前不支持）".to_string());
+            }
+            other => skipped.push(format!("未知 PAC 指令 `{other}`")),
+        }
+    }
+    if skipped.is_empty() {
+        Err("PAC 返回空结果".to_string())
+    } else {
+        Err(skipped.join("；"))
+    }
+}
+
+/// SEC-10: true when `url` matches `NO_PROXY` / extra bypass rules and should
+/// connect directly (used by WebDAV to reuse the global bypass list / PAC).
+pub fn url_bypasses_proxy(url: &str, extra_bypass: Option<&str>) -> bool {
+    let mut env = ProxyEnvironment::from_process();
+    apply_proxy_bypass(&mut env, extra_bypass);
+    let Some(no_proxy) = env.no_proxy.as_deref() else {
+        return false;
+    };
+    let Some((host, port, _)) = parse_host_port(url) else {
+        return false;
+    };
+    no_proxy_matches(&host, port, no_proxy)
+}
+
+/// SEC-10: load a PAC script from a local file path, `file://` URL or
+/// `http(s)://` URL (5 second timeout for remote scripts).
+pub fn fetch_pac_script(source: &str) -> Result<String, String> {
+    let source = source.trim();
+    if source.is_empty() {
+        return Err("PAC 地址为空".to_string());
+    }
+    let lower = source.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .redirect(Policy::limited(5))
+            .user_agent(concat!("Apilogue/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| format!("无法初始化 PAC 下载客户端：{e}"))?;
+        let response = client
+            .get(source)
+            .send()
+            .map_err(|e| format!("无法获取 PAC 脚本 `{source}`：{e}"))?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "获取 PAC 脚本失败：HTTP {}（`{source}`）",
+                response.status().as_u16()
+            ));
+        }
+        return response
+            .text()
+            .map_err(|e| format!("读取 PAC 脚本内容失败：{e}"));
+    }
+    let path = source
+        .strip_prefix("file://")
+        .or_else(|| source.strip_prefix("FILE://"))
+        .unwrap_or(source);
+    std::fs::read_to_string(path).map_err(|e| format!("无法读取 PAC 脚本 `{path}`：{e}"))
+}
+
+/// SEC-10: build a reqwest proxy (with optional Basic auth from `user:pass@`)
+/// for reuse outside the main HTTP client (e.g. WebDAV sync).
+pub fn reqwest_proxy_from_url(raw: &str) -> Result<reqwest::Proxy, String> {
+    proxy_with_auth(raw).map_err(|e| e.to_string())
+}
+
 fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1532,6 +1638,71 @@ mod tests {
         assert_eq!(no_env.no_proxy.as_deref(), Some(".internal"));
         apply_proxy_bypass(&mut no_env, None);
         assert_eq!(no_env.no_proxy.as_deref(), Some(".internal"));
+    }
+
+    #[test]
+    fn pac_directives_parse_fetch_and_bypass_matching() {
+        assert_eq!(
+            parse_pac_result("PROXY 127.0.0.1:7890; DIRECT"),
+            Ok(PacDecision::Proxy("http://127.0.0.1:7890".into()))
+        );
+        assert_eq!(
+            parse_pac_result("  DIRECT  "),
+            Ok(PacDecision::Direct)
+        );
+        assert_eq!(
+            parse_pac_result("HTTP proxy.local:8080"),
+            Ok(PacDecision::Proxy("http://proxy.local:8080".into()))
+        );
+        assert_eq!(
+            parse_pac_result("HTTPS secure.local:8443"),
+            Ok(PacDecision::Proxy("https://secure.local:8443".into()))
+        );
+        // Unsupported SOCKS is skipped when a supported fallback follows.
+        assert_eq!(
+            parse_pac_result("SOCKS5 127.0.0.1:1080; PROXY 127.0.0.1:7890"),
+            Ok(PacDecision::Proxy("http://127.0.0.1:7890".into()))
+        );
+        let socks_only = parse_pac_result("SOCKS5 127.0.0.1:1080").unwrap_err();
+        assert!(socks_only.contains("SOCKS"), "{socks_only}");
+        assert!(parse_pac_result("").is_err());
+        assert!(parse_pac_result("PROXY").is_err());
+
+        // Load PAC from a local file and report readable errors.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "apilogue-pac-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pac = dir.join("proxy.pac");
+        let script = "function FindProxyForURL(url, host) { return 'DIRECT'; }";
+        std::fs::write(&pac, script).unwrap();
+        assert_eq!(
+            fetch_pac_script(pac.to_str().unwrap()).unwrap(),
+            script
+        );
+        let missing = fetch_pac_script(dir.join("missing.pac").to_str().unwrap()).unwrap_err();
+        assert!(missing.contains("无法读取 PAC 脚本"), "{missing}");
+        assert!(fetch_pac_script("   ").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Bypass matching respects extra rules and ignores public hosts.
+        assert!(url_bypasses_proxy(
+            "http://localhost:8080/api",
+            Some("localhost")
+        ));
+        assert!(url_bypasses_proxy(
+            "https://api.corp.internal/v1",
+            Some(".internal")
+        ));
+        assert!(!url_bypasses_proxy(
+            "https://public.example.invalid/v1",
+            Some("localhost, .internal")
+        ));
     }
 
     #[test]

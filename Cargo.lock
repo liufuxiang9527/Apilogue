@@ -376,6 +376,7 @@ dependencies = [
 name = "apilogue-sync"
 version = "0.1.0"
 dependencies = [
+ "apilogue-http",
  "apilogue-storage",
  "reqwest",
  "serde",

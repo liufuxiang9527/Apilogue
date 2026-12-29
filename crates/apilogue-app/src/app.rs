@@ -34,7 +34,7 @@ use crate::shortcuts::{primary_label, shortcut_label, MenuCommand};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// User-facing application version shown in the status bar and `.apilogue` bundles.
 pub const APP_VERSION: &str = "0.6.2";
@@ -1380,7 +1380,7 @@ impl NetworkProxyMode {
 
     pub fn description(self) -> &'static str {
         match self {
-            NetworkProxyMode::System => "使用操作系统代理（未配置时按 HTTPS_PROXY / HTTP_PROXY / ALL_PROXY 环境变量与 NO_PROXY 绕过规则解析）。",
+            NetworkProxyMode::System => "使用操作系统代理 / PAC 自动配置（可在下方填写 PAC 脚本，留空读取系统 PAC）与 HTTPS_PROXY / HTTP_PROXY / ALL_PROXY 环境变量，并按 NO_PROXY 绕过规则解析。",
             NetworkProxyMode::Custom => "所有未单独设置代理的请求都通过下方自定义 HTTP 代理发送；请求「设置」中填写的代理会覆盖这里。",
         }
     }
@@ -1839,6 +1839,8 @@ pub struct ApilogueApp {
     pub network_proxy_user_input: Entity<InputState>,
     pub network_proxy_pass_input: Entity<InputState>,
     pub network_proxy_bypass_input: Entity<InputState>,
+    /// SEC-10: optional PAC script URL / local file path (empty = system PAC).
+    pub network_pac_input: Entity<InputState>,
     pub network_verify_tls: bool,
     /// SEC-04 custom CA bundle + client certificate inputs.
     pub network_ca_cert_input: Entity<InputState>,
@@ -2834,6 +2836,11 @@ impl ApilogueApp {
                 .default_value(saved_network.proxy_bypass.clone())
                 .placeholder("绕过列表：localhost, .internal, 127.0.0.1")
         });
+        let network_pac_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_network.pac_url.clone())
+                .placeholder("PAC 脚本 URL 或本地 .pac 文件（留空使用系统 PAC / 环境代理）")
+        });
         let network_verify_tls = saved_network.verify_tls;
         let network_ca_cert_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -3043,6 +3050,7 @@ impl ApilogueApp {
             &network_proxy_user_input,
             &network_proxy_pass_input,
             &network_proxy_bypass_input,
+            &network_pac_input,
             &network_ca_cert_input,
             &network_client_cert_input,
             &network_client_cert_pass_input,
@@ -3436,6 +3444,7 @@ impl ApilogueApp {
             network_proxy_user_input,
             network_proxy_pass_input,
             network_proxy_bypass_input,
+            network_pac_input,
             network_verify_tls,
             network_ca_cert_input,
             network_client_cert_input,
@@ -8432,6 +8441,24 @@ impl ApilogueApp {
         request.proxy = effective_proxy.unwrap_or_default();
         request.verify_tls = request.verify_tls && network.verify_tls;
         let runner_proxy_bypass = network_proxy_bypass(&network);
+        // SEC-10: evaluate PAC once for this runner job when no request/global
+        // custom proxy is active (the background worker applies it per URL).
+        let (runner_pac_script, runner_pac_warning) = if request.proxy.trim().is_empty() {
+            match resolve_pac_script(&network) {
+                Ok(script) => (script, None),
+                Err(err) => (
+                    None,
+                    Some(format!(
+                        "PAC 加载失败：{err}；本次回退系统 / 环境代理"
+                    )),
+                ),
+            }
+        } else {
+            (None, None)
+        };
+        if let Some(warning) = runner_pac_warning {
+            self.push_runner_log(RunnerLogKind::Info, format!("代理配置提示：{warning}"));
+        }
         let runner_ca_cert = {
             let v = network.ca_cert_path.trim();
             if v.is_empty() { None } else { Some(v.to_string()) }
@@ -8503,6 +8530,7 @@ impl ApilogueApp {
                 runner_ca_cert,
                 runner_client_cert,
                 runner_client_cert_password,
+                runner_pac_script,
             )
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -8802,6 +8830,7 @@ impl ApilogueApp {
                 .value()
                 .trim()
                 .to_string(),
+            pac_url: self.network_pac_input.read(cx).value().trim().to_string(),
             verify_tls: self.network_verify_tls,
             ca_cert_path: self.network_ca_cert_input.read(cx).value().trim().to_string(),
             client_cert_path: self
@@ -8816,6 +8845,31 @@ impl ApilogueApp {
                 .value()
                 .to_string(),
         }
+    }
+
+    /// SEC-10: pick a local PAC script file for the global network settings.
+    pub fn pick_network_pac_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择 PAC 脚本文件（.pac / .js）".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let text = path.to_string_lossy().to_string();
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.network_pac_input
+                        .update(cx, |state, cx| state.set_value(text, window, cx));
+                    this.persist(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// SEC-04: pick a custom root CA PEM bundle for the global network settings.
@@ -9969,6 +10023,47 @@ impl ApilogueApp {
         }
     }
 
+    /// SEC-10: reuse the global proxy / PAC / bypass settings for WebDAV sync
+    /// requests (priority: bypass → custom proxy → PAC → system / env).
+    fn webdav_proxy_config(&self, cx: &App, url: &str) -> apilogue_sync::WebDavProxyConfig {
+        let network = self.network_config(cx);
+        let bypass = network_proxy_bypass(&network);
+        if apilogue_http::url_bypasses_proxy(url, bypass.as_deref()) {
+            return apilogue_sync::WebDavProxyConfig {
+                direct: true,
+                proxy: None,
+            };
+        }
+        if network.uses_custom_proxy() {
+            return match build_global_proxy_url(&network) {
+                Ok(Some(proxy)) => apilogue_sync::WebDavProxyConfig {
+                    direct: false,
+                    proxy: Some(proxy),
+                },
+                _ => apilogue_sync::WebDavProxyConfig::default(),
+            };
+        }
+        if let Ok(Some(script)) = resolve_pac_script(&network) {
+            if let Ok(raw) = apilogue_script::evaluate_pac_script(&script, url) {
+                if let Ok(decision) = apilogue_http::parse_pac_result(&raw) {
+                    return match decision {
+                        apilogue_http::PacDecision::Direct => apilogue_sync::WebDavProxyConfig {
+                            direct: true,
+                            proxy: None,
+                        },
+                        apilogue_http::PacDecision::Proxy(proxy) => {
+                            apilogue_sync::WebDavProxyConfig {
+                                direct: false,
+                                proxy: Some(proxy),
+                            }
+                        }
+                    };
+                }
+            }
+        }
+        apilogue_sync::WebDavProxyConfig::default()
+    }
+
     /// DAV-16: toggle the explicit opt-in for plain HTTP WebDAV connections.
     pub fn toggle_webdav_allow_insecure(&mut self, cx: &mut Context<Self>) {
         self.webdav_allow_insecure = !self.webdav_allow_insecure;
@@ -10552,10 +10647,11 @@ impl ApilogueApp {
 
     pub fn webdav_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cfg = self.webdav_config(cx);
+        let proxy_cfg = self.webdav_proxy_config(cx, &cfg.base_url);
         self.sync_status = SyncStatus::Busy("正在测试连接…".into());
         cx.notify();
         let task = cx.background_spawn(async move {
-            let client = apilogue_sync::WebDavClient::new(&cfg)?;
+            let client = apilogue_sync::WebDavClient::new_with_proxy(&cfg, proxy_cfg)?;
             client.test_connection()
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -10608,13 +10704,14 @@ impl ApilogueApp {
             return;
         }
         let cfg = self.webdav_config(cx);
+        let proxy_cfg = self.webdav_proxy_config(cx, &cfg.base_url);
         let scope = self.current_sync_scope();
         let scope_label = scope.label();
         let snapshot = self.build_sync_snapshot(cx);
         self.sync_status = SyncStatus::Busy("正在上传到远端…".into());
         cx.notify();
         let task = cx.background_spawn(async move {
-            let client = apilogue_sync::WebDavClient::new(&cfg)?;
+            let client = apilogue_sync::WebDavClient::new_with_proxy(&cfg, proxy_cfg)?;
             // Merge unselected modules from the remote first so a scoped
             // upload never clobbers data owned by other devices (DAV-04).
             let remote = apilogue_sync::fetch_remote(&client)?;
@@ -10668,11 +10765,12 @@ impl ApilogueApp {
             return;
         }
         let cfg = self.webdav_config(cx);
+        let proxy_cfg = self.webdav_proxy_config(cx, &cfg.base_url);
         let scope = self.current_sync_scope();
         self.sync_status = SyncStatus::Busy("正在从远端下载…".into());
         cx.notify();
         let task = cx.background_spawn(async move {
-            let client = apilogue_sync::WebDavClient::new(&cfg)?;
+            let client = apilogue_sync::WebDavClient::new_with_proxy(&cfg, proxy_cfg)?;
             apilogue_sync::download(&client)
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -10717,6 +10815,7 @@ impl ApilogueApp {
             return;
         }
         let cfg = self.webdav_config(cx);
+        let proxy_cfg = self.webdav_proxy_config(cx, &cfg.base_url);
         let scope = self.current_sync_scope();
         let scope_label = scope.label();
         let policy = self.conflict_policy;
@@ -10727,7 +10826,7 @@ impl ApilogueApp {
         self.sync_status = SyncStatus::Busy("正在双向同步…".into());
         cx.notify();
         let task = cx.background_spawn(async move {
-            let client = apilogue_sync::WebDavClient::new(&cfg)?;
+            let client = apilogue_sync::WebDavClient::new_with_proxy(&cfg, proxy_cfg)?;
             let remote = apilogue_sync::fetch_remote(&client)?;
             let base = remote
                 .as_ref()
@@ -14631,6 +14730,9 @@ impl ApilogueApp {
             Ok((mut prepared, mut warnings)) => {
                 warnings.extend(pre_warnings);
                 apply_network_tls(&mut prepared, &network);
+                if let Some(warning) = apply_network_pac(&network, &mut prepared) {
+                    warnings.push(warning);
+                }
                 if self.cookie_jar_enabled {
                     apply_cookie_jar_to_headers(
                         &mut prepared.headers,
@@ -14982,8 +15084,11 @@ impl ApilogueApp {
         match apilogue_core::prepare(&spec, &vars) {
             Ok((mut prepared, mut warnings)) => {
                 warnings.extend(pre_warnings);
-                self.warnings = warnings;
                 apply_network_tls(&mut prepared, &network);
+                if let Some(warning) = apply_network_pac(&network, &mut prepared) {
+                    warnings.push(warning);
+                }
+                self.warnings = warnings;
                 if self.cookie_jar_enabled {
                     apply_cookie_jar_to_headers(
                         &mut prepared.headers,
@@ -19389,6 +19494,7 @@ fn execute_runner_request(
     ca_cert_path: Option<String>,
     client_cert_path: Option<String>,
     client_cert_password: Option<String>,
+    pac_script: Option<String>,
 ) -> RunnerJobOutput {
     let mut mutations: Vec<apilogue_script::VariableMutation> = Vec::new();
     let mut logs: Vec<apilogue_script::ConsoleEntry> = Vec::new();
@@ -19535,6 +19641,17 @@ fn execute_runner_request(
             prepared.ca_cert_path = ca_cert_path;
             prepared.client_cert_path = client_cert_path;
             prepared.client_cert_password = client_cert_password;
+            let bypass_for_pac = prepared.proxy_bypass.clone();
+            if let Some(warning) = apply_pac_script_to_prepared(
+                pac_script.as_deref(),
+                bypass_for_pac.as_deref(),
+                &mut prepared,
+            ) {
+                logs.push(apilogue_script::ConsoleEntry {
+                    level: "warn".to_string(),
+                    message: warning,
+                });
+            }
             if cookie_jar_enabled {
                 let effective_cookies: Vec<CookieData> = jar.iter().map(cookie_to_data).collect();
                 apply_cookie_jar_to_headers(
@@ -23487,6 +23604,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         let captured = server.join().expect("mock thread");
         assert!(output.result.ok, "error={:?}", output.result.error);
@@ -23630,6 +23748,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(output.result.skipped, "error={:?}", output.result.error);
         assert!(!output.result.passed());
@@ -23681,6 +23800,7 @@ mod tests {
             64 * 1024 * 1024,
             true,
             true,
+            None,
             None,
             None,
             None,
@@ -23792,6 +23912,7 @@ mod tests {
             64 * 1024 * 1024,
             true,
             false,
+            None,
             None,
             None,
             None,
@@ -23990,6 +24111,7 @@ mod tests {
             64 * 1024 * 1024,
             true,
             false,
+            None,
             None,
             None,
             None,
@@ -24506,6 +24628,7 @@ mod tests {
             ca_cert_path: String::new(),
             client_cert_path: String::new(),
             client_cert_password: String::new(),
+            pac_url: String::new(),
         };
         assert_eq!(encode_proxy_userinfo("user-._~"), "user-._~");
         assert_eq!(encode_proxy_userinfo("p@ss word:1"), "p%40ss%20word%3A1");
@@ -24874,6 +24997,106 @@ mod tests {
                 "missing onboarding shortcut {expected:?}"
             );
         }
+    }
+
+    #[test]
+    fn pac_script_resolution_sets_proxy_or_direct_and_reports_warnings() {
+        use super::{
+            apply_pac_script_to_prepared, resolve_pac_script, NetworkSettingsData,
+        };
+        use apilogue_core::{Method, RequestSpec};
+        let script = r#"
+function FindProxyForURL(url, host) {
+  if (shExpMatch(url, "http://direct.test/*")) return "DIRECT";
+  return "PROXY 127.0.0.1:7890; DIRECT";
+}
+"#;
+        let prepare = |url: &str| {
+            apilogue_core::prepare(&RequestSpec::new(Method::Get, url), &BTreeMap::new())
+                .unwrap()
+                .0
+        };
+
+        let mut proxied = prepare("http://api.test/v1");
+        assert_eq!(
+            apply_pac_script_to_prepared(Some(script), None, &mut proxied),
+            None
+        );
+        assert_eq!(proxied.proxy.as_deref(), Some("http://127.0.0.1:7890"));
+
+        let mut direct = prepare("http://direct.test/health");
+        assert_eq!(
+            apply_pac_script_to_prepared(Some(script), None, &mut direct),
+            None
+        );
+        assert!(direct.proxy.is_none());
+        assert_eq!(direct.proxy_bypass.as_deref(), Some("*"));
+
+        // Explicit request / global proxy always wins over PAC.
+        let mut explicit = prepare("http://api.test/v1");
+        explicit.proxy = Some("http://custom.proxy:8888".into());
+        assert_eq!(
+            apply_pac_script_to_prepared(Some(script), None, &mut explicit),
+            None
+        );
+        assert_eq!(
+            explicit.proxy.as_deref(),
+            Some("http://custom.proxy:8888")
+        );
+        // NO_PROXY / bypass list skips PAC entirely.
+        let mut bypassed = prepare("http://api.corp.internal/v1");
+        assert_eq!(
+            apply_pac_script_to_prepared(Some(script), Some(".corp.internal"), &mut bypassed),
+            None
+        );
+        assert!(bypassed.proxy.is_none());
+
+        // Invalid scripts / unsupported directives yield warnings and fallback.
+        let mut broken = prepare("http://api.test/v1");
+        let warn = apply_pac_script_to_prepared(Some("function {"), None, &mut broken);
+        assert!(warn.unwrap().contains("PAC 执行失败"));
+        assert!(broken.proxy.is_none());
+        let mut socks = prepare("http://api.test/v1");
+        let warn = apply_pac_script_to_prepared(
+            Some("function FindProxyForURL(){ return 'SOCKS5 127.0.0.1:1080'; }"),
+            None,
+            &mut socks,
+        );
+        assert!(warn.unwrap().contains("SOCKS"));
+        assert!(socks.proxy.is_none());
+
+        // Loading from a local PAC file via NetworkSettingsData.pac_url.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "apilogue-pac-app-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pac = dir.join("app.pac");
+        std::fs::write(&pac, script).unwrap();
+        let network = NetworkSettingsData {
+            pac_url: pac.to_string_lossy().to_string(),
+            ..NetworkSettingsData::default()
+        };
+        assert_eq!(
+            resolve_pac_script(&network).unwrap().as_deref(),
+            Some(script)
+        );
+        let missing = NetworkSettingsData {
+            pac_url: dir.join("missing.pac").to_string_lossy().to_string(),
+            ..NetworkSettingsData::default()
+        };
+        assert!(resolve_pac_script(&missing).is_err());
+        let none = NetworkSettingsData {
+            pac_url: String::new(),
+            ..NetworkSettingsData::default()
+        };
+        // On systems without a Windows AutoConfigURL this returns Ok(None).
+        let _ = resolve_pac_script(&none);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -25561,6 +25784,164 @@ pub fn network_proxy_bypass(network: &NetworkSettingsData) -> Option<String> {
     } else {
         Some(bypass.to_string())
     }
+}
+
+/// SEC-10: read Windows "Internet Settings → 自动配置脚本 (AutoConfigURL)".
+#[cfg(windows)]
+fn windows_system_pac_url() -> Option<String> {
+    use core::ffi::c_void;
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: *mut c_void,
+            lpsubkey: *const u16,
+            lpvalue: *const u16,
+            dwflags: u32,
+            pdwtype: *mut u32,
+            pvdata: *mut c_void,
+            pcbdata: *mut u32,
+        ) -> i32;
+    }
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+    let value = wide("AutoConfigURL");
+    let mut buf = [0u16; 1024];
+    let mut size = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            0x8000_0001usize as *mut c_void,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            0x0000_0002, // RRF_RT_REG_SZ
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut c_void,
+            &mut size,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let len = ((size as usize) / 2).min(buf.len());
+    let text = String::from_utf16_lossy(&buf[..len])
+        .trim_end_matches('\0')
+        .trim()
+        .to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+#[cfg(not(windows))]
+fn windows_system_pac_url() -> Option<String> {
+    None
+}
+
+pub fn system_pac_url() -> Option<String> {
+    windows_system_pac_url()
+}
+
+static PAC_CACHE: Mutex<Option<(String, std::time::Instant, String)>> = Mutex::new(None);
+
+fn load_pac_script_cached(source: &str) -> Result<String, String> {
+    if let Ok(guard) = PAC_CACHE.lock() {
+        if let Some((cached_source, at, script)) = guard.as_ref() {
+            if cached_source == source && at.elapsed() < std::time::Duration::from_secs(60) {
+                return Ok(script.clone());
+            }
+        }
+    }
+    let script = apilogue_http::fetch_pac_script(source)?;
+    if let Ok(mut guard) = PAC_CACHE.lock() {
+        *guard = Some((source.to_string(), std::time::Instant::now(), script.clone()));
+    }
+    Ok(script)
+}
+
+/// SEC-10: load the effective PAC script for the current network settings
+/// (explicit `pac_url`, otherwise Windows system `AutoConfigURL`). `Ok(None)`
+/// means no PAC is configured.
+pub fn resolve_pac_script(network: &NetworkSettingsData) -> Result<Option<String>, String> {
+    let explicit = network.pac_url.trim();
+    let source = if explicit.is_empty() {
+        system_pac_url().unwrap_or_default()
+    } else {
+        explicit.to_string()
+    };
+    if source.is_empty() {
+        return Ok(None);
+    }
+    load_pac_script_cached(&source).map(Some)
+}
+
+/// SEC-10: evaluate a loaded PAC script for the prepared request URL.
+/// - `PROXY / HTTP / HTTPS` sets `prepared.proxy`;
+/// - `DIRECT` appends `*` to the bypass list to force a direct connection
+///   (overriding environment / system proxies);
+/// - unsupported directives or runtime errors return a warning and leave the
+///   request on the normal environment / system proxy fallback.
+pub fn apply_pac_script_to_prepared(
+    script: Option<&str>,
+    bypass: Option<&str>,
+    prepared: &mut apilogue_core::PreparedRequest,
+) -> Option<String> {
+    let script = script?;
+    if prepared
+        .proxy
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|p| !p.is_empty())
+    {
+        return None;
+    }
+    if apilogue_http::url_bypasses_proxy(&prepared.url, bypass) {
+        return None;
+    }
+    let raw = match apilogue_script::evaluate_pac_script(script, &prepared.url) {
+        Ok(raw) => raw,
+        Err(err) => {
+            return Some(format!(
+                "PAC 执行失败：{err}；本次回退系统 / 环境代理"
+            ))
+        }
+    };
+    match apilogue_http::parse_pac_result(&raw) {
+        Ok(apilogue_http::PacDecision::Direct) => {
+            prepared.proxy_bypass = Some(match prepared.proxy_bypass.take() {
+                Some(existing) if !existing.trim().is_empty() => {
+                    format!("{},*", existing.trim())
+                }
+                _ => "*".to_string(),
+            });
+            None
+        }
+        Ok(apilogue_http::PacDecision::Proxy(url)) => {
+            prepared.proxy = Some(url);
+            None
+        }
+        Err(err) => Some(format!(
+            "PAC 返回无法使用的代理（{err}）；本次回退系统 / 环境代理"
+        )),
+    }
+}
+
+/// SEC-10: evaluate PAC for a prepared request when global custom proxy and
+/// request-level proxy are not configured.
+pub fn apply_network_pac(
+    network: &NetworkSettingsData,
+    prepared: &mut apilogue_core::PreparedRequest,
+) -> Option<String> {
+    if network.uses_custom_proxy() {
+        return None;
+    }
+    let script = match resolve_pac_script(network) {
+        Ok(Some(script)) => script,
+        Ok(None) => return None,
+        Err(err) => {
+            return Some(format!(
+                "PAC 加载失败：{err}；本次回退系统 / 环境代理"
+            ))
+        }
+    };
+    let bypass = prepared.proxy_bypass.clone();
+    apply_pac_script_to_prepared(Some(&script), bypass.as_deref(), prepared)
 }
 
 /// Parse a DATA-12 cleanup numeric input, clamping to `[min, max]` and

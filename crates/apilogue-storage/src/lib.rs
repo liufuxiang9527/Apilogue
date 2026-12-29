@@ -386,6 +386,9 @@ pub struct NetworkSettingsData {
     pub client_cert_path: String,
     /// SEC-04: password for the PKCS#12 client certificate (encrypted at rest).
     pub client_cert_password: String,
+    /// SEC-10: optional PAC script source (URL or local file path, empty =
+    /// system PAC / environment / system proxy).
+    pub pac_url: String,
 }
 
 impl Default for NetworkSettingsData {
@@ -401,6 +404,7 @@ impl Default for NetworkSettingsData {
             ca_cert_path: String::new(),
             client_cert_path: String::new(),
             client_cert_password: String::new(),
+            pac_url: String::new(),
         }
     }
 }
@@ -2307,6 +2311,7 @@ mod tests {
             ca_cert_path: "C:\\certs\\corp-ca.pem".into(),
             client_cert_path: "C:\\certs\\client.p12".into(),
             client_cert_password: "network-client-cert-secret".into(),
+            pac_url: "http://127.0.0.1:18888/proxy.pac".into(),
         };
         save_state(&dir, &state).unwrap();
         let raw = fs::read_to_string(dir.join(STATE_FILE)).unwrap();
@@ -2319,6 +2324,7 @@ mod tests {
         assert_eq!(loaded.network.ca_cert_path, "C:\\certs\\corp-ca.pem");
         assert_eq!(loaded.network.client_cert_path, "C:\\certs\\client.p12");
         assert_eq!(loaded.network.client_cert_password, "network-client-cert-secret");
+        assert_eq!(loaded.network.pac_url, "http://127.0.0.1:18888/proxy.pac");
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -763,6 +763,14 @@ fn load_ca_certificates(pem_bytes: &[u8]) -> Result<Vec<reqwest::Certificate>, S
     Ok(certs)
 }
 
+/// SEC-10: proxy override reused from the global network settings / PAC.
+/// `Default` lets reqwest use the system / environment proxy.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WebDavProxyConfig {
+    pub direct: bool,
+    pub proxy: Option<String>,
+}
+
 pub struct WebDavClient {
     client: Client,
     base: Url,
@@ -772,6 +780,13 @@ pub struct WebDavClient {
 
 impl WebDavClient {
     pub fn new(cfg: &WebDavData) -> Result<Self, SyncError> {
+        Self::new_with_proxy(cfg, WebDavProxyConfig::default())
+    }
+
+    pub fn new_with_proxy(
+        cfg: &WebDavData,
+        proxy_cfg: WebDavProxyConfig,
+    ) -> Result<Self, SyncError> {
         let raw = cfg.base_url.trim();
         if raw.is_empty() {
             return Err(SyncError::Config("请填写 WebDAV 服务器地址".into()));
@@ -820,6 +835,19 @@ impl WebDavClient {
             for cert in load_ca_certificates(&pem)? {
                 builder = builder.add_root_certificate(cert);
             }
+        }
+        // SEC-10: WebDAV reuses the global proxy / PAC resolution.
+        if proxy_cfg.direct {
+            builder = builder.no_proxy();
+        } else if let Some(raw) = proxy_cfg
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            let proxy = apilogue_http::reqwest_proxy_from_url(raw)
+                .map_err(SyncError::Config)?;
+            builder = builder.no_proxy().proxy(proxy);
         }
         let client = builder.build().map_err(map_transport)?;
         let auth = if cfg.username.trim().is_empty() {
@@ -2328,5 +2356,72 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
         assert!(file_modified_millis(&path) > 0);
         let _ = std::fs::remove_file(&path);
         assert_eq!(file_modified_millis(&path), 0);
+    }
+
+    #[test]
+    fn webdav_client_sends_requests_through_configured_proxy() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || -> String {
+            let mut first_line = String::new();
+            for index in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .ok();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                if index == 0 {
+                    first_line = request.lines().next().unwrap_or("").to_string();
+                    // PROPFIND → 207 Multi-Status (no OPTIONS second call is
+                    // required to succeed for the connection test).
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 207 Multi-Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nAllow: OPTIONS, PROPFIND\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+                let _ = stream.flush();
+            }
+            first_line
+        });
+        let cfg = WebDavData {
+            base_url: "http://dav.example.invalid".into(),
+            allow_insecure_http: true,
+            ..WebDavData::default()
+        };
+        let client = WebDavClient::new_with_proxy(
+            &cfg,
+            WebDavProxyConfig {
+                direct: false,
+                proxy: Some(format!("http://{proxy_addr}")),
+            },
+        )
+        .unwrap();
+        let info = client.test_connection().unwrap();
+        assert_eq!(info.status, 207);
+        assert!(info.exists);
+        let first_line = handle.join().unwrap();
+        assert!(
+            first_line.starts_with("PROPFIND http://dav.example.invalid/"),
+            "proxy request line={first_line}"
+        );
+
+        // Invalid proxy URLs surface as configuration errors.
+        let err = WebDavClient::new_with_proxy(
+            &cfg,
+            WebDavProxyConfig {
+                direct: false,
+                proxy: Some("http://[bad".into()),
+            },
+        )
+        .err()
+        .expect("invalid proxy must fail");
+        assert!(matches!(err, SyncError::Config(_)), "{err:?}");
     }
 }

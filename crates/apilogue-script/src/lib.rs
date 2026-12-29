@@ -17,6 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod pac;
+pub use pac::evaluate_pac_script;
+
 const PRELUDE_JS: &str = include_str!("prelude.js");
 
 /// Blank lines prepended to the user script wrapper so stack frames coming
