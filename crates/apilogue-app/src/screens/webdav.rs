@@ -50,6 +50,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                                 .gap(px(12.))
                                 .child(connection_card(app, &t, cx))
                                 .child(scope_card(app, &t, cx))
+                                .child(auto_sync_card(app, &t, cx))
                                 .child(layout_card(&t))
                                 .child(same_format_tip(&t))
                                 .child(audit_card(app, &t, cx)),
@@ -645,6 +646,197 @@ fn scope_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 .id("sync-wizard-reset")
                 .on_click(cx.listener(|this, _, _, cx| this.reset_initial_sync_wizard(cx))),
             ),
+        )
+        .into_any_element()
+}
+
+/// DAV-10 自动同步：开关、启动时同步、定时间隔、暂停与当前调度状态。
+fn auto_sync_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let enabled = app.webdav_auto_sync_enabled;
+    let paused = app.webdav_auto_sync_paused;
+    let on_startup = app.webdav_auto_sync_on_startup;
+    let interval = app.webdav_auto_sync_interval_setting(cx);
+    let in_flight = app.webdav_auto_sync_trigger.is_some();
+    let dirty = app.webdav_auto_sync_dirty_since.is_some();
+
+    let head_right = if enabled {
+        if paused {
+            "已暂停".to_string()
+        } else if let Some(trigger) = app.webdav_auto_sync_trigger {
+            format!("运行中 · {trigger}")
+        } else {
+            format!("已开启 · 每 {interval} 分钟")
+        }
+    } else {
+        "未开启".to_string()
+    };
+
+    let toggle = row()
+        .id("webdav-auto-sync-toggle")
+        .items_start()
+        .gap(px(10.))
+        .p(px(10.))
+        .rounded(px(9.))
+        .bg(if enabled { t.accent_soft } else { t.panel_2 })
+        .border_1()
+        .border_color(if enabled { t.accent_line } else { t.line })
+        .cursor_pointer()
+        .hover(move |s| s.border_color(t.accent_line))
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_webdav_auto_sync(cx)))
+        .child(checkbox_box(enabled, t))
+        .child(
+            col()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(2.))
+                .child(semibold(
+                    if enabled {
+                        "自动同步已开启"
+                    } else {
+                        "启用自动同步"
+                    },
+                    12.,
+                    if enabled { t.accent_text } else { t.text },
+                ))
+                .child(paragraph(
+                    "启动时同步、本地变更后防抖同步与定时双向同步；执行与「立即同步」相同的范围、冲突策略与首次同步向导。"
+                        .to_string(),
+                    10.5,
+                    t.text_muted,
+                )),
+        )
+        .child(icon(
+            Ic::Refresh,
+            if enabled { t.accent_text } else { t.text_faint },
+            14.,
+        ));
+
+    let startup_toggle = row()
+        .id("webdav-auto-sync-startup")
+        .h(px(34.))
+        .px(px(10.))
+        .gap(px(8.))
+        .rounded(px(8.))
+        .bg(if on_startup && enabled {
+            t.accent_soft
+        } else {
+            t.input
+        })
+        .border_1()
+        .border_color(if on_startup && enabled {
+            t.accent_line
+        } else {
+            t.line
+        })
+        .cursor_pointer()
+        .hover(move |s| s.border_color(t.accent_line))
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_webdav_auto_sync_on_startup(cx)))
+        .child(checkbox_box(on_startup, t))
+        .child(normal(
+            if on_startup {
+                "启动时同步（已开启）"
+            } else {
+                "启动时同步（已关闭）"
+            },
+            11.,
+            if on_startup { t.text } else { t.text_muted },
+        ));
+
+    let pause_btn = button(
+        t,
+        if paused {
+            BtnKind::Soft
+        } else {
+            BtnKind::Secondary
+        },
+        Some(if paused { Ic::Play } else { Ic::Pause }),
+        if paused {
+            "继续自动同步"
+        } else {
+            "暂停自动同步"
+        },
+        26.,
+        true,
+    )
+    .id("webdav-auto-sync-pause")
+    .on_click(cx.listener(|this, _, _, cx| this.toggle_webdav_auto_sync_pause(cx)));
+
+    let (status_bg, status_border, status_fg, status_ic) = if !enabled {
+        (t.bg_2, t.line, t.text_muted, Ic::Info)
+    } else if paused {
+        (
+            t.warn_soft,
+            alpha_hex(0xfbbf24, 0.26),
+            t.warn_text,
+            Ic::Pause,
+        )
+    } else if in_flight {
+        (t.accent_soft, t.accent_line, t.accent_text, Ic::Refresh)
+    } else if dirty {
+        (t.accent_soft, t.accent_line, t.accent_text, Ic::Clock)
+    } else {
+        (t.bg_2, t.line, t.text_2, Ic::Check)
+    };
+    let status_text = app.webdav_auto_sync_status_text(cx);
+
+    card(t)
+        .child(card_head(
+            t,
+            Ic::Refresh,
+            "自动同步",
+            format!("DAV-10 · {head_right}"),
+        ))
+        .child(
+            col()
+                .gap(px(10.))
+                .px(px(16.))
+                .pt(px(10.))
+                .pb(px(14.))
+                .child(toggle)
+                .child(
+                    row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(10.))
+                        .child(
+                            row()
+                                .gap(px(6.))
+                                .items_center()
+                                .child(normal("定时同步间隔", 11., t.text_muted))
+                                .child(div().w(px(74.)).child(wd_input(
+                                    &app.webdav_auto_sync_interval_input,
+                                    t,
+                                    false,
+                                )))
+                                .child(normal("分钟（1–1440）", 10.5, t.text_faint)),
+                        )
+                        .child(startup_toggle)
+                        .child(pause_btn),
+                )
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(7.))
+                        .px(px(10.))
+                        .py(px(9.))
+                        .rounded(px(8.))
+                        .bg(status_bg)
+                        .border_1()
+                        .border_color(status_border)
+                        .child(icon(status_ic, status_fg, 13.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(paragraph(status_text, 11., status_fg)),
+                        ),
+                )
+                .child(paragraph(
+                    "自动同步由后台调度执行：本地保存后约 2 秒防抖触发；定时同步从上一次同步完成起算；暂停仅停止自动触发，不影响手动「立即同步」与进行中的任务。自动同步同样写入右侧同步日志与「同步审计与诊断」。"
+                        .to_string(),
+                    10.5,
+                    t.text_faint,
+                )),
         )
         .into_any_element()
 }

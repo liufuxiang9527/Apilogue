@@ -350,6 +350,14 @@ pub struct WebDavData {
     /// DAV-06: whether the first-sync merge wizard has been completed (or the
     /// remote was initialized from an empty state). Default false.
     pub initial_sync_confirmed: bool,
+    /// DAV-10: automatic background bidirectional sync (default false).
+    pub auto_sync_enabled: bool,
+    /// DAV-10: periodic automatic sync interval in minutes (1–1440, default 15).
+    pub auto_sync_interval_minutes: u32,
+    /// DAV-10: run an automatic sync shortly after application startup.
+    pub auto_sync_on_startup: bool,
+    /// DAV-10: temporarily pause automatic sync (local only).
+    pub auto_sync_paused: bool,
 }
 
 impl Default for WebDavData {
@@ -368,6 +376,10 @@ impl Default for WebDavData {
             allow_insecure_http: false,
             ca_cert_path: String::new(),
             initial_sync_confirmed: false,
+            auto_sync_enabled: false,
+            auto_sync_interval_minutes: 15,
+            auto_sync_on_startup: true,
+            auto_sync_paused: false,
         }
     }
 }
@@ -2114,6 +2126,10 @@ mod tests {
                 allow_insecure_http: false,
                 ca_cert_path: String::new(),
                 initial_sync_confirmed: false,
+                auto_sync_enabled: true,
+                auto_sync_interval_minutes: 45,
+                auto_sync_on_startup: false,
+                auto_sync_paused: true,
             },
             collections: vec![CollectionData {
                 id: "col-users".into(),
@@ -2376,6 +2392,10 @@ mod tests {
         assert_eq!(loaded.webdav.base_url, "https://dav.example.com/dav/");
         assert_eq!(loaded.webdav.remote_dir, "Apilogue");
         assert_eq!(loaded.webdav.username, "alice");
+        assert!(loaded.webdav.auto_sync_enabled);
+        assert_eq!(loaded.webdav.auto_sync_interval_minutes, 45);
+        assert!(!loaded.webdav.auto_sync_on_startup);
+        assert!(loaded.webdav.auto_sync_paused);
         assert_eq!(loaded.collections.len(), 1);
         assert_eq!(loaded.collections[0].name, "用户服务");
         assert_eq!(loaded.collections[0].folders.len(), 1);
@@ -3571,6 +3591,11 @@ mod tests {
         assert!(!defaults.allow_insecure_http);
         assert!(defaults.ca_cert_path.is_empty());
         assert!(!defaults.initial_sync_confirmed);
+        // DAV-10 automatic sync defaults: off, 15 minutes, startup sync on.
+        assert!(!defaults.auto_sync_enabled);
+        assert_eq!(defaults.auto_sync_interval_minutes, 15);
+        assert!(defaults.auto_sync_on_startup);
+        assert!(!defaults.auto_sync_paused);
 
         // Legacy state files without the new fields keep the default scope.
         let legacy: WebDavData = serde_json::from_str(
@@ -3583,6 +3608,10 @@ mod tests {
         assert!(!legacy.allow_insecure_http);
         assert!(legacy.ca_cert_path.is_empty());
         assert!(!legacy.initial_sync_confirmed);
+        assert!(!legacy.auto_sync_enabled);
+        assert_eq!(legacy.auto_sync_interval_minutes, 15);
+        assert!(legacy.auto_sync_on_startup);
+        assert!(!legacy.auto_sync_paused);
 
         let custom = WebDavData {
             sync_settings: true,
@@ -3592,6 +3621,10 @@ mod tests {
             allow_insecure_http: true,
             ca_cert_path: "C:/certs/root-ca.pem".into(),
             initial_sync_confirmed: true,
+            auto_sync_enabled: true,
+            auto_sync_interval_minutes: 30,
+            auto_sync_on_startup: false,
+            auto_sync_paused: true,
             ..WebDavData::default()
         };
         let json = serde_json::to_string(&custom).unwrap();

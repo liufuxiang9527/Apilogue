@@ -587,6 +587,90 @@ pub enum SyncStatus {
     Error(String),
 }
 
+/// DAV-10: debounce window after the last local change before an automatic
+/// WebDAV sync runs.
+pub const AUTO_SYNC_DEBOUNCE_MS: u64 = 2_000;
+/// DAV-10: default / fallback interval for periodic automatic sync.
+pub const AUTO_SYNC_DEFAULT_INTERVAL_MINUTES: u32 = 15;
+
+/// DAV-10: why an automatic WebDAV sync is due.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoSyncTrigger {
+    Startup,
+    LocalChange,
+    Interval,
+}
+
+impl AutoSyncTrigger {
+    pub fn label(self) -> &'static str {
+        match self {
+            AutoSyncTrigger::Startup => "启动时同步",
+            AutoSyncTrigger::LocalChange => "本地变更",
+            AutoSyncTrigger::Interval => "定时同步",
+        }
+    }
+}
+
+/// DAV-10: parse the automatic sync interval input (minutes, 1–1440) with a
+/// fallback of 15 minutes and a readable Chinese warning.
+pub fn parse_auto_sync_interval_minutes(text: &str) -> (u32, Option<String>) {
+    let trimmed = text.trim();
+    match trimmed.parse::<i64>() {
+        Ok(value) => {
+            let clamped = value.clamp(1, 1440) as u32;
+            let warning = if i64::from(clamped) != value {
+                Some(format!(
+                    "自动同步间隔已限制到 1–1440 分钟（输入 {value}）"
+                ))
+            } else {
+                None
+            };
+            (clamped, warning)
+        }
+        Err(_) => (
+            AUTO_SYNC_DEFAULT_INTERVAL_MINUTES,
+            Some(format!(
+                "自动同步间隔无效，已回退为 {AUTO_SYNC_DEFAULT_INTERVAL_MINUTES} 分钟"
+            )),
+        ),
+    }
+}
+
+/// DAV-10: decide whether the automatic sync scheduler should trigger now.
+/// Priority: startup sync → debounced local change → periodic interval.
+/// Returns `None` when auto sync is disabled / paused / already running, when
+/// another sync or the first-sync wizard is active, or when no server URL is
+/// configured yet.
+#[allow(clippy::too_many_arguments)]
+pub fn auto_sync_tick_trigger(
+    enabled: bool,
+    paused: bool,
+    in_flight: bool,
+    busy: bool,
+    wizard_open: bool,
+    has_url: bool,
+    startup_due: bool,
+    dirty_elapsed_ms: Option<u64>,
+    since_activity_ms: u64,
+    interval_ms: u64,
+) -> Option<AutoSyncTrigger> {
+    if !enabled || paused || in_flight || busy || wizard_open || !has_url {
+        return None;
+    }
+    if startup_due {
+        return Some(AutoSyncTrigger::Startup);
+    }
+    if let Some(elapsed) = dirty_elapsed_ms {
+        if elapsed >= AUTO_SYNC_DEBOUNCE_MS {
+            return Some(AutoSyncTrigger::LocalChange);
+        }
+    }
+    if interval_ms > 0 && since_activity_ms >= interval_ms {
+        return Some(AutoSyncTrigger::Interval);
+    }
+    None
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SyncLogLevel {
     Ok,
@@ -2224,6 +2308,24 @@ pub struct ApilogueApp {
     pub webdav_allow_insecure: bool,
     /// DAV-06: whether the first-sync merge wizard has been completed.
     pub webdav_initial_sync_confirmed: bool,
+    /// DAV-10: automatic WebDAV sync configuration and scheduler state.
+    pub webdav_auto_sync_enabled: bool,
+    pub webdav_auto_sync_interval_input: Entity<InputState>,
+    pub webdav_auto_sync_on_startup: bool,
+    pub webdav_auto_sync_paused: bool,
+    /// Whether a startup sync is still waiting for the scheduler tick.
+    pub webdav_auto_sync_startup_due: bool,
+    /// True while an automatic sync task is running (session only).
+    pub webdav_auto_sync_in_flight: bool,
+    /// Label of the automatic trigger currently running, if any.
+    pub webdav_auto_sync_trigger: Option<&'static str>,
+    /// Time of the latest local change waiting for the debounce window.
+    pub webdav_auto_sync_dirty_since: Option<std::time::Instant>,
+    /// Baseline for periodic automatic sync (session only).
+    pub webdav_auto_sync_activity_at: std::time::Instant,
+    /// Suppresses auto-sync scheduling for persists caused by sync results or
+    /// auto-sync configuration changes.
+    pub suppress_auto_sync: bool,
     /// SEC-02 / SEC-03 global proxy + TLS settings (Settings → 代理与网络).
     pub network_proxy_mode: NetworkProxyMode,
     pub network_proxy_host_input: Entity<InputState>,
@@ -3322,6 +3424,16 @@ impl ApilogueApp {
                 .default_value(saved_webdav.ca_cert_path.clone())
                 .placeholder("可选：PEM 格式自签 CA 证书路径")
         });
+        let webdav_auto_sync_interval_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(
+                    saved_webdav
+                        .auto_sync_interval_minutes
+                        .clamp(1, 1440)
+                        .to_string(),
+                )
+                .placeholder("定时同步间隔（分钟，1–1440）")
+        });
 
         // SEC-02 / SEC-03 global proxy + TLS inputs.
         let saved_network = saved.network.clone();
@@ -3633,6 +3745,17 @@ impl ApilogueApp {
                 },
             ));
         }
+        // DAV-10: auto-sync interval input — changing the setting itself must
+        // not schedule a sync (suppress via dedicated blur handler).
+        form_subs.push(cx.subscribe_in(
+            &webdav_auto_sync_interval_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::Blur => this.persist_webdav_auto_sync_settings(cx),
+                _ => {}
+            },
+        ));
         for input in [
             &webdav_url_input,
             &webdav_dir_input,
@@ -4195,6 +4318,18 @@ impl ApilogueApp {
             webdav_ca_input,
             webdav_allow_insecure: saved_webdav.allow_insecure_http,
             webdav_initial_sync_confirmed: saved_webdav.initial_sync_confirmed,
+            webdav_auto_sync_enabled: saved_webdav.auto_sync_enabled,
+            webdav_auto_sync_interval_input,
+            webdav_auto_sync_on_startup: saved_webdav.auto_sync_on_startup,
+            webdav_auto_sync_paused: saved_webdav.auto_sync_paused,
+            webdav_auto_sync_startup_due: saved_webdav.auto_sync_enabled
+                && saved_webdav.auto_sync_on_startup
+                && !saved_webdav.auto_sync_paused,
+            webdav_auto_sync_in_flight: false,
+            webdav_auto_sync_trigger: None,
+            webdav_auto_sync_dirty_since: None,
+            webdav_auto_sync_activity_at: std::time::Instant::now(),
+            suppress_auto_sync: false,
             network_proxy_mode,
             network_proxy_host_input,
             network_proxy_port_input,
@@ -4422,8 +4557,10 @@ impl ApilogueApp {
                     }
                 }
                 let alive = this
-                    .update_in(cx, |this, _window, cx| {
+                    .update_in(cx, |this, window, cx| {
                         this.maybe_auto_check_update(cx);
+                        // DAV-10: scheduler tick for startup / debounce / periodic sync.
+                        this.tick_auto_sync(window, cx);
                     })
                     .is_ok();
                 if !alive {
@@ -9003,6 +9140,23 @@ impl ApilogueApp {
                 });
                 self.webdav_allow_insecure = webdav.allow_insecure_http;
                 self.webdav_initial_sync_confirmed = webdav.initial_sync_confirmed;
+                self.webdav_auto_sync_interval_input.update(cx, |s, cx| {
+                    s.set_value(
+                        webdav.auto_sync_interval_minutes.clamp(1, 1440).to_string(),
+                        window,
+                        cx,
+                    )
+                });
+                self.webdav_auto_sync_enabled = webdav.auto_sync_enabled;
+                self.webdav_auto_sync_on_startup = webdav.auto_sync_on_startup;
+                self.webdav_auto_sync_paused = webdav.auto_sync_paused;
+                self.webdav_auto_sync_startup_due = webdav.auto_sync_enabled
+                    && webdav.auto_sync_on_startup
+                    && !webdav.auto_sync_paused;
+                self.webdav_auto_sync_in_flight = false;
+                self.webdav_auto_sync_trigger = None;
+                self.webdav_auto_sync_dirty_since = None;
+                self.webdav_auto_sync_activity_at = std::time::Instant::now();
                 self.show_merge_wizard = false;
                 self.pending_remote_sync = None;
                 self.sync_scope_collections = webdav.sync_collections;
@@ -11384,7 +11538,225 @@ impl ApilogueApp {
             allow_insecure_http: self.webdav_allow_insecure,
             ca_cert_path: self.webdav_ca_input.read(cx).value().trim().to_string(),
             initial_sync_confirmed: self.webdav_initial_sync_confirmed,
+            auto_sync_enabled: self.webdav_auto_sync_enabled,
+            auto_sync_interval_minutes: self.webdav_auto_sync_interval_setting(cx),
+            auto_sync_on_startup: self.webdav_auto_sync_on_startup,
+            auto_sync_paused: self.webdav_auto_sync_paused,
         }
+    }
+
+    /* ------------------- DAV-10 automatic WebDAV sync ------------------- */
+
+    /// DAV-10: parsed periodic auto-sync interval in minutes (1–1440).
+    pub fn webdav_auto_sync_interval_setting(&self, cx: &App) -> u32 {
+        parse_auto_sync_interval_minutes(
+            self.webdav_auto_sync_interval_input.read(cx).value().trim(),
+        )
+        .0
+    }
+
+    /// DAV-10: persist auto-sync configuration without treating it as a local
+    /// data change (so changing the interval / startup toggle does not schedule
+    /// an extra automatic sync by itself).
+    fn persist_webdav_auto_sync_settings(&mut self, cx: &App) {
+        let previous = self.suppress_auto_sync;
+        self.suppress_auto_sync = true;
+        self.persist(cx);
+        self.suppress_auto_sync = previous;
+    }
+
+    /// DAV-10: enable / disable automatic background sync.
+    pub fn toggle_webdav_auto_sync(&mut self, cx: &mut Context<Self>) {
+        self.webdav_auto_sync_enabled = !self.webdav_auto_sync_enabled;
+        if self.webdav_auto_sync_enabled {
+            self.webdav_auto_sync_paused = false;
+            self.webdav_auto_sync_startup_due = self.webdav_auto_sync_on_startup;
+            self.webdav_auto_sync_dirty_since = None;
+            self.webdav_auto_sync_activity_at = std::time::Instant::now();
+        } else {
+            self.webdav_auto_sync_startup_due = false;
+            self.webdav_auto_sync_dirty_since = None;
+        }
+        self.persist_webdav_auto_sync_settings(cx);
+        let message = if self.webdav_auto_sync_enabled {
+            format!(
+                "已开启 WebDAV 自动同步：间隔 {} 分钟，本地变更后约 {} 秒防抖同步{}",
+                self.webdav_auto_sync_interval_setting(cx),
+                AUTO_SYNC_DEBOUNCE_MS / 1000,
+                if self.webdav_auto_sync_on_startup {
+                    "，启动时同步开启"
+                } else {
+                    ""
+                }
+            )
+        } else {
+            "已关闭 WebDAV 自动同步".to_string()
+        };
+        self.push_sync_log(SyncLogLevel::Info, message);
+        self.push_toast(
+            ToastTone::Info,
+            if self.webdav_auto_sync_enabled {
+                "已开启 WebDAV 自动同步"
+            } else {
+                "已关闭 WebDAV 自动同步"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// DAV-10: toggle the "sync on startup" option.
+    pub fn toggle_webdav_auto_sync_on_startup(&mut self, cx: &mut Context<Self>) {
+        self.webdav_auto_sync_on_startup = !self.webdav_auto_sync_on_startup;
+        if !self.webdav_auto_sync_on_startup {
+            self.webdav_auto_sync_startup_due = false;
+        }
+        self.persist_webdav_auto_sync_settings(cx);
+        self.push_sync_log(
+            SyncLogLevel::Info,
+            if self.webdav_auto_sync_on_startup {
+                "自动同步：已开启启动时同步（下次启动或重新开启自动同步时生效）"
+            } else {
+                "自动同步：已关闭启动时同步"
+            },
+        );
+        cx.notify();
+    }
+
+    /// DAV-10: manually pause / resume automatic sync. Pausing does not cancel
+    /// an in-flight sync; resuming re-arms the debounce so changes made while
+    /// paused are synced shortly after.
+    pub fn toggle_webdav_auto_sync_pause(&mut self, cx: &mut Context<Self>) {
+        self.webdav_auto_sync_paused = !self.webdav_auto_sync_paused;
+        if self.webdav_auto_sync_paused {
+            self.webdav_auto_sync_startup_due = false;
+            self.webdav_auto_sync_dirty_since = None;
+        } else {
+            self.webdav_auto_sync_activity_at = std::time::Instant::now();
+            let has_url = !self.webdav_url_input.read(cx).value().trim().is_empty();
+            if has_url && self.webdav_auto_sync_enabled {
+                self.webdav_auto_sync_dirty_since = Some(std::time::Instant::now());
+            }
+        }
+        self.persist_webdav_auto_sync_settings(cx);
+        let message = if self.webdav_auto_sync_paused {
+            "已暂停 WebDAV 自动同步（本地修改仍会正常保存）"
+        } else {
+            "已恢复 WebDAV 自动同步"
+        };
+        self.push_sync_log(SyncLogLevel::Info, message);
+        self.push_toast(
+            ToastTone::Info,
+            if self.webdav_auto_sync_paused {
+                "已暂停自动同步"
+            } else {
+                "已恢复自动同步"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// DAV-10: concise status text shown in the auto-sync card.
+    pub fn webdav_auto_sync_status_text(&self, cx: &App) -> String {
+        if !self.webdav_auto_sync_enabled {
+            return format!(
+                "自动同步未开启：开启后将在启动时（如勾选）、本地变更后约 {} 秒防抖、以及每 {} 分钟定时执行双向同步。",
+                AUTO_SYNC_DEBOUNCE_MS / 1000,
+                self.webdav_auto_sync_interval_setting(cx)
+            );
+        }
+        if self.webdav_auto_sync_paused {
+            return "已暂停自动同步：本地修改仍会正常保存，但不会自动触发同步；点击「继续自动同步」后会按防抖规则同步暂停期间的变更。".to_string();
+        }
+        if let Some(trigger) = self.webdav_auto_sync_trigger {
+            return format!("自动同步进行中（{trigger}）…");
+        }
+        if self.webdav_auto_sync_dirty_since.is_some() {
+            return format!(
+                "检测到本地变更：等待约 {} 秒防抖后自动同步…",
+                AUTO_SYNC_DEBOUNCE_MS / 1000
+            );
+        }
+        let url_ready = !self.webdav_url_input.read(cx).value().trim().is_empty();
+        if !url_ready {
+            return "自动同步已开启，但尚未填写服务器地址：填写并保存连接配置后会自动同步。".to_string();
+        }
+        format!(
+            "自动同步已开启：本地变更后约 {} 秒防抖同步，每 {} 分钟定时同步；启动时同步{}。",
+            AUTO_SYNC_DEBOUNCE_MS / 1000,
+            self.webdav_auto_sync_interval_setting(cx),
+            if self.webdav_auto_sync_on_startup {
+                "开启"
+            } else {
+                "关闭"
+            }
+        )
+    }
+
+    /// DAV-10: scheduler tick called every 250 ms from the background loop.
+    fn tick_auto_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.webdav_auto_sync_enabled || self.webdav_auto_sync_paused {
+            return;
+        }
+        let has_url = !self.webdav_url_input.read(cx).value().trim().is_empty();
+        if !has_url {
+            return;
+        }
+        let interval_minutes = self.webdav_auto_sync_interval_setting(cx) as u64;
+        let busy = matches!(self.sync_status, SyncStatus::Busy(_));
+        let wizard_open = self.show_merge_wizard || self.pending_remote_sync.is_some();
+        let dirty_elapsed_ms = self
+            .webdav_auto_sync_dirty_since
+            .map(|since| since.elapsed().as_millis() as u64);
+        let since_activity_ms = self.webdav_auto_sync_activity_at.elapsed().as_millis() as u64;
+        let trigger = auto_sync_tick_trigger(
+            self.webdav_auto_sync_enabled,
+            self.webdav_auto_sync_paused,
+            self.webdav_auto_sync_in_flight,
+            busy,
+            wizard_open,
+            has_url,
+            self.webdav_auto_sync_startup_due,
+            dirty_elapsed_ms,
+            since_activity_ms,
+            interval_minutes * 60_000,
+        );
+        let Some(trigger) = trigger else {
+            return;
+        };
+        if !self.current_sync_scope().any() {
+            return;
+        }
+        self.start_auto_sync(trigger, window, cx);
+    }
+
+    /// DAV-10: consume the pending trigger and run a bidirectional sync marked
+    /// as automatic (result logging + in-flight tracking).
+    fn start_auto_sync(
+        &mut self,
+        trigger: AutoSyncTrigger,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match trigger {
+            AutoSyncTrigger::Startup => self.webdav_auto_sync_startup_due = false,
+            AutoSyncTrigger::LocalChange => self.webdav_auto_sync_dirty_since = None,
+            AutoSyncTrigger::Interval => {}
+        }
+        self.webdav_sync_with_trigger(window, cx, Some(trigger));
+    }
+
+    /// DAV-10: finish an upload / download / sync callback: release the
+    /// in-flight flag, keep changes that arrived during the sync, and restart
+    /// the periodic clock.
+    fn complete_sync_callback(&mut self, started: std::time::Instant) {
+        self.webdav_auto_sync_in_flight = false;
+        self.webdav_auto_sync_trigger = None;
+        self.webdav_auto_sync_dirty_since = self
+            .webdav_auto_sync_dirty_since
+            .filter(|since| *since > started);
+        self.webdav_auto_sync_activity_at = std::time::Instant::now();
     }
 
     /// SEC-10: reuse the global proxy / PAC / bypass settings for WebDAV sync
@@ -11654,6 +12026,10 @@ impl ApilogueApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<&'static str> {
+        // DAV-10: applying a remote snapshot persists the local state but must
+        // not count as a local change that schedules another automatic sync.
+        let previous_suppress = self.suppress_auto_sync;
+        self.suppress_auto_sync = true;
         let mut plan = apilogue_sync::sync_apply_plan(&snapshot, scope);
         if fallback_empty {
             plan.collections = scope.collections;
@@ -11664,6 +12040,7 @@ impl ApilogueApp {
         }
         let labels = plan.labels();
         if !plan.any() {
+            self.suppress_auto_sync = previous_suppress;
             return labels;
         }
         // DAV-21: capture local editing state before remote modules touch the
@@ -11880,6 +12257,7 @@ impl ApilogueApp {
                 }
             }
         }
+        self.suppress_auto_sync = previous_suppress;
         labels
     }
 
@@ -12240,6 +12618,7 @@ impl ApilogueApp {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, _window, cx| {
+                this.suppress_auto_sync = true;
                 match result {
                     Ok((manifest, summary, had_remote)) => {
                         let hash: String = manifest.sha256.chars().take(10).collect();
@@ -12335,6 +12714,8 @@ impl ApilogueApp {
                     }
                 }
                 this.persist(cx);
+                this.suppress_auto_sync = false;
+                this.complete_sync_callback(started);
                 cx.notify();
             });
         })
@@ -12361,6 +12742,7 @@ impl ApilogueApp {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                this.suppress_auto_sync = true;
                 match result {
                     Ok(snapshot) => {
                         let local = this.build_sync_snapshot(cx);
@@ -12432,6 +12814,8 @@ impl ApilogueApp {
                     }
                 }
                 this.persist(cx);
+                this.suppress_auto_sync = false;
+                this.complete_sync_callback(started);
                 cx.notify();
             });
         })
@@ -12439,8 +12823,24 @@ impl ApilogueApp {
     }
 
     pub fn webdav_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.webdav_sync_with_trigger(window, cx, None);
+    }
+
+    /// DAV-10: shared implementation of manual and automatic bidirectional
+    /// sync. `auto_trigger` marks the run as automatic (logging, in-flight
+    /// tracking, result toast) and is `None` for the toolbar button.
+    fn webdav_sync_with_trigger(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        auto_trigger: Option<AutoSyncTrigger>,
+    ) {
         if self.sync_scope_empty_guard(cx) {
             return;
+        }
+        if let Some(trigger) = auto_trigger {
+            self.webdav_auto_sync_in_flight = true;
+            self.webdav_auto_sync_trigger = Some(trigger.label());
         }
         let cfg = self.webdav_config(cx);
         let proxy_cfg = self.webdav_proxy_config(cx, &cfg.base_url);
@@ -12454,6 +12854,12 @@ impl ApilogueApp {
         let snapshot = self.build_sync_snapshot(cx);
         let local_mtime =
             apilogue_sync::file_modified_millis(&apilogue_storage::state_path(&self.data_dir));
+        if let Some(trigger) = auto_trigger {
+            self.push_sync_log(
+                SyncLogLevel::Info,
+                format!("自动同步触发（{}）：开始双向同步", trigger.label()),
+            );
+        }
         self.sync_status = SyncStatus::Busy("正在双向同步…".into());
         cx.notify();
         let task = cx.background_spawn(async move {
@@ -12497,6 +12903,7 @@ impl ApilogueApp {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                this.suppress_auto_sync = true;
                 match result {
                     Ok(SyncRunOutcome::NeedsMergeWizard(bundle)) => {
                         this.pending_remote_sync = Some(bundle);
@@ -12847,6 +13254,40 @@ impl ApilogueApp {
                     }
                 }
                 this.persist(cx);
+                this.suppress_auto_sync = false;
+                this.complete_sync_callback(started);
+                if let Some(trigger) = auto_trigger {
+                    let failed = matches!(this.sync_status, SyncStatus::Error(_));
+                    let detail = match &this.sync_status {
+                        SyncStatus::Ok(msg) => msg.clone(),
+                        SyncStatus::Error(msg) => msg.clone(),
+                        _ => String::new(),
+                    };
+                    if failed {
+                        this.push_sync_log(
+                            SyncLogLevel::Error,
+                            format!("自动同步失败（{}）：{detail}", trigger.label()),
+                        );
+                    } else {
+                        this.push_sync_log(
+                            SyncLogLevel::Info,
+                            format!("自动同步完成（{}）：{detail}", trigger.label()),
+                        );
+                    }
+                    this.push_toast(
+                        if failed {
+                            ToastTone::Error
+                        } else {
+                            ToastTone::Info
+                        },
+                        if failed {
+                            format!("自动同步失败（{}）", trigger.label())
+                        } else {
+                            format!("自动同步完成（{}）", trigger.label())
+                        },
+                        cx,
+                    );
+                }
                 cx.notify();
             });
         })
@@ -15245,6 +15686,11 @@ impl ApilogueApp {
         }
         // Explicit save makes any auto-saved draft obsolete (COL-08).
         apilogue_storage::clear_draft(&self.data_dir);
+        // DAV-10: any local save schedules a debounced automatic WebDAV sync
+        // (the scheduler checks enabled / paused / URL / scope before running).
+        if !self.suppress_auto_sync {
+            self.webdav_auto_sync_dirty_since = Some(std::time::Instant::now());
+        }
     }
 
     /// AUTO-04: toggle the Git-friendly workspace mirror (About → 本地数据).
@@ -27240,6 +27686,123 @@ mod tests {
         assert_eq!(workspace_shortcut("n", true, false, true), None);
         assert_eq!(workspace_shortcut("enter", true, true, false), None);
         assert_eq!(workspace_shortcut("k", true, false, false), None);
+    }
+
+    #[test]
+    fn auto_sync_trigger_prioritizes_startup_debounce_and_interval() {
+        use super::{
+            auto_sync_tick_trigger, parse_auto_sync_interval_minutes, AutoSyncTrigger,
+            AUTO_SYNC_DEBOUNCE_MS, AUTO_SYNC_DEFAULT_INTERVAL_MINUTES,
+        };
+        let interval = 15 * 60_000u64;
+        // Disabled / paused / in-flight / busy / wizard / missing URL => no trigger.
+        for args in [
+            (false, false, false, false, false, true, true),
+            (true, true, false, false, false, true, true),
+            (true, false, true, false, false, true, true),
+            (true, false, false, true, false, true, true),
+            (true, false, false, false, true, true, true),
+            (true, false, false, false, false, false, true),
+        ] {
+            assert_eq!(
+                auto_sync_tick_trigger(
+                    args.0,
+                    args.1,
+                    args.2,
+                    args.3,
+                    args.4,
+                    args.5,
+                    args.6,
+                    Some(10_000),
+                    10_000,
+                    interval
+                ),
+                None,
+                "blocked case {args:?}"
+            );
+        }
+        // Startup sync wins over a due local change and the periodic timer.
+        assert_eq!(
+            auto_sync_tick_trigger(
+                true, false, false, false, false, true, true, Some(10_000), 10_000, interval
+            ),
+            Some(AutoSyncTrigger::Startup)
+        );
+        // Debounced local change: only fires once the debounce window elapsed.
+        assert_eq!(
+            auto_sync_tick_trigger(
+                true,
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+                Some(AUTO_SYNC_DEBOUNCE_MS - 1),
+                0,
+                interval
+            ),
+            None
+        );
+        assert_eq!(
+            auto_sync_tick_trigger(
+                true,
+                false,
+                false,
+                false,
+                false,
+                true,
+                false,
+                Some(AUTO_SYNC_DEBOUNCE_MS),
+                0,
+                interval
+            ),
+            Some(AutoSyncTrigger::LocalChange)
+        );
+        // Periodic interval fires when idle; a 0 interval never fires.
+        assert_eq!(
+            auto_sync_tick_trigger(
+                true, false, false, false, false, true, false, None, interval - 1, interval
+            ),
+            None
+        );
+        assert_eq!(
+            auto_sync_tick_trigger(
+                true, false, false, false, false, true, false, None, interval, interval
+            ),
+            Some(AutoSyncTrigger::Interval)
+        );
+        // A stale periodic timer fires when the pending change is still inside
+        // the debounce window (uploads the latest local state).
+        assert_eq!(
+            auto_sync_tick_trigger(
+                true, false, false, false, false, true, false, Some(500), interval, interval
+            ),
+            Some(AutoSyncTrigger::Interval)
+        );
+        assert_eq!(
+            auto_sync_tick_trigger(
+                true, false, false, false, false, true, false, None, 1_000_000, 0
+            ),
+            None
+        );
+        // Interval parser: clamp to 1–1440, fallback 15 with Chinese warnings.
+        assert_eq!(parse_auto_sync_interval_minutes("30"), (30, None));
+        assert_eq!(parse_auto_sync_interval_minutes(" 1 "), (1, None));
+        assert_eq!(parse_auto_sync_interval_minutes("1440"), (1440, None));
+        let (v, warn) = parse_auto_sync_interval_minutes("0");
+        assert_eq!(v, 1);
+        assert!(warn.unwrap().contains("1–1440"));
+        let (v, warn) = parse_auto_sync_interval_minutes("9999");
+        assert_eq!(v, 1440);
+        assert!(warn.unwrap().contains("1–1440"));
+        let (v, warn) = parse_auto_sync_interval_minutes("abc");
+        assert_eq!(v, AUTO_SYNC_DEFAULT_INTERVAL_MINUTES);
+        assert!(warn.unwrap().contains("回退"));
+        assert_eq!(parse_auto_sync_interval_minutes("").0, 15);
+        assert_eq!(AutoSyncTrigger::Startup.label(), "启动时同步");
+        assert_eq!(AutoSyncTrigger::LocalChange.label(), "本地变更");
+        assert_eq!(AutoSyncTrigger::Interval.label(), "定时同步");
     }
 
     #[test]
