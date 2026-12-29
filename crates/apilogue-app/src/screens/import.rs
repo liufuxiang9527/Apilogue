@@ -24,7 +24,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 .child(bold("导入与迁移", 18., t.text))
                 .child(
                     div().mt(px(4.)).child(normal(
-                        "导入 Postman Collection v2.0 / v2.1 或 OpenAPI 3.x / Swagger 2.0（YAML / JSON）：先解析并预览兼容性，确认后写入本地集合并可随 WebDAV 同步；支持直接把文件拖入本页解析，右侧可导出集合与 .apilogue 数据包",
+                        "导入 Postman Collection v2.0 / v2.1、OpenAPI 3.x / Swagger 2.0（YAML / JSON）或 HAR 1.2 浏览器抓包：先解析并预览兼容性，确认后写入本地集合并可随 WebDAV 同步；支持直接把文件拖入本页解析，右侧可导出集合与 .apilogue 数据包",
                         12.,
                         t.text_muted,
                     )),
@@ -173,6 +173,7 @@ fn source_tab(
     let id = match source {
         ImportSource::Postman => "import-src-postman",
         ImportSource::OpenApi => "import-src-openapi",
+        ImportSource::Har => "import-src-har",
     };
     let mut el = row()
         .id(id)
@@ -379,6 +380,10 @@ fn source_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
             "OpenAPI / Swagger 文件（OpenAPI 3.x · Swagger 2.0）",
             "选择或粘贴 OpenAPI / Swagger 文档路径（.yaml / .yml / .json）；支持服务器地址、tags 文件夹、参数变量、$ref、请求体示例与 Bearer / Basic / API Key 安全方案映射，确认前不会写入任何本地数据",
         ),
+        ImportSource::Har => (
+            "HAR 抓包文件（浏览器 Network → Export HAR，HAR 1.2）",
+            "选择或粘贴 .har / .json 文件路径；按页面分组为文件夹，映射方法 / URL / Headers / JSON / 表单 / 文件字段请求体；过滤伪首部与 Content-Length 等传输头，确认前不会写入任何本地数据",
+        ),
     };
 
     let mut card = col()
@@ -433,6 +438,7 @@ fn source_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
         let source_label = match job.source {
             ImportSource::Postman => "Postman Collection",
             ImportSource::OpenApi => "OpenAPI / Swagger",
+            ImportSource::Har => "HAR 抓包",
         };
         let filled = ((job.percent as usize * 40 + 99) / 100).clamp(1, 40);
         let mut bar = row().w_full().h(px(6.)).gap(px(3.));
@@ -1101,6 +1107,14 @@ fn dialog_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                     ImportSource::OpenApi,
                     Ic::Braces,
                     "OpenAPI / Swagger",
+                    cx,
+                ))
+                .child(source_tab(
+                    app,
+                    t,
+                    ImportSource::Har,
+                    Ic::Wifi,
+                    "HAR 抓包",
                     cx,
                 )),
         )

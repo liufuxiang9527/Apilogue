@@ -456,6 +456,7 @@ pub struct SyncLogEntry {
 pub enum ImportSource {
     Postman,
     OpenApi,
+    Har,
 }
 
 /// Parsed Postman collection waiting for import confirmation.
@@ -4045,11 +4046,9 @@ impl ApilogueApp {
                     .unwrap_or_else(|| path.to_string_lossy().to_string());
                 let content = std::fs::read_to_string(&path);
                 let source = match &content {
-                    Ok(text)
-                        if looks_like_openapi(text) && !looks_like_postman_collection(text) =>
-                    {
-                        ImportSource::OpenApi
-                    }
+                    Ok(text) if looks_like_postman_collection(text) => ImportSource::Postman,
+                    Ok(text) if looks_like_openapi(text) => ImportSource::OpenApi,
+                    Ok(text) if apilogue_core::looks_like_har(text) => ImportSource::Har,
                     _ => ImportSource::Postman,
                 };
                 self.go(View::Main(MainScreen::Import), cx);
@@ -7156,6 +7155,7 @@ impl ApilogueApp {
             self.import_error = Some(match self.import_source {
                 ImportSource::Postman => "请先选择或填写 Postman Collection JSON 文件路径".into(),
                 ImportSource::OpenApi => "请先选择或填写 OpenAPI / Swagger 文件路径".into(),
+                ImportSource::Har => "请先选择或填写 HAR 抓包文件（.har / .json）路径".into(),
             });
             cx.notify();
             return;
@@ -7392,6 +7392,7 @@ impl ApilogueApp {
         let prompt = match self.import_source {
             ImportSource::Postman => "选择 Postman Collection JSON",
             ImportSource::OpenApi => "选择 OpenAPI / Swagger 文档（.yaml / .yml / .json）",
+            ImportSource::Har => "选择 HAR 抓包文件（.har / .json）",
         };
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -22045,7 +22046,7 @@ mod tests {
         curl_request_contains_credentials, parse_script_memory_limit_mb, parse_script_timeout_ms,
         postman_script_compat, redact_sensitive_url, request_variable_names, resolve_runner_next,
         resolve_scope_precedence, runner_script_error, saved_runner_response,
-        template_variable_names, variable_counts, first_dropped_file, RequestPreview, UpdateChannel, UpdatePhase, PathBuf, APP_BUILD_NUMBER,
+        template_variable_names, variable_counts, first_dropped_file, RequestPreview, UpdateChannel, UpdatePhase, PathBuf, parse_import_document_text, ImportSource, APP_BUILD_NUMBER,
         APP_COMMIT, APP_VERSION,
         RunnerAdvance, RunnerVarBaseline, RUNNER_SAVED_BODY_LIMIT, VariableCompletionItem,
         find_replace_matches, find_replace_matches_checked, apply_find_replace,
@@ -22725,6 +22726,27 @@ mod tests {
         assert!(!APP_VERSION.is_empty());
         assert!(!APP_COMMIT.is_empty());
         assert!(!APP_BUILD_NUMBER.is_empty());
+    }
+
+    #[test]
+    fn har_import_source_parses_and_suggests_correct_tab() {
+        let har = r#"{"log":{"version":"1.2","creator":{"name":"Apilogue Test"},"pages":[{"id":"p1","title":"示例页"}],"entries":[{"pageref":"p1","request":{"method":"GET","url":"https://example.com/items?page=1","headers":[{"name":":authority","value":"example.com"},{"name":"Accept","value":"application/json"}]}}]}}"#;
+        let col = parse_import_document_text(ImportSource::Har, har).unwrap();
+        assert_eq!(col.name, "示例页");
+        assert_eq!(col.schema, "HAR 1.2");
+        assert_eq!(col.folders, 1);
+        assert_eq!(col.requests.len(), 1);
+        assert_eq!(col.requests[0].name, "items");
+        assert_eq!(col.requests[0].headers.len(), 1);
+        assert_eq!(col.requests[0].headers[0].0, "Accept");
+
+        let err = parse_import_document_text(ImportSource::Postman, har).unwrap_err();
+        assert!(err.contains("HAR 抓包"));
+        let err = parse_import_document_text(ImportSource::OpenApi, har).unwrap_err();
+        assert!(err.contains("HAR 抓包"));
+        let postman = r#"{"info":{"name":"x","schema":"https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},"item":[]}"#;
+        let err = parse_import_document_text(ImportSource::Har, postman).unwrap_err();
+        assert!(err.contains("Postman Collection"));
     }
 
     #[test]
@@ -27238,6 +27260,8 @@ fn parse_import_document_text(
         ImportSource::Postman => apilogue_core::parse_postman_collection(text).map_err(|err| {
             if looks_like_openapi(text) {
                 format!("{err}（检测到 OpenAPI / Swagger 文档，请切换到「OpenAPI」标签后再读取）")
+            } else if apilogue_core::looks_like_har(text) {
+                format!("{err}（检测到 HAR 抓包文件，请切换到「HAR 抓包」标签后再读取）")
             } else {
                 err
             }
@@ -27245,6 +27269,17 @@ fn parse_import_document_text(
         ImportSource::OpenApi => apilogue_core::parse_openapi_document(text).map_err(|err| {
             if looks_like_postman_collection(text) {
                 format!("{err}（检测到 Postman Collection，请切换到「Postman Collection」标签后再读取）")
+            } else if apilogue_core::looks_like_har(text) {
+                format!("{err}（检测到 HAR 抓包文件，请切换到「HAR 抓包」标签后再读取）")
+            } else {
+                err
+            }
+        }),
+        ImportSource::Har => apilogue_core::parse_har_document(text).map_err(|err| {
+            if looks_like_postman_collection(text) {
+                format!("{err}（检测到 Postman Collection，请切换到「Postman Collection」标签后再读取）")
+            } else if looks_like_openapi(text) {
+                format!("{err}（检测到 OpenAPI / Swagger 文档，请切换到「OpenAPI」标签后再读取）")
             } else {
                 err
             }
