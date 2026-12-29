@@ -313,6 +313,12 @@
 - 右列（328px，`h_full`）：**连接设置卡**（Headers 92px 多行 Textarea、子协议输入、Ping 间隔 118px + 单条消息上限并排、自动重连开关「自动重连（已开启 / 已关闭）」+ 退避说明、代理 / TLS / 超时说明）；**已保存的请求卡**（`flex_1`：计数 `N / 50`、Primary「保存当前」`ws-save-request`；保存列表每行名称 + URL / 子协议截断、载入箭头 `ws-load-{id}`、删除 `ws-del-{id}`；空态「暂无保存的请求」）。
 - 状态栏 WebSocket 分支：左侧插头图标 +「WebSocket · 已连接/重连中…/未连接」，右侧「WebSocket · RFC 6455」+ WebDAV 同步状态；主题、缩放与代码字号沿用现有 Token 体系。
 
+### 01d 请求体边界处理（REQ-25）
+
+- **多文件 form-data**：文件字段「选择」按钮支持一次选择多个文件；多个文件表现为同一字段名（key 相同）的多行文件行——目标行填入首个文件，其余文件按选择 / 拖入顺序插入其后。页脚说明更新为「multipart/form-data；发送时自动生成 boundary · 文件字段支持多选 / 多文件拖入（同名字段多行）· 超过 25 MB 会提示」。
+- **超大文件警告**：文件字段或 binary 文件超过 25 MB 时，发送后的顶部警告条（`警告：…`，多条以 `；` 连接）与「最终请求」预览的黄色警告区显示琥珀色提示「文件字段 `attachments`：文件 `…\big.bin` 较大（27.00 MB），已完整读入内存，上传可能较慢或失败」。
+- **重复 Header 与自定义 Content-Type**：最终请求预览的 Headers 列表与原顺序展示同名多行 Header（如 `X-Tag: alpha` / `X-Tag: beta`）以及用户自定义 `Content-Type`（如自定义 multipart boundary），发送时均由 `HeaderMap::append` / `prepare` 原样保留。
+
 ### 01c 重复发送策略与取消请求（REQ-28 / RES-09）
 
 - **请求设置新增区块**：「重复发送（同一请求仍在等待响应时）」位于 HTTP 版本下方：两个 26px chip `setting-duplicate-cancel`「取消前一次」（默认）/ `setting-duplicate-parallel`「并行发送」，选中为 `accent_soft` 底 + `accent_line` 边框 + Check，未选中为 `input` 底 + `line` 边框，下方提示说明两种策略及「每个标签页独立保存响应与测试结果」。

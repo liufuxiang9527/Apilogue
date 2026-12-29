@@ -103,6 +103,41 @@ fn dropped_file_label(path: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().to_string())
 }
 
+/// UX-20 / REQ-25: all existing dropped files in order (falling back to the
+/// first path when none exist so callers can still surface an error).
+fn dropped_files(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let files: Vec<PathBuf> = paths
+        .iter()
+        .filter(|path| path.is_file())
+        .cloned()
+        .collect();
+    if !files.is_empty() {
+        return files;
+    }
+    paths.first().cloned().into_iter().collect()
+}
+
+/// REQ-25: apply one or more picked / dropped files to the form-data file rows.
+/// The target row takes the first file; remaining files become additional rows
+/// with the same field name (multi-file form-data), inserted right after it.
+pub fn apply_form_file_paths(fields: &mut Vec<FormFieldData>, index: usize, paths: &[String]) {
+    if paths.is_empty() || index >= fields.len() {
+        return;
+    }
+    let key = fields[index].key.clone();
+    fields[index].value = paths[0].clone();
+    fields[index].is_file = true;
+    fields[index].enabled = true;
+    let mut insert_at = index + 1;
+    for path in paths.iter().skip(1) {
+        fields.insert(
+            insert_at,
+            FormFieldData::new(key.clone(), path.clone(), true, true),
+        );
+        insert_at += 1;
+    }
+}
+
 /// Update channel preference shown on the About page (UX-16).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UpdateChannel {
@@ -7967,7 +8002,9 @@ impl ApilogueApp {
         cx.notify();
     }
 
-    /// UX-20: accept OS file drop onto a form-data file field row.
+    /// UX-20: accept OS file drop onto a form-data file field row. Dropping
+    /// several files fills the row with the first and appends the rest as
+    /// additional rows with the same field name (REQ-25 multi-file form-data).
     pub fn drop_file_on_form_row(
         &mut self,
         index: usize,
@@ -7975,7 +8012,8 @@ impl ApilogueApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = first_dropped_file(paths) else {
+        let dropped = dropped_files(paths);
+        let Some(first) = dropped.first() else {
             return;
         };
         let Some(row) = self.form_rows.get(index) else {
@@ -7984,39 +8022,65 @@ impl ApilogueApp {
         if !row.is_file {
             return;
         }
-        let label = dropped_file_label(path);
-        let text = path.to_string_lossy().to_string();
-        let value = row.value.clone();
-        value.update(cx, |state, cx| state.set_value(text, window, cx));
+        if dropped.len() == 1 {
+            let label = dropped_file_label(first);
+            let text = first.to_string_lossy().to_string();
+            let value = row.value.clone();
+            value.update(cx, |state, cx| state.set_value(text, window, cx));
+            self.body_format_feedback = None;
+            self.mark_dirty(cx);
+            self.push_toast(ToastTone::Info, format!("已拖入文件：{label}"), cx);
+            cx.notify();
+            return;
+        }
+        let picked: Vec<String> = dropped
+            .iter()
+            .map(|path| path.to_string_lossy().to_string())
+            .collect();
+        let mut fields = self.current_form_fields(cx);
+        apply_form_file_paths(&mut fields, index, &picked);
+        self.rebuild_form_rows(&fields, window, cx);
         self.body_format_feedback = None;
         self.mark_dirty(cx);
-        self.push_toast(ToastTone::Info, format!("已拖入文件：{label}"), cx);
+        self.push_toast(
+            ToastTone::Info,
+            format!("已拖入 {} 个文件（追加为同名字段行）", dropped.len()),
+            cx,
+        );
         cx.notify();
     }
 
     /// UX-20: accept OS file drop anywhere in the form-data editor. Fills the
-    /// first existing file field, or creates a new file field when none exists.
+    /// first existing file field (multiple files append same-name rows), or
+    /// creates new file fields when none exists.
     pub fn drop_file_on_form_body(
         &mut self,
         paths: &[PathBuf],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = first_dropped_file(paths) else {
+        let dropped = dropped_files(paths);
+        let Some(first) = dropped.first() else {
             return;
         };
         if let Some(index) = self.form_rows.iter().position(|row| row.is_file) {
             self.drop_file_on_form_row(index, paths, window, cx);
             return;
         }
-        let label = dropped_file_label(path);
-        let text = path.to_string_lossy().to_string();
         let mut fields = self.current_form_fields(cx);
-        fields.push(FormFieldData::new("file", &text, true, true));
+        for path in &dropped {
+            let text = path.to_string_lossy().to_string();
+            fields.push(FormFieldData::new("file", text, true, true));
+        }
         self.rebuild_form_rows(&fields, window, cx);
         self.body_format_feedback = None;
         self.mark_dirty(cx);
-        self.push_toast(ToastTone::Info, format!("已拖入文件：{label}"), cx);
+        let msg = if dropped.len() == 1 {
+            format!("已拖入文件：{}", dropped_file_label(first))
+        } else {
+            format!("已拖入 {} 个文件（同名字段 file）", dropped.len())
+        };
+        self.push_toast(ToastTone::Info, msg, cx);
         cx.notify();
     }
 
@@ -13278,20 +13342,36 @@ impl ApilogueApp {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
-            prompt: Some("选择文件字段的文件".into()),
+            multiple: true,
+            prompt: Some("选择一个或多个文件（多选将追加为同名字段行）".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
-                let Some(path) = paths.into_iter().next() else {
+                let picked: Vec<String> = paths
+                    .iter()
+                    .map(|path| path.to_string_lossy().to_string())
+                    .collect();
+                if picked.is_empty() {
                     return;
-                };
-                let text = path.to_string_lossy().to_string();
+                }
                 let _ = this.update_in(cx, |this, window, cx| {
-                    if let Some(row) = this.form_rows.get(index) {
-                        let value = row.value.clone();
-                        value.update(cx, |state, cx| state.set_value(text, window, cx));
+                    if picked.len() == 1 {
+                        if let Some(row) = this.form_rows.get(index) {
+                            let value = row.value.clone();
+                            let text = picked[0].clone();
+                            value.update(cx, |state, cx| state.set_value(text, window, cx));
+                        }
+                    } else {
+                        let mut fields = this.current_form_fields(cx);
+                        apply_form_file_paths(&mut fields, index, &picked);
+                        this.rebuild_form_rows(&fields, window, cx);
+                        this.push_toast(
+                            ToastTone::Info,
+                            format!("已选择 {} 个文件（追加为同名字段行）", picked.len()),
+                            cx,
+                        );
                     }
+                    this.body_format_feedback = None;
                     this.mark_dirty(cx);
                     cx.notify();
                 });
@@ -28656,6 +28736,48 @@ mod tests {
         assert_eq!(first_dropped_file(&[dir.clone()]), Some(&dir));
         assert_eq!(first_dropped_file(&[]), None);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn form_file_multi_selection_appends_same_name_rows() {
+        use super::apply_form_file_paths;
+        use apilogue_storage::FormFieldData;
+        let mut fields = vec![
+            FormFieldData::new("title", "报告", false, true),
+            FormFieldData::new("attachments", "", false, true),
+            FormFieldData::new("note", "tail", false, true),
+        ];
+        apply_form_file_paths(
+            &mut fields,
+            1,
+            &[
+                "C:\\a.pdf".into(),
+                "C:\\b.pdf".into(),
+                "C:\\c.pdf".into(),
+            ],
+        );
+        assert_eq!(fields.len(), 5);
+        assert_eq!(fields[1].key, "attachments");
+        assert_eq!(fields[1].value, "C:\\a.pdf");
+        assert!(fields[1].is_file);
+        assert!(fields[1].enabled);
+        assert_eq!(fields[2].key, "attachments");
+        assert_eq!(fields[2].value, "C:\\b.pdf");
+        assert!(fields[2].is_file);
+        assert_eq!(fields[3].key, "attachments");
+        assert_eq!(fields[3].value, "C:\\c.pdf");
+        assert_eq!(fields[4].key, "note");
+
+        // Selecting into a disabled row enables it; empty / out-of-range calls are no-ops.
+        fields[1].enabled = false;
+        apply_form_file_paths(&mut fields, 1, &["C:\\x.bin".into()]);
+        assert!(fields[1].enabled);
+        assert_eq!(fields[1].value, "C:\\x.bin");
+        assert_eq!(fields.len(), 5);
+        apply_form_file_paths(&mut fields, 99, &["ignored".into()]);
+        apply_form_file_paths(&mut fields, 1, &[]);
+        assert_eq!(fields.len(), 5);
+        assert_eq!(fields[1].value, "C:\\x.bin");
     }
 
     #[test]

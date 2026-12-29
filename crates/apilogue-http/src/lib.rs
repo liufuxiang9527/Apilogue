@@ -1161,6 +1161,28 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    #[test]
+    fn header_map_preserves_duplicate_headers_and_custom_content_type() {
+        let map = header_map(&[
+            ("X-Tag".into(), "alpha".into()),
+            ("X-Tag".into(), "beta".into()),
+            ("Content-Type".into(), "application/x-custom".into()),
+        ])
+        .unwrap();
+        let tags: Vec<&str> = map
+            .get_all("x-tag")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(tags, vec!["alpha", "beta"]);
+        let content_types: Vec<&str> = map
+            .get_all("content-type")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(content_types, vec!["application/x-custom"]);
+    }
+
     #[derive(Debug)]
     struct Captured {
         method: String,

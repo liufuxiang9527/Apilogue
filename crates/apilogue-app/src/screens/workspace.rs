@@ -2024,7 +2024,7 @@ fn crumbs(app: &ApilogueApp, t: &Tokens) -> Div {
                 .gap(px(4.))
                 .child(icon(Ic::Alert, t.warn, 11.))
                 .child(txt(
-                    format!("未定义变量：{}", app.warnings.join("、")),
+                    format!("警告：{}", app.warnings.join("；")),
                     11.,
                     t.warn_text,
                     FontWeight::MEDIUM,
@@ -3206,7 +3206,7 @@ fn form_body_editor(
     }
     footer = footer.child(div().flex_1()).child(normal(
         if allow_files {
-            "multipart/form-data；发送时自动生成 boundary · 文件字段支持直接拖入文件"
+            "multipart/form-data；发送时自动生成 boundary · 文件字段支持多选 / 多文件拖入（同名字段多行）· 超过 25 MB 会提示"
         } else {
             "application/x-www-form-urlencoded；发送时按键值对编码"
         },

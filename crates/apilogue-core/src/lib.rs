@@ -140,6 +140,22 @@ impl std::error::Error for PrepareError {}
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
+/// Files larger than this emit a "large body file" warning during `prepare`
+/// (REQ-25). They are still read into memory as before.
+pub const LARGE_BODY_FILE_WARN_BYTES: u64 = 25 * 1024 * 1024;
+
+/// REQ-25: build a readable warning when a request body file exceeds
+/// [`LARGE_BODY_FILE_WARN_BYTES`]. Returns `None` for smaller files.
+pub fn large_file_warning(subject: &str, path: &str, size: u64) -> Option<String> {
+    if size <= LARGE_BODY_FILE_WARN_BYTES {
+        return None;
+    }
+    Some(format!(
+        "{subject}：文件 `{path}` 较大（{}），已完整读入内存，上传可能较慢或失败",
+        human_size(usize::try_from(size).unwrap_or(usize::MAX))
+    ))
+}
+
 /// Resolve a template and append readable warnings for undefined variables and
 /// cyclic variable references (ENV-12).
 fn resolve_and_warn(
@@ -286,6 +302,13 @@ pub fn prepare(
                     field: "binary".to_string(),
                 });
             }
+            if let Ok(meta) = std::fs::metadata(&path_text) {
+                if let Some(warning) =
+                    large_file_warning("二进制请求体", &path_text, meta.len())
+                {
+                    warnings.push(warning);
+                }
+            }
             let bytes = std::fs::read(&path_text).map_err(|e| PrepareError::FileRead {
                 path: path_text.clone(),
                 reason: e.to_string(),
@@ -399,6 +422,15 @@ fn build_multipart(
             if path.is_empty() {
                 warnings.push(format!("文件字段 `{name}` 未选择文件，已忽略"));
                 continue;
+            }
+            if let Ok(meta) = std::fs::metadata(path) {
+                if let Some(warning) = large_file_warning(
+                    &format!("文件字段 `{name}`"),
+                    path,
+                    meta.len(),
+                ) {
+                    warnings.push(warning);
+                }
             }
             let bytes = std::fs::read(path).map_err(|e| PrepareError::FileRead {
                 path: path.to_string(),
@@ -958,6 +990,109 @@ mod tests {
             prepare(&spec, &BTreeMap::new()).unwrap_err(),
             PrepareError::FileRead { .. }
         ));
+    }
+
+    #[test]
+    fn large_body_file_warning_threshold_and_duplicate_headers_custom_content_type() {
+        // REQ-25: files above the 25 MB threshold emit a readable warning.
+        assert_eq!(LARGE_BODY_FILE_WARN_BYTES, 25 * 1024 * 1024);
+        assert!(large_file_warning("文件字段 `upload`", "big.bin", LARGE_BODY_FILE_WARN_BYTES)
+            .is_none());
+        let warning = large_file_warning(
+            "文件字段 `upload`",
+            "big.bin",
+            LARGE_BODY_FILE_WARN_BYTES + 1,
+        )
+        .unwrap();
+        assert!(warning.contains("文件字段 `upload`"));
+        assert!(warning.contains("big.bin"));
+        assert!(warning.contains("较大"));
+        assert!(warning.contains("25.00 MB"));
+
+        // Duplicate headers are preserved and a custom Content-Type is never overwritten.
+        let mut spec = RequestSpec::new(Method::Post, "https://api.example.com/upload");
+        spec.headers = vec![
+            KeyValue::new("X-Tag", "alpha"),
+            KeyValue::new("X-Tag", "beta"),
+            KeyValue::new("Content-Type", "multipart/form-data; boundary=custom-boundary"),
+            KeyValue {
+                name: "X-Tag".into(),
+                value: "ignored".into(),
+                enabled: false,
+            },
+        ];
+        let path = std::env::temp_dir().join(format!(
+            "apilogue-req25-multi-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"file-one").unwrap();
+        let path_text = path.to_string_lossy().to_string();
+        spec.body = Some(Body::FormData {
+            fields: vec![
+                FormField::text("title", "报告"),
+                FormField::file("attachments", &path_text),
+                FormField::file("attachments", &path_text),
+            ],
+        });
+        let (prepared, warnings) = prepare(&spec, &BTreeMap::new()).unwrap();
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        let tags: Vec<&str> = prepared
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("X-Tag"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(tags, vec!["alpha", "beta"]);
+        let content_types: Vec<&str> = prepared
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("Content-Type"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(
+            content_types,
+            vec!["multipart/form-data; boundary=custom-boundary"]
+        );
+        let multipart = String::from_utf8(prepared.body.unwrap()).unwrap();
+        assert!(multipart.contains("name=\"title\""));
+        assert_eq!(multipart.matches("name=\"attachments\"; filename=").count(), 2);
+        assert_eq!(multipart.matches("file-one").count(), 2);
+
+        // Urlencoded body also keeps a custom Content-Type.
+        let mut form = RequestSpec::new(Method::Post, "https://api.example.com/login");
+        form.headers = vec![KeyValue::new("Content-Type", "application/vnd.custom+form")];
+        form.body = Some(Body::UrlEncoded {
+            fields: vec![FormField::text("a", "1"), FormField::text("a", "2")],
+        });
+        let (prepared, _) = prepare(&form, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            prepared.headers,
+            vec![(
+                "Content-Type".to_string(),
+                "application/vnd.custom+form".to_string()
+            )]
+        );
+        assert_eq!(
+            String::from_utf8(prepared.body.unwrap()).unwrap(),
+            "a=1&a=2"
+        );
+
+        // Binary body also keeps a custom Content-Type.
+        let mut binary = RequestSpec::new(Method::Post, "https://api.example.com/blob");
+        binary.headers = vec![KeyValue::new("Content-Type", "application/x-custom")];
+        binary.body = Some(Body::Binary {
+            path: path_text,
+            content_type: "image/png".into(),
+        });
+        let (prepared, _) = prepare(&binary, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            prepared.headers,
+            vec![(
+                "Content-Type".to_string(),
+                "application/x-custom".to_string()
+            )]
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
