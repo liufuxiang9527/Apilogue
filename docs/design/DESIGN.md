@@ -310,6 +310,13 @@
 - 右列（328px，`h_full`）：**连接设置卡**（Headers 92px 多行 Textarea、子协议输入、Ping 间隔 118px + 单条消息上限并排、自动重连开关「自动重连（已开启 / 已关闭）」+ 退避说明、代理 / TLS / 超时说明）；**已保存的请求卡**（`flex_1`：计数 `N / 50`、Primary「保存当前」`ws-save-request`；保存列表每行名称 + URL / 子协议截断、载入箭头 `ws-load-{id}`、删除 `ws-del-{id}`；空态「暂无保存的请求」）。
 - 状态栏 WebSocket 分支：左侧插头图标 +「WebSocket · 已连接/重连中…/未连接」，右侧「WebSocket · RFC 6455」+ WebDAV 同步状态；主题、缩放与代码字号沿用现有 Token 体系。
 
+### 01b GraphQL 请求编辑器（REQ-11 / PRO-07 / PRO-11）
+
+- 入口：请求 Body 标签页模式 chips 末尾新增 `GraphQL`（`body-kind-graphql`）；选择后 `body_badge` / 标签徽章显示 `graphql`。布局为左右两栏（左侧自适应、右侧固定 344px，整体随代码字号缩放）：
+  - **左侧 Query 编辑区**：标题行「GraphQL Query」+ `N 行 · M 字符` + 状态胶囊（`待输入` 灰色 / 绿色 Check `语法有效` / 红色 Alert `语法错误`）；下方沿用请求代码编辑器容器（`code_bg` 边框圆角 + 行号 gutter + 等宽 Textarea `graphql_query_input`）；错误时在下方显示红色错误条（Alert 图标 + 完整「GraphQL 语法错误：第 L 行第 C 列（…）」），否则显示「字段提示」条（最多 8 个 `accent_soft` 胶囊 `graphql-hint-{idx}`，以等宽显示字段名 + 返回类型，点击插入光标处；加载 Schema 前显示提示文字）。
+  - **右侧 Variables 与 Schema 面板**：顶部「Variables (JSON)」+ 状态（`空对象` / 绿色 `合法 JSON` / 红色 `JSON 错误`）；62px 高等宽 JSON Textarea（`graphql_variables_input`，错误时红色边框并下方显示中文行列错误）；Schema 行（「Schema」标签 + 搜索输入框 + `graphql-fetch-schema`「拉取 Schema」按钮，拉取中显示旋转图标与 `拉取中…`）；成功/失败反馈条（成功 `ok_soft`「HTTP 200 · N 类型 · M 字段 · 根 Query」，失败 `danger_soft` 原因）；字段列表 `graphql-schema-scroll`（每行 `graphql-schema-field-{idx}` 显示类型名（弱化）+ `field(args): Type` 签名，hover `panel_2`，点击插入查询光标处并替换当前部分标识符，带参数字段插入 `field()`；空态显示 Braces 图标、`尚未拉取 Schema` 与说明「点击「拉取 Schema」复用当前 URL / 授权 / Headers / 代理」）；空 Schema 时列表区域为居中空态卡片。
+- 交互反馈：拉取成功 Toast「GraphQL Schema 已加载」；插入字段 Toast「已插入字段 类型.字段」并标记未保存；语法/JSON 错误与发送失败在响应区显示 `GraphQL 请求错误：…`。
+
 ### 06c SSE 事件流调试页（PRO-05 / PRO-12）
 
 - 入口：标题栏 RSS 图标 `tb-sse`（新增自绘 `i-rss`）、命令面板「打开 SSE 事件流调试」、原生菜单「视图 → SSE 事件流调试」、`APILOGUE_START=sse`；布局复用 WebSocket 调试页：标题「SSE 事件流调试」+ 说明 + 状态胶囊（未监听 / 连接中… / 监听中 / 重连中（第 N 次，X ms））+ 清空事件按钮。

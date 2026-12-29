@@ -120,6 +120,12 @@ pub enum Body {
         path: String,
         content_type: String,
     },
+    /// GraphQL request built from a query document + variables JSON (REQ-11 /
+    /// PRO-07). Prepared into a JSON body `{"query":…,"variables":…}`.
+    GraphQL {
+        query: String,
+        variables: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

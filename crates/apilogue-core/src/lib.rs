@@ -11,6 +11,7 @@ mod cookie;
 mod curl;
 mod dotenv;
 mod format;
+mod graphql;
 mod har;
 mod markdown;
 mod model;
@@ -33,6 +34,12 @@ pub use curl::{export_curl, parse_curl, CurlFormField, CurlRequest};
 pub use dotenv::{format_dotenv, parse_dotenv, DotEnvFile};
 pub use format::{
     format_json, format_request_body, format_xml, minify_json, FormatError,
+};
+pub use graphql::{
+    graphql_all_field_hints, graphql_field_hints, graphql_field_signature, graphql_payload,
+    parse_graphql_introspection, validate_graphql_query, validate_graphql_variables,
+    GraphqlError, GraphqlFieldHint, GraphqlSchema, GraphqlSchemaField, GraphqlSchemaType,
+    GRAPHQL_INTROSPECTION_QUERY,
 };
 pub use har::{looks_like_har, parse_har_document};
 pub use markdown::{parse_inline, parse_markdown, InlineSpan, MarkdownBlock};
@@ -97,6 +104,8 @@ pub enum PrepareError {
     EmptyFile { field: String },
     /// A file field / binary body path could not be read.
     FileRead { path: String, reason: String },
+    /// A GraphQL query or variables payload failed validation.
+    InvalidGraphQL { message: String },
 }
 
 impl fmt::Display for PrepareError {
@@ -119,6 +128,9 @@ impl fmt::Display for PrepareError {
             }
             PrepareError::FileRead { path, reason } => {
                 write!(f, "无法读取文件 `{path}`：{reason}")
+            }
+            PrepareError::InvalidGraphQL { message } => {
+                write!(f, "GraphQL 请求错误：{message}")
             }
         }
     }
@@ -287,6 +299,22 @@ pub fn prepare(
                 headers.push(("Content-Type".to_string(), ctype));
             }
             Some(bytes)
+        }
+        Some(Body::GraphQL { query, variables }) => {
+            let resolved_query =
+                resolve_and_warn(query, vars, "GraphQL Query 中的变量", &mut warnings);
+            let resolved_variables = resolve_and_warn(
+                variables,
+                vars,
+                "GraphQL Variables 中的变量",
+                &mut warnings,
+            );
+            let payload = graphql_payload(&resolved_query.text, &resolved_variables.text)
+                .map_err(|message| PrepareError::InvalidGraphQL { message })?;
+            if !has_content_type(&headers) {
+                headers.push(("Content-Type".to_string(), "application/json".to_string()));
+            }
+            Some(payload.into_bytes())
         }
     };
 
@@ -561,6 +589,68 @@ mod tests {
         );
         assert_eq!(prepared.timeout, Duration::from_millis(30_000));
         assert!(prepared.follow_redirects, "redirects are followed by default");
+    }
+
+    #[test]
+    fn prepare_graphql_body_builds_json_payload_and_reports_errors() {
+        let vars = BTreeMap::from([
+            ("user_id".to_string(), "usr-42".to_string()),
+            ("base".to_string(), "https://api.example.com".to_string()),
+        ]);
+        let mut req = RequestSpec::new(Method::Post, "{{base}}/graphql");
+        req.body = Some(Body::GraphQL {
+            query: "query User($id: ID!) { user(id: $id) { id } }".into(),
+            variables: "{\"id\": \"{{user_id}}\"}".into(),
+        });
+        let (prepared, warnings) = prepare(&req, &vars).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(prepared.method, Method::Post);
+        assert_eq!(prepared.url, "https://api.example.com/graphql");
+        assert!(prepared
+            .headers
+            .contains(&("Content-Type".to_string(), "application/json".to_string())));
+        let body: serde_json::Value =
+            serde_json::from_slice(prepared.body.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            body["query"],
+            "query User($id: ID!) { user(id: $id) { id } }"
+        );
+        assert_eq!(body["variables"]["id"], "usr-42");
+
+        // Empty variables omits the variables key; an existing Content-Type wins.
+        let mut no_vars = RequestSpec::new(Method::Post, "https://api.example.com/graphql")
+            .with_header("Content-Type", "application/json; charset=utf-8");
+        no_vars.body = Some(Body::GraphQL {
+            query: "{ viewer { login } }".into(),
+            variables: "  ".into(),
+        });
+        let (prepared, _) = prepare(&no_vars, &BTreeMap::new()).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(prepared.body.as_ref().unwrap()).unwrap();
+        assert!(body.get("variables").is_none());
+        assert_eq!(
+            prepared.headers,
+            vec![(
+                "Content-Type".to_string(),
+                "application/json; charset=utf-8".to_string()
+            )]
+        );
+
+        // Syntax errors are reported as readable PrepareError messages.
+        let mut bad_query = RequestSpec::new(Method::Post, "https://api.example.com/graphql");
+        bad_query.body = Some(Body::GraphQL {
+            query: "query { user {".into(),
+            variables: String::new(),
+        });
+        let err = prepare(&bad_query, &BTreeMap::new()).unwrap_err();
+        assert!(err.to_string().contains("GraphQL 请求错误"));
+        let mut bad_vars = RequestSpec::new(Method::Post, "https://api.example.com/graphql");
+        bad_vars.body = Some(Body::GraphQL {
+            query: "{ viewer { login } }".into(),
+            variables: "[1,2]".into(),
+        });
+        let err = prepare(&bad_vars, &BTreeMap::new()).unwrap_err();
+        assert!(err.to_string().contains("Variables 必须是 JSON 对象"));
     }
 
     #[test]

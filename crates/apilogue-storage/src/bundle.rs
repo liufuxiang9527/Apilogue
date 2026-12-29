@@ -27,6 +27,10 @@ pub struct BundleSettings {
     pub headers_text: String,
     pub body_text: String,
     pub body_mode: String,
+    /// GraphQL query document (PRO-07).
+    pub graphql_query: String,
+    /// GraphQL variables JSON (PRO-07).
+    pub graphql_variables: String,
     pub form_fields: Vec<FormFieldData>,
     pub binary_path: String,
     pub pre_request_script: String,
@@ -57,6 +61,8 @@ impl Default for BundleSettings {
             headers_text: String::new(),
             body_text: String::new(),
             body_mode: String::new(),
+            graphql_query: String::new(),
+            graphql_variables: String::new(),
             form_fields: Vec::new(),
             binary_path: String::new(),
             pre_request_script: String::new(),
@@ -224,6 +230,8 @@ pub fn bundle_from_state(state: &AppStateData, options: BundleExportOptions) -> 
             headers_text: state.headers_text.clone(),
             body_text: state.body_text.clone(),
             body_mode: state.body_mode.clone(),
+            graphql_query: state.graphql_query.clone(),
+            graphql_variables: state.graphql_variables.clone(),
             form_fields: state.form_fields.clone(),
             binary_path: state.binary_path.clone(),
             pre_request_script: state.pre_request_script.clone(),
@@ -458,6 +466,8 @@ pub fn apply_bundle_with_selection(
                 state.headers_text = s.headers_text.clone();
                 state.body_text = s.body_text.clone();
                 state.body_mode = s.body_mode.clone();
+                state.graphql_query = s.graphql_query.clone();
+                state.graphql_variables = s.graphql_variables.clone();
                 state.form_fields = s.form_fields.clone();
                 state.binary_path = s.binary_path.clone();
                 state.pre_request_script = s.pre_request_script.clone();

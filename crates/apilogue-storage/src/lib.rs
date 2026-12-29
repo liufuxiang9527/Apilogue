@@ -217,8 +217,12 @@ pub struct RequestData {
     pub headers_text: String,
     pub body_text: String,
     /// `""` (auto: raw when body_text non-empty) | `none` | `raw` | `form_data` |
-    /// `urlencoded` | `binary`.
+    /// `urlencoded` | `binary` | `graphql`.
     pub body_mode: String,
+    /// GraphQL query document (PRO-07, used when `body_mode == "graphql"`).
+    pub graphql_query: String,
+    /// GraphQL variables JSON object (PRO-07).
+    pub graphql_variables: String,
     pub form_fields: Vec<FormFieldData>,
     pub binary_path: String,
     /// Pre-request script (JavaScript; preserved and editable, runner not wired yet).
@@ -255,6 +259,8 @@ impl Default for RequestData {
             headers_text: String::new(),
             body_text: String::new(),
             body_mode: String::new(),
+            graphql_query: String::new(),
+            graphql_variables: String::new(),
             form_fields: Vec::new(),
             binary_path: String::new(),
             pre_request_script: String::new(),
@@ -882,9 +888,13 @@ pub struct AppStateData {
     pub url: String,
     pub headers_text: String,
     pub body_text: String,
-    /// Request body kind (`none` / `raw` / `form_data` / `urlencoded` / `binary`);
+    /// Request body kind (`none` / `raw` / `form_data` / `urlencoded` / `binary` / `graphql`);
     /// empty means legacy auto-detection from `body_text`.
     pub body_mode: String,
+    /// GraphQL query document mirror of the active request editor (PRO-07).
+    pub graphql_query: String,
+    /// GraphQL variables JSON mirror of the active request editor (PRO-07).
+    pub graphql_variables: String,
     pub form_fields: Vec<FormFieldData>,
     pub binary_path: String,
     pub pre_request_script: String,
@@ -984,6 +994,8 @@ impl Default for AppStateData {
             headers_text: String::new(),
             body_text: String::new(),
             body_mode: String::new(),
+            graphql_query: String::new(),
+            graphql_variables: String::new(),
             form_fields: Vec::new(),
             binary_path: String::new(),
             pre_request_script: String::new(),
@@ -1956,6 +1968,8 @@ mod tests {
                     headers_text: "Accept: application/json".into(),
                     body_text: "{\"name\":\"林知夏\"}".into(),
                     body_mode: "raw".into(),
+                    graphql_query: "query { viewer { login } }".into(),
+                    graphql_variables: "{\"limit\":5}".into(),
                     form_fields: vec![FormFieldData::new("name", "林知夏", false, true)],
                     binary_path: String::new(),
                     pre_request_script: "console.log('pre');".into(),
@@ -2060,6 +2074,8 @@ mod tests {
                     headers_text: "Accept: application/json".into(),
                     body_text: "{\"name\":\"林知夏\"}".into(),
                     body_mode: "form_data".into(),
+                    graphql_query: String::new(),
+                    graphql_variables: String::new(),
                     form_fields: vec![FormFieldData::new("name", "林知夏", false, true)],
                     binary_path: "C:\\tmp\\blob.bin".into(),
                     pre_request_script: "pm.environment.set('a', 1);".into(),

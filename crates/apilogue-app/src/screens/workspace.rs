@@ -2198,6 +2198,7 @@ fn request_panel(
                 .count()
         )),
         RequestBodyKind::Binary => Some("binary".to_string()),
+        RequestBodyKind::GraphQL => Some("graphql".to_string()),
     };
 
     let current_tab = app.request_tab;
@@ -2502,7 +2503,8 @@ fn body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
             "x-www-form-urlencoded",
             "body-kind-urlencoded",
         ))
-        .child(kind_btn(RequestBodyKind::Binary, "binary", "body-kind-binary"));
+        .child(kind_btn(RequestBodyKind::Binary, "binary", "body-kind-binary"))
+        .child(kind_btn(RequestBodyKind::GraphQL, "GraphQL", "body-kind-graphql"));
 
     let content: AnyElement = match current {
         RequestBodyKind::None => editor_shell(&t)
@@ -2515,7 +2517,7 @@ fn body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                     .child(icon(Ic::Braces, t.text_faint, 18.))
                     .child(normal("无请求体", 11.5, t.text_muted))
                     .child(normal(
-                        "选择 raw / form-data / x-www-form-urlencoded / binary 编辑请求体",
+                        "选择 raw / form-data / x-www-form-urlencoded / binary / GraphQL 编辑请求体",
                         10.5,
                         t.text_faint,
                     )),
@@ -2525,6 +2527,7 @@ fn body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
         RequestBodyKind::FormData => form_body_editor(app, &t, cx, true),
         RequestBodyKind::UrlEncoded => form_body_editor(app, &t, cx, false),
         RequestBodyKind::Binary => binary_body_editor(app, &t, cx),
+        RequestBodyKind::GraphQL => graphql_body_editor(app, &t, cx),
     };
 
     let feedback: Option<AnyElement> = app.body_format_feedback.as_ref().map(|(ok, message)| {
@@ -2590,6 +2593,398 @@ fn raw_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>)
                         .text_color(t.code_fg),
                 ),
         )
+        .into_any_element()
+}
+
+/// PRO-07 / PRO-11 GraphQL body editor: query editor with live syntax
+/// validation and schema-aware hints, variables JSON editor, and the schema
+/// introspection browser (reusing the current request URL / auth / headers).
+fn graphql_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let t = *t;
+    let query = app.graphql_query_input.read(cx).value().to_string();
+    let variables = app.graphql_variables_input.read(cx).value().to_string();
+    let query_lines = query.lines().count().max(1);
+    let query_chars = query.chars().count();
+    let query_status: AnyElement = if app.graphql_query_error.is_some() {
+        row()
+            .gap(px(4.))
+            .items_center()
+            .px(px(7.))
+            .h(px(20.))
+            .rounded(px(5.))
+            .bg(t.danger_soft)
+            .child(icon(Ic::Alert, t.danger_text, 11.))
+            .child(normal("语法错误", 10., t.danger_text))
+            .into_any_element()
+    } else if query.trim().is_empty() {
+        row()
+            .px(px(7.))
+            .h(px(20.))
+            .rounded(px(5.))
+            .bg(t.panel_2)
+            .flex()
+            .items_center()
+            .child(normal("待输入", 10., t.text_faint))
+            .into_any_element()
+    } else {
+        row()
+            .gap(px(4.))
+            .items_center()
+            .px(px(7.))
+            .h(px(20.))
+            .rounded(px(5.))
+            .bg(t.ok_soft)
+            .child(icon(Ic::Check, t.ok_text, 11.))
+            .child(normal("语法有效", 10., t.ok_text))
+            .into_any_element()
+    };
+
+    let mut left = col()
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .h_full()
+        .gap(px(6.))
+        .child(
+            row()
+                .flex_none()
+                .gap(px(6.))
+                .items_center()
+                .child(semibold("GraphQL Query", 11., t.text_2))
+                .child(normal(format!("{query_lines} 行 · {query_chars} 字符"), 10., t.text_faint))
+                .child(query_status),
+        )
+        .child(
+            editor_shell(&t)
+                .child(gutter(&t, query_lines.min(20)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .child(
+                            Textarea::new(&app.graphql_query_input)
+                                .appearance(false)
+                                .bordered(false)
+                                .h_full()
+                                .w_full()
+                                .text_size(px(app.code_font_size as f32))
+                                .font_family(mono_family())
+                                .text_color(t.code_fg),
+                        ),
+                ),
+        );
+
+    if let Some(err) = &app.graphql_query_error {
+        left = left.child(
+            row()
+                .flex_none()
+                .gap(px(6.))
+                .px(px(8.))
+                .py(px(5.))
+                .rounded(px(7.))
+                .bg(t.danger_soft)
+                .child(icon(Ic::Alert, t.danger_text, 12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(paragraph(err.clone(), 10.5, t.danger_text)),
+                ),
+        );
+    } else if let Some(schema) = &app.graphql_schema {
+        let cursor = app.graphql_query_input.read(cx).cursor();
+        let hints = apilogue_core::graphql_field_hints(schema, &query, cursor);
+        if hints.is_empty() {
+            left = left.child(normal(
+                "当前光标位置没有可提示的字段（可发送请求或检查括号 / 光标位置）",
+                10.,
+                t.text_faint,
+            ));
+        } else {
+            let mut strip = row().flex_none().gap(px(4.)).items_center().flex_wrap();
+            strip = strip.child(normal("字段提示", 10., t.text_faint));
+            for (idx, hint) in hints.iter().take(8).enumerate() {
+                let type_name = hint.type_name.clone();
+                let field_name = hint.field_name.clone();
+                let has_args = hint.has_args;
+                strip = strip.child(
+                    row()
+                        .id(("graphql-hint", idx))
+                        .h(px(20.))
+                        .px(px(7.))
+                        .rounded(px(5.))
+                        .bg(t.accent_soft)
+                        .border_1()
+                        .border_color(t.accent_line)
+                        .cursor_pointer()
+                        .gap(px(3.))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.insert_graphql_field(&type_name, &field_name, has_args, window, cx);
+                        }))
+                        .child(mono(hint.field_name.clone(), 10., t.accent_text, FontWeight::MEDIUM))
+                        .child(normal(
+                            format!(": {}", hint.signature.split(": ").last().unwrap_or("")),
+                            9.5,
+                            t.text_muted,
+                        )),
+                );
+            }
+            left = left.child(strip);
+        }
+    } else {
+        left = left.child(normal(
+            "拉取 Schema 后，输入字段时会按当前选择集类型给出提示",
+            10.,
+            t.text_faint,
+        ));
+    }
+
+    // Right column: variables JSON + schema browser.
+    let variables_status: AnyElement = if app.graphql_variables_error.is_some() {
+        row()
+            .gap(px(4.))
+            .items_center()
+            .child(icon(Ic::Alert, t.danger_text, 11.))
+            .child(normal("JSON 错误", 10., t.danger_text))
+            .into_any_element()
+    } else if variables.trim().is_empty() {
+        row()
+            .child(normal("空对象", 10., t.text_faint))
+            .into_any_element()
+    } else {
+        row()
+            .gap(px(4.))
+            .items_center()
+            .child(icon(Ic::Check, t.ok_text, 11.))
+            .child(normal("合法 JSON", 10., t.ok_text))
+            .into_any_element()
+    };
+    let mut right = col()
+        .w(px(344.))
+        .flex_none()
+        .h_full()
+        .min_h(px(0.))
+        .gap(px(5.))
+        .child(
+            row()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .child(semibold("Variables (JSON)", 11., t.text_2))
+                .child(variables_status),
+        )
+        .child(
+            div()
+                .flex_none()
+                .h(px(62.))
+                .w_full()
+                .rounded(px(8.))
+                .bg(t.code_bg)
+                .border_1()
+                .border_color(if app.graphql_variables_error.is_some() {
+                    alpha_hex(0xf87171, 0.55)
+                } else {
+                    t.line
+                })
+                .overflow_hidden()
+                .child(
+                    div()
+                        .size_full()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .child(
+                            Textarea::new(&app.graphql_variables_input)
+                                .appearance(false)
+                                .bordered(false)
+                                .h_full()
+                                .w_full()
+                                .text_size(px((app.code_font_size as f32 - 1.).max(10.)))
+                                .font_family(mono_family())
+                                .text_color(t.code_fg),
+                        ),
+                ),
+        );
+    if let Some(err) = &app.graphql_variables_error {
+        right = right.child(
+            div()
+                .flex_none()
+                .min_w(px(0.))
+                .child(paragraph(err.clone(), 10., t.danger_text)),
+        );
+    }
+
+    let fetch_btn = row()
+        .id("graphql-fetch-schema")
+        .flex_none()
+        .h(px(24.))
+        .px(px(7.))
+        .gap(px(4.))
+        .rounded(px(6.))
+        .bg(t.accent_soft)
+        .border_1()
+        .border_color(t.accent_line)
+        .cursor_pointer()
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.fetch_graphql_schema(window, cx);
+        }))
+        .child(icon(
+            Ic::Refresh,
+            if app.graphql_schema_loading {
+                t.warn_text
+            } else {
+                t.accent_text
+            },
+            11.,
+        ))
+        .child(semibold(
+            if app.graphql_schema_loading {
+                "拉取中…"
+            } else {
+                "拉取 Schema"
+            },
+            10.,
+            if app.graphql_schema_loading {
+                t.warn_text
+            } else {
+                t.accent_text
+            },
+        ));
+    let schema_head = row()
+        .flex_none()
+        .items_center()
+        .gap(px(5.))
+        .child(semibold("Schema", 11., t.text_2))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .h(px(24.))
+                .rounded(px(6.))
+                .bg(t.input)
+                .border_1()
+                .border_color(t.line)
+                .px(px(7.))
+                .flex()
+                .items_center()
+                .child(
+                    Input::new(&app.graphql_schema_search_input)
+                        .appearance(false)
+                        .bordered(false)
+                        .focus_bordered(false)
+                        .w_full()
+                        .text_size(px(10.5))
+                        .font_family(mono_family())
+                        .text_color(t.text),
+                ),
+        )
+        .child(fetch_btn);
+    right = right.child(schema_head);
+    if let Some((ok, message)) = &app.graphql_schema_feedback {
+        let (fg, bg) = if *ok {
+            (t.ok_text, t.ok_soft)
+        } else {
+            (t.danger_text, t.danger_soft)
+        };
+        right = right.child(
+            row()
+                .flex_none()
+                .px(px(7.))
+                .py(px(4.))
+                .rounded(px(6.))
+                .bg(bg)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(paragraph(message.clone(), 10., fg)),
+                ),
+        );
+    }
+    if let Some(schema) = &app.graphql_schema {
+        let filter = app.graphql_schema_search_input.read(cx).value().to_string();
+        let hints = apilogue_core::graphql_all_field_hints(schema, &filter);
+        let mut list = col()
+            .id("graphql-schema-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .w_full()
+            .gap(px(2.))
+            .overflow_y_scroll();
+        if hints.is_empty() {
+            list = list.child(
+                div()
+                    .py(px(10.))
+                    .child(normal("没有匹配的类型或字段", 10.5, t.text_faint)),
+            );
+        } else {
+            for (idx, hint) in hints.iter().take(120).enumerate() {
+                let type_name = hint.type_name.clone();
+                let field_name = hint.field_name.clone();
+                let has_args = hint.has_args;
+                let signature = hint.signature.clone();
+                list = list.child(
+                    row()
+                        .id(("graphql-schema-field", idx))
+                        .h(px(24.))
+                        .px(px(6.))
+                        .gap(px(5.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.panel_2))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.insert_graphql_field(&type_name, &field_name, has_args, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .max_w(px(92.))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(mono(hint.type_name.clone(), 9.5, t.text_faint, FontWeight::NORMAL)),
+                        )
+                        .child(mono(signature.clone(), 10.5, t.accent_text, FontWeight::NORMAL)),
+                );
+            }
+        }
+        right = right.child(list);
+    } else {
+        right = right.child(
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .w_full()
+                .rounded(px(8.))
+                .bg(t.panel)
+                .border_1()
+                .border_color(t.line)
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(3.))
+                .child(icon(Ic::Braces, t.text_faint, 15.))
+                .child(normal("尚未拉取 Schema", 11., t.text_muted))
+                .child(
+                    div()
+                        .px(px(10.))
+                        .child(paragraph(
+                            "点击「拉取 Schema」复用当前 URL / 授权 / Headers / 代理",
+                            9.5,
+                            t.text_faint,
+                        )),
+                ),
+        );
+    }
+
+    row()
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
+        .gap(px(10.))
+        .child(left)
+        .child(right)
         .into_any_element()
 }
 

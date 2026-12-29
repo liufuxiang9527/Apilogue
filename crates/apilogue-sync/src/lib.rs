@@ -38,8 +38,12 @@ pub struct SyncSnapshot {
     pub method: String,
     pub headers_text: String,
     pub body_text: String,
-    /// Body kind (`none` / `raw` / `form_data` / `urlencoded` / `binary`; empty = legacy auto).
+    /// Body kind (`none` / `raw` / `form_data` / `urlencoded` / `binary` / `graphql`; empty = legacy auto).
     pub body_mode: String,
+    /// GraphQL query document (PRO-07).
+    pub graphql_query: String,
+    /// GraphQL variables JSON (PRO-07).
+    pub graphql_variables: String,
     pub form_fields: Vec<FormFieldData>,
     pub binary_path: String,
     pub pre_request_script: String,
@@ -78,6 +82,8 @@ impl Default for SyncSnapshot {
             headers_text: String::new(),
             body_text: String::new(),
             body_mode: String::new(),
+            graphql_query: String::new(),
+            graphql_variables: String::new(),
             form_fields: Vec::new(),
             binary_path: String::new(),
             pre_request_script: String::new(),
@@ -354,6 +360,8 @@ pub fn summarize_snapshot_diff(
             old.headers_text != new.headers_text,
             old.body_text != new.body_text,
             old.body_mode != new.body_mode,
+            old.graphql_query != new.graphql_query,
+            old.graphql_variables != new.graphql_variables,
             old.form_fields != new.form_fields,
             old.binary_path != new.binary_path,
             old.pre_request_script != new.pre_request_script,
@@ -383,6 +391,8 @@ fn copy_settings_block(dst: &mut SyncSnapshot, src: &SyncSnapshot) {
     dst.headers_text = src.headers_text.clone();
     dst.body_text = src.body_text.clone();
     dst.body_mode = src.body_mode.clone();
+    dst.graphql_query = src.graphql_query.clone();
+    dst.graphql_variables = src.graphql_variables.clone();
     dst.form_fields = src.form_fields.clone();
     dst.binary_path = src.binary_path.clone();
     dst.pre_request_script = src.pre_request_script.clone();
@@ -1514,6 +1524,8 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
                     headers_text: "Accept: application/json".into(),
                     body_text: "{\"name\":\"林知夏\"}".into(),
                     body_mode: "raw".into(),
+                    graphql_query: String::new(),
+                    graphql_variables: String::new(),
                     form_fields: Vec::new(),
                     binary_path: String::new(),
                     pre_request_script: String::new(),

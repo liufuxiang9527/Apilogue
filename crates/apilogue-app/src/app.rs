@@ -1038,6 +1038,7 @@ pub enum RequestBodyKind {
     FormData,
     UrlEncoded,
     Binary,
+    GraphQL,
 }
 
 impl RequestBodyKind {
@@ -1048,6 +1049,7 @@ impl RequestBodyKind {
             RequestBodyKind::FormData => "form_data",
             RequestBodyKind::UrlEncoded => "urlencoded",
             RequestBodyKind::Binary => "binary",
+            RequestBodyKind::GraphQL => "graphql",
         }
     }
 
@@ -1058,6 +1060,7 @@ impl RequestBodyKind {
             "form_data" => Some(RequestBodyKind::FormData),
             "urlencoded" => Some(RequestBodyKind::UrlEncoded),
             "binary" => Some(RequestBodyKind::Binary),
+            "graphql" => Some(RequestBodyKind::GraphQL),
             _ => None,
         }
     }
@@ -1073,6 +1076,24 @@ fn resolve_body_kind(mode: &str, body_text: &str) -> RequestBodyKind {
             RequestBodyKind::Raw
         }
     })
+}
+
+/// Best-effort GraphQL JSON payload for previews / cURL / snippets: keeps a
+/// syntax-invalid query or non-JSON variables without failing (full validation
+/// happens in `prepare` / the editor).
+fn graphql_payload_lenient(query: &str, variables: &str) -> String {
+    let mut object = serde_json::Map::new();
+    object.insert(
+        "query".to_string(),
+        serde_json::Value::String(query.to_string()),
+    );
+    let vars = variables.trim();
+    if !vars.is_empty() {
+        let value = serde_json::from_str::<serde_json::Value>(vars)
+            .unwrap_or_else(|_| serde_json::Value::String(vars.to_string()));
+        object.insert("variables".to_string(), value);
+    }
+    serde_json::to_string(&serde_json::Value::Object(object)).unwrap_or_default()
 }
 
 /// Editable row of the form-data / x-www-form-urlencoded table.
@@ -1169,6 +1190,8 @@ fn seed_request(
         } else {
             "raw".into()
         },
+        graphql_query: String::new(),
+        graphql_variables: String::new(),
         form_fields: Vec::new(),
         binary_path: String::new(),
         auth: AuthData {
@@ -1687,7 +1710,22 @@ pub struct ApilogueApp {
     pub headers_input: Entity<TextareaState>,
     /// Editable raw request body (JSON / text).
     pub body_input: Entity<TextareaState>,
-    /// Request body kind (none / raw / form-data / urlencoded / binary).
+    /// GraphQL query document editor (PRO-07, used when body kind is GraphQL).
+    pub graphql_query_input: Entity<TextareaState>,
+    /// GraphQL variables JSON editor (PRO-07).
+    pub graphql_variables_input: Entity<TextareaState>,
+    /// Live GraphQL query syntax error (session only; `None` = valid or empty).
+    pub graphql_query_error: Option<String>,
+    /// Live GraphQL variables JSON error (session only).
+    pub graphql_variables_error: Option<String>,
+    /// Latest introspected GraphQL schema (session only).
+    pub graphql_schema: Option<apilogue_core::GraphqlSchema>,
+    /// Feedback from the last schema fetch (success / error text, session only).
+    pub graphql_schema_feedback: Option<(bool, String)>,
+    pub graphql_schema_loading: bool,
+    pub graphql_schema_search_input: Entity<InputState>,
+    graphql_schema_generation: u64,
+    /// Request body kind (none / raw / form-data / urlencoded / binary / graphql).
     pub request_body_kind: RequestBodyKind,
     /// Editable form rows for form-data / urlencoded bodies.
     pub form_rows: Vec<FormRow>,
@@ -2425,6 +2463,14 @@ impl ApilogueApp {
             Some(req) => req.binary_path.clone(),
             None => saved.binary_path.clone(),
         };
+        let saved_graphql_query = match &initial_request {
+            Some(req) => req.graphql_query.clone(),
+            None => saved.graphql_query.clone(),
+        };
+        let saved_graphql_variables = match &initial_request {
+            Some(req) => req.graphql_variables.clone(),
+            None => saved.graphql_variables.clone(),
+        };
         let saved_pre_script = match &initial_request {
             Some(req) => req.pre_request_script.clone(),
             None => saved.pre_request_script.clone(),
@@ -2454,6 +2500,22 @@ impl ApilogueApp {
                 .rows(9)
                 .default_value(saved_body)
                 .placeholder("请求体，例如 JSON")
+        });
+        // PRO-07 / PRO-11 GraphQL editors.
+        let graphql_query_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(11)
+                .default_value(saved_graphql_query)
+                .placeholder("GraphQL Query，例如 query { users { id name } }")
+        });
+        let graphql_variables_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(7)
+                .default_value(saved_graphql_variables)
+                .placeholder("GraphQL Variables（JSON 对象），例如 { \"id\": \"1\" }")
+        });
+        let graphql_schema_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索类型 / 字段…")
         });
         let binary_path_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -2836,6 +2898,51 @@ impl ApilogueApp {
                 _ => {}
             },
         );
+        // PRO-07 GraphQL editors: live syntax validation + dirty tracking.
+        let mut graphql_subs = Vec::new();
+        let graphql_query_sub = cx.subscribe_in(
+            &graphql_query_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let text = this.graphql_query_input.read(cx).value().to_string();
+                    this.graphql_query_error = if text.trim().is_empty() {
+                        None
+                    } else {
+                        apilogue_core::validate_graphql_query(&text)
+                            .err()
+                            .map(|err| err.to_string())
+                    };
+                    this.mark_dirty(cx);
+                    cx.notify();
+                }
+            },
+        );
+        graphql_subs.push(graphql_query_sub);
+        let graphql_variables_sub = cx.subscribe_in(
+            &graphql_variables_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let text = this.graphql_variables_input.read(cx).value().to_string();
+                    this.graphql_variables_error =
+                        apilogue_core::validate_graphql_variables(&text).err();
+                    this.mark_dirty(cx);
+                    cx.notify();
+                }
+            },
+        );
+        graphql_subs.push(graphql_variables_sub);
+        let graphql_search_sub = cx.subscribe_in(
+            &graphql_schema_search_input,
+            window,
+            |_this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        graphql_subs.push(graphql_search_sub);
         let body_comp = body_input.clone();
         let body_sub = cx.subscribe_in(
             &body_input,
@@ -3548,6 +3655,7 @@ impl ApilogueApp {
             tree_filter_sub,
         ];
         subscriptions.extend(script_subs);
+        subscriptions.extend(graphql_subs);
         subscriptions.extend(form_subs);
         subscriptions.extend(collection_field_subs);
         // UX-09: remember window size / position / maximized state.
@@ -3609,6 +3717,15 @@ impl ApilogueApp {
             url_input,
             headers_input,
             body_input,
+            graphql_query_input,
+            graphql_variables_input,
+            graphql_query_error: None,
+            graphql_variables_error: None,
+            graphql_schema: None,
+            graphql_schema_feedback: None,
+            graphql_schema_loading: false,
+            graphql_schema_search_input,
+            graphql_schema_generation: 0,
             request_body_kind: saved_body_kind,
             form_rows: Vec::new(),
             binary_path_input,
@@ -3961,6 +4078,7 @@ impl ApilogueApp {
         app.rebuild_env_rows(window, cx);
         app.rebuild_param_rows_from_url(window, cx);
         app.rebuild_path_rows(&saved_path_vars, window, cx);
+        app.refresh_graphql_validation(cx);
         app.update_display_metrics(window, cx);
         if let Some(notice) = pending_crash_notice {
             app.push_toast(ToastTone::Error, notice, cx);
@@ -4669,6 +4787,8 @@ impl ApilogueApp {
         let body_mode = self.request_body_kind.id().to_string();
         let form_fields = self.current_form_fields(cx);
         let binary_path = self.binary_path_input.read(cx).value().to_string();
+        let graphql_query = self.graphql_query_input.read(cx).value().to_string();
+        let graphql_variables = self.graphql_variables_input.read(cx).value().to_string();
         let pre_request_script = self.pre_script_input.read(cx).value().to_string();
         let test_script = self.test_script_input.read(cx).value().to_string();
         let description = self.description_input.read(cx).value().to_string();
@@ -4688,6 +4808,8 @@ impl ApilogueApp {
         req.headers_text = headers_text;
         req.body_text = body_text;
         req.body_mode = body_mode;
+        req.graphql_query = graphql_query;
+        req.graphql_variables = graphql_variables;
         req.form_fields = form_fields;
         req.binary_path = binary_path;
         req.pre_request_script = pre_request_script;
@@ -4717,7 +4839,12 @@ impl ApilogueApp {
             .update(cx, |s, cx| s.set_value(req.headers_text.clone(), window, cx));
         self.body_input
             .update(cx, |s, cx| s.set_value(req.body_text.clone(), window, cx));
+        self.graphql_query_input
+            .update(cx, |s, cx| s.set_value(req.graphql_query.clone(), window, cx));
+        self.graphql_variables_input
+            .update(cx, |s, cx| s.set_value(req.graphql_variables.clone(), window, cx));
         self.request_body_kind = resolve_body_kind(&req.body_mode, &req.body_text);
+        self.refresh_graphql_validation(cx);
         self.binary_path_input
             .update(cx, |s, cx| s.set_value(req.binary_path.clone(), window, cx));
         let fields = req.form_fields.clone();
@@ -6140,6 +6267,8 @@ impl ApilogueApp {
             headers_text: "Accept: application/json".into(),
             body_text: String::new(),
             body_mode: "none".into(),
+            graphql_query: String::new(),
+            graphql_variables: String::new(),
             form_fields: Vec::new(),
             binary_path: String::new(),
             pre_request_script: String::new(),
@@ -6868,6 +6997,17 @@ impl ApilogueApp {
                         ));
                     }
                     binary_path = Some(path);
+                }
+            }
+            RequestBodyKind::GraphQL => {
+                let query = self.graphql_query_input.read(cx).value().to_string();
+                if !query.trim().is_empty() {
+                    let variables =
+                        self.graphql_variables_input.read(cx).value().to_string();
+                    if !header_exists(&headers, "content-type") {
+                        headers.push(KeyValue::new("Content-Type", "application/json"));
+                    }
+                    body = Some(graphql_payload_lenient(&query, &variables));
                 }
             }
         }
@@ -7717,6 +7857,8 @@ impl ApilogueApp {
             };
             let mut body_mode = "none".to_string();
             let mut body_text = String::new();
+            let mut graphql_query = String::new();
+            let mut graphql_variables = String::new();
             let mut form_fields: Vec<FormFieldData> = Vec::new();
             let mut binary_path = String::new();
             match &r.body {
@@ -7760,22 +7902,14 @@ impl ApilogueApp {
                     }
                 }
                 apilogue_core::PostmanBody::Graphql { query, variables } => {
-                    body_mode = "raw".into();
-                    let vars_value: serde_json::Value = if variables.trim().is_empty() {
-                        serde_json::json!({})
-                    } else {
-                        match serde_json::from_str::<serde_json::Value>(variables) {
-                            Ok(v) => v,
-                            Err(_) => {
-                                warnings.push(format!(
-                                    "请求 `{full_name}` 的 GraphQL variables 不是合法 JSON，已按字符串保留"
-                                ));
-                                serde_json::Value::String(variables.clone())
-                            }
-                        }
-                    };
-                    let payload = serde_json::json!({ "query": query, "variables": vars_value });
-                    body_text = serde_json::to_string_pretty(&payload).unwrap_or_default();
+                    body_mode = "graphql".into();
+                    graphql_query = query.clone();
+                    graphql_variables = variables.clone();
+                    if apilogue_core::validate_graphql_variables(variables).is_err() {
+                        warnings.push(format!(
+                            "请求 `{full_name}` 的 GraphQL variables 不是合法 JSON 对象，已按原样保留"
+                        ));
+                    }
                     if !has_ct(&headers) {
                         headers.push(("Content-Type".into(), "application/json".into()));
                     }
@@ -7823,6 +7957,8 @@ impl ApilogueApp {
                 headers_text,
                 body_text,
                 body_mode,
+                graphql_query,
+                graphql_variables,
                 form_fields,
                 binary_path,
                 pre_request_script: r.pre_request_script.clone(),
@@ -8192,6 +8328,8 @@ impl ApilogueApp {
                     headers_text: state.headers_text.clone(),
                     body_text: state.body_text.clone(),
                     body_mode: state.body_mode.clone(),
+                    graphql_query: state.graphql_query.clone(),
+                    graphql_variables: state.graphql_variables.clone(),
                     form_fields: state.form_fields.clone(),
                     binary_path: state.binary_path.clone(),
                     pre_request_script: state.pre_request_script.clone(),
@@ -10632,6 +10770,8 @@ impl ApilogueApp {
             headers_text: self.headers_input.read(cx).value().to_string(),
             body_text: self.body_input.read(cx).value().to_string(),
             body_mode: self.request_body_kind.id().to_string(),
+            graphql_query: self.graphql_query_input.read(cx).value().to_string(),
+            graphql_variables: self.graphql_variables_input.read(cx).value().to_string(),
             form_fields: self.current_form_fields(cx),
             binary_path: self.binary_path_input.read(cx).value().to_string(),
             pre_request_script: self.pre_script_input.read(cx).value().to_string(),
@@ -10729,6 +10869,12 @@ impl ApilogueApp {
             self.request_body_kind = resolve_body_kind(&snapshot.body_mode, &snapshot.body_text);
             self.body_input
                 .update(cx, |s, cx| s.set_value(snapshot.body_text.clone(), window, cx));
+            self.graphql_query_input
+                .update(cx, |s, cx| s.set_value(snapshot.graphql_query.clone(), window, cx));
+            self.graphql_variables_input.update(cx, |s, cx| {
+                s.set_value(snapshot.graphql_variables.clone(), window, cx)
+            });
+            self.refresh_graphql_validation(cx);
             self.binary_path_input
                 .update(cx, |s, cx| s.set_value(snapshot.binary_path.clone(), window, cx));
             self.rebuild_form_rows(&snapshot.form_fields, window, cx);
@@ -11796,8 +11942,270 @@ impl ApilogueApp {
         }
         self.request_body_kind = kind;
         self.body_format_feedback = None;
+        if kind == RequestBodyKind::GraphQL {
+            self.refresh_graphql_validation(cx);
+        }
         self.mark_dirty(cx);
         cx.notify();
+    }
+
+    /// Re-validate the GraphQL query / variables editors (PRO-07).
+    pub fn refresh_graphql_validation(&mut self, cx: &App) {
+        let query = self.graphql_query_input.read(cx).value().to_string();
+        self.graphql_query_error = if query.trim().is_empty() {
+            None
+        } else {
+            apilogue_core::validate_graphql_query(&query)
+                .err()
+                .map(|err| err.to_string())
+        };
+        let variables = self.graphql_variables_input.read(cx).value().to_string();
+        self.graphql_variables_error =
+            apilogue_core::validate_graphql_variables(&variables).err();
+    }
+
+    /// GraphQL body for the current editor content (PRO-07).
+    fn graphql_body_from_editor(&self, cx: &App) -> Body {
+        Body::GraphQL {
+            query: self.graphql_query_input.read(cx).value().to_string(),
+            variables: self.graphql_variables_input.read(cx).value().to_string(),
+        }
+    }
+
+    /// Insert a schema field at the GraphQL query cursor (replacing any partial
+    /// identifier, e.g. `us` → `user()`), then re-validate (PRO-07).
+    pub fn insert_graphql_field(
+        &mut self,
+        type_name: &str,
+        field_name: &str,
+        has_args: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cursor = self.graphql_query_input.read(cx).cursor();
+        let insertion = if has_args {
+            format!("{field_name}()")
+        } else {
+            field_name.to_string()
+        };
+        self.graphql_query_input.update(cx, |state, cx| {
+            let current = state.value().to_string();
+            let mut pos = cursor.min(current.len());
+            while pos > 0 && !current.is_char_boundary(pos) {
+                pos -= 1;
+            }
+            let mut start = pos;
+            while start > 0 {
+                let ch = current[..start].chars().next_back().unwrap_or(' ');
+                if ch == '_' || ch.is_ascii_alphanumeric() {
+                    start -= ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let mut end = pos;
+            while end < current.len() {
+                let ch = current[end..].chars().next().unwrap_or(' ');
+                if ch == '_' || ch.is_ascii_alphanumeric() {
+                    end += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let mut next = String::with_capacity(current.len() + insertion.len());
+            next.push_str(&current[..start]);
+            next.push_str(&insertion);
+            next.push_str(&current[end..]);
+            let caret = if has_args {
+                start + field_name.len() + 1
+            } else {
+                start + insertion.len()
+            };
+            state.set_value(next, window, cx);
+            state.set_selected_range(caret..caret, cx);
+            state.focus(window, cx);
+        });
+        self.refresh_graphql_validation(cx);
+        self.mark_dirty(cx);
+        self.push_toast(
+            ToastTone::Info,
+            format!("已插入字段 {type_name}.{field_name}"),
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// PRO-11: fetch the GraphQL schema with an introspection query, reusing
+    /// the current request URL / Auth / Headers / proxy / TLS / CA settings.
+    pub fn fetch_graphql_schema(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.graphql_schema_loading {
+            return;
+        }
+        let raw_url = self.url_input.read(cx).value().to_string();
+        if raw_url.trim().is_empty() {
+            let message = "请先填写 GraphQL 端点 URL 再拉取 Schema".to_string();
+            self.graphql_schema_feedback = Some((false, message.clone()));
+            self.push_toast(ToastTone::Error, message, cx);
+            cx.notify();
+            return;
+        }
+        let headers_text = self.headers_input.read(cx).value().to_string();
+        let (mut headers, mut warnings) = parse_headers_text(&headers_text);
+        headers.retain(|h| !h.name.eq_ignore_ascii_case("content-type"));
+        let payload =
+            serde_json::json!({ "query": apilogue_core::GRAPHQL_INTROSPECTION_QUERY })
+                .to_string();
+        let network = self.network_config(cx);
+        let (timeout_ms, timeout_warning) = self.timeout_setting(cx);
+        let (max_redirects, max_redirects_warning) = self.max_redirects_setting(cx);
+        let mut spec = RequestSpec::new(Method::Post, raw_url.clone());
+        spec.headers = headers;
+        spec.body = Some(Body::Raw {
+            content_type: "application/json".to_string(),
+            content: payload,
+        });
+        spec.timeout_ms = Some(timeout_ms);
+        spec.follow_redirects = self.follow_redirects;
+        spec.max_redirects = max_redirects as usize;
+        let (effective_proxy, proxy_warning) =
+            effective_proxy_for_request(&network, &self.proxy_input.read(cx).value());
+        spec.verify_tls = self.verify_tls && network.verify_tls;
+        spec.proxy = effective_proxy;
+        spec.proxy_bypass = network_proxy_bypass(&network);
+        spec.http_version = self.http_version.id().to_string();
+        let active_cid = self.active_collection().map(|c| c.id.clone());
+        let mut vars = self.variable_map_for(active_cid.as_deref(), cx);
+        if let Ok(base) = std::env::var("APILOGUE_BASE_URL") {
+            let base = base.trim();
+            if !base.is_empty() {
+                vars.insert("base_url".to_string(), base.to_string());
+            }
+        }
+        for warning in [
+            timeout_warning,
+            max_redirects_warning,
+            proxy_warning,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            warnings.push(warning);
+        }
+        let path_values = self.current_path_values(cx);
+        spec.url = substitute_request_path_vars(&raw_url, &path_values, &vars, &mut warnings);
+        let effective_auth = self.effective_editor_auth(cx);
+        apply_auth(
+            &mut spec,
+            AuthKind::from_id(&effective_auth.kind),
+            AuthLocation::from_id(&effective_auth.api_key_in),
+            auth_applied_token(&effective_auth),
+            &effective_auth.username,
+            &effective_auth.password,
+            &effective_auth.api_key_name,
+            &effective_auth.api_key_value,
+            &vars,
+            &mut warnings,
+        );
+        let mut prepared = match apilogue_core::prepare(&spec, &vars) {
+            Ok((prepared, prepare_warnings)) => {
+                warnings.extend(prepare_warnings);
+                prepared
+            }
+            Err(err) => {
+                let mut message = err.to_string();
+                if !warnings.is_empty() {
+                    message = format!("{message}\n{}", warnings.join("\n"));
+                }
+                self.graphql_schema_feedback = Some((false, message.clone()));
+                self.push_toast(ToastTone::Error, message, cx);
+                cx.notify();
+                return;
+            }
+        };
+        apply_network_tls(&mut prepared, &network);
+        if let Some(warning) = apply_network_pac(&network, &mut prepared) {
+            warnings.push(warning);
+        }
+        if self.cookie_jar_enabled {
+            apply_cookie_jar_to_headers(
+                &mut prepared.headers,
+                &self.cookies,
+                &prepared.url,
+                now_unix(),
+            );
+        }
+        self.graphql_schema_loading = true;
+        self.graphql_schema_feedback = None;
+        self.graphql_schema_generation = self.graphql_schema_generation.wrapping_add(1);
+        let generation = self.graphql_schema_generation;
+        cx.notify();
+        let background = cx.background_spawn(async move { apilogue_http::send(&prepared) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = background.await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this.graphql_schema_generation != generation {
+                    return;
+                }
+                this.graphql_schema_loading = false;
+                match result {
+                    Ok(data) => match serde_json::from_str::<serde_json::Value>(&data.body_text) {
+                        Ok(value) => match apilogue_core::parse_graphql_introspection(&value) {
+                            Ok(schema) => {
+                                let type_count = schema.types.len();
+                                let field_count: usize =
+                                    schema.types.iter().map(|t| t.fields.len()).sum();
+                                let root = schema
+                                    .query_type
+                                    .clone()
+                                    .unwrap_or_else(|| "Query".to_string());
+                                let warn = if warnings.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" · {} 条警告", warnings.len())
+                                };
+                                this.graphql_schema_feedback = Some((
+                                    true,
+                                    format!(
+                                        "HTTP {} · {type_count} 类型 · {field_count} 字段 · 根 {root}{warn}",
+                                        data.status
+                                    ),
+                                ));
+                                this.graphql_schema = Some(schema);
+                                this.push_toast(
+                                    ToastTone::Success,
+                                    "GraphQL Schema 已加载",
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                let message = format!("Schema 解析失败：{err}");
+                                this.graphql_schema_feedback = Some((false, message.clone()));
+                                this.push_toast(ToastTone::Error, message, cx);
+                            }
+                        },
+                        Err(err) => {
+                            let message = if data.status >= 400 {
+                                format!(
+                                    "Schema 拉取失败（HTTP {} {}）：响应不是合法 JSON（{err}）",
+                                    data.status, data.status_text
+                                )
+                            } else {
+                                format!("Schema 响应不是合法 JSON：{err}")
+                            };
+                            this.graphql_schema_feedback = Some((false, message.clone()));
+                            this.push_toast(ToastTone::Error, message, cx);
+                        }
+                    },
+                    Err(err) => {
+                        let message = format!("Schema 拉取失败：{err}");
+                        this.graphql_schema_feedback = Some((false, message.clone()));
+                        this.push_toast(ToastTone::Error, message, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Format the raw request body as JSON or XML (REQ-27). Invalid syntax keeps
@@ -13347,6 +13755,8 @@ impl ApilogueApp {
             headers_text: self.headers_input.read(cx).value().to_string(),
             body_text: self.body_input.read(cx).value().to_string(),
             body_mode: self.request_body_kind.id().to_string(),
+            graphql_query: self.graphql_query_input.read(cx).value().to_string(),
+            graphql_variables: self.graphql_variables_input.read(cx).value().to_string(),
             form_fields: self.current_form_fields(cx),
             binary_path: self.binary_path_input.read(cx).value().to_string(),
             pre_request_script: self.pre_script_input.read(cx).value().to_string(),
@@ -13623,6 +14033,8 @@ impl ApilogueApp {
             headers_text: self.headers_input.read(cx).value().to_string(),
             body_text: self.body_input.read(cx).value().to_string(),
             body_mode: self.request_body_kind.id().to_string(),
+            graphql_query: self.graphql_query_input.read(cx).value().to_string(),
+            graphql_variables: self.graphql_variables_input.read(cx).value().to_string(),
             form_fields: self.current_form_fields(cx),
             binary_path: self.binary_path_input.read(cx).value().to_string(),
             pre_request_script: self.pre_script_input.read(cx).value().to_string(),
@@ -13754,6 +14166,8 @@ impl ApilogueApp {
             headers_text: "Accept: application/json".into(),
             body_text: String::new(),
             body_mode: "none".into(),
+            graphql_query: String::new(),
+            graphql_variables: String::new(),
             form_fields: Vec::new(),
             binary_path: String::new(),
             pre_request_script: String::new(),
@@ -14969,15 +15383,26 @@ impl ApilogueApp {
     fn script_request_snapshot(&self, cx: &App) -> apilogue_script::ScriptRequest {
         let headers_text = self.headers_input.read(cx).value().to_string();
         let (headers, _) = parse_headers_text(&headers_text);
-        let body = if self.request_body_kind == RequestBodyKind::Raw {
-            let text = self.body_input.read(cx).value().to_string();
-            if text.is_empty() {
-                None
-            } else {
-                Some(text)
+        let body = match self.request_body_kind {
+            RequestBodyKind::Raw => {
+                let text = self.body_input.read(cx).value().to_string();
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(text)
+                }
             }
-        } else {
-            None
+            RequestBodyKind::GraphQL => {
+                let query = self.graphql_query_input.read(cx).value().to_string();
+                if query.trim().is_empty() {
+                    None
+                } else {
+                    let variables =
+                        self.graphql_variables_input.read(cx).value().to_string();
+                    Some(graphql_payload_lenient(&query, &variables))
+                }
+            }
+            _ => None,
         };
         apilogue_script::ScriptRequest {
             method: self.method.as_str().to_string(),
@@ -15133,6 +15558,7 @@ impl ApilogueApp {
                 content_type: apilogue_core::guess_content_type(&binary_path).to_string(),
                 path: binary_path,
             }),
+            RequestBodyKind::GraphQL => Some(self.graphql_body_from_editor(cx)),
         };
         let (timeout_ms, timeout_warning) = self.timeout_setting(cx);
         let (max_redirects, max_redirects_warning) = self.max_redirects_setting(cx);
@@ -15438,6 +15864,7 @@ impl ApilogueApp {
                 content_type: apilogue_core::guess_content_type(&binary_path).to_string(),
                 path: binary_path,
             }),
+            RequestBodyKind::GraphQL => Some(self.graphql_body_from_editor(cx)),
         };
         let (timeout_ms, timeout_warning) = self.timeout_setting(cx);
         let (max_redirects, max_redirects_warning) = self.max_redirects_setting(cx);
@@ -18204,6 +18631,8 @@ fn request_data_from_pasted(parsed: &PastedRequest, id: String) -> RequestData {
         headers_text: pasted_headers_text(parsed),
         body_text,
         body_mode,
+        graphql_query: String::new(),
+        graphql_variables: String::new(),
         form_fields,
         binary_path,
         pre_request_script: String::new(),
@@ -18328,6 +18757,10 @@ fn runner_body_from_request(request: &RequestData) -> Option<Body> {
         "binary" => Some(Body::Binary {
             content_type: apilogue_core::guess_content_type(&request.binary_path).to_string(),
             path: request.binary_path.clone(),
+        }),
+        "graphql" => Some(Body::GraphQL {
+            query: request.graphql_query.clone(),
+            variables: request.graphql_variables.clone(),
         }),
         _ => {
             if request.body_text.trim().is_empty() {
@@ -20891,6 +21324,10 @@ pub fn request_variable_names(request: &RequestData, auth: &AuthData) -> Vec<Str
             }
         }
         RequestBodyKind::Binary => add_text(&request.binary_path),
+        RequestBodyKind::GraphQL => {
+            add_text(&request.graphql_query);
+            add_text(&request.graphql_variables);
+        }
     }
     add_text(&request.pre_request_script);
     add_text(&request.test_script);
@@ -21439,6 +21876,24 @@ fn build_snippet_request(
             } else {
                 let content_type = apilogue_core::guess_content_type(&path).to_string();
                 body = SnippetBody::Binary { path, content_type };
+            }
+        }
+        RequestBodyKind::GraphQL => {
+            let query =
+                resolve_snippet_template(&req.graphql_query, vars, "GraphQL Query", warnings);
+            let variables = resolve_snippet_template(
+                &req.graphql_variables,
+                vars,
+                "GraphQL Variables",
+                warnings,
+            );
+            if !query.trim().is_empty() {
+                let payload = apilogue_core::graphql_payload(&query, &variables)
+                    .unwrap_or_else(|_| graphql_payload_lenient(&query, &variables));
+                body = SnippetBody::Raw {
+                    content_type: "application/json".to_string(),
+                    content: payload,
+                };
             }
         }
     }
@@ -23959,6 +24414,8 @@ mod tests {
                         .into(),
                     body_text: "{\"name\":\"林知夏\"}".into(),
                     body_mode: "raw".into(),
+                    graphql_query: String::new(),
+                    graphql_variables: String::new(),
                     form_fields: Vec::new(),
                     binary_path: String::new(),
                     pre_request_script: "pm.environment.set('a', 1);".into(),
@@ -23988,6 +24445,8 @@ mod tests {
                     headers_text: String::new(),
                     body_text: String::new(),
                     body_mode: "form_data".into(),
+                    graphql_query: String::new(),
+                    graphql_variables: String::new(),
                     form_fields: vec![
                         FormFieldData::new("title", "报告", false, true),
                         FormFieldData::new("attachment", "C:\\tmp\\a.pdf", true, false),
@@ -27472,6 +27931,68 @@ function FindProxyForURL(url, host) {
         assert_eq!(ImportJobStage::Parsing.label(), "解析文档");
         assert_eq!(ImportJobStage::Building.label(), "生成预览");
     }
+
+    #[test]
+    fn graphql_body_maps_to_snippets_postman_runner_and_variable_references() {
+        use super::{
+            build_snippet_request, graphql_payload_lenient, request_to_postman,
+            request_variable_names, runner_body_from_request,
+        };
+        use apilogue_core::PostmanBody;
+        let request = RequestData {
+            id: "req-gql".into(),
+            name: "查询用户".into(),
+            method: "POST".into(),
+            url: "https://api.example.com/graphql".into(),
+            body_mode: "graphql".into(),
+            graphql_query: "query User($id: ID!) { user(id: $id) { id name } }"
+                .into(),
+            graphql_variables: "{\"id\": \"{{user_id}}\"}".into(),
+            ..RequestData::default()
+        };
+        let vars = BTreeMap::from([("user_id".to_string(), "usr-42".to_string())]);
+        // Snippets resolve templates into a JSON raw body.
+        let mut warnings = Vec::new();
+        let snippet = build_snippet_request(&request, &AuthData::default(), &vars, &mut warnings);
+        assert!(warnings.is_empty());
+        match &snippet.body {
+            super::SnippetBody::Raw {
+                content_type,
+                content,
+            } => {
+                assert_eq!(content_type, "application/json");
+                let value: serde_json::Value = serde_json::from_str(content).unwrap();
+                assert_eq!(value["query"], request.graphql_query);
+                assert_eq!(value["variables"]["id"], "usr-42");
+            }
+            other => panic!("unexpected snippet body: {other:?}"),
+        }
+        // Postman export keeps the GraphQL body mode.
+        let postman = request_to_postman(&request, &[]);
+        match postman.body {
+            PostmanBody::Graphql { query, variables } => {
+                assert_eq!(query, request.graphql_query);
+                assert_eq!(variables, request.graphql_variables);
+            }
+            other => panic!("unexpected postman body: {other:?}"),
+        }
+        // Runner builds a Body::GraphQL.
+        match runner_body_from_request(&request) {
+            Some(super::Body::GraphQL { query, variables }) => {
+                assert_eq!(query, request.graphql_query);
+                assert_eq!(variables, request.graphql_variables);
+            }
+            other => panic!("unexpected runner body: {other:?}"),
+        }
+        // Variable references cover query + variables JSON.
+        let refs = request_variable_names(&request, &AuthData::default());
+        assert!(refs.iter().any(|name| name == "user_id"));
+        // Lenient payload builder tolerates invalid variables without panicking.
+        let fallback = graphql_payload_lenient("{ viewer { login } }", "{ bad json");
+        let value: serde_json::Value = serde_json::from_str(&fallback).unwrap();
+        assert_eq!(value["variables"], "{ bad json");
+        assert_eq!(value["query"], "{ viewer { login } }");
+    }
 }
 
 /// Lazily create nested folders for an imported Postman folder path and return
@@ -27644,6 +28165,10 @@ fn request_to_postman(req: &RequestData, folders: &[FolderData]) -> PostmanReque
         },
         RequestBodyKind::Binary => PostmanBody::File {
             path: req.binary_path.clone(),
+        },
+        RequestBodyKind::GraphQL => PostmanBody::Graphql {
+            query: req.graphql_query.clone(),
+            variables: req.graphql_variables.clone(),
         },
     };
     PostmanRequest {
