@@ -30,6 +30,7 @@ use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::*;
 use crate::scale::px;
 use crate::scale::{normalize_code_font_size, normalize_ui_scale};
+use crate::shortcuts::{primary_label, shortcut_label, MenuCommand};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -796,6 +797,12 @@ pub enum ContextMenuTarget {
     Collection(String),
     Folder(String),
     Request(String),
+    /// Request tab in the tab strip (id = request id).
+    Tab(String),
+    /// History entry index (newest first).
+    History(usize),
+    /// Response panel (copy / save / snapshot actions).
+    Response,
 }
 
 /// Open context menu position and target.
@@ -820,6 +827,8 @@ pub enum PendingAction {
     OpenRequest(String),
     CloseTab(String),
     RestoreHistory(usize),
+    CloseOtherTabs(String),
+    CloseAllTabs,
 }
 
 /// Choice made in the unsaved-changes prompt (COL-08).
@@ -3567,29 +3576,79 @@ impl ApilogueApp {
         if let Some(request) = launch_request {
             app.apply_launch_request(request, window, cx);
         }
-        // UX-19: poll `<data_dir>/instance-request.json` for forwarded requests
-        // from later instances (single-instance wake-up + open file / import cURL).
+        // UX-19 / UX-21: poll for forwarded single-instance requests and for
+        // native menu commands queued by App-level action handlers.
         let forward_path = crate::launch::forward_request_path(&app.data_dir);
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(250))
                     .await;
-                let Some(request) = crate::launch::take_forward_request(&forward_path) else {
-                    continue;
-                };
-                let alive = this
-                    .update_in(cx, |this, window, cx| {
-                        this.apply_launch_request(request, window, cx);
-                    })
-                    .is_ok();
-                if !alive {
-                    break;
+                if let Some(request) = crate::launch::take_forward_request(&forward_path) {
+                    let alive = this
+                        .update_in(cx, |this, window, cx| {
+                            this.apply_launch_request(request, window, cx);
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                }
+                if let Some(command) = crate::shortcuts::take_menu_command() {
+                    let alive = this
+                        .update_in(cx, |this, window, cx| {
+                            this.apply_menu_command(command, window, cx);
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
                 }
             }
         })
         .detach();
         app
+    }
+
+    /// UX-21: route native application menu commands to the same actions as
+    /// the in-window toolbar / keyboard shortcuts.
+    pub fn apply_menu_command(
+        &mut self,
+        command: MenuCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            MenuCommand::OpenSearch => self.open_search(window, cx),
+            MenuCommand::OpenFindReplace => self.open_find_replace(window, cx),
+            MenuCommand::SaveRequest => self.save_active_request(cx),
+            MenuCommand::NewRequest => {
+                self.go(View::Main(MainScreen::Workspace), cx);
+                self.add_request_in_active_collection(window, cx);
+            }
+            MenuCommand::SendRequest => {
+                self.go(View::Main(MainScreen::Workspace), cx);
+                self.send_request(window, cx);
+            }
+            MenuCommand::ToggleTheme => {
+                let next = match self.theme {
+                    ThemeMode::Dark => ThemeMode::Light,
+                    ThemeMode::Light => ThemeMode::Dark,
+                };
+                self.set_theme(next, cx);
+            }
+            MenuCommand::OpenImport => self.go(View::Main(MainScreen::Import), cx),
+            MenuCommand::OpenRunner => self.go(View::Main(MainScreen::Runner), cx),
+            MenuCommand::OpenEnvironment => self.go(View::Main(MainScreen::Environment), cx),
+            MenuCommand::OpenWebdav => self.go(View::Settings(SettingsTab::WebDav), cx),
+            MenuCommand::OpenData => self.go(View::Settings(SettingsTab::Data), cx),
+            MenuCommand::OpenAppearance => {
+                self.go(View::Settings(SettingsTab::Appearance), cx)
+            }
+            MenuCommand::OpenAbout => self.go(View::Settings(SettingsTab::About), cx),
+            MenuCommand::Quit => cx.quit(),
+        }
+        cx.notify();
     }
 
     /// UX-19: apply a command-line or forwarded launch request.
@@ -3989,6 +4048,9 @@ impl ApilogueApp {
                     req.favorite = !req.favorite;
                 }
             }
+            ContextMenuTarget::Tab(_)
+            | ContextMenuTarget::History(_)
+            | ContextMenuTarget::Response => return,
         }
         let pinned = self.favorite_of(&target);
         self.persist(cx);
@@ -4020,6 +4082,9 @@ impl ApilogueApp {
                 .is_some_and(|f| f.favorite),
             ContextMenuTarget::Request(id) => request_in(&self.collections, id)
                 .is_some_and(|r| r.favorite),
+            ContextMenuTarget::Tab(_)
+            | ContextMenuTarget::History(_)
+            | ContextMenuTarget::Response => false,
         }
     }
 
@@ -4290,6 +4355,10 @@ impl ApilogueApp {
                 PendingAction::RestoreHistory(index) => {
                     self.perform_restore_history(index, window, cx)
                 }
+                PendingAction::CloseOtherTabs(keep) => {
+                    self.perform_close_other_tabs(&keep, window, cx)
+                }
+                PendingAction::CloseAllTabs => self.perform_close_all_tabs(cx),
             }
         }
         cx.notify();
@@ -4382,6 +4451,60 @@ impl ApilogueApp {
             // Closing an inactive tab must not autosave an unrelated dirty editor.
             self.persist(cx);
         }
+        cx.notify();
+    }
+
+    /// Close every tab except `keep_id` (tab right-click menu, UX-21).
+    pub fn close_other_tabs(&mut self, keep_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_tabs.len() <= 1 || !self.open_tabs.iter().any(|id| id == keep_id) {
+            return;
+        }
+        if self.dirty && self.active_request.as_deref() != Some(keep_id) {
+            self.request_unsaved(
+                PendingAction::CloseOtherTabs(keep_id.to_string()),
+                cx,
+            );
+            return;
+        }
+        self.perform_close_other_tabs(keep_id, window, cx);
+    }
+
+    fn perform_close_other_tabs(
+        &mut self,
+        keep_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_tabs.retain(|id| id == keep_id);
+        if self.active_request.as_deref() != Some(keep_id) {
+            if let Some(req) = request_in(&self.collections, keep_id).cloned() {
+                self.active_request = Some(keep_id.to_string());
+                self.load_request_into_editor(&req, window, cx);
+            }
+        }
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Close all open tabs (tab right-click menu, UX-21).
+    pub fn close_all_tabs(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_tabs.is_empty() {
+            return;
+        }
+        if self.dirty && self.active_request.is_some() {
+            self.request_unsaved(PendingAction::CloseAllTabs, cx);
+            return;
+        }
+        self.perform_close_all_tabs(cx);
+    }
+
+    fn perform_close_all_tabs(&mut self, cx: &mut Context<Self>) {
+        self.open_tabs.clear();
+        self.active_request = None;
+        self.rename_target = None;
+        self.dirty = false;
+        self.clean_request_snapshot = None;
+        self.persist(cx);
         cx.notify();
     }
 
@@ -15196,7 +15319,7 @@ impl ApilogueApp {
             .child(icon(Ic::Search, t.text_faint, 13.))
             .child(normal("搜索集合、请求或命令…", 12., t.text_faint))
             .child(div().flex_1())
-            .child(kbd(&t, "Ctrl"))
+            .child(kbd(&t, primary_label()))
             .child(kbd(&t, "K"));
 
         let settings_active = self.is_settings();
@@ -15335,7 +15458,12 @@ impl ApilogueApp {
                     .child(normal("离线优先 · 数据仅存本地", 11., faint))
                     .child(dot(3., t.line_3))
                     .child(normal(
-                        "Ctrl+Enter 发送 · Ctrl+S 保存 · Ctrl+N 新建请求",
+                        format!(
+                            "{} 发送 · {} 保存 · {} 新建请求",
+                            shortcut_label("Enter"),
+                            shortcut_label("S"),
+                            shortcut_label("N")
+                        ),
                         10.5,
                         muted,
                     ));
@@ -24729,15 +24857,20 @@ mod tests {
         let shortcuts = onboarding_shortcuts();
         assert_eq!(shortcuts.len(), 6);
         for expected in [
-            ("Ctrl+K", "全局搜索与命令面板"),
-            ("Ctrl+Enter", "发送当前请求"),
-            ("Ctrl+S", "保存当前请求"),
-            ("Ctrl+N", "新建请求"),
-            ("Ctrl+Shift+F", "跨集合查找与替换"),
-            ("Esc", "关闭弹窗 / 浮层"),
+            (crate::shortcuts::shortcut_label("K"), "全局搜索与命令面板"),
+            (crate::shortcuts::shortcut_label("Enter"), "发送当前请求"),
+            (crate::shortcuts::shortcut_label("S"), "保存当前请求"),
+            (crate::shortcuts::shortcut_label("N"), "新建请求"),
+            (
+                crate::shortcuts::shortcut_label("Shift+F"),
+                "跨集合查找与替换",
+            ),
+            ("Esc".to_string(), "关闭弹窗 / 浮层"),
         ] {
             assert!(
-                shortcuts.iter().any(|(key, desc)| *key == expected.0 && *desc == expected.1),
+                shortcuts
+                    .iter()
+                    .any(|(key, desc)| *key == expected.0 && *desc == expected.1),
                 "missing onboarding shortcut {expected:?}"
             );
         }

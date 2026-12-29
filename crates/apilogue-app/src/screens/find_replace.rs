@@ -428,6 +428,14 @@ pub fn find_replace_modal(
         format!("全部替换（{} 处）", matches.len())
     };
 
+    let shortcut = crate::shortcuts::shortcut_label("Shift+F");
+    let footer_text = if regex_error.is_some() {
+        "请先修正正则表达式后再替换；Esc 关闭弹窗。".to_string()
+    } else if app.find_regex {
+        format!("Enter 立即替换 · Esc 关闭 · {shortcut} 再次打开；正则模式支持 $1 / ${{name}} 捕获组。")
+    } else {
+        format!("Enter 立即替换 · Esc 关闭 · {shortcut} 再次打开；切换「.* 正则」可启用捕获组替换。")
+    };
     let footer = row()
         .justify_between()
         .gap(px(12.))
@@ -437,19 +445,10 @@ pub fn find_replace_modal(
         .border_t_1()
         .border_color(t.line)
         .child(
-            div().flex_1().min_w(px(0.)).child(
-                paragraph(
-                    if regex_error.is_some() {
-                        "请先修正正则表达式后再替换；Esc 关闭弹窗。"
-                    } else if app.find_regex {
-                        "Enter 立即替换 · Esc 关闭 · Ctrl+Shift+F 再次打开；正则模式支持 $1 / ${name} 捕获组。"
-                    } else {
-                        "Enter 立即替换 · Esc 关闭 · Ctrl+Shift+F 再次打开；切换「.* 正则」可启用捕获组替换。"
-                    },
-                    10.5,
-                    t.text_faint,
-                ),
-            ),
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .child(paragraph(footer_text, 10.5, t.text_faint)),
         )
         .child(
             row()

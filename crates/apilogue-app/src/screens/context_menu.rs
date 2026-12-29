@@ -1,6 +1,6 @@
 //! Right-click context menu for the collection tree (COL-05).
 
-use crate::app::{ApilogueApp, ContextMenuTarget, RenameTarget};
+use crate::app::{ApilogueApp, ContextMenuTarget, RenameTarget, ResponseState, ToastTone};
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
 use crate::ui::*;
@@ -31,6 +31,17 @@ enum MenuAction {
     DuplicateRequest(String),
     CopyRequestCurl(String),
     DeleteRequest(String),
+    CloseTab(String),
+    CloseOtherTabs(String),
+    CloseAllTabs,
+    RestoreHistory(usize),
+    SaveHistoryAsRequest(usize),
+    CopyHistoryUrl(String),
+    DeleteHistory(usize),
+    CopyResponse,
+    CopyResponseHeaders,
+    SaveResponseFile,
+    SaveResponseSnapshot,
 }
 
 struct MenuItem {
@@ -202,6 +213,99 @@ fn build_items(target: &ContextMenuTarget, app: &ApilogueApp) -> Vec<MenuItem> {
                 true,
             ),
         ],
+        ContextMenuTarget::Tab(rid) => {
+            let exists = app
+                .collections
+                .iter()
+                .any(|c| c.requests.iter().any(|r| &r.id == rid));
+            if !exists {
+                return Vec::new();
+            }
+            vec![
+                item(
+                    Ic::Close,
+                    "关闭标签",
+                    MenuAction::CloseTab(rid.clone()),
+                    false,
+                ),
+                item(
+                    Ic::Terminal,
+                    "复制为 cURL",
+                    MenuAction::CopyRequestCurl(rid.clone()),
+                    false,
+                ),
+                item(
+                    Ic::Layers,
+                    "关闭其他标签",
+                    MenuAction::CloseOtherTabs(rid.clone()),
+                    false,
+                ),
+                item(
+                    Ic::Trash,
+                    "关闭全部标签",
+                    MenuAction::CloseAllTabs,
+                    true,
+                ),
+            ]
+        }
+        ContextMenuTarget::History(index) => {
+            let Some(entry) = app.history.get(*index) else {
+                return Vec::new();
+            };
+            let url = entry.url.clone();
+            vec![
+                item(
+                    Ic::ArrowRight,
+                    "恢复到编辑器",
+                    MenuAction::RestoreHistory(*index),
+                    false,
+                ),
+                item(
+                    Ic::Save,
+                    "另存为请求",
+                    MenuAction::SaveHistoryAsRequest(*index),
+                    false,
+                ),
+                item(
+                    Ic::Link,
+                    "复制 URL",
+                    MenuAction::CopyHistoryUrl(url),
+                    false,
+                ),
+                item(
+                    Ic::Trash,
+                    "删除记录",
+                    MenuAction::DeleteHistory(*index),
+                    true,
+                ),
+            ]
+        }
+        ContextMenuTarget::Response => {
+            if !matches!(app.response, ResponseState::Success(_)) {
+                return Vec::new();
+            }
+            vec![
+                item(Ic::Copy, "复制响应体", MenuAction::CopyResponse, false),
+                item(
+                    Ic::Terminal,
+                    "复制原始响应头",
+                    MenuAction::CopyResponseHeaders,
+                    false,
+                ),
+                item(
+                    Ic::Save,
+                    "保存响应体到文件…",
+                    MenuAction::SaveResponseFile,
+                    false,
+                ),
+                item(
+                    Ic::Camera,
+                    "保存请求 / 响应快照",
+                    MenuAction::SaveResponseSnapshot,
+                    false,
+                ),
+            ]
+        }
     }
 }
 
@@ -245,6 +349,22 @@ fn perform_action(
         MenuAction::DuplicateRequest(rid) => app.duplicate_request(&rid, window, cx),
         MenuAction::CopyRequestCurl(rid) => app.copy_request_curl(&rid, window, cx),
         MenuAction::DeleteRequest(rid) => app.delete_request(&rid, window, cx),
+        MenuAction::CloseTab(rid) => app.close_tab(&rid, window, cx),
+        MenuAction::CloseOtherTabs(rid) => app.close_other_tabs(&rid, window, cx),
+        MenuAction::CloseAllTabs => app.close_all_tabs(window, cx),
+        MenuAction::RestoreHistory(index) => app.restore_history(index, window, cx),
+        MenuAction::SaveHistoryAsRequest(index) => {
+            app.save_history_as_request(index, window, cx)
+        }
+        MenuAction::CopyHistoryUrl(url) => {
+            cx.write_to_clipboard(ClipboardItem::new_string(url));
+            app.push_toast(ToastTone::Success, "已复制历史 URL", cx);
+        }
+        MenuAction::DeleteHistory(index) => app.delete_history_entry(index, cx),
+        MenuAction::CopyResponse => app.copy_response(cx),
+        MenuAction::CopyResponseHeaders => app.copy_response_headers(cx),
+        MenuAction::SaveResponseFile => app.save_response_file(window, cx),
+        MenuAction::SaveResponseSnapshot => app.save_response_snapshot(cx),
     }
 }
 

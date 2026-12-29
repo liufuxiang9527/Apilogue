@@ -674,6 +674,7 @@ fn tab(
     let close_key = SharedString::from(format!("tab-close-{}", entry.id));
     let open_id = entry.id.clone();
     let close_id = entry.id.clone();
+    let tab_menu_id = entry.id.clone();
 
     let label = if active {
         semibold(entry.name.clone(), 12.5, t.text)
@@ -700,11 +701,24 @@ fn tab(
         );
     }
     let mut el = row()
+        .id(SharedString::from(format!("tab-wrap-{}", entry.id)))
         .relative()
         .flex_none()
         .h_full()
         .border_r_1()
         .border_color(t.line)
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.open_context_menu(
+                    ContextMenuTarget::Tab(tab_menu_id.clone()),
+                    f32::from(event.position.x),
+                    f32::from(event.position.y),
+                    cx,
+                );
+            }),
+        )
         .child(main)
         .child(
             div()
@@ -929,11 +943,24 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
                 let del_id = SharedString::from(format!("hist-del-{idx}"));
                 list = list.child(
                     row()
+                        .id(SharedString::from(format!("hist-wrap-{idx}")))
                         .h(px(52.))
                         .px(px(4.))
                         .gap(px(1.))
                         .rounded(px(7.))
                         .hover(move |s| s.bg(t.panel))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.open_context_menu(
+                                    ContextMenuTarget::History(idx),
+                                    f32::from(event.position.x),
+                                    f32::from(event.position.y),
+                                    cx,
+                                );
+                            }),
+                        )
                         .child(main)
                         .child(tree_btn(
                             &t,
@@ -4385,12 +4412,33 @@ fn headers_editor(app: &ApilogueApp, t: &Tokens, header_count: usize) -> AnyElem
 }
 
 fn response_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
-    match &app.response {
+    let panel = match &app.response {
         ResponseState::Sample => sample_panel(app, t, cx),
         ResponseState::Loading => loading_panel(app, t, cx),
         ResponseState::Success(data) => success_panel(app, t, data, cx),
         ResponseState::Error(message) => error_panel(app, t, message, cx),
-    }
+    };
+    div()
+        .id("response-context-zone")
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .w_full()
+        .flex()
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.open_context_menu(
+                    ContextMenuTarget::Response,
+                    f32::from(event.position.x),
+                    f32::from(event.position.y),
+                    cx,
+                );
+            }),
+        )
+        .child(panel)
+        .into_any_element()
 }
 
 fn status_tone(status: u16) -> Tone {
@@ -9970,6 +10018,8 @@ pub fn unsaved_prompt_modal(
     let action_text = match &app.pending_action {
         Some(PendingAction::CloseTab(_)) => "关闭标签",
         Some(PendingAction::RestoreHistory(_)) => "从历史恢复内容",
+        Some(PendingAction::CloseOtherTabs(_)) => "关闭其他标签",
+        Some(PendingAction::CloseAllTabs) => "关闭全部标签",
         _ => "切换请求",
     };
     let detail = format!("请求「{request_name}」有未保存的更改。{action_text}前要先保存吗？");

@@ -6,6 +6,7 @@ mod launch;
 mod scale;
 mod screens;
 mod script_snippets;
+mod shortcuts;
 mod theme;
 mod ui;
 mod window_state;
@@ -72,6 +73,9 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            // UX-21: native application menu bar (macOS) / menu definitions.
+            shortcuts::register_global_menu_handlers(cx);
+            cx.set_menus(shortcuts::menus());
             let displays: Vec<(f32, f32, f32, f32)> = cx
                 .displays()
                 .iter()

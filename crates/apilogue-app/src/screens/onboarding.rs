@@ -11,18 +11,20 @@ use crate::ui::*;
 use gpui_kit::*;
 use crate::scale::px;
 
-const SHORTCUTS: [(&str, &str); 6] = [
-    ("Ctrl+K", "全局搜索与命令面板"),
-    ("Ctrl+Enter", "发送当前请求"),
-    ("Ctrl+S", "保存当前请求"),
-    ("Ctrl+N", "新建请求"),
-    ("Ctrl+Shift+F", "跨集合查找与替换"),
-    ("Esc", "关闭弹窗 / 浮层"),
-];
-
 /// Built-in shortcut reference shown by the onboarding guide (tested).
-pub fn onboarding_shortcuts() -> &'static [(&'static str, &'static str)] {
-    &SHORTCUTS
+/// Primary-modifier shortcuts use the platform label (`Ctrl` / `Cmd`).
+pub fn onboarding_shortcuts() -> Vec<(String, &'static str)> {
+    vec![
+        (crate::shortcuts::shortcut_label("K"), "全局搜索与命令面板"),
+        (crate::shortcuts::shortcut_label("Enter"), "发送当前请求"),
+        (crate::shortcuts::shortcut_label("S"), "保存当前请求"),
+        (crate::shortcuts::shortcut_label("N"), "新建请求"),
+        (
+            crate::shortcuts::shortcut_label("Shift+F"),
+            "跨集合查找与替换",
+        ),
+        ("Esc".to_string(), "关闭弹窗 / 浮层"),
+    ]
 }
 
 fn keycap(t: &Tokens, label: &str) -> Div {
@@ -228,12 +230,12 @@ pub fn onboarding_modal(
         .child(section_title(&t, Ic::Command, "基础快捷键"))
         .child({
             let mut list = col().gap(px(6.));
-            for (key, desc) in SHORTCUTS {
+            for (key, desc) in onboarding_shortcuts() {
                 list = list.child(
                     row()
                         .gap(px(8.))
                         .items_center()
-                        .child(keycap(&t, key))
+                        .child(keycap(&t, &key))
                         .child(normal(desc, 10.5, t.text_muted)),
                 );
             }
