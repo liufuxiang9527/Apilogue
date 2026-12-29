@@ -24,6 +24,7 @@ use apilogue_core::{human_size, InlineSpan, MarkdownBlock, Method as CoreMethod}
 use apilogue_http::HttpResponseData;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::*;
+use crate::scale::px;
 use std::collections::BTreeSet;
 
 /// Floating ghost shown under the pointer while dragging a request / folder.
@@ -2065,7 +2066,7 @@ fn request_panel(
                             .focus_bordered(false)
                             .h(px(38.))
                             .w_full()
-                            .text_size(px(12.5))
+                            .text_size(px(app.code_font_size as f32))
                             .font_family(MONO_FONT)
                             .text_color(t.text),
                     ),
@@ -2519,7 +2520,7 @@ fn raw_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>)
                         .bordered(false)
                         .h_full()
                         .w_full()
-                        .text_size(px(12.5))
+                        .text_size(px(app.code_font_size as f32))
                         .font_family(MONO_FONT)
                         .text_color(t.code_fg),
                 ),
@@ -2830,6 +2831,7 @@ fn binary_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueAp
 
 fn script_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
+    let code_size = app.code_font_size as f32;
     let pane = |title: &'static str,
                 hint: &'static str,
                 input: &Entity<gpui_kit::component::input::TextareaState>|
@@ -2864,7 +2866,7 @@ fn script_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
                                     .bordered(false)
                                     .h_full()
                                     .w_full()
-                                    .text_size(px(11.5))
+                                    .text_size(px(code_size))
                                     .font_family(MONO_FONT)
                                     .text_color(t.code_fg),
                             ),
@@ -3354,7 +3356,7 @@ fn description_editor(
                                 .bordered(false)
                                 .h_full()
                                 .w_full()
-                                .text_size(px(11.5))
+                                .text_size(px(app.code_font_size as f32))
                                 .font_family(MONO_FONT)
                                 .text_color(t.code_fg),
                         ),
@@ -4298,7 +4300,7 @@ fn headers_editor(app: &ApilogueApp, t: &Tokens, header_count: usize) -> AnyElem
                                 .bordered(false)
                                 .h_full()
                                 .w_full()
-                                .text_size(px(12.5))
+                                .text_size(px(app.code_font_size as f32))
                                 .font_family(MONO_FONT)
                                 .text_color(t.code_fg),
                         ),
@@ -4742,6 +4744,7 @@ fn tests_panel(app: &ApilogueApp, t: &Tokens) -> AnyElement {
                         .child(div().flex_1())
                         .child(normal(format!("{} 条", app.script_logs.len()), 10.5, t.text_faint)),
                 );
+            let code_size = app.code_font_size as f32;
             let mut logs = col().w_full().gap(px(4.));
             for entry in &app.script_logs {
                 let color = match entry.level.as_str() {
@@ -4758,13 +4761,21 @@ fn tests_panel(app: &ApilogueApp, t: &Tokens) -> AnyElement {
                             div()
                                 .w(px(42.))
                                 .flex_none()
-                                .child(mono(entry.level.clone(), 10., color, FontWeight::SEMIBOLD)),
+                                .child(mono(
+                                    entry.level.clone(),
+                                    (code_size - 2.5).max(9.),
+                                    color,
+                                    FontWeight::SEMIBOLD,
+                                )),
                         )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
-                                .child(paragraph(entry.message.clone(), 11., t.text_2).font_family(MONO_FONT)),
+                                .child(
+                                    paragraph(entry.message.clone(), code_size, t.text_2)
+                                        .font_family(MONO_FONT),
+                                ),
                         ),
                 );
             }
@@ -6720,12 +6731,14 @@ fn wrap_code_lines(
 fn wrap_columns(view: &ResponseViewData, sidebar_width: f32) -> usize {
     let font_size = view.font_size.clamp(10, 18) as f32;
     let char_w = (font_size * 0.62).max(6.0);
-    // Window is a fixed 1568px: subtract the sidebar width, response padding
-    // (40), code gutter and inner breathing room (28). Horizontal layout
-    // also takes away the request pane and the split divider (8).
+    // Effective logical window at the active UI zoom (UX-10): subtract the
+    // sidebar width, response padding (40), code gutter and inner breathing
+    // room (28). Horizontal layout also takes away the request pane and the
+    // split divider (8). All figures are in design pixels.
+    let window_w = crate::scale::logical_viewport_width();
     let avail = if view.layout == ResponseLayout::Horizontal {
         (
-            1568.0_f32
+            window_w
                 - sidebar_width
                 - 8.0
                 - view.horizontal_split as f32
@@ -6735,7 +6748,7 @@ fn wrap_columns(view: &ResponseViewData, sidebar_width: f32) -> usize {
         )
         .max(260.0)
     } else {
-        (1568.0_f32 - sidebar_width - 40.0 - CODE_GUTTER_WIDTH - 28.0).max(420.0)
+        (window_w - sidebar_width - 40.0 - CODE_GUTTER_WIDTH - 28.0).max(420.0)
     };
     ((avail / char_w).floor() as usize).max(24)
 }
@@ -8252,7 +8265,7 @@ pub fn curl_import_modal(
                     .bordered(false)
                     .h(px(198.))
                     .w_full()
-                    .text_size(px(12.))
+                    .text_size(px(app.code_font_size as f32))
                     .font_family(MONO_FONT)
                     .text_color(t.text),
             ),
@@ -8469,7 +8482,7 @@ pub fn collection_scripts_modal(
                                     .bordered(false)
                                     .h(px(130.))
                                     .w_full()
-                                    .text_size(px(11.5))
+                                    .text_size(px(app.code_font_size as f32))
                                     .font_family(MONO_FONT)
                                     .text_color(t.code_fg),
                             ),
@@ -9152,7 +9165,7 @@ fn collection_description_pane(app: &ApilogueApp, t: &Tokens) -> AnyElement {
                             .bordered(false)
                             .h(px(210.))
                             .w_full()
-                            .text_size(px(12.))
+                            .text_size(px(app.code_font_size as f32))
                             .text_color(t.code_fg),
                     ),
                 ),

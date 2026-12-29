@@ -211,6 +211,12 @@
 
 > 非界面产物（AUTO-01 / AUTO-02 / AUTO-03）：CLI Runner `crates/apilogue-cli` 与 CI 模板 `docs/ci-examples/`（GitHub Actions / GitLab CI）无独立 UI 页面，仅命令行与报告文件；详见 README。
 
+### 03f 字体与界面缩放（UX-10，深色 / 亮色 token）
+
+- 外观页「显示与语言」卡：**界面缩放** 4 档分段控件（90% / 100% / 110% / 125%，默认 100%，激活段 `panel_3` 底 + 11.5px 半粗 `text`，未激活 `text_muted` 并 hover `panel_2`）；**代码字号** 步进器（`Min` / 数值 `13 px` 等宽半粗 / `Plus`，10–18 px，到达边界时图标变 `text_faint`），下方 10.5px `text_faint` 提示「作用于请求 / 响应编辑器与 Console · 10–18 px」。交互即改即生效并写入 `state.json`。
+- 外观页主列包在 `appearance-scroll` 纵向滚动容器中；主题卡固定 204px 宽并使用 `flex_wrap` 排列（100% 四卡一行，125% 自动 2×2），预览缩略图宽度跟随卡片（`w_full`）避免重叠。
+- 缩放实现：UI 模块统一从 `scale::px` 取尺寸，按 0.9 / 1.0 / 1.1 / 1.25 倍率整体缩放文字、图标、间距、面板与弹窗；滚动 / 拖拽坐标按倍率换算为设计像素。代码字号同时驱动请求编辑器、脚本 / 描述编辑器、响应代码区、Console 与代码片段预览。
+
 ### 03e 首次启动引导（UX-22，深色 / 亮色 token）
 
 - 首次启动时在默认工作区上方显示 780px 宽圆角模态（`onboarding-backdrop` 半透明遮罩 + `onboarding-panel`，780px 宽、圆角 16、`panel` 底 + `line` 边框，点击遮罩 / 右键 / Esc / × 关闭）。

@@ -10,6 +10,7 @@ use crate::theme::Tokens;
 use crate::ui::*;
 use apilogue_core::SnippetLanguage;
 use gpui_kit::*;
+use crate::scale::px;
 
 pub fn snippet_modal(
     app: &ApilogueApp,
@@ -137,25 +138,29 @@ pub fn snippet_modal(
             pad_left(normal("当前没有可生成的代码", 12., t.text_faint), 12.),
         );
     } else {
+        let code_size = app.code_font_size as f32;
         for (index, line) in app.snippet_code.lines().enumerate() {
             code_col = code_col.child(
                 row()
                     .flex_none()
-                    .min_h(px(20.))
+                    .min_h(px((code_size * 1.55).max(20.)))
                     .gap(px(12.))
                     .items_start()
                     .child(
                         div().w(px(34.)).flex_none().child(mono(
                             (index + 1).to_string(),
-                            10.5,
+                            (code_size - 1.5).max(9.),
                             t.text_faint,
                             FontWeight::NORMAL,
                         )),
                     )
                     .child(
-                        div()
-                            .flex_none()
-                            .child(mono(line.to_string(), 12., t.code_fg, FontWeight::NORMAL)),
+                        div().flex_none().child(mono(
+                            line.to_string(),
+                            code_size,
+                            t.code_fg,
+                            FontWeight::NORMAL,
+                        )),
                     ),
             );
         }

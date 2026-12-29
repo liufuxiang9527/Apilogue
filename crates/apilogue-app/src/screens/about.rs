@@ -9,6 +9,7 @@ use crate::screens::settings_common::{page_head, settings_page};
 use crate::theme::Tokens;
 use crate::ui::*;
 use gpui_kit::*;
+use crate::scale::px;
 
 const LICENSE_ROWS: [(&str, &str); 8] = [
     ("gpui / gpui-kit", "MIT / Apache-2.0"),

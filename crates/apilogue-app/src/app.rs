@@ -26,6 +26,8 @@ use apilogue_storage::{
 use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::*;
+use crate::scale::px;
+use crate::scale::{normalize_code_font_size, normalize_ui_scale};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -1503,6 +1505,11 @@ pub struct ApilogueApp {
     /// UX-22: first-run onboarding guide modal + persisted completion flag.
     pub show_onboarding: bool,
     pub onboarding_completed: bool,
+    /// UX-10: interface zoom percentage (90 / 100 / 110 / 125).
+    pub ui_scale: u32,
+    /// UX-10: global code font size in pixels (10–18), shared by editors,
+    /// response code viewer and consoles.
+    pub code_font_size: u32,
     /// Editable request URL (defaults to `{{base_url}}/{{api_version}}/users`).
     pub url_input: Entity<InputState>,
     /// Editable raw request headers (`Name: value` per line).
@@ -1991,6 +1998,12 @@ impl ApilogueApp {
         let pending_crash_notice = apilogue_storage::take_crash_notice(&data_dir);
         let saved = apilogue_storage::load_state(&data_dir).unwrap_or_default();
         let saved_layout = apilogue_storage::load_layout(&data_dir);
+        let ui_scale = normalize_ui_scale(saved.ui_scale);
+        let code_font_size = normalize_code_font_size(saved.code_font_size);
+        let mut response_view = normalized_response_view(saved.response_view);
+        // UX-10: the global code font size is the single source of truth; keep
+        // the legacy response-view font field in sync for older helpers/tests.
+        response_view.font_size = code_font_size;
 
         // Collections: seed examples on first launch (or when upgrading a state file
         // from before collections existed) and migrate the legacy workspace editor
@@ -3161,6 +3174,8 @@ impl ApilogueApp {
             show_update: start == "update",
             show_onboarding: !onboarding_completed && start.is_empty(),
             onboarding_completed,
+            ui_scale,
+            code_font_size,
             url_input,
             headers_input,
             body_input,
@@ -3243,7 +3258,7 @@ impl ApilogueApp {
             request_tab: RequestTab::Body,
             response_tab: ResponseTab::Body,
             body_mode: BodyMode::Pretty,
-            response_view: normalized_response_view(saved.response_view),
+            response_view,
             show_response_view: false,
             dragging_split: false,
             sidebar_width,
@@ -5171,6 +5186,8 @@ impl ApilogueApp {
     ) {
         self.show_response_view = false;
         self.response_field_menu = None;
+        let x = crate::scale::to_logical(x);
+        let y = crate::scale::to_logical(y);
         self.context_menu = Some(ContextMenuState { target, x, y });
         cx.notify();
     }
@@ -12417,6 +12434,8 @@ impl ApilogueApp {
                 keep_session_variables: self.runner_keep_session_variables,
             },
             response_view: normalized_response_view(self.response_view.clone()),
+            ui_scale: self.ui_scale,
+            code_font_size: self.code_font_size,
             trash: self.trash.clone(),
             snapshots: self.snapshots.clone(),
             cookies: self.cookies.clone(),
@@ -12841,9 +12860,47 @@ impl ApilogueApp {
     }
 
     pub fn set_response_font_size(&mut self, size: u32, cx: &mut Context<Self>) {
-        self.response_view.font_size = size.clamp(10, 18);
+        let size = size.clamp(10, 18);
+        self.code_font_size = size;
+        self.response_view.font_size = size;
         self.persist(cx);
         cx.notify();
+    }
+
+    /// Set the global code font size (10–18 px; UX-10). Applies to request
+    /// editors, script / description editors, response body and consoles.
+    pub fn set_code_font_size(&mut self, size: u32, cx: &mut Context<Self>) {
+        let size = normalize_code_font_size(size);
+        if size != self.code_font_size || self.response_view.font_size != size {
+            self.code_font_size = size;
+            self.response_view.font_size = size;
+            self.persist(cx);
+            cx.notify();
+        }
+    }
+
+    /// Step the global code font size up / down by one pixel (UX-10).
+    pub fn step_code_font_size(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let size = crate::scale::stepped_code_font_size(self.code_font_size, delta);
+        self.set_code_font_size(size, cx);
+    }
+
+    /// Set the interface zoom (90 / 100 / 110 / 125%; UX-10). Takes effect on
+    /// the next render and is persisted to `state.json`.
+    pub fn set_ui_scale(&mut self, percent: u32, cx: &mut Context<Self>) {
+        let scale = normalize_ui_scale(percent);
+        if scale != self.ui_scale {
+            self.ui_scale = scale;
+            self.show_env_menu = false;
+            self.show_tab_menu = false;
+            self.context_menu = None;
+            self.response_field_menu = None;
+            self.show_response_view = false;
+            self.var_completion = None;
+            self.persist(cx);
+            self.push_toast(ToastTone::Info, format!("界面缩放已设为 {scale}%"), cx);
+            cx.notify();
+        }
     }
 
     pub fn set_response_indent_width(&mut self, width: u32, cx: &mut Context<Self>) {
@@ -12854,6 +12911,7 @@ impl ApilogueApp {
 
     pub fn reset_response_view(&mut self, cx: &mut Context<Self>) {
         self.response_view = ResponseViewData::default();
+        self.response_view.font_size = self.code_font_size;
         self.persist(cx);
         cx.notify();
     }
@@ -12881,6 +12939,8 @@ impl ApilogueApp {
         if !self.dragging_split {
             return;
         }
+        let x = crate::scale::to_logical(x);
+        let y = crate::scale::to_logical(y);
         match self.response_view.layout {
             ResponseLayout::Vertical => {
                 let height = ((y - 84.0).round() as i32).clamp(220, 640) as u32;
@@ -12913,6 +12973,7 @@ impl ApilogueApp {
     pub fn begin_sidebar_drag(&mut self, cursor_x: f32, cx: &mut Context<Self>) {
         self.dragging_sidebar = true;
         self.dragging_split = false;
+        let cursor_x = crate::scale::to_logical(cursor_x);
         self.sidebar_drag_grab = (self.sidebar_width as f32 - cursor_x).clamp(0.0, 6.0);
         self.show_response_view = false;
         self.context_menu = None;
@@ -12924,6 +12985,7 @@ impl ApilogueApp {
         if !self.dragging_sidebar {
             return;
         }
+        let x = crate::scale::to_logical(x);
         let width = normalized_sidebar_width((x + self.sidebar_drag_grab).max(0.0).round() as u32);
         if width != self.sidebar_width {
             self.sidebar_width = width;
@@ -13526,8 +13588,10 @@ impl ApilogueApp {
         self.context_menu = None;
         self.show_tab_menu = false;
         self.show_response_view = false;
-        let x = x.clamp(8.0, 1584.0 - 236.0);
-        let y = y.clamp(8.0, 968.0 - 196.0);
+        let x = crate::scale::to_logical(x);
+        let y = crate::scale::to_logical(y);
+        let x = x.clamp(8.0, crate::scale::logical_viewport_width() + 16.0 - 236.0);
+        let y = y.clamp(8.0, crate::scale::logical_viewport_height() - 196.0);
         self.response_field_menu = Some(ResponseFieldMenu {
             x,
             y,
@@ -15095,6 +15159,9 @@ impl ApilogueApp {
 
 impl Render for ApilogueApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // UX-10: publish the interface zoom before building any elements so
+        // every `px(...)` in UI modules scales consistently.
+        crate::scale::set_ui_scale(self.ui_scale);
         let t = self.t();
         let content = self.content(&t, cx);
         let titlebar = self.titlebar(&t, cx);

@@ -11,6 +11,7 @@ use crate::ui::*;
 use apilogue_sync::ConflictPolicy;
 use gpui_kit::component::input::Input;
 use gpui_kit::*;
+use crate::scale::px;
 
 pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;

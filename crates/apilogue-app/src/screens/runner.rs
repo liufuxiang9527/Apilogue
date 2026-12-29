@@ -7,6 +7,7 @@ use crate::ui::*;
 use apilogue_core::Method as CoreMethod;
 use gpui_kit::component::input::Input;
 use gpui_kit::*;
+use crate::scale::px;
 
 pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
@@ -1269,6 +1270,7 @@ fn console_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
             .into_any_element()
     } else {
         let mut lines = col().px(px(14.)).pt(px(8.)).pb(px(10.)).gap(px(1.)).w_full();
+        let code_size = app.code_font_size as f32;
         for entry in &app.runner_logs {
             let (glyph, color) = match entry.kind {
                 RunnerLogKind::Info => ("·", t.text_muted),
@@ -1279,16 +1281,28 @@ fn console_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
             };
             lines = lines.child(
                 row()
-                    .h(px(21.))
+                    .h(px((code_size * 1.6).max(18.)))
                     .gap(px(8.))
-                    .child(mono(entry.time.clone(), 11., t.text_faint, FontWeight::NORMAL))
-                    .child(div().w(px(10.)).child(mono(glyph, 11., color, FontWeight::BOLD)))
+                    .child(mono(
+                        entry.time.clone(),
+                        (code_size - 2.0).max(9.),
+                        t.text_faint,
+                        FontWeight::NORMAL,
+                    ))
+                    .child(
+                        div()
+                            .w(px(10.))
+                            .child(mono(glyph, code_size, color, FontWeight::BOLD)),
+                    )
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.))
                             .overflow_hidden()
-                            .child(mono(entry.message.clone(), 11., color, FontWeight::NORMAL).truncate()),
+                            .child(
+                                mono(entry.message.clone(), code_size, color, FontWeight::NORMAL)
+                                    .truncate(),
+                            ),
                     ),
             );
         }

@@ -8,6 +8,7 @@ use crate::icons::Ic;
 use crate::theme::Tokens;
 use crate::ui::*;
 use gpui_kit::*;
+use crate::scale::px;
 
 pub fn confirm_modal(
     app: &ApilogueApp,

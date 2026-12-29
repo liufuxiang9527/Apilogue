@@ -12,6 +12,7 @@ use crate::theme::Tokens;
 use crate::ui::*;
 use gpui_kit::component::input::Input;
 use gpui_kit::*;
+use crate::scale::px;
 
 const MAX_FIND_PREVIEW: usize = 200;
 

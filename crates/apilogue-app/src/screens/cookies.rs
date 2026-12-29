@@ -11,6 +11,7 @@ use crate::ui::*;
 use apilogue_storage::CookieData;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::*;
+use crate::scale::px;
 
 fn expiry_text(expires_at: Option<i64>) -> String {
     match expires_at {

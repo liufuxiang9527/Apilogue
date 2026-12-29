@@ -6,6 +6,7 @@ use crate::theme::Tokens;
 use crate::ui::*;
 use gpui_kit::component::input::Input;
 use gpui_kit::*;
+use crate::scale::px;
 
 fn body_preview(text: &str, max_chars: usize) -> String {
     let flat: String = text

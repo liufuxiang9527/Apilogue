@@ -799,6 +799,11 @@ pub struct AppStateData {
     /// UX-22: whether the first-run onboarding guide has been completed or
     /// skipped (local only; false on a fresh state so the guide shows once).
     pub onboarding_completed: bool,
+    /// UX-10: interface scale percentage (90 / 100 / 110 / 125, default 100).
+    pub ui_scale: u32,
+    /// UX-10: code font size in pixels (10–18, default 13); applies to the
+    /// request / script / description editors, response viewer and consoles.
+    pub code_font_size: u32,
 }
 
 impl Default for AppStateData {
@@ -848,6 +853,8 @@ impl Default for AppStateData {
             history_redact_sensitive: true,
             mock: MockSettingsData::default(),
             onboarding_completed: false,
+            ui_scale: 100,
+            code_font_size: 13,
         }
     }
 }
@@ -1740,8 +1747,12 @@ mod tests {
         let mut state = sample_state();
         assert!(AppStateData::default().history_redact_sensitive);
         assert!(!AppStateData::default().onboarding_completed);
+        assert_eq!(AppStateData::default().ui_scale, 100);
+        assert_eq!(AppStateData::default().code_font_size, 13);
         state.history_redact_sensitive = false;
         state.onboarding_completed = true;
+        state.ui_scale = 125;
+        state.code_font_size = 15;
         save_state(&dir, &state).unwrap();
         let loaded = load_state(&dir).expect("state should load");
         // schema_version is always refreshed on save.
@@ -1750,6 +1761,8 @@ mod tests {
         assert_eq!(loaded, expected);
         assert!(!loaded.history_redact_sensitive);
         assert!(loaded.onboarding_completed);
+        assert_eq!(loaded.ui_scale, 125);
+        assert_eq!(loaded.code_font_size, 15);
         assert_eq!(loaded.history.len(), 1);
         assert_eq!(loaded.history[0].status, Some(201));
         let snapshot = loaded.history[0].request.as_ref().expect("history request snapshot");

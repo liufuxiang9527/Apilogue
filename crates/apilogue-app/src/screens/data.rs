@@ -10,6 +10,7 @@ use crate::theme::Tokens;
 use crate::ui::*;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::*;
+use crate::scale::px;
 use std::path::Path;
 
 pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {

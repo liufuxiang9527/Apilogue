@@ -5,6 +5,7 @@ use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
 use crate::ui::*;
 use gpui_kit::*;
+use crate::scale::px;
 
 fn nav_label(t: &Tokens, label: &'static str) -> AnyElement {
     div()

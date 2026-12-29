@@ -5,6 +5,7 @@
 
 use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::*;
+use crate::scale::px;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ic {

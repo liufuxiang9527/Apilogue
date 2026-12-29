@@ -1,6 +1,7 @@
 mod app;
 mod docs;
 mod icons;
+mod scale;
 mod screens;
 mod script_snippets;
 mod theme;

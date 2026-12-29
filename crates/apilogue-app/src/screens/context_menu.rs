@@ -5,6 +5,7 @@ use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
 use crate::ui::*;
 use gpui_kit::*;
+use crate::scale::px;
 
 #[derive(Clone, Debug)]
 enum MenuAction {
@@ -261,8 +262,14 @@ pub fn context_menu_overlay(
         return div().into_any_element();
     }
     let height = items.len() as f32 * 31.0 + 12.0;
-    let x = menu.x.min(1584.0 - 220.0).max(4.0);
-    let y = menu.y.min(976.0 - height - 12.0).max(4.0);
+    let x = menu
+        .x
+        .min(crate::scale::logical_viewport_width() + 16.0 - 220.0)
+        .max(4.0);
+    let y = menu
+        .y
+        .min(crate::scale::logical_viewport_height() + 8.0 - height - 12.0)
+        .max(4.0);
 
     let mut panel = col()
         .absolute()

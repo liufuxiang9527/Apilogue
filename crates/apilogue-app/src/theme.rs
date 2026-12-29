@@ -8,6 +8,7 @@
 #![allow(dead_code)]
 
 use gpui_kit::*;
+use crate::scale::px;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::OnceLock;

@@ -11,6 +11,7 @@ use crate::ui::*;
 use apilogue_core::parse_markdown;
 use apilogue_storage::{CollectionData, FolderData, RequestData};
 use gpui_kit::*;
+use crate::scale::px;
 use std::collections::BTreeSet;
 
 fn description_view(t: &Tokens, text: &str, empty_label: &'static str) -> AnyElement {

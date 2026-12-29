@@ -1,4 +1,4 @@
-﻿//! 07 · 外观与语言（主题设置）
+//! 07 · 外观与语言（主题设置）
 
 use crate::app::{ApilogueApp, SettingsTab};
 use crate::icons::{icon, Ic};
@@ -6,6 +6,7 @@ use crate::screens::settings_common::{page_head, settings_page};
 use crate::theme::{tokens, ThemeMode, Tokens};
 use crate::ui::*;
 use gpui_kit::*;
+use crate::scale::px;
 
 pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
@@ -45,21 +46,28 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
             ),
         ))
         .child(
-            row()
+            div()
+                .id("appearance-scroll")
                 .flex_1()
                 .min_h(px(0.))
-                .items_start()
-                .gap(px(14.))
+                .w_full()
+                .overflow_y_scroll()
                 .child(
-                    col()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .gap(px(12.))
-                        .child(theme_card(&t, mode, cx))
-                        .child(display_card(&t))
-                        .child(live_preview_card(&t, mode)),
-                )
-                .child(right_column(&t)),
+                    row()
+                        .items_start()
+                        .gap(px(14.))
+                        .pb(px(8.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(12.))
+                                .child(theme_card(&t, mode, cx))
+                                .child(display_card(app, &t, cx))
+                                .child(live_preview_card(app, &t, mode)),
+                        )
+                        .child(right_column(&t)),
+                ),
         );
 
     settings_page(&t, SettingsTab::Appearance, main.into_any_element(), cx)
@@ -79,7 +87,7 @@ fn bar(width: f32, color: Rgba) -> Div {
 /// A 209x138 skeleton "mini window" painted with a fixed theme's tokens.
 fn mini(p: &Tokens) -> AnyElement {
     col()
-        .w(px(209.))
+        .w_full()
         .h(px(138.))
         .bg(p.bg)
         .pt(px(7.))
@@ -168,8 +176,7 @@ fn mini(p: &Tokens) -> AnyElement {
 fn preview_dark(t: &Tokens) -> AnyElement {
     let p = tokens(ThemeMode::Dark);
     div()
-        .flex_none()
-        .w(px(209.))
+        .w_full()
         .h(px(138.))
         .rounded(px(8.))
         .overflow_hidden()
@@ -182,8 +189,7 @@ fn preview_dark(t: &Tokens) -> AnyElement {
 fn preview_light(t: &Tokens) -> AnyElement {
     let p = tokens(ThemeMode::Light);
     div()
-        .flex_none()
-        .w(px(209.))
+        .w_full()
         .h(px(138.))
         .rounded(px(8.))
         .overflow_hidden()
@@ -197,9 +203,8 @@ fn preview_auto(t: &Tokens) -> AnyElement {
     let dark = tokens(ThemeMode::Dark);
     let light = tokens(ThemeMode::Light);
     div()
-        .flex_none()
         .relative()
-        .w(px(209.))
+        .w_full()
         .h(px(138.))
         .rounded(px(8.))
         .overflow_hidden()
@@ -210,7 +215,7 @@ fn preview_auto(t: &Tokens) -> AnyElement {
                 .absolute()
                 .left(px(0.))
                 .top(px(0.))
-                .w(px(105.))
+                .w(px(93.))
                 .h_full()
                 .overflow_hidden()
                 .child(mini(&dark)),
@@ -218,15 +223,15 @@ fn preview_auto(t: &Tokens) -> AnyElement {
         .child(
             div()
                 .absolute()
-                .left(px(105.))
+                .left(px(93.))
                 .top(px(0.))
-                .w(px(104.))
+                .w(px(92.))
                 .h_full()
                 .overflow_hidden()
                 .child(
                     div()
                         .absolute()
-                        .left(px(-105.))
+                        .left(px(-93.))
                         .top(px(0.))
                         .child(mini(&light)),
                 ),
@@ -259,8 +264,8 @@ fn check_round(t: &Tokens, active: bool) -> Div {
 
 fn tcard_base(t: &Tokens, active: bool) -> Div {
     let base = col()
-        .flex_1()
-        .min_w(px(0.))
+        .flex_none()
+        .w(px(204.))
         .p(px(8.))
         .gap(px(8.))
         .rounded(px(11.))
@@ -326,8 +331,8 @@ fn theme_card(t: &Tokens, mode: ThemeMode, cx: &mut Context<ApilogueApp>) -> Any
         .child(tmeta(&t, "跟随系统", "随系统深浅色切换 · P1", false));
 
     let more_card = col()
-        .flex_1()
-        .min_w(px(0.))
+        .flex_none()
+        .w(px(204.))
         .items_center()
         .justify_center()
         .gap(px(6.))
@@ -373,6 +378,7 @@ fn theme_card(t: &Tokens, mode: ThemeMode, cx: &mut Context<ApilogueApp>) -> Any
         )
         .child(
             row()
+                .flex_wrap()
                 .items_stretch()
                 .gap(px(10.))
                 .px(px(16.))
@@ -411,10 +417,10 @@ fn tile_label(t: &Tokens, ic: Ic, label: &'static str) -> AnyElement {
         .into_any_element()
 }
 
-fn display_card(t: &Tokens) -> AnyElement {
+fn display_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
 
-    let zoom = row()
+    let mut zoom = row()
         .h(px(34.))
         .w(px(300.))
         .p(px(3.))
@@ -422,20 +428,31 @@ fn display_card(t: &Tokens) -> AnyElement {
         .rounded(px(8.))
         .bg(t.input)
         .border_1()
-        .border_color(t.line)
-        .child(row().flex_1().h_full().justify_center().child(normal("90%", 11.5, t.text_muted)))
-        .child(
-            row()
-                .flex_1()
-                .h_full()
-                .justify_center()
-                .rounded(px(6.))
-                .bg(t.panel_3)
-                .child(semibold("100%", 11.5, t.text)),
-        )
-        .child(row().flex_1().h_full().justify_center().child(normal("110%", 11.5, t.text_muted)))
-        .child(row().flex_1().h_full().justify_center().child(normal("125%", 11.5, t.text_muted)));
+        .border_color(t.line);
+    for pct in crate::scale::UI_SCALE_OPTIONS {
+        let active = app.ui_scale == pct;
+        let base = div()
+            .id(SharedString::from(format!("display-scale-{pct}")))
+            .flex_1()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.set_ui_scale(pct, cx)));
+        zoom = zoom.child(if active {
+            base.bg(t.panel_3)
+                .hover(move |s| s.bg(t.panel_3))
+                .child(semibold(format!("{pct}%"), 11.5, t.text))
+        } else {
+            base.hover(move |s| s.bg(t.panel_2))
+                .child(normal(format!("{pct}%"), 11.5, t.text_muted))
+        });
+    }
 
+    let at_min = app.code_font_size <= crate::scale::CODE_FONT_SIZE_MIN;
+    let at_max = app.code_font_size >= crate::scale::CODE_FONT_SIZE_MAX;
     let stepper = row()
         .h(px(34.))
         .rounded(px(8.))
@@ -445,12 +462,20 @@ fn display_card(t: &Tokens) -> AnyElement {
         .overflow_hidden()
         .child(
             div()
+                .id("display-font-dec")
                 .w(px(30.))
                 .h_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon(Ic::Min, t.text_muted, 12.)),
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.panel_2))
+                .on_click(cx.listener(|this, _, _, cx| this.step_code_font_size(-1, cx)))
+                .child(icon(
+                    Ic::Min,
+                    if at_min { t.text_faint } else { t.text_muted },
+                    12.,
+                )),
         )
         .child(
             div()
@@ -462,16 +487,29 @@ fn display_card(t: &Tokens) -> AnyElement {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(mono("13 px", 12., t.text, FontWeight::SEMIBOLD)),
+                .child(mono(
+                    format!("{} px", app.code_font_size),
+                    12.,
+                    t.text,
+                    FontWeight::SEMIBOLD,
+                )),
         )
         .child(
             div()
+                .id("display-font-inc")
                 .w(px(30.))
                 .h_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon(Ic::Plus, t.text_muted, 12.)),
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.panel_2))
+                .on_click(cx.listener(|this, _, _, cx| this.step_code_font_size(1, cx)))
+                .child(icon(
+                    Ic::Plus,
+                    if at_max { t.text_faint } else { t.text_muted },
+                    12.,
+                )),
         );
 
     let select = |label: &'static str, mono_font: bool| -> Div {
@@ -531,7 +569,11 @@ fn display_card(t: &Tokens) -> AnyElement {
                                 .gap(px(6.))
                                 .child(tile_label(&t, Ic::Terminal, "代码字号"))
                                 .child(stepper)
-                                .child(normal("作用于请求 / 响应编辑器与 Console", 10.5, t.text_faint)),
+                                .child(normal(
+                                    "作用于请求 / 响应编辑器与 Console · 10–18 px",
+                                    10.5,
+                                    t.text_faint,
+                                )),
                         ),
                 )
                 .child(
@@ -562,8 +604,9 @@ fn display_card(t: &Tokens) -> AnyElement {
 
 /* ----------------------------- live preview ----------------------------- */
 
-fn live_preview_card(t: &Tokens, mode: ThemeMode) -> AnyElement {
+fn live_preview_card(app: &ApilogueApp, t: &Tokens, mode: ThemeMode) -> AnyElement {
     let t = *t;
+    let code_size = app.code_font_size as f32;
 
     let code = col()
         .flex_1()
@@ -575,34 +618,34 @@ fn live_preview_card(t: &Tokens, mode: ThemeMode) -> AnyElement {
         .px(px(12.))
         .py(px(9.))
         .gap(px(0.))
-        .child(mono("{", 11.5, t.syn_punc, FontWeight::NORMAL))
+        .child(mono("{", code_size, t.syn_punc, FontWeight::NORMAL))
         .child(
             row()
                 .pl(px(12.))
-                .child(mono("\"status\"", 11.5, t.syn_key, FontWeight::NORMAL))
-                .child(mono(":", 11.5, t.syn_punc, FontWeight::NORMAL))
+                .child(mono("\"status\"", code_size, t.syn_key, FontWeight::NORMAL))
+                .child(mono(":", code_size, t.syn_punc, FontWeight::NORMAL))
                 .child(spacer(4., 0.))
-                .child(mono("\"active\"", 11.5, t.syn_str, FontWeight::NORMAL))
-                .child(mono(",", 11.5, t.syn_punc, FontWeight::NORMAL)),
+                .child(mono("\"active\"", code_size, t.syn_str, FontWeight::NORMAL))
+                .child(mono(",", code_size, t.syn_punc, FontWeight::NORMAL)),
         )
         .child(
             row()
                 .pl(px(12.))
-                .child(mono("\"count\"", 11.5, t.syn_key, FontWeight::NORMAL))
-                .child(mono(":", 11.5, t.syn_punc, FontWeight::NORMAL))
+                .child(mono("\"count\"", code_size, t.syn_key, FontWeight::NORMAL))
+                .child(mono(":", code_size, t.syn_punc, FontWeight::NORMAL))
                 .child(spacer(4., 0.))
-                .child(mono("42", 11.5, t.syn_num, FontWeight::NORMAL))
-                .child(mono(",", 11.5, t.syn_punc, FontWeight::NORMAL)),
+                .child(mono("42", code_size, t.syn_num, FontWeight::NORMAL))
+                .child(mono(",", code_size, t.syn_punc, FontWeight::NORMAL)),
         )
         .child(
             row()
                 .pl(px(12.))
-                .child(mono("\"verified\"", 11.5, t.syn_key, FontWeight::NORMAL))
-                .child(mono(":", 11.5, t.syn_punc, FontWeight::NORMAL))
+                .child(mono("\"verified\"", code_size, t.syn_key, FontWeight::NORMAL))
+                .child(mono(":", code_size, t.syn_punc, FontWeight::NORMAL))
                 .child(spacer(4., 0.))
-                .child(mono("true", 11.5, t.syn_bool, FontWeight::NORMAL)),
+                .child(mono("true", code_size, t.syn_bool, FontWeight::NORMAL)),
         )
-        .child(mono("}", 11.5, t.syn_punc, FontWeight::NORMAL));
+        .child(mono("}", code_size, t.syn_punc, FontWeight::NORMAL));
 
     let controls = col()
         .flex_1()

@@ -10,6 +10,7 @@ use crate::theme::Tokens;
 use crate::ui::*;
 use apilogue_core::human_size;
 use gpui_kit::*;
+use crate::scale::px;
 
 fn snippet(text: &str, max_chars: usize) -> String {
     text.chars()

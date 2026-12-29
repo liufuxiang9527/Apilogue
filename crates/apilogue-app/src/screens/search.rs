@@ -12,6 +12,7 @@ use apilogue_core::Method as CoreMethod;
 use crate::app::search_workspace;
 use gpui_kit::component::input::Input;
 use gpui_kit::*;
+use crate::scale::px;
 
 fn result_icon(t: &Tokens, kind: SearchKind, method: Option<&str>) -> AnyElement {
     match kind {

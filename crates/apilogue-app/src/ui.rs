@@ -5,6 +5,7 @@
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
 use gpui_kit::*;
+use crate::scale::px;
 
 pub const UI_FONT: &str = "Microsoft YaHei UI";
 pub const MONO_FONT: &str = "Consolas";
