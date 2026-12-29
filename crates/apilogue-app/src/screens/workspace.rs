@@ -8,7 +8,7 @@ use crate::app::{
     request_matches_filter, response_search_analysis, ApilogueApp,
     AuthKind, AuthLocation, BodyMode, CollectionModalTab, ContextMenuTarget, DragItem,
     DuplicateSendPolicy,
-    MainScreen, RESPONSE_CHARSET_OPTIONS, PendingAction, RenameTarget, RequestBodyKind,
+    MainScreen, OAuthFlowKind, OAuthFlowTarget, RESPONSE_CHARSET_OPTIONS, PendingAction, RenameTarget, RequestBodyKind,
     RequestHttpVersion, RequestTab, ResponseFieldCopy, ResponseState, ResponseTab,
     SNAPSHOT_MAX_BODY_CHARS, ScriptTarget, SettingsTab, SidebarTab, SyncStatus, UnsavedChoice,
     VariableReferenceInfo, View, variable_counts,
@@ -4519,6 +4519,94 @@ fn auth_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                 .child(
                     row()
                         .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "授权端点 URL（授权码流程）"))
+                                .child(form_input(&app.oauth_authorization_url_input, &t, true)),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "设备授权端点 URL（设备码流程）"))
+                                .child(form_input(
+                                    &app.oauth_device_authorization_url_input,
+                                    &t,
+                                    true,
+                                )),
+                        ),
+                )
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .w(px(210.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "回调端口（授权码流程）"))
+                                .child(form_input(&app.oauth_redirect_port_input, &t, false)),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "交互式授权流程（REQ-29）"))
+                                .child(
+                                    row()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap(px(8.))
+                                        .child(
+                                            button(
+                                                &t,
+                                                BtnKind::Secondary,
+                                                Some(Ic::Link),
+                                                "授权码流程…",
+                                                30.,
+                                                true,
+                                            )
+                                            .id("req-oauth-authcode-open")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_oauth_flow(
+                                                    OAuthFlowKind::AuthorizationCode,
+                                                    OAuthFlowTarget::Request,
+                                                    window,
+                                                    cx,
+                                                )
+                                            })),
+                                        )
+                                        .child(
+                                            button(
+                                                &t,
+                                                BtnKind::Secondary,
+                                                Some(Ic::Globe),
+                                                "设备码流程…",
+                                                30.,
+                                                true,
+                                            )
+                                            .id("req-oauth-device-open")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_oauth_flow(
+                                                    OAuthFlowKind::DeviceCode,
+                                                    OAuthFlowTarget::Request,
+                                                    window,
+                                                    cx,
+                                                )
+                                            })),
+                                        ),
+                                ),
+                        ),
+                )
+                .child(
+                    row()
+                        .items_start()
                         .gap(px(10.))
                         .px(px(12.))
                         .py(px(10.))
@@ -4570,7 +4658,7 @@ fn auth_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                 )
                 .child(hint_text(
                     &t,
-                    "支持 {{变量}}；有刷新令牌且访问令牌为空 / 过期时使用 refresh_token 授权，否则使用 client_credentials；发送请求时发现访问令牌为空或将在 30 秒内过期会自动刷新；若 Headers 中已包含 Authorization 则跳过授权配置并提示。",
+                    "支持 {{变量}}；有刷新令牌且访问令牌为空 / 过期时使用 refresh_token 授权，否则使用 client_credentials；发送请求时发现访问令牌为空或将在 30 秒内过期会自动刷新（刷新失败会给出重新授权提示）；若 Headers 中已包含 Authorization 则跳过授权配置并提示。授权码流程在本机 127.0.0.1 临时回调监听（端口被占用自动换下一个），浏览器打不开时可手动粘贴回调 URL / 授权码；设备码流程无需本地回调端口。",
                 ));
             if let Some((ok, msg)) = &app.oauth_feedback {
                 let fg = if *ok { t.ok_text } else { t.danger_text };
@@ -9710,6 +9798,102 @@ fn collection_auth_pane(
                 .child(
                     row()
                         .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "授权端点 URL（授权码流程）"))
+                                .child(form_input(
+                                    &app.collection_oauth_authorization_url_input,
+                                    &t,
+                                    true,
+                                )),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "设备授权端点 URL（设备码流程）"))
+                                .child(form_input(
+                                    &app.collection_oauth_device_authorization_url_input,
+                                    &t,
+                                    true,
+                                )),
+                        ),
+                )
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .w(px(210.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "回调端口（授权码流程）"))
+                                .child(form_input(
+                                    &app.collection_oauth_redirect_port_input,
+                                    &t,
+                                    false,
+                                )),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "交互式授权流程（REQ-29）"))
+                                .child(
+                                    row()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap(px(8.))
+                                        .child(
+                                            button(
+                                                &t,
+                                                BtnKind::Secondary,
+                                                Some(Ic::Link),
+                                                "授权码流程…",
+                                                30.,
+                                                true,
+                                            )
+                                            .id("cauth-oauth-authcode-open")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_oauth_flow(
+                                                    OAuthFlowKind::AuthorizationCode,
+                                                    OAuthFlowTarget::Collection,
+                                                    window,
+                                                    cx,
+                                                )
+                                            })),
+                                        )
+                                        .child(
+                                            button(
+                                                &t,
+                                                BtnKind::Secondary,
+                                                Some(Ic::Globe),
+                                                "设备码流程…",
+                                                30.,
+                                                true,
+                                            )
+                                            .id("cauth-oauth-device-open")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_oauth_flow(
+                                                    OAuthFlowKind::DeviceCode,
+                                                    OAuthFlowTarget::Collection,
+                                                    window,
+                                                    cx,
+                                                )
+                                            })),
+                                        ),
+                                ),
+                        ),
+                )
+                .child(
+                    row()
+                        .items_start()
                         .gap(px(10.))
                         .px(px(12.))
                         .py(px(10.))
@@ -9761,7 +9945,7 @@ fn collection_auth_pane(
                 )
                 .child(hint_text(
                     &t,
-                    "继承集合授权的请求（以及集合运行器）发送时会使用缓存的 OAuth2 访问令牌；令牌为空或过期时，请求发送前自动刷新（提前 30 秒）；集合变量可在 Token URL / Client ID / Scope 中引用。",
+                    "继承集合授权的请求（以及集合运行器）发送时会使用缓存的 OAuth2 访问令牌；令牌为空或过期时，请求发送前自动刷新（提前 30 秒，刷新失败会提示重新授权）；集合变量可在 Token URL / Client ID / Scope 中引用。授权码流程使用本机 127.0.0.1 临时回调（端口被占用自动换下一个），支持手动粘贴回调 URL / 授权码；设备码流程无需本地回调端口。",
                 ));
             if let Some((ok, msg)) = &app.oauth_feedback {
                 let fg = if *ok { t.ok_text } else { t.danger_text };

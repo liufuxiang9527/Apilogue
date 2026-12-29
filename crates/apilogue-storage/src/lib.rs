@@ -701,6 +701,12 @@ pub struct AuthData {
     pub oauth_refresh_token: String,
     /// Unix milliseconds when the cached access token expires (0 = no expiry).
     pub oauth_expires_at_ms: u64,
+    /// REQ-29 OAuth 2.0 authorization endpoint (authorization-code flow).
+    pub oauth_authorization_url: String,
+    /// REQ-29 OAuth 2.0 device authorization endpoint (device-code flow).
+    pub oauth_device_authorization_url: String,
+    /// REQ-29 loopback redirect port (0 = default 53682; auto-increments when busy).
+    pub oauth_redirect_port: u32,
 }
 
 impl Default for AuthData {
@@ -720,6 +726,9 @@ impl Default for AuthData {
             oauth_access_token: String::new(),
             oauth_refresh_token: String::new(),
             oauth_expires_at_ms: 0,
+            oauth_authorization_url: String::new(),
+            oauth_device_authorization_url: String::new(),
+            oauth_redirect_port: 0,
         }
     }
 }

@@ -45,8 +45,13 @@ pub use har::{looks_like_har, parse_har_document};
 pub use markdown::{parse_inline, parse_markdown, InlineSpan, MarkdownBlock};
 pub use model::{guess_content_type, human_size, Body, FormField, KeyValue, Method, RequestSpec};
 pub use oauth::{
-    build_oauth_token_request, oauth_token_needs_refresh, parse_oauth_token_response,
-    OAuthTokenData, OAuthTokenRequest,
+    build_oauth_authorization_code_token_request, build_oauth_authorization_url,
+    build_oauth_device_authorization_request, build_oauth_device_token_request,
+    build_oauth_token_request, classify_oauth_device_token_response, oauth_random_state,
+    oauth_redirect_uri, oauth_token_needs_refresh, parse_oauth_callback_input,
+    parse_oauth_device_authorization_response, parse_oauth_token_response,
+    resolve_oauth_redirect_port, OAuthDeviceAuthorization, OAuthDeviceTokenPoll, OAuthTokenData,
+    OAuthTokenRequest, OAUTH_DEFAULT_REDIRECT_PORT, OAUTH_DEVICE_CODE_GRANT_TYPE,
 };
 pub use openapi::parse_openapi_document;
 pub use paste::{

@@ -3,6 +3,7 @@ mod docs;
 mod fonts;
 mod icons;
 mod launch;
+mod oauth_flow;
 mod scale;
 mod screens;
 mod script_snippets;

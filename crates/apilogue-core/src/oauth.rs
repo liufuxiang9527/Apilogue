@@ -202,9 +202,619 @@ pub fn parse_oauth_token_response(
     })
 }
 
+/* --------------- REQ-29: authorization-code / device-code boundaries --------------- */
+
+/// Default loopback redirect port used by the authorization-code flow.
+pub const OAUTH_DEFAULT_REDIRECT_PORT: u16 = 53682;
+/// RFC 8628 device-code grant type.
+pub const OAUTH_DEVICE_CODE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
+
+/// Normalize a user-entered loopback redirect port (0 / empty -> 53682).
+pub fn resolve_oauth_redirect_port(port: u32) -> Result<u16, String> {
+    if port == 0 {
+        return Ok(OAUTH_DEFAULT_REDIRECT_PORT);
+    }
+    if !(1024..=65535).contains(&port) {
+        return Err(format!(
+            "OAuth 回调端口需在 1024–65535 之间（当前 {port}）；留空使用默认 {OAUTH_DEFAULT_REDIRECT_PORT}"
+        ));
+    }
+    Ok(port as u16)
+}
+
+/// Loopback redirect URI for a bound callback port.
+pub fn oauth_redirect_uri(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/callback")
+}
+
+/// Generate an unpredictable-enough `state` value for local CSRF protection.
+pub fn oauth_random_state() -> String {
+    use std::hash::{Hash, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut out = String::new();
+    for salt in 0u64..2 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (now, seq, std::process::id(), salt).hash(&mut hasher);
+        out.push_str(&format!("{:016x}", hasher.finish()));
+    }
+    out
+}
+
+fn validate_oauth_endpoint(url: &str, label: &str) -> Result<String, String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(format!("{label} URL 不能为空"));
+    }
+    let parsed = url::Url::parse(url).map_err(|err| format!("{label} URL 无效：{err}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "{label} 仅支持 http / https，不支持 `{}`",
+            parsed.scheme()
+        ));
+    }
+    if parsed.host_str().unwrap_or("").is_empty() {
+        return Err(format!("{label} URL 缺少主机名"));
+    }
+    Ok(url.to_string())
+}
+
+fn build_oauth_form_request(
+    url: &str,
+    label: &str,
+    grant_type: &str,
+    form: Vec<(String, String)>,
+) -> Result<OAuthTokenRequest, String> {
+    let url = validate_oauth_endpoint(url, label)?;
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    for (key, value) in &form {
+        serializer.append_pair(key, value);
+    }
+    Ok(OAuthTokenRequest {
+        url,
+        grant_type: grant_type.to_string(),
+        body: serializer.finish(),
+        form,
+    })
+}
+
+/// Build the browser authorization URL (`response_type=code`) for the
+/// authorization-code flow (REQ-29).
+pub fn build_oauth_authorization_url(
+    authorization_url: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    scope: &str,
+    state: &str,
+) -> Result<String, String> {
+    let base = validate_oauth_endpoint(authorization_url, "OAuth 授权端点")?;
+    let client_id = client_id.trim();
+    if client_id.is_empty() {
+        return Err("OAuth2 客户端 ID 不能为空".into());
+    }
+    let redirect_uri = redirect_uri.trim();
+    if redirect_uri.is_empty() {
+        return Err("OAuth 回调地址不能为空".into());
+    }
+    let state = state.trim();
+    if state.is_empty() {
+        return Err("OAuth state 不能为空".into());
+    }
+    let mut url = url::Url::parse(&base)
+        .map_err(|err| format!("OAuth 授权端点 URL 无效：{err}"))?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair("response_type", "code");
+        pairs.append_pair("client_id", client_id);
+        pairs.append_pair("redirect_uri", redirect_uri);
+        pairs.append_pair("state", state);
+        let scope = scope.trim();
+        if !scope.is_empty() {
+            pairs.append_pair("scope", scope);
+        }
+    }
+    Ok(url.to_string())
+}
+
+/// REQ-29: parse a pasted callback URL / query string / bare authorization
+/// code. When the input contains `state` and `expected_state` is known it
+/// must match (CSRF protection); provider `error` parameters are surfaced
+/// with a readable Chinese message.
+pub fn parse_oauth_callback_input(
+    input: &str,
+    expected_state: Option<&str>,
+) -> Result<String, String> {
+    let raw = input.trim();
+    if raw.is_empty() {
+        return Err("请粘贴回调 URL 或授权码（不能为空）".into());
+    }
+    let looks_like_url = raw.starts_with("http://") || raw.starts_with("https://");
+    let looks_like_relative_query = raw.starts_with('/') && raw.contains('?');
+    let looks_like_query = raw.starts_with('?')
+        || looks_like_relative_query
+        || raw.starts_with("code=")
+        || raw.starts_with("error=")
+        || raw.contains("&code=")
+        || raw.contains("&error=");
+    if looks_like_url || looks_like_query {
+        let pairs: Vec<(String, String)> = if looks_like_url {
+            let url = url::Url::parse(raw).map_err(|err| format!("回调 URL 无效：{err}"))?;
+            url.query_pairs().into_owned().collect()
+        } else {
+            let query = raw
+                .split_once('?')
+                .map(|(_, query)| query)
+                .unwrap_or(raw);
+            url::form_urlencoded::parse(query.as_bytes())
+                .into_owned()
+                .collect()
+        };
+        let find = |key: &str| {
+            pairs
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let error = find("error");
+        if !error.is_empty() {
+            let desc = find("error_description");
+            return Err(if desc.is_empty() {
+                format!("OAuth 授权失败：{error}")
+            } else {
+                format!("OAuth 授权失败：{error}（{desc}）")
+            });
+        }
+        let state = find("state");
+        if let Some(expected) = expected_state.map(str::trim).filter(|s| !s.is_empty()) {
+            if !state.is_empty() && state != expected {
+                return Err(
+                    "OAuth state 校验失败：回调中的 state 与本次授权不一致，请重新发起授权".into(),
+                );
+            }
+        }
+        let code = find("code");
+        if code.trim().is_empty() {
+            return Err(
+                "回调 URL 中缺少 code 参数：请确认粘贴的是授权完成后的完整回调地址".into(),
+            );
+        }
+        return Ok(code);
+    }
+    if raw.chars().any(|c| c.is_whitespace()) {
+        return Err("授权码不能包含空白字符；请粘贴完整回调 URL 或纯授权码".into());
+    }
+    Ok(raw.to_string())
+}
+
+/// Build the `authorization_code` token request (REQ-29).
+pub fn build_oauth_authorization_code_token_request(
+    token_url: &str,
+    client_id: &str,
+    client_secret: &str,
+    code: &str,
+    redirect_uri: &str,
+) -> Result<OAuthTokenRequest, String> {
+    let client_id = client_id.trim();
+    if client_id.is_empty() {
+        return Err("OAuth2 客户端 ID 不能为空".into());
+    }
+    let code = code.trim();
+    if code.is_empty() {
+        return Err("授权码不能为空".into());
+    }
+    let redirect_uri = redirect_uri.trim();
+    if redirect_uri.is_empty() {
+        return Err("OAuth 回调地址不能为空".into());
+    }
+    let mut form = vec![
+        ("grant_type".to_string(), "authorization_code".to_string()),
+        ("code".to_string(), code.to_string()),
+        ("redirect_uri".to_string(), redirect_uri.to_string()),
+        ("client_id".to_string(), client_id.to_string()),
+    ];
+    let client_secret = client_secret.trim();
+    if !client_secret.is_empty() {
+        form.push(("client_secret".into(), client_secret.to_string()));
+    }
+    build_oauth_form_request(token_url, "OAuth2 Token 端点", "authorization_code", form)
+}
+
+/// Build the RFC 8628 device-authorization request (REQ-29).
+pub fn build_oauth_device_authorization_request(
+    device_authorization_url: &str,
+    client_id: &str,
+    scope: &str,
+) -> Result<OAuthTokenRequest, String> {
+    let client_id = client_id.trim();
+    if client_id.is_empty() {
+        return Err("OAuth2 客户端 ID 不能为空".into());
+    }
+    let mut form = vec![("client_id".to_string(), client_id.to_string())];
+    let scope = scope.trim();
+    if !scope.is_empty() {
+        form.push(("scope".into(), scope.to_string()));
+    }
+    build_oauth_form_request(
+        device_authorization_url,
+        "OAuth2 设备授权端点",
+        "device_authorization",
+        form,
+    )
+}
+
+/// Build the device-code token polling request (REQ-29).
+pub fn build_oauth_device_token_request(
+    token_url: &str,
+    client_id: &str,
+    client_secret: &str,
+    device_code: &str,
+) -> Result<OAuthTokenRequest, String> {
+    let client_id = client_id.trim();
+    if client_id.is_empty() {
+        return Err("OAuth2 客户端 ID 不能为空".into());
+    }
+    let device_code = device_code.trim();
+    if device_code.is_empty() {
+        return Err("设备码（device_code）不能为空".into());
+    }
+    let mut form = vec![
+        (
+            "grant_type".to_string(),
+            OAUTH_DEVICE_CODE_GRANT_TYPE.to_string(),
+        ),
+        ("device_code".to_string(), device_code.to_string()),
+        ("client_id".to_string(), client_id.to_string()),
+    ];
+    let client_secret = client_secret.trim();
+    if !client_secret.is_empty() {
+        form.push(("client_secret".into(), client_secret.to_string()));
+    }
+    build_oauth_form_request(token_url, "OAuth2 Token 端点", OAUTH_DEVICE_CODE_GRANT_TYPE, form)
+}
+
+/// Parsed RFC 8628 device-authorization response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OAuthDeviceAuthorization {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub verification_uri_complete: Option<String>,
+    pub expires_in: u64,
+    pub interval_secs: u64,
+}
+
+fn json_u64_field(map: &serde_json::Map<String, Value>, key: &str) -> Option<u64> {
+    match map.get(key) {
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .or_else(|| number.as_f64().filter(|v| *v > 0.0).map(|v| v as u64)),
+        Some(Value::String(text)) => text.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+/// Parse the device-authorization endpoint response (REQ-29).
+pub fn parse_oauth_device_authorization_response(
+    status: u16,
+    body: &str,
+) -> Result<OAuthDeviceAuthorization, String> {
+    let json: Option<Value> = if body.trim().is_empty() {
+        None
+    } else {
+        serde_json::from_str::<Value>(body).ok()
+    };
+    if !(200..300).contains(&status) {
+        if let Some(Value::Object(map)) = &json {
+            let error = map.get("error").and_then(|v| v.as_str()).unwrap_or("");
+            let desc = map
+                .get("error_description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !error.is_empty() || !desc.is_empty() {
+                let detail = match (error.is_empty(), desc.is_empty()) {
+                    (false, false) => format!("{error}（{desc}）"),
+                    (false, true) => error.to_string(),
+                    (true, false) => desc.to_string(),
+                    _ => String::new(),
+                };
+                return Err(format!("OAuth2 设备授权端点返回 HTTP {status}：{detail}"));
+            }
+        }
+        return Err(format!(
+            "OAuth2 设备授权端点返回 HTTP {status}：{}",
+            snippet(body)
+        ));
+    }
+    let Some(Value::Object(map)) = json else {
+        return Err(format!(
+            "OAuth2 设备授权响应不是有效 JSON 对象：{}",
+            snippet(body)
+        ));
+    };
+    let text = |key: &str| {
+        map.get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string()
+    };
+    let device_code = text("device_code");
+    let user_code = text("user_code");
+    let verification_uri = text("verification_uri");
+    if device_code.is_empty() {
+        return Err("OAuth2 设备授权响应缺少 device_code".into());
+    }
+    if user_code.is_empty() {
+        return Err("OAuth2 设备授权响应缺少 user_code".into());
+    }
+    if verification_uri.is_empty() {
+        return Err("OAuth2 设备授权响应缺少 verification_uri".into());
+    }
+    let verification_uri_complete = map
+        .get("verification_uri_complete")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let expires_in = json_u64_field(&map, "expires_in")
+        .filter(|v| *v > 0)
+        .unwrap_or(900);
+    let interval_secs = json_u64_field(&map, "interval")
+        .filter(|v| *v > 0)
+        .unwrap_or(5)
+        .clamp(1, 60);
+    Ok(OAuthDeviceAuthorization {
+        device_code,
+        user_code,
+        verification_uri,
+        verification_uri_complete,
+        expires_in,
+        interval_secs,
+    })
+}
+
+/// Classification of a device-code token polling response (REQ-29).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OAuthDeviceTokenPoll {
+    Pending,
+    SlowDown,
+    Token(OAuthTokenData),
+    Denied,
+    Expired,
+    Failed(String),
+}
+
+/// Classify the token endpoint response while polling for a device code.
+pub fn classify_oauth_device_token_response(
+    status: u16,
+    body: &str,
+    now_ms: u64,
+) -> OAuthDeviceTokenPoll {
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(body) {
+        if let Some(error) = map
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            return match error {
+                "authorization_pending" => OAuthDeviceTokenPoll::Pending,
+                "slow_down" => OAuthDeviceTokenPoll::SlowDown,
+                "access_denied" => OAuthDeviceTokenPoll::Denied,
+                "expired_token" => OAuthDeviceTokenPoll::Expired,
+                other => {
+                    let desc = map
+                        .get("error_description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    OAuthDeviceTokenPoll::Failed(if desc.is_empty() {
+                        format!("设备码轮询失败：{other}")
+                    } else {
+                        format!("设备码轮询失败：{other}（{desc}）")
+                    })
+                }
+            };
+        }
+    }
+    match parse_oauth_token_response(status, body, now_ms) {
+        Ok(data) => OAuthDeviceTokenPoll::Token(data),
+        Err(err) => OAuthDeviceTokenPoll::Failed(err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oauth_authorization_code_and_device_flow_helpers() {
+        // Redirect port normalization + redirect URI.
+        assert_eq!(resolve_oauth_redirect_port(0), Ok(OAUTH_DEFAULT_REDIRECT_PORT));
+        assert_eq!(resolve_oauth_redirect_port(8080), Ok(8080));
+        assert!(resolve_oauth_redirect_port(80).is_err());
+        assert_eq!(oauth_redirect_uri(53682), "http://127.0.0.1:53682/callback");
+        let state_a = oauth_random_state();
+        let state_b = oauth_random_state();
+        assert_eq!(state_a.len(), 32);
+        assert_ne!(state_a, state_b);
+
+        // Authorization URL keeps existing query params and encodes values.
+        let url = build_oauth_authorization_url(
+            "https://auth.example.com/authorize?prompt=consent",
+            "client 1",
+            "http://127.0.0.1:53682/callback",
+            "read profile",
+            "state-123",
+        )
+        .unwrap();
+        assert!(url.starts_with("https://auth.example.com/authorize?prompt=consent&"));
+        assert!(url.contains("response_type=code"));
+        assert!(url.contains("client_id=client+1"));
+        assert!(url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A53682%2Fcallback"));
+        assert!(url.contains("state=state-123"));
+        assert!(url.contains("scope=read+profile"));
+        assert!(build_oauth_authorization_url("ftp://x/authorize", "c", "r", "", "s").is_err());
+        assert!(build_oauth_authorization_url("https://a/authorize", "", "r", "", "s").is_err());
+
+        // Callback parsing: full URL, query string, bare code, state mismatch, error.
+        assert_eq!(
+            parse_oauth_callback_input(
+                "http://127.0.0.1:53682/callback?code=abc123&state=state-123",
+                Some("state-123")
+            ),
+            Ok("abc123".into())
+        );
+        assert_eq!(
+            parse_oauth_callback_input("?code=xyz&state=s1", Some("s1")),
+            Ok("xyz".into())
+        );
+        assert_eq!(parse_oauth_callback_input("bare-code", Some("s1")), Ok("bare-code".into()));
+        let mismatch = parse_oauth_callback_input(
+            "http://127.0.0.1:53682/callback?code=abc&state=wrong",
+            Some("state-123"),
+        )
+        .unwrap_err();
+        assert!(mismatch.contains("state 校验失败"));
+        let denied = parse_oauth_callback_input(
+            "http://127.0.0.1:53682/callback?error=access_denied&error_description=user+denied",
+            Some("state-123"),
+        )
+        .unwrap_err();
+        assert!(denied.contains("access_denied"));
+        assert!(denied.contains("user denied"));
+        assert!(parse_oauth_callback_input(
+            "http://127.0.0.1:53682/callback?state=s1",
+            Some("s1")
+        )
+        .unwrap_err()
+        .contains("缺少 code"));
+        assert!(parse_oauth_callback_input("  ", None).is_err());
+        assert!(parse_oauth_callback_input("has space", None).is_err());
+
+        // Authorization-code token request (authorization_code grant).
+        let req = build_oauth_authorization_code_token_request(
+            "https://auth.example.com/token",
+            "client-1",
+            "s3cr3t",
+            "abc123",
+            "http://127.0.0.1:53682/callback",
+        )
+        .unwrap();
+        assert_eq!(req.grant_type, "authorization_code");
+        assert_eq!(
+            req.form,
+            vec![
+                ("grant_type".into(), "authorization_code".into()),
+                ("code".into(), "abc123".into()),
+                (
+                    "redirect_uri".into(),
+                    "http://127.0.0.1:53682/callback".into()
+                ),
+                ("client_id".into(), "client-1".into()),
+                ("client_secret".into(), "s3cr3t".into()),
+            ]
+        );
+        assert!(req.body.contains("grant_type=authorization_code"));
+        assert!(build_oauth_authorization_code_token_request(
+            "https://a/token", "c", "", "code", ""
+        )
+        .is_err());
+
+        // Device authorization request + response parsing.
+        let device_req = build_oauth_device_authorization_request(
+            "https://auth.example.com/device",
+            "client-1",
+            "read profile",
+        )
+        .unwrap();
+        assert_eq!(
+            device_req.form,
+            vec![
+                ("client_id".into(), "client-1".into()),
+                ("scope".into(), "read profile".into()),
+            ]
+        );
+        let device = parse_oauth_device_authorization_response(
+            200,
+            r#"{"device_code":"dev-1","user_code":"ABCD-1234","verification_uri":"https://auth.example.com/device","expires_in":600,"interval":5}"#,
+        )
+        .unwrap();
+        assert_eq!(device.device_code, "dev-1");
+        assert_eq!(device.user_code, "ABCD-1234");
+        assert_eq!(device.verification_uri, "https://auth.example.com/device");
+        assert_eq!(device.expires_in, 600);
+        assert_eq!(device.interval_secs, 5);
+        let defaults = parse_oauth_device_authorization_response(
+            200,
+            r#"{"device_code":"d","user_code":"U","verification_uri":"https://a/d"}"#,
+        )
+        .unwrap();
+        assert_eq!(defaults.expires_in, 900);
+        assert_eq!(defaults.interval_secs, 5);
+        assert!(parse_oauth_device_authorization_response(
+            400,
+            r#"{"error":"invalid_client","error_description":"bad client"}"#
+        )
+        .unwrap_err()
+        .contains("invalid_client"));
+        assert!(parse_oauth_device_authorization_response(200, r#"{"user_code":"U"}"#)
+            .unwrap_err()
+            .contains("device_code"));
+
+        // Device token polling request + response classification.
+        let poll_req = build_oauth_device_token_request(
+            "https://auth.example.com/token",
+            "client-1",
+            "",
+            "dev-1",
+        )
+        .unwrap();
+        assert_eq!(poll_req.grant_type, OAUTH_DEVICE_CODE_GRANT_TYPE);
+        assert!(poll_req.body.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"));
+        assert!(poll_req.body.contains("device_code=dev-1"));
+        assert_eq!(
+            classify_oauth_device_token_response(
+                400,
+                r#"{"error":"authorization_pending"}"#,
+                1_000
+            ),
+            OAuthDeviceTokenPoll::Pending
+        );
+        assert_eq!(
+            classify_oauth_device_token_response(400, r#"{"error":"slow_down"}"#, 1_000),
+            OAuthDeviceTokenPoll::SlowDown
+        );
+        assert_eq!(
+            classify_oauth_device_token_response(400, r#"{"error":"access_denied"}"#, 1_000),
+            OAuthDeviceTokenPoll::Denied
+        );
+        assert_eq!(
+            classify_oauth_device_token_response(400, r#"{"error":"expired_token"}"#, 1_000),
+            OAuthDeviceTokenPoll::Expired
+        );
+        assert!(matches!(
+            classify_oauth_device_token_response(400, r#"{"error":"boom"}"#, 1_000),
+            OAuthDeviceTokenPoll::Failed(message) if message.contains("boom")
+        ));
+        match classify_oauth_device_token_response(
+            200,
+            r#"{"access_token":"device-tok","refresh_token":"r2","expires_in":3600}"#,
+            1_000,
+        ) {
+            OAuthDeviceTokenPoll::Token(token) => {
+                assert_eq!(token.access_token, "device-tok");
+                assert_eq!(token.refresh_token.as_deref(), Some("r2"));
+                assert_eq!(token.expires_at_ms, Some(3_601_000));
+            }
+            other => panic!("expected token, got {other:?}"),
+        }
+    }
 
     #[test]
     fn oauth_request_builder_switches_grants_and_validates_inputs() {

@@ -1075,6 +1075,48 @@ pub enum SearchKind {
     Command,
 }
 
+/// REQ-29: interactive OAuth 2.0 flows available in the flow modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OAuthFlowKind {
+    AuthorizationCode,
+    DeviceCode,
+}
+
+impl OAuthFlowKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            OAuthFlowKind::AuthorizationCode => "授权码流程",
+            OAuthFlowKind::DeviceCode => "设备码流程",
+        }
+    }
+}
+
+/// REQ-29: where tokens obtained by an OAuth flow are written back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OAuthFlowTarget {
+    Request,
+    Collection,
+}
+
+impl OAuthFlowTarget {
+    pub fn label(self) -> &'static str {
+        match self {
+            OAuthFlowTarget::Request => "当前请求授权",
+            OAuthFlowTarget::Collection => "集合授权",
+        }
+    }
+}
+
+/// Session-only device-code information shown in the flow modal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OAuthDeviceInfo {
+    pub user_code: String,
+    pub verification_uri: String,
+    pub verification_uri_complete: Option<String>,
+    pub expires_in: u64,
+    pub interval_secs: u64,
+}
+
 /// Workspace-level keyboard shortcuts (UX-05).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceShortcut {
@@ -1993,6 +2035,10 @@ pub struct ApilogueApp {
     pub collection_oauth_access_token: String,
     pub collection_oauth_refresh_token: String,
     pub collection_oauth_expires_at_ms: u64,
+    /// REQ-29 collection-level authorization / device endpoints + callback port.
+    pub collection_oauth_authorization_url_input: Entity<InputState>,
+    pub collection_oauth_device_authorization_url_input: Entity<InputState>,
+    pub collection_oauth_redirect_port_input: Entity<InputState>,
     /// Editable collection variable rows inside the config modal (COL-06).
     pub collection_var_rows: Vec<EnvVarRow>,
     /// MOCK-04 / MOCK-05: collection documentation preview modal + feedback.
@@ -2293,6 +2339,26 @@ pub struct ApilogueApp {
     pub oauth_expires_at_ms: u64,
     /// OAuth 2.0 feedback (shared by request & collection auth panels).
     pub oauth_feedback: Option<(bool, String)>,
+    /// REQ-29 OAuth 2.0 authorization-code / device-code endpoints + loopback port.
+    pub oauth_authorization_url_input: Entity<InputState>,
+    pub oauth_device_authorization_url_input: Entity<InputState>,
+    pub oauth_redirect_port_input: Entity<InputState>,
+    /// REQ-29 OAuth interactive flow modal state (session only).
+    pub show_oauth_flow: bool,
+    pub oauth_flow_kind: OAuthFlowKind,
+    pub oauth_flow_target: OAuthFlowTarget,
+    pub oauth_flow_feedback: Option<(bool, String)>,
+    pub oauth_flow_auth_url: String,
+    pub oauth_flow_redirect_port: u16,
+    pub oauth_flow_port_note: Option<String>,
+    pub oauth_flow_state: String,
+    pub oauth_flow_redirect_uri: String,
+    pub oauth_flow_code_input: Entity<InputState>,
+    pub oauth_flow_cancel: Option<Arc<AtomicBool>>,
+    pub oauth_flow_generation: u64,
+    pub oauth_flow_waiting: bool,
+    pub oauth_flow_device: Option<OAuthDeviceInfo>,
+    pub oauth_flow_device_status: Option<String>,
     /// Request settings tab state.
     pub timeout_input: Entity<InputState>,
     pub timeout_ms: u64,
@@ -2881,6 +2947,15 @@ impl ApilogueApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("Client Secret（可选）"));
         let collection_oauth_scope_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Scope（可选，空格分隔）"));
+        let collection_oauth_authorization_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("授权端点 URL（授权码流程），例如 https://auth.example.com/oauth/authorize")
+        });
+        let collection_oauth_device_authorization_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("设备授权端点 URL（设备码流程），例如 https://auth.example.com/oauth/device")
+        });
+        let collection_oauth_redirect_port_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("回调端口，例如 53682（留空 = 默认 53682）")
+        });
         let mut collection_field_subs = Vec::new();
         collection_field_subs.push(cx.subscribe_in(
             &collection_description_input,
@@ -2901,6 +2976,9 @@ impl ApilogueApp {
             &collection_oauth_client_id_input,
             &collection_oauth_client_secret_input,
             &collection_oauth_scope_input,
+            &collection_oauth_authorization_url_input,
+            &collection_oauth_device_authorization_url_input,
+            &collection_oauth_redirect_port_input,
         ] {
             collection_field_subs.push(cx.subscribe_in(
                 input,
@@ -3366,6 +3444,30 @@ impl ApilogueApp {
                 .default_value(saved_auth.oauth_scope.clone())
                 .placeholder("Scope（可选，空格分隔）")
         });
+        let oauth_authorization_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_auth.oauth_authorization_url.clone())
+                .placeholder("授权端点 URL（授权码流程），例如 https://auth.example.com/oauth/authorize")
+        });
+        let oauth_device_authorization_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_auth.oauth_device_authorization_url.clone())
+                .placeholder("设备授权端点 URL（设备码流程），例如 https://auth.example.com/oauth/device")
+        });
+        let oauth_redirect_port_input = cx.new(|cx| {
+            let port = saved_auth.oauth_redirect_port;
+            InputState::new(window, cx)
+                .default_value(if port == 0 {
+                    String::new()
+                } else {
+                    port.to_string()
+                })
+                .placeholder("回调端口，例如 53682（留空 = 默认 53682）")
+        });
+        let oauth_flow_code_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("粘贴完整回调 URL（含 code 与 state）或授权码")
+        });
         let timeout_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_timeout.to_string())
@@ -3708,6 +3810,9 @@ impl ApilogueApp {
             &oauth_client_id_input,
             &oauth_client_secret_input,
             &oauth_scope_input,
+            &oauth_authorization_url_input,
+            &oauth_device_authorization_url_input,
+            &oauth_redirect_port_input,
         ] {
             form_subs.push(cx.subscribe_in(
                 input,
@@ -3721,6 +3826,15 @@ impl ApilogueApp {
                 },
             ));
         }
+        form_subs.push(cx.subscribe_in(
+            &oauth_flow_code_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.submit_oauth_manual_code(cx),
+                _ => {}
+            },
+        ));
         for input in [&timeout_input, &max_redirects_input, &proxy_input] {
             form_subs.push(cx.subscribe_in(
                 input,
@@ -4105,6 +4219,9 @@ impl ApilogueApp {
             collection_oauth_client_id_input,
             collection_oauth_client_secret_input,
             collection_oauth_scope_input,
+            collection_oauth_authorization_url_input,
+            collection_oauth_device_authorization_url_input,
+            collection_oauth_redirect_port_input,
             collection_oauth_access_token: String::new(),
             collection_oauth_refresh_token: String::new(),
             collection_oauth_expires_at_ms: 0,
@@ -4304,10 +4421,28 @@ impl ApilogueApp {
             oauth_client_id_input,
             oauth_client_secret_input,
             oauth_scope_input,
+            oauth_authorization_url_input,
+            oauth_device_authorization_url_input,
+            oauth_redirect_port_input,
+            oauth_flow_code_input,
             oauth_access_token: saved_auth.oauth_access_token.clone(),
             oauth_refresh_token: saved_auth.oauth_refresh_token.clone(),
             oauth_expires_at_ms: saved_auth.oauth_expires_at_ms,
             oauth_feedback: None,
+            show_oauth_flow: false,
+            oauth_flow_kind: OAuthFlowKind::AuthorizationCode,
+            oauth_flow_target: OAuthFlowTarget::Request,
+            oauth_flow_feedback: None,
+            oauth_flow_auth_url: String::new(),
+            oauth_flow_redirect_port: 0,
+            oauth_flow_port_note: None,
+            oauth_flow_state: String::new(),
+            oauth_flow_redirect_uri: String::new(),
+            oauth_flow_cancel: None,
+            oauth_flow_generation: 0,
+            oauth_flow_waiting: false,
+            oauth_flow_device: None,
+            oauth_flow_device_status: None,
             timeout_input,
             timeout_ms: saved_timeout,
             follow_redirects: saved_follow,
@@ -4822,6 +4957,558 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    /* ------------------- REQ-29 OAuth2 boundary flows ------------------- */
+
+    /// OAuth configuration snapshot for the target (request editor or the
+    /// collection config modal inputs).
+    fn oauth_flow_auth_snapshot(&self, cx: &App) -> AuthData {
+        match self.oauth_flow_target {
+            OAuthFlowTarget::Request => self.editor_auth_data(cx),
+            OAuthFlowTarget::Collection => AuthData {
+                kind: AuthKind::OAuth2.id().to_string(),
+                oauth_token_url: self
+                    .collection_oauth_token_url_input
+                    .read(cx)
+                    .value()
+                    .to_string(),
+                oauth_client_id: self
+                    .collection_oauth_client_id_input
+                    .read(cx)
+                    .value()
+                    .to_string(),
+                oauth_client_secret: self
+                    .collection_oauth_client_secret_input
+                    .read(cx)
+                    .value()
+                    .to_string(),
+                oauth_scope: self
+                    .collection_oauth_scope_input
+                    .read(cx)
+                    .value()
+                    .to_string(),
+                oauth_authorization_url: self
+                    .collection_oauth_authorization_url_input
+                    .read(cx)
+                    .value()
+                    .to_string(),
+                oauth_device_authorization_url: self
+                    .collection_oauth_device_authorization_url_input
+                    .read(cx)
+                    .value()
+                    .to_string(),
+                oauth_redirect_port: self
+                    .collection_oauth_redirect_port_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap_or(0),
+                oauth_access_token: self.collection_oauth_access_token.clone(),
+                oauth_refresh_token: self.collection_oauth_refresh_token.clone(),
+                oauth_expires_at_ms: self.collection_oauth_expires_at_ms,
+                ..AuthData::default()
+            },
+        }
+    }
+
+    fn oauth_flow_vars(&self, cx: &App) -> BTreeMap<String, String> {
+        match self.oauth_flow_target {
+            OAuthFlowTarget::Collection => {
+                self.variable_map_for(self.collected_target_collection().as_deref(), cx)
+            }
+            OAuthFlowTarget::Request => {
+                let cid = self.active_collection().map(|c| c.id.clone());
+                self.variable_map_for(cid.as_deref(), cx)
+            }
+        }
+    }
+
+    fn store_oauth_flow_tokens(&mut self, auth: &AuthData, cx: &mut Context<Self>) {
+        match self.oauth_flow_target {
+            OAuthFlowTarget::Request => {
+                self.oauth_access_token = auth.oauth_access_token.clone();
+                self.oauth_refresh_token = auth.oauth_refresh_token.clone();
+                self.oauth_expires_at_ms = auth.oauth_expires_at_ms;
+                self.mark_dirty(cx);
+            }
+            OAuthFlowTarget::Collection => {
+                self.collection_oauth_access_token = auth.oauth_access_token.clone();
+                self.collection_oauth_refresh_token = auth.oauth_refresh_token.clone();
+                self.collection_oauth_expires_at_ms = auth.oauth_expires_at_ms;
+                if let Some(col) = self
+                    .collected_target_collection()
+                    .and_then(|cid| self.collections.iter_mut().find(|c| c.id == cid))
+                {
+                    col.auth.oauth_access_token = auth.oauth_access_token.clone();
+                    col.auth.oauth_refresh_token = auth.oauth_refresh_token.clone();
+                    col.auth.oauth_expires_at_ms = auth.oauth_expires_at_ms;
+                }
+            }
+        }
+        self.persist(cx);
+    }
+
+    /// Cancel a running callback wait / device poll and invalidate its results.
+    fn cancel_oauth_flow_worker(&mut self) {
+        if let Some(cancel) = self.oauth_flow_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.oauth_flow_generation = self.oauth_flow_generation.wrapping_add(1);
+        self.oauth_flow_waiting = false;
+        self.oauth_flow_device_status = None;
+    }
+
+    /// REQ-29: open the interactive OAuth flow modal for the chosen flow + target.
+    pub fn open_oauth_flow(
+        &mut self,
+        kind: OAuthFlowKind,
+        target: OAuthFlowTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_oauth_flow_worker();
+        self.show_oauth_flow = true;
+        self.oauth_flow_kind = kind;
+        self.oauth_flow_target = target;
+        self.oauth_flow_feedback = None;
+        self.oauth_flow_auth_url.clear();
+        self.oauth_flow_redirect_port = 0;
+        self.oauth_flow_port_note = None;
+        self.oauth_flow_state.clear();
+        self.oauth_flow_redirect_uri.clear();
+        self.oauth_flow_waiting = false;
+        self.oauth_flow_device = None;
+        self.oauth_flow_device_status = None;
+        self.oauth_flow_code_input
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.show_update = false;
+        self.show_search = false;
+        self.show_find_replace = false;
+        self.show_tab_menu = false;
+        self.show_env_menu = false;
+        self.show_request_preview = false;
+        self.context_menu = None;
+        self.response_field_menu = None;
+        cx.notify();
+    }
+
+    pub fn close_oauth_flow(&mut self, cx: &mut Context<Self>) {
+        self.cancel_oauth_flow_worker();
+        self.show_oauth_flow = false;
+        self.oauth_flow_feedback = None;
+        self.oauth_flow_auth_url.clear();
+        self.oauth_flow_port_note = None;
+        self.oauth_flow_device = None;
+        self.oauth_flow_device_status = None;
+        self.oauth_flow_state.clear();
+        self.oauth_flow_redirect_uri.clear();
+        cx.notify();
+    }
+
+    /// Cancel the active callback wait or device poll but keep the modal open.
+    pub fn cancel_oauth_flow_wait(&mut self, cx: &mut Context<Self>) {
+        let was_waiting = self.oauth_flow_waiting;
+        self.cancel_oauth_flow_worker();
+        if was_waiting {
+            self.oauth_flow_feedback = Some((true, "已取消当前 OAuth 授权等待 / 轮询".into()));
+        }
+        cx.notify();
+    }
+
+    fn try_open_oauth_browser(&mut self, url: &str, cx: &mut Context<Self>) {
+        if url.trim().is_empty() {
+            self.oauth_flow_feedback =
+                Some((false, "尚无可用链接：请先开始流程生成授权链接 / 验证地址".into()));
+            cx.notify();
+            return;
+        }
+        match crate::oauth_flow::open_url_in_browser(url) {
+            Ok(()) => {
+                self.oauth_flow_feedback = Some((
+                    true,
+                    "已尝试在系统浏览器中打开链接；若浏览器未弹出，请复制链接手动打开，或等待后手动粘贴回调 URL / 授权码"
+                        .into(),
+                ));
+            }
+            Err(err) => {
+                self.oauth_flow_feedback = Some((false, err));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn open_oauth_auth_url_in_browser(&mut self, cx: &mut Context<Self>) {
+        let url = self.oauth_flow_auth_url.clone();
+        self.try_open_oauth_browser(&url, cx);
+    }
+
+    pub fn open_oauth_device_verification_in_browser(&mut self, cx: &mut Context<Self>) {
+        let url = self
+            .oauth_flow_device
+            .as_ref()
+            .map(|device| {
+                device
+                    .verification_uri_complete
+                    .clone()
+                    .unwrap_or_else(|| device.verification_uri.clone())
+            })
+            .unwrap_or_default();
+        self.try_open_oauth_browser(&url, cx);
+    }
+
+    pub fn copy_oauth_auth_url(&mut self, cx: &mut Context<Self>) {
+        if self.oauth_flow_auth_url.is_empty() {
+            self.oauth_flow_feedback =
+                Some((false, "尚未生成授权链接：请先点击「生成授权链接并开始等待」".into()));
+        } else {
+            cx.write_to_clipboard(ClipboardItem::new_string(self.oauth_flow_auth_url.clone()));
+            self.oauth_flow_feedback =
+                Some((true, "已复制授权链接（含 state / redirect_uri）".into()));
+        }
+        cx.notify();
+    }
+
+    pub fn copy_oauth_device_verification(&mut self, cx: &mut Context<Self>) {
+        let (code, url) = match &self.oauth_flow_device {
+            Some(device) => (
+                device.user_code.clone(),
+                device
+                    .verification_uri_complete
+                    .clone()
+                    .unwrap_or_else(|| device.verification_uri.clone()),
+            ),
+            None => (String::new(), String::new()),
+        };
+        if url.is_empty() {
+            self.oauth_flow_feedback = Some((false, "尚未获取设备码：请先点击「开始设备码流程」".into()));
+        } else {
+            let text = format!("{code}\n{url}");
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.oauth_flow_feedback =
+                Some((true, "已复制用户码与验证地址，请在浏览器中打开并输入用户码".into()));
+        }
+        cx.notify();
+    }
+
+    /// REQ-29: start the authorization-code flow — bind a loopback callback
+    /// listener (auto-switching to the next free port when busy), build the
+    /// authorization URL and wait for the browser redirect in the background.
+    pub fn begin_oauth_authorization_code(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_oauth_flow_worker();
+        self.oauth_flow_feedback = None;
+        self.oauth_flow_auth_url.clear();
+        self.oauth_flow_port_note = None;
+        self.oauth_flow_state.clear();
+        self.oauth_flow_redirect_uri.clear();
+        self.oauth_flow_redirect_port = 0;
+        let auth = self.oauth_flow_auth_snapshot(cx);
+        let vars = self.oauth_flow_vars(cx);
+        let auth_url =
+            apilogue_core::resolve_template(auth.oauth_authorization_url.trim(), &vars).text;
+        let client_id = apilogue_core::resolve_template(auth.oauth_client_id.trim(), &vars).text;
+        let scope = apilogue_core::resolve_template(auth.oauth_scope.trim(), &vars).text;
+        let preferred_port = match apilogue_core::resolve_oauth_redirect_port(auth.oauth_redirect_port)
+        {
+            Ok(port) => port,
+            Err(err) => {
+                self.oauth_flow_feedback = Some((false, err));
+                cx.notify();
+                return;
+            }
+        };
+        let (listener, port) =
+            match crate::oauth_flow::bind_oauth_callback_listener(preferred_port) {
+                Ok(bound) => bound,
+                Err(err) => {
+                    self.oauth_flow_feedback = Some((false, err));
+                    cx.notify();
+                    return;
+                }
+            };
+        if port != preferred_port {
+            self.oauth_flow_port_note = Some(format!(
+                "回调端口 {preferred_port} 已被占用，已自动改用 {port}（本次 redirect_uri 为 {}）",
+                apilogue_core::oauth_redirect_uri(port)
+            ));
+        }
+        let redirect_uri = apilogue_core::oauth_redirect_uri(port);
+        let state = apilogue_core::oauth_random_state();
+        let url = match apilogue_core::build_oauth_authorization_url(
+            &auth_url,
+            &client_id,
+            &redirect_uri,
+            &scope,
+            &state,
+        ) {
+            Ok(url) => url,
+            Err(err) => {
+                self.oauth_flow_feedback = Some((false, err));
+                self.push_toast(ToastTone::Error, "生成授权链接失败", cx);
+                cx.notify();
+                return;
+            }
+        };
+        self.oauth_flow_state = state.clone();
+        self.oauth_flow_redirect_uri = redirect_uri.clone();
+        self.oauth_flow_redirect_port = port;
+        self.oauth_flow_auth_url = url;
+        self.oauth_flow_waiting = true;
+        let generation = self.oauth_flow_generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.oauth_flow_cancel = Some(cancel.clone());
+        let timeout_ms = 180_000u64;
+        let state_for_task = state;
+        let task = cx.background_spawn(async move {
+            crate::oauth_flow::wait_oauth_callback(listener, &state_for_task, timeout_ms, &cancel)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this.oauth_flow_generation != generation
+                    || !this.show_oauth_flow
+                    || this.oauth_flow_kind != OAuthFlowKind::AuthorizationCode
+                {
+                    return;
+                }
+                this.oauth_flow_waiting = false;
+                this.oauth_flow_cancel = None;
+                match result {
+                    Ok(outcome) => {
+                        this.complete_oauth_authorization_code(&outcome.code, &redirect_uri, cx);
+                    }
+                    Err(err) => {
+                        this.oauth_flow_feedback = Some((false, err));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn complete_oauth_authorization_code(
+        &mut self,
+        code: &str,
+        redirect_uri: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let auth = self.oauth_flow_auth_snapshot(cx);
+        let vars = self.oauth_flow_vars(cx);
+        let now_ms = now_unix_ms() as u64;
+        let token_url = apilogue_core::resolve_template(auth.oauth_token_url.trim(), &vars).text;
+        let client_id = apilogue_core::resolve_template(auth.oauth_client_id.trim(), &vars).text;
+        let client_secret =
+            apilogue_core::resolve_template(auth.oauth_client_secret.trim(), &vars).text;
+        let result = apilogue_core::build_oauth_authorization_code_token_request(
+            &token_url,
+            &client_id,
+            &client_secret,
+            code,
+            redirect_uri,
+        )
+        .and_then(|request| {
+            let (status, body) = crate::oauth_flow::post_oauth_form(
+                &request,
+                "构造授权码换取令牌请求失败：",
+                "请求 Token 端点失败：",
+            )?;
+            apilogue_core::parse_oauth_token_response(status, &body, now_ms)
+        });
+        match result {
+            Ok(token) => {
+                let mut updated = auth.clone();
+                updated.oauth_access_token = token.access_token;
+                if let Some(refresh) = token.refresh_token {
+                    updated.oauth_refresh_token = refresh;
+                }
+                updated.oauth_expires_at_ms = token.expires_at_ms.unwrap_or(0);
+                self.store_oauth_flow_tokens(&updated, cx);
+                let message = format!(
+                    "授权成功：{}",
+                    oauth_token_status_text(
+                        &updated.oauth_access_token,
+                        updated.oauth_expires_at_ms
+                    )
+                );
+                self.oauth_flow_feedback = Some((true, message.clone()));
+                self.oauth_feedback = Some((true, message));
+                self.push_toast(ToastTone::Success, "OAuth2 授权码授权成功", cx);
+            }
+            Err(err) => {
+                let message = format!("授权码换取令牌失败：{err}");
+                self.oauth_flow_feedback = Some((false, message.clone()));
+                self.oauth_feedback = Some((false, message));
+                self.push_toast(ToastTone::Error, "OAuth2 授权失败", cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// REQ-29: manual fallback — exchange a pasted callback URL / bare code.
+    pub fn submit_oauth_manual_code(&mut self, cx: &mut Context<Self>) {
+        let raw = self.oauth_flow_code_input.read(cx).value().trim().to_string();
+        let expected = if self.oauth_flow_state.trim().is_empty() {
+            None
+        } else {
+            Some(self.oauth_flow_state.clone())
+        };
+        match apilogue_core::parse_oauth_callback_input(&raw, expected.as_deref()) {
+            Ok(code) => {
+                if let Some(cancel) = self.oauth_flow_cancel.take() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                self.oauth_flow_generation = self.oauth_flow_generation.wrapping_add(1);
+                self.oauth_flow_waiting = false;
+                let redirect_uri = if self.oauth_flow_redirect_uri.trim().is_empty() {
+                    let port = self.oauth_flow_auth_snapshot(cx).oauth_redirect_port;
+                    let port = apilogue_core::resolve_oauth_redirect_port(port)
+                        .unwrap_or(apilogue_core::OAUTH_DEFAULT_REDIRECT_PORT);
+                    apilogue_core::oauth_redirect_uri(port)
+                } else {
+                    self.oauth_flow_redirect_uri.clone()
+                };
+                self.complete_oauth_authorization_code(&code, &redirect_uri, cx);
+            }
+            Err(err) => {
+                self.oauth_flow_feedback = Some((false, err));
+                cx.notify();
+            }
+        }
+    }
+
+    /// REQ-29: start the device-code flow (RFC 8628). The device-authorization
+    /// request runs once, then token polling continues in the background with
+    /// cancellation and expiry handling.
+    pub fn begin_oauth_device_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_oauth_flow_worker();
+        self.oauth_flow_feedback = None;
+        self.oauth_flow_device = None;
+        self.oauth_flow_device_status = None;
+        let auth = self.oauth_flow_auth_snapshot(cx);
+        let vars = self.oauth_flow_vars(cx);
+        let device_url = apilogue_core::resolve_template(
+            auth.oauth_device_authorization_url.trim(),
+            &vars,
+        )
+        .text;
+        let token_url = apilogue_core::resolve_template(auth.oauth_token_url.trim(), &vars).text;
+        let client_id = apilogue_core::resolve_template(auth.oauth_client_id.trim(), &vars).text;
+        let client_secret =
+            apilogue_core::resolve_template(auth.oauth_client_secret.trim(), &vars).text;
+        let scope = apilogue_core::resolve_template(auth.oauth_scope.trim(), &vars).text;
+        let request = match apilogue_core::build_oauth_device_authorization_request(
+            &device_url,
+            &client_id,
+            &scope,
+        ) {
+            Ok(request) => request,
+            Err(err) => {
+                self.oauth_flow_feedback = Some((false, err));
+                cx.notify();
+                return;
+            }
+        };
+        let (status, body) = match crate::oauth_flow::post_oauth_form(
+            &request,
+            "构建设备授权请求失败：",
+            "请求设备授权端点失败：",
+        ) {
+            Ok(result) => result,
+            Err(err) => {
+                self.oauth_flow_feedback = Some((false, err));
+                cx.notify();
+                return;
+            }
+        };
+        let device = match apilogue_core::parse_oauth_device_authorization_response(status, &body)
+        {
+            Ok(device) => device,
+            Err(err) => {
+                self.oauth_flow_feedback = Some((false, format!("设备码请求失败：{err}")));
+                cx.notify();
+                return;
+            }
+        };
+        self.oauth_flow_device = Some(OAuthDeviceInfo {
+            user_code: device.user_code.clone(),
+            verification_uri: device.verification_uri.clone(),
+            verification_uri_complete: device.verification_uri_complete.clone(),
+            expires_in: device.expires_in,
+            interval_secs: device.interval_secs,
+        });
+        self.oauth_flow_device_status = Some(format!(
+            "正在等待在浏览器中确认授权：每 {} 秒轮询一次，{} 秒内有效",
+            device.interval_secs, device.expires_in
+        ));
+        self.oauth_flow_waiting = true;
+        let generation = self.oauth_flow_generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.oauth_flow_cancel = Some(cancel.clone());
+        let device_code = device.device_code.clone();
+        let interval = device.interval_secs;
+        let expires = device.expires_in;
+        let task = cx.background_spawn(async move {
+            crate::oauth_flow::poll_oauth_device_code(
+                &token_url,
+                &client_id,
+                &client_secret,
+                &device_code,
+                interval,
+                expires,
+                cancel,
+            )
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this.oauth_flow_generation != generation
+                    || !this.show_oauth_flow
+                    || this.oauth_flow_kind != OAuthFlowKind::DeviceCode
+                {
+                    return;
+                }
+                this.oauth_flow_waiting = false;
+                this.oauth_flow_cancel = None;
+                this.oauth_flow_device_status = None;
+                match result {
+                    Ok(token) => {
+                        let mut updated = this.oauth_flow_auth_snapshot(cx);
+                        updated.oauth_access_token = token.access_token;
+                        if let Some(refresh) = token.refresh_token {
+                            updated.oauth_refresh_token = refresh;
+                        }
+                        updated.oauth_expires_at_ms = token.expires_at_ms.unwrap_or(0);
+                        this.store_oauth_flow_tokens(&updated, cx);
+                        let message = format!(
+                            "设备码授权成功：{}",
+                            oauth_token_status_text(
+                                &updated.oauth_access_token,
+                                updated.oauth_expires_at_ms
+                            )
+                        );
+                        this.oauth_flow_feedback = Some((true, message.clone()));
+                        this.oauth_feedback = Some((true, message));
+                        this.push_toast(ToastTone::Success, "OAuth2 设备码授权成功", cx);
+                    }
+                    Err(err) => {
+                        let message = format!("设备码授权失败：{err}");
+                        this.oauth_flow_feedback = Some((false, message.clone()));
+                        this.oauth_feedback = Some((false, message));
+                        this.push_toast(ToastTone::Error, "OAuth2 设备码授权失败", cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// Write a refreshed OAuth token cache back to the editor or collection.
     fn store_refreshed_oauth(&mut self, auth: &AuthData, cx: &App) {
         if self.auth_kind == AuthKind::Inherit {
@@ -5080,6 +5767,23 @@ impl ApilogueApp {
             oauth_access_token: self.oauth_access_token.clone(),
             oauth_refresh_token: self.oauth_refresh_token.clone(),
             oauth_expires_at_ms: self.oauth_expires_at_ms,
+            oauth_authorization_url: self
+                .oauth_authorization_url_input
+                .read(cx)
+                .value()
+                .to_string(),
+            oauth_device_authorization_url: self
+                .oauth_device_authorization_url_input
+                .read(cx)
+                .value()
+                .to_string(),
+            oauth_redirect_port: self
+                .oauth_redirect_port_input
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(0),
         }
     }
 
@@ -5114,6 +5818,23 @@ impl ApilogueApp {
         });
         self.oauth_scope_input
             .update(cx, |s, cx| s.set_value(auth.oauth_scope.clone(), window, cx));
+        self.oauth_authorization_url_input.update(cx, |s, cx| {
+            s.set_value(auth.oauth_authorization_url.clone(), window, cx)
+        });
+        self.oauth_device_authorization_url_input.update(cx, |s, cx| {
+            s.set_value(auth.oauth_device_authorization_url.clone(), window, cx)
+        });
+        self.oauth_redirect_port_input.update(cx, |s, cx| {
+            s.set_value(
+                if auth.oauth_redirect_port == 0 {
+                    String::new()
+                } else {
+                    auth.oauth_redirect_port.to_string()
+                },
+                window,
+                cx,
+            )
+        });
         self.oauth_access_token = auth.oauth_access_token.clone();
         self.oauth_refresh_token = auth.oauth_refresh_token.clone();
         self.oauth_expires_at_ms = auth.oauth_expires_at_ms;
@@ -6186,6 +6907,28 @@ impl ApilogueApp {
         self.collection_oauth_scope_input.update(cx, |s, cx| {
             s.set_value(collection_auth.oauth_scope.clone(), window, cx)
         });
+        self.collection_oauth_authorization_url_input.update(cx, |s, cx| {
+            s.set_value(collection_auth.oauth_authorization_url.clone(), window, cx)
+        });
+        self.collection_oauth_device_authorization_url_input
+            .update(cx, |s, cx| {
+                s.set_value(
+                    collection_auth.oauth_device_authorization_url.clone(),
+                    window,
+                    cx,
+                )
+            });
+        self.collection_oauth_redirect_port_input.update(cx, |s, cx| {
+            s.set_value(
+                if collection_auth.oauth_redirect_port == 0 {
+                    String::new()
+                } else {
+                    collection_auth.oauth_redirect_port.to_string()
+                },
+                window,
+                cx,
+            )
+        });
         self.collection_oauth_access_token = collection_auth.oauth_access_token.clone();
         self.collection_oauth_refresh_token = collection_auth.oauth_refresh_token.clone();
         self.collection_oauth_expires_at_ms = collection_auth.oauth_expires_at_ms;
@@ -6397,6 +7140,23 @@ impl ApilogueApp {
             oauth_access_token: self.collection_oauth_access_token.clone(),
             oauth_refresh_token: self.collection_oauth_refresh_token.clone(),
             oauth_expires_at_ms: self.collection_oauth_expires_at_ms,
+            oauth_authorization_url: self
+                .collection_oauth_authorization_url_input
+                .read(cx)
+                .value()
+                .to_string(),
+            oauth_device_authorization_url: self
+                .collection_oauth_device_authorization_url_input
+                .read(cx)
+                .value()
+                .to_string(),
+            oauth_redirect_port: self
+                .collection_oauth_redirect_port_input
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(0),
             ..AuthData::default()
         };
         let vars = self.variable_map_for(self.collected_target_collection().as_deref(), cx);
@@ -6600,6 +7360,23 @@ impl ApilogueApp {
                     oauth_access_token: self.collection_oauth_access_token.clone(),
                     oauth_refresh_token: self.collection_oauth_refresh_token.clone(),
                     oauth_expires_at_ms: self.collection_oauth_expires_at_ms,
+                    oauth_authorization_url: self
+                        .collection_oauth_authorization_url_input
+                        .read(cx)
+                        .value()
+                        .to_string(),
+                    oauth_device_authorization_url: self
+                        .collection_oauth_device_authorization_url_input
+                        .read(cx)
+                        .value()
+                        .to_string(),
+                    oauth_redirect_port: self
+                        .collection_oauth_redirect_port_input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .parse::<u32>()
+                        .unwrap_or(0),
                 };
                 let variables = self.current_collection_variables(cx);
                 if let Some(col) = self.collections.iter_mut().find(|c| c.id == cid) {
@@ -16838,6 +17615,7 @@ impl ApilogueApp {
             || self.show_collection_docs
             || self.show_examples
             || self.show_curl_import
+            || self.show_oauth_flow
             || self.show_search
             || self.show_find_replace
             || self.show_response_view
@@ -17676,7 +18454,9 @@ impl ApilogueApp {
                         self.persist(cx);
                     }
                     Err(err) => {
-                        let message = format!("OAuth2 Token 获取失败：{err}");
+                        let used_refresh =
+                            !effective_auth.oauth_refresh_token.trim().is_empty();
+                        let message = oauth_fetch_failure_message(&err, used_refresh);
                         self.oauth_feedback = Some((false, message.clone()));
                         self.warnings = pre_warnings;
                         let method_str = self.method.as_str().to_string();
@@ -17957,6 +18737,10 @@ impl ApilogueApp {
         self.show_examples = false;
         self.selected_example = None;
         self.show_onboarding = false;
+        self.cancel_oauth_flow_worker();
+        self.show_oauth_flow = false;
+        self.oauth_flow_feedback = None;
+        self.oauth_flow_device = None;
         self.shortcut_recording = None;
         self.shortcut_feedback = None;
         cx.notify();
@@ -20046,6 +20830,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let oauth_flow_modal = if self.show_oauth_flow {
+            Some(screens::oauth_flow::oauth_flow_modal(self, &t, cx))
+        } else {
+            None
+        };
         let compare_modal = if self.show_compare {
             Some(screens::compare::compare_modal(self, &t, cx))
         } else {
@@ -20212,6 +21001,9 @@ impl Render for ApilogueApp {
                         } else if this.show_env_batch {
                             cx.stop_propagation();
                             this.close_env_batch_editor(cx);
+                        } else if this.show_oauth_flow {
+                            cx.stop_propagation();
+                            this.close_oauth_flow(cx);
                         } else if this.show_snippets {
                             cx.stop_propagation();
                             this.close_snippets(cx);
@@ -20340,6 +21132,9 @@ impl Render for ApilogueApp {
             root = root.child(modal);
         }
         if let Some(modal) = snippets_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = oauth_flow_modal {
             root = root.child(modal);
         }
         if let Some(modal) = charset_modal {
@@ -31422,6 +32217,19 @@ pub fn oauth_token_status_text(access_token: &str, expires_at_ms: u64) -> String
     }
 }
 
+/// REQ-29: readable token-refresh failure message with a re-authorization hint
+/// when a refresh token was used (a failed refresh usually means it expired or
+/// was revoked).
+fn oauth_fetch_failure_message(err: &str, used_refresh_token: bool) -> String {
+    if used_refresh_token {
+        format!(
+            "OAuth2 Token 刷新失败：{err}。刷新令牌可能已过期或被撤销，请重新授权（授权码 / 设备码流程）或点击「获取 Token」重新获取"
+        )
+    } else {
+        format!("OAuth2 Token 获取失败：{err}")
+    }
+}
+
 /// SEC-06: request a new OAuth2 access token (client_credentials or
 /// refresh_token grant) using the blocking HTTP transport and update `auth`.
 fn fetch_oauth_token_for(
@@ -31445,26 +32253,12 @@ fn fetch_oauth_token_for(
         auth.oauth_expires_at_ms,
         now_ms,
     )?;
-    let mut spec = RequestSpec::new(Method::Post, request.url.clone());
-    spec.headers = vec![
-        KeyValue::new("Accept", "application/json"),
-        KeyValue::new("Content-Type", "application/x-www-form-urlencoded"),
-    ];
-    spec.body = Some(apilogue_core::Body::Raw {
-        content_type: "application/x-www-form-urlencoded".into(),
-        content: request.body.clone(),
-    });
-    spec.timeout_ms = Some(15_000);
-    spec.follow_redirects = true;
-    let (prepared, _) = apilogue_core::prepare(&spec, &BTreeMap::new())
-        .map_err(|err| format!("构造 Token 请求失败：{err}"))?;
-    let response = apilogue_http::send(&prepared)
-        .map_err(|err| format!("请求 Token 端点失败：{err}"))?;
-    let data = apilogue_core::parse_oauth_token_response(
-        response.status,
-        &response.body_text,
-        now_ms,
+    let (status, body) = crate::oauth_flow::post_oauth_form(
+        &request,
+        "构造 Token 请求失败：",
+        "请求 Token 端点失败：",
     )?;
+    let data = apilogue_core::parse_oauth_token_response(status, &body, now_ms)?;
     auth.oauth_access_token = data.access_token;
     if let Some(refresh_token) = data.refresh_token {
         auth.oauth_refresh_token = refresh_token;
