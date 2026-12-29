@@ -1039,6 +1039,9 @@ pub struct AppStateData {
     /// REQ-28: repeated-send behavior while a request is loading
     /// (`cancel_previous` default | `parallel`; local only).
     pub duplicate_send_policy: String,
+    /// UX-06: customized shortcut bindings keyed by action id (canonical
+    /// `primary+[shift+][alt+]<key>` strings; empty = defaults; local only).
+    pub shortcut_bindings: std::collections::BTreeMap<String, String>,
     /// MOCK-02/03/07/08 local Mock Server settings and routing rules.
     pub mock: MockSettingsData,
     /// UX-22: whether the first-run onboarding guide has been completed or
@@ -1107,6 +1110,7 @@ impl Default for AppStateData {
             git_friendly_store: false,
             history_redact_sensitive: true,
             duplicate_send_policy: "cancel_previous".into(),
+            shortcut_bindings: std::collections::BTreeMap::new(),
             mock: MockSettingsData::default(),
             onboarding_completed: false,
             ui_scale: 100,
@@ -2320,6 +2324,9 @@ mod tests {
             last_check_ms: 1_700_000_000_000,
         };
         state.history_redact_sensitive = false;
+        state
+            .shortcut_bindings
+            .insert("save_request".into(), "primary+shift+s".into());
         state.onboarding_completed = true;
         state.ui_scale = 125;
         state.code_font_size = 15;
@@ -2331,6 +2338,10 @@ mod tests {
         expected.schema_version = STATE_SCHEMA_VERSION;
         assert_eq!(loaded, expected);
         assert!(!loaded.history_redact_sensitive);
+        assert_eq!(
+            loaded.shortcut_bindings.get("save_request").map(String::as_str),
+            Some("primary+shift+s")
+        );
         assert!(loaded.onboarding_completed);
         assert_eq!(loaded.ui_scale, 125);
         assert_eq!(loaded.code_font_size, 15);

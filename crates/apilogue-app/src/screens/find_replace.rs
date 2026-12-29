@@ -428,7 +428,7 @@ pub fn find_replace_modal(
         format!("全部替换（{} 处）", matches.len())
     };
 
-    let shortcut = crate::shortcuts::shortcut_label("Shift+F");
+    let shortcut = app.shortcut_display(crate::shortcuts::ShortcutAction::FindReplace);
     let footer_text = if regex_error.is_some() {
         "请先修正正则表达式后再替换；Esc 关闭弹窗。".to_string()
     } else if app.find_regex {

@@ -821,7 +821,7 @@ fn auto_backup_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
                 .child(paragraph(
                     format!(
                         "开启后每次调用保存（{}、发送请求、修改环境 / 设置等）都会检查间隔，距上次备份超过间隔时在 <data_dir>/backups/ 生成一份带 UTC 时间戳的 .apilogue 备份，并自动删除超出保留数量的最旧文件。",
-                        crate::shortcuts::shortcut_label("S")
+                        app.shortcut_display(crate::shortcuts::ShortcutAction::SaveRequest)
                     ),
                     10.5,
                     t.text_muted,

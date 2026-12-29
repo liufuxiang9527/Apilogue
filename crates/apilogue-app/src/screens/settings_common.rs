@@ -87,6 +87,13 @@ pub fn settings_page(
                 })),
         )
         .child(
+            nav_item(&t, Ic::Command, "快捷键", active == SettingsTab::Shortcuts, false)
+                .id("nav-shortcuts")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.go(View::Settings(SettingsTab::Shortcuts), cx)
+                })),
+        )
+        .child(
             nav_item(&t, Ic::Terminal, "本地 Mock 服务", active == SettingsTab::Mock, false)
                 .id("nav-mock")
                 .on_click(cx.listener(|this, _, _, cx| {

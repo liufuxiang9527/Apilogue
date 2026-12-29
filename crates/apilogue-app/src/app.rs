@@ -33,7 +33,9 @@ use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::*;
 use crate::scale::px;
 use crate::scale::{normalize_code_font_size, normalize_ui_scale};
-use crate::shortcuts::{primary_label, shortcut_label, MenuCommand};
+use crate::shortcuts::{
+    find_binding_conflict, normalize_saved_bindings, KeyBinding, MenuCommand, ShortcutAction,
+};
 use crate::ws::{
     decode_hex_input, hex_preview, parse_ws_max_message, parse_ws_ping_interval, truncate_chars,
     ws_request_name, ws_worker_main, WsCommand, WsDirection, WsEvent, WsLogEntry, WsSendFormat,
@@ -297,6 +299,7 @@ pub enum SettingsTab {
     WebDav,
     Appearance,
     Network,
+    Shortcuts,
     Mock,
     Data,
     About,
@@ -2007,6 +2010,16 @@ pub struct ApilogueApp {
     pub response: ResponseState,
     /// REQ-28: behavior when the same request is sent again while loading.
     pub duplicate_send_policy: DuplicateSendPolicy,
+    /// UX-06: customized shortcut bindings (action id → canonical binding;
+    /// only overrides differing from defaults are stored; local only).
+    pub shortcut_bindings: BTreeMap<String, String>,
+    /// UX-06: action currently recording a new key combination (session only).
+    pub shortcut_recording: Option<ShortcutAction>,
+    /// UX-06: feedback shown in the Shortcuts settings page (session only).
+    pub shortcut_feedback: Option<(bool, String)>,
+    /// UX-06: focus handle of the application root so shortcut recording can
+    /// move keyboard focus there before capturing the next key-down.
+    pub root_focus: gpui_kit::FocusHandle,
     /// REQ-28 / RES-09: monotonic run ids + latest run per tab + cancelled set.
     request_run_seq: u64,
     active_request_runs: BTreeMap<String, u64>,
@@ -2401,6 +2414,7 @@ impl ApilogueApp {
             "import" => View::Main(MainScreen::Import),
             "webdav" => View::Settings(SettingsTab::WebDav),
             "network" => View::Settings(SettingsTab::Network),
+            "shortcuts" => View::Settings(SettingsTab::Shortcuts),
             "mock" => View::Settings(SettingsTab::Mock),
             "data" => View::Settings(SettingsTab::Data),
             "appearance" => View::Settings(SettingsTab::Appearance),
@@ -3910,6 +3924,8 @@ impl ApilogueApp {
         let window_placement =
             crate::window_state::placement_from_window_bounds(&window.window_bounds());
         let duplicate_send_policy = DuplicateSendPolicy::from_id(&saved.duplicate_send_policy);
+        let shortcut_bindings = normalize_saved_bindings(&saved.shortcut_bindings);
+        let root_focus = cx.focus_handle();
 
         let mut app = Self {
             view,
@@ -4035,6 +4051,10 @@ impl ApilogueApp {
             sidebar_tab,
             response: ResponseState::Sample,
             duplicate_send_policy,
+            shortcut_bindings,
+            shortcut_recording: None,
+            shortcut_feedback: None,
+            root_focus,
             request_run_seq: 0,
             active_request_runs: BTreeMap::new(),
             cancelled_request_runs: BTreeSet::new(),
@@ -5131,6 +5151,241 @@ impl ApilogueApp {
             cx,
         );
         cx.notify();
+    }
+
+    /* ------------------- keyboard shortcut customization (UX-06) ------------------- */
+
+    /// Effective binding for an action (custom override or default).
+    pub fn shortcut_binding(&self, action: ShortcutAction) -> KeyBinding {
+        self.shortcut_bindings
+            .get(action.id())
+            .and_then(|raw| KeyBinding::parse_canonical(raw))
+            .unwrap_or_else(|| action.default_binding())
+    }
+
+    /// Platform-formatted label of the effective binding (e.g. `Ctrl+S`).
+    pub fn shortcut_display(&self, action: ShortcutAction) -> String {
+        self.shortcut_binding(action).label()
+    }
+
+    pub fn shortcut_is_customized(&self, action: ShortcutAction) -> bool {
+        self.shortcut_binding(action) != action.default_binding()
+    }
+
+    pub fn customized_shortcut_count(&self) -> usize {
+        ShortcutAction::ALL
+            .iter()
+            .filter(|action| self.shortcut_is_customized(**action))
+            .count()
+    }
+
+    /// Enter recording mode for an action; the next key-down (handled first by
+    /// the root key-down listener) becomes the new binding. Focus is moved to
+    /// the application root so key events are dispatched to the root listener
+    /// even when the click on the "修改" button did not focus an input.
+    pub fn start_shortcut_recording(
+        &mut self,
+        action: ShortcutAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.shortcut_recording = Some(action);
+        self.shortcut_feedback = Some((
+            true,
+            format!(
+                "正在录制「{}」的新快捷键：按下包含主修饰键的组合键，Esc 取消（当前 {}）",
+                action.label(),
+                self.shortcut_binding(action).label()
+            ),
+        ));
+        window.focus(&self.root_focus, cx);
+        cx.notify();
+    }
+
+    pub fn cancel_shortcut_recording(&mut self, cx: &mut Context<Self>) {
+        if let Some(action) = self.shortcut_recording.take() {
+            self.shortcut_feedback = Some((
+                true,
+                format!("已取消修改「{}」的快捷键", action.label()),
+            ));
+            cx.notify();
+        }
+    }
+
+    /// Apply a recorded binding: reject conflicts with other actions, remove the
+    /// override when it equals the default, otherwise persist the canonical form.
+    pub fn apply_shortcut_binding(
+        &mut self,
+        action: ShortcutAction,
+        binding: KeyBinding,
+        cx: &mut Context<Self>,
+    ) {
+        self.shortcut_recording = None;
+        let label = binding.label();
+        if let Some(conflict) = find_binding_conflict(action, &binding, &self.shortcut_bindings) {
+            let existing = self.shortcut_binding(conflict).label();
+            let message = format!(
+                "无法将「{}」设为 {}：该组合已被「{}」使用（当前 {}）",
+                action.label(),
+                label,
+                conflict.label(),
+                existing
+            );
+            self.shortcut_feedback = Some((false, message.clone()));
+            self.push_toast(ToastTone::Error, message, cx);
+            cx.notify();
+            return;
+        }
+        if binding == action.default_binding() {
+            self.shortcut_bindings.remove(action.id());
+        } else {
+            self.shortcut_bindings
+                .insert(action.id().to_string(), binding.canonical());
+        }
+        self.shortcut_feedback = Some((
+            true,
+            format!("已将「{}」绑定为 {}", action.label(), label),
+        ));
+        self.push_toast(
+            ToastTone::Success,
+            format!("快捷键已更新：{} → {}", action.label(), label),
+            cx,
+        );
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn reset_shortcut_binding(&mut self, action: ShortcutAction, cx: &mut Context<Self>) {
+        self.shortcut_recording = None;
+        if self.shortcut_bindings.remove(action.id()).is_some() {
+            let default_label = action.default_binding().label();
+            self.shortcut_feedback = Some((
+                true,
+                format!("已恢复「{}」为默认快捷键 {}", action.label(), default_label),
+            ));
+            self.push_toast(
+                ToastTone::Info,
+                format!("已恢复默认快捷键：{}", default_label),
+                cx,
+            );
+            self.persist(cx);
+        } else {
+            self.shortcut_feedback = Some((
+                true,
+                format!(
+                    "「{}」当前已是默认快捷键 {}",
+                    action.label(),
+                    action.default_binding().label()
+                ),
+            ));
+        }
+        cx.notify();
+    }
+
+    pub fn reset_all_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.shortcut_recording = None;
+        let had_overrides = !self.shortcut_bindings.is_empty();
+        self.shortcut_bindings.clear();
+        if had_overrides {
+            self.shortcut_feedback = Some((true, "已将全部快捷键恢复为默认绑定".to_string()));
+            self.push_toast(ToastTone::Info, "已恢复全部默认快捷键", cx);
+            self.persist(cx);
+        } else {
+            self.shortcut_feedback = Some((true, "全部快捷键已经是默认绑定".to_string()));
+        }
+        cx.notify();
+    }
+
+    /// UX-06: consume a key-down while recording a new shortcut binding.
+    /// Returns `true` when recording was active (the event is always consumed).
+    pub fn handle_shortcut_recording_key(
+        &mut self,
+        key: &str,
+        primary: bool,
+        shift: bool,
+        alt: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(action) = self.shortcut_recording else {
+            return false;
+        };
+        let key_lower = key.to_ascii_lowercase();
+        if matches!(key_lower.as_str(), "escape" | "esc") {
+            self.cancel_shortcut_recording(cx);
+            return true;
+        }
+        // Bare modifier presses / lock keys are ignored while recording.
+        if matches!(
+            key_lower.as_str(),
+            "control"
+                | "ctrl"
+                | "shift"
+                | "alt"
+                | "altgr"
+                | "meta"
+                | "super"
+                | "cmd"
+                | "os"
+                | "function"
+                | "capslock"
+                | "caps_lock"
+                | "numlock"
+        ) {
+            return true;
+        }
+        match KeyBinding::new(&key_lower, primary, shift, alt) {
+            Ok(binding) => self.apply_shortcut_binding(action, binding, cx),
+            Err(message) => {
+                self.shortcut_feedback = Some((
+                    false,
+                    format!("{}；请重新按下组合键，或按 Esc 取消录制", message),
+                ));
+                cx.notify();
+            }
+        }
+        true
+    }
+
+    /// UX-06: execute an action triggered by its (possibly customized) binding.
+    /// Returns `true` when the action ran; workspace-only actions return `false`
+    /// when a modal is open or another page is active.
+    pub fn run_shortcut_action(
+        &mut self,
+        action: ShortcutAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match action {
+            ShortcutAction::GlobalSearch => {
+                self.open_search(window, cx);
+                true
+            }
+            ShortcutAction::FindReplace => {
+                self.open_find_replace(window, cx);
+                true
+            }
+            ShortcutAction::SendRequest => {
+                if !self.workspace_shortcuts_available() {
+                    return false;
+                }
+                self.send_request(window, cx);
+                true
+            }
+            ShortcutAction::SaveRequest => {
+                if !self.workspace_shortcuts_available() {
+                    return false;
+                }
+                self.save_active_request(cx);
+                true
+            }
+            ShortcutAction::NewRequest => {
+                if !self.workspace_shortcuts_available() {
+                    return false;
+                }
+                self.add_request_in_active_collection(window, cx);
+                true
+            }
+        }
     }
 
     fn tab_response_key(&self) -> String {
@@ -14838,6 +15093,7 @@ impl ApilogueApp {
             git_friendly_store: self.git_friendly_store,
             history_redact_sensitive: self.history_redact_sensitive,
             duplicate_send_policy: self.duplicate_send_policy.id().to_string(),
+            shortcut_bindings: self.shortcut_bindings.clone(),
             mock: self.mock.clone(),
             onboarding_completed: self.onboarding_completed,
         }
@@ -16127,7 +16383,8 @@ impl ApilogueApp {
     /// Whether a modal / popover is open that should swallow workspace-wide
     /// keyboard shortcuts (Ctrl+Enter / Ctrl+S / Ctrl+N, UX-05).
     fn workspace_shortcuts_blocked(&self) -> bool {
-        self.show_update
+        self.shortcut_recording.is_some()
+            || self.show_update
             || self.show_onboarding
             || self.show_unsaved_prompt
             || self.confirm_dialog.is_some()
@@ -17254,6 +17511,8 @@ impl ApilogueApp {
         self.show_examples = false;
         self.selected_example = None;
         self.show_onboarding = false;
+        self.shortcut_recording = None;
+        self.shortcut_feedback = None;
         cx.notify();
     }
 
@@ -18786,6 +19045,11 @@ impl ApilogueApp {
                     .child(icon(Ic::ChevDown, t.text_muted, 11.)),
             );
 
+        // UX-06: the title-bar key hints follow the customized global-search binding.
+        let search_kbd = self
+            .shortcut_display(ShortcutAction::GlobalSearch)
+            .split('+')
+            .fold(row().gap(px(4.)), |row_el, part| row_el.child(kbd(&t, part)));
         let search = row()
             .id("tb-search")
             .cursor_pointer()
@@ -18802,8 +19066,7 @@ impl ApilogueApp {
             .child(icon(Ic::Search, t.text_faint, 13.))
             .child(normal("搜索集合、请求或命令…", 12., t.text_faint))
             .child(div().flex_1())
-            .child(kbd(&t, primary_label()))
-            .child(kbd(&t, "K"));
+            .child(search_kbd);
 
         let settings_active = self.is_settings();
         let ws_active = matches!(self.view, View::Main(MainScreen::WebSocket));
@@ -18973,9 +19236,9 @@ impl ApilogueApp {
                     .child(normal(
                         format!(
                             "{} 发送 · {} 保存 · {} 新建请求",
-                            shortcut_label("Enter"),
-                            shortcut_label("S"),
-                            shortcut_label("N")
+                            self.shortcut_display(ShortcutAction::SendRequest),
+                            self.shortcut_display(ShortcutAction::SaveRequest),
+                            self.shortcut_display(ShortcutAction::NewRequest)
                         ),
                         10.5,
                         muted,
@@ -19101,6 +19364,19 @@ impl ApilogueApp {
                     ))
                     .child(sync_chip());
             }
+            View::Settings(SettingsTab::Shortcuts) => {
+                right = right
+                    .child(self.status_item(
+                        Some(Ic::Command),
+                        format!(
+                            "快捷键 {} 个 · 已自定义 {}",
+                            ShortcutAction::ALL.len(),
+                            self.customized_shortcut_count()
+                        ),
+                        faint,
+                    ))
+                    .child(sync_chip());
+            }
             View::Settings(SettingsTab::Appearance | SettingsTab::About) => {
                 right = right
                     .child(self.status_item(
@@ -19193,6 +19469,7 @@ impl ApilogueApp {
             View::Main(MainScreen::Import) => screens::import::render(self, &t, cx),
             View::Settings(SettingsTab::WebDav) => screens::webdav::render(self, &t, cx),
             View::Settings(SettingsTab::Network) => screens::network::render(self, &t, cx),
+            View::Settings(SettingsTab::Shortcuts) => screens::shortcuts::render(self, &t, cx),
             View::Settings(SettingsTab::Mock) => screens::mock::render(self, &t, cx),
             View::Settings(SettingsTab::Data) => screens::data::render(self, &t, cx),
             View::Settings(SettingsTab::Appearance) => screens::appearance::render(self, &t, cx),
@@ -19364,8 +19641,24 @@ impl Render for ApilogueApp {
             .bg(t.bg)
             .text_color(t.text)
             .font(crate::fonts::ui_text_font())
+            .track_focus(&self.root_focus)
             .on_key_down(cx.listener(
                 |this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    // UX-06: while recording a shortcut capture the next key-down
+                    // before IME filtering or any other shortcut handling.
+                    if this.shortcut_recording.is_some() {
+                        cx.stop_propagation();
+                        let modifiers = event.keystroke.modifiers;
+                        let primary = modifiers.secondary(cx);
+                        this.handle_shortcut_recording_key(
+                            &event.keystroke.key,
+                            primary,
+                            modifiers.shift,
+                            modifiers.alt,
+                            cx,
+                        );
+                        return;
+                    }
                     // UX-17: during IME composition / dead-key / AltGr character
                     // input let the focused input consume the key instead of
                     // triggering global shortcuts or closing overlays with Esc.
@@ -19373,16 +19666,31 @@ impl Render for ApilogueApp {
                         return;
                     }
                     let key = event.keystroke.key.to_ascii_lowercase();
-                    let primary = event.keystroke.modifiers.secondary(cx);
-                    if primary
-                        && event.keystroke.modifiers.shift
-                        && key == "f"
-                    {
+                    let modifiers = event.keystroke.modifiers;
+                    let primary = modifiers.secondary(cx);
+                    let shift = modifiers.shift;
+                    let alt = modifiers.alt;
+                    let find_pressed = this
+                        .shortcut_binding(ShortcutAction::FindReplace)
+                        .matches(&key, primary, shift, alt);
+                    let search_pressed = this
+                        .shortcut_binding(ShortcutAction::GlobalSearch)
+                        .matches(&key, primary, shift, alt);
+                    let send_pressed = this
+                        .shortcut_binding(ShortcutAction::SendRequest)
+                        .matches(&key, primary, shift, alt);
+                    let save_pressed = this
+                        .shortcut_binding(ShortcutAction::SaveRequest)
+                        .matches(&key, primary, shift, alt);
+                    let new_pressed = this
+                        .shortcut_binding(ShortcutAction::NewRequest)
+                        .matches(&key, primary, shift, alt);
+                    if find_pressed {
                         cx.stop_propagation();
-                        this.open_find_replace(window, cx);
-                    } else if primary && key.eq_ignore_ascii_case("k") {
+                        this.run_shortcut_action(ShortcutAction::FindReplace, window, cx);
+                    } else if search_pressed {
                         cx.stop_propagation();
-                        this.open_search(window, cx);
+                        this.run_shortcut_action(ShortcutAction::GlobalSearch, window, cx);
                     } else if this.var_completion.is_some()
                         && !primary
                         && !event.keystroke.modifiers.alt
@@ -19402,21 +19710,17 @@ impl Render for ApilogueApp {
                     {
                         cx.stop_propagation();
                         this.close_variable_completion(cx);
-                    } else if let Some(shortcut) = workspace_shortcut(
-                        &key,
-                        primary,
-                        event.keystroke.modifiers.shift,
-                        event.keystroke.modifiers.alt,
-                    ) {
+                    } else if send_pressed || save_pressed || new_pressed {
                         if this.workspace_shortcuts_available() {
+                            let action = if send_pressed {
+                                ShortcutAction::SendRequest
+                            } else if save_pressed {
+                                ShortcutAction::SaveRequest
+                            } else {
+                                ShortcutAction::NewRequest
+                            };
                             cx.stop_propagation();
-                            match shortcut {
-                                WorkspaceShortcut::Send => this.send_request(window, cx),
-                                WorkspaceShortcut::Save => this.save_active_request(cx),
-                                WorkspaceShortcut::NewRequest => {
-                                    this.add_request_in_active_collection(window, cx)
-                                }
-                            }
+                            this.run_shortcut_action(action, window, cx);
                         }
                     } else if this.show_search
                         && matches!(key.as_str(), "up" | "arrowup" | "arrow_up")

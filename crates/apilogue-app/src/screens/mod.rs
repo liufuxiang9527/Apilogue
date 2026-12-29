@@ -16,6 +16,7 @@ pub mod onboarding;
 pub mod runner;
 pub mod search;
 pub mod settings_common;
+pub mod shortcuts;
 pub mod snippets;
 pub mod sse;
 pub mod toast;

@@ -14,13 +14,55 @@ use crate::scale::px;
 /// Built-in shortcut reference shown by the onboarding guide (tested).
 /// Primary-modifier shortcuts use the platform label (`Ctrl` / `Cmd`).
 pub fn onboarding_shortcuts() -> Vec<(String, &'static str)> {
+    use crate::shortcuts::ShortcutAction;
     vec![
-        (crate::shortcuts::shortcut_label("K"), "全局搜索与命令面板"),
-        (crate::shortcuts::shortcut_label("Enter"), "发送当前请求"),
-        (crate::shortcuts::shortcut_label("S"), "保存当前请求"),
-        (crate::shortcuts::shortcut_label("N"), "新建请求"),
         (
-            crate::shortcuts::shortcut_label("Shift+F"),
+            ShortcutAction::GlobalSearch.default_binding().label(),
+            "全局搜索与命令面板",
+        ),
+        (
+            ShortcutAction::SendRequest.default_binding().label(),
+            "发送当前请求",
+        ),
+        (
+            ShortcutAction::SaveRequest.default_binding().label(),
+            "保存当前请求",
+        ),
+        (
+            ShortcutAction::NewRequest.default_binding().label(),
+            "新建请求",
+        ),
+        (
+            ShortcutAction::FindReplace.default_binding().label(),
+            "跨集合查找与替换",
+        ),
+        ("Esc".to_string(), "关闭弹窗 / 浮层"),
+    ]
+}
+
+/// UX-06: the onboarding guide reflects the user's current (possibly
+/// customized) shortcut bindings instead of the defaults.
+pub fn onboarding_shortcuts_for(app: &ApilogueApp) -> Vec<(String, &'static str)> {
+    use crate::shortcuts::ShortcutAction;
+    vec![
+        (
+            app.shortcut_display(ShortcutAction::GlobalSearch),
+            "全局搜索与命令面板",
+        ),
+        (
+            app.shortcut_display(ShortcutAction::SendRequest),
+            "发送当前请求",
+        ),
+        (
+            app.shortcut_display(ShortcutAction::SaveRequest),
+            "保存当前请求",
+        ),
+        (
+            app.shortcut_display(ShortcutAction::NewRequest),
+            "新建请求",
+        ),
+        (
+            app.shortcut_display(ShortcutAction::FindReplace),
             "跨集合查找与替换",
         ),
         ("Esc".to_string(), "关闭弹窗 / 浮层"),
@@ -230,7 +272,7 @@ pub fn onboarding_modal(
         .child(section_title(&t, Ic::Command, "基础快捷键"))
         .child({
             let mut list = col().gap(px(6.));
-            for (key, desc) in onboarding_shortcuts() {
+            for (key, desc) in onboarding_shortcuts_for(app) {
                 list = list.child(
                     row()
                         .gap(px(8.))
