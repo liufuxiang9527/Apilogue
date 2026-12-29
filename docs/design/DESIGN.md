@@ -311,6 +311,14 @@
 - 右列（328px，`h_full`）：**连接设置卡**（Headers 92px 多行 Textarea、子协议输入、Ping 间隔 118px + 单条消息上限并排、自动重连开关「自动重连（已开启 / 已关闭）」+ 退避说明、代理 / TLS / 超时说明）；**已保存的请求卡**（`flex_1`：计数 `N / 50`、Primary「保存当前」`ws-save-request`；保存列表每行名称 + URL / 子协议截断、载入箭头 `ws-load-{id}`、删除 `ws-del-{id}`；空态「暂无保存的请求」）。
 - 状态栏 WebSocket 分支：左侧插头图标 +「WebSocket · 已连接/重连中…/未连接」，右侧「WebSocket · RFC 6455」+ WebDAV 同步状态；主题、缩放与代码字号沿用现有 Token 体系。
 
+### 01c 重复发送策略与取消请求（REQ-28 / RES-09）
+
+- **请求设置新增区块**：「重复发送（同一请求仍在等待响应时）」位于 HTTP 版本下方：两个 26px chip `setting-duplicate-cancel`「取消前一次」（默认）/ `setting-duplicate-parallel`「并行发送」，选中为 `accent_soft` 底 + `accent_line` 边框 + Check，未选中为 `input` 底 + `line` 边框，下方提示说明两种策略及「每个标签页独立保存响应与测试结果」。
+- **发送按钮状态**：未发送时为「发送」；Loading 时保持可点击并按策略显示「重新发送」（取消前一次）或「并行发送」（并行），沿用 `accent_soft` 背景与 Refresh 图标。
+- **Loading 响应区**：响应头部在「请求中…」胶囊旁新增 `res-cancel`「取消请求」按钮（Stop 图标，Secondary 26px）；居中提示下方添加「等待服务器响应 · 可按 Esc 或点击「取消请求」停止等待」。
+- **已取消状态**：取消后响应头部为琥珀色 Warn pill「已取消」（Stop 图标），主体为 `warn_soft` 图标盒 +「请求已取消」标题 +「已取消请求」文本 +「已停止等待响应；后台请求如果稍后完成，其结果会被忽略且不写入历史。」提示；Toast 显示「已取消请求」。
+- **多标签页**：每个请求标签页独立保存响应 / 测试 / Console 状态；切换标签立即显示该标签自己的加载 / 成功 / 错误 / 示例状态，后台完成的标签结果在切回时展示。
+
 ### 01b GraphQL 请求编辑器（REQ-11 / PRO-07 / PRO-11）
 
 - 入口：请求 Body 标签页模式 chips 末尾新增 `GraphQL`（`body-kind-graphql`）；选择后 `body_badge` / 标签徽章显示 `graphql`。布局为左右两栏（左侧自适应、右侧固定 344px，整体随代码字号缩放）：

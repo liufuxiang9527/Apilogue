@@ -7,6 +7,7 @@ use crate::app::{
     locate_response_match, oauth_token_status_text, redact_sensitive_url,
     request_matches_filter, response_search_analysis, ApilogueApp,
     AuthKind, AuthLocation, BodyMode, CollectionModalTab, ContextMenuTarget, DragItem,
+    DuplicateSendPolicy,
     MainScreen, RESPONSE_CHARSET_OPTIONS, PendingAction, RenameTarget, RequestBodyKind,
     RequestHttpVersion, RequestTab, ResponseFieldCopy, ResponseState, ResponseTab,
     SNAPSHOT_MAX_BODY_CHARS, ScriptTarget, SettingsTab, SidebarTab, SyncStatus, UnsavedChoice,
@@ -2090,6 +2091,15 @@ fn request_panel(
     };
     let send_hover = if t.is_dark { rgb(0x4ae2ae) } else { rgb(0x10a97a) };
     let send_height_bg = if loading { send_bg } else { send_hover };
+    let send_label = if loading {
+        if app.duplicate_send_policy == DuplicateSendPolicy::Parallel {
+            "并行发送"
+        } else {
+            "重新发送"
+        }
+    } else {
+        "发送"
+    };
 
     let url_row = row()
         .h(px(40.))
@@ -2150,7 +2160,7 @@ fn request_panel(
                 .hover(move |s| s.bg(send_height_bg))
                 .on_click(cx.listener(|this, _, window, cx| this.send_request(window, cx)))
                 .child(icon(send_ic, send_fg, 14.))
-                .child(bold(if loading { "发送中…" } else { "发送" }, 13., send_fg))
+                .child(bold(send_label, 13., send_fg))
                 .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(alpha_hex(if t.is_dark { 0x04261c } else { 0xffffff }, 0.28)))
                 .child(icon(Ic::ChevDown, send_fg, 12.)),
         );
@@ -4650,6 +4660,33 @@ fn settings_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>)
         };
         el.into_any_element()
     };
+    let duplicate_chip = |policy: DuplicateSendPolicy, id: &'static str| -> AnyElement {
+        let active = app.duplicate_send_policy == policy;
+        let base = row()
+            .id(id)
+            .h(px(26.))
+            .px(px(10.))
+            .gap(px(4.))
+            .items_center()
+            .rounded(px(6.))
+            .border_1()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_duplicate_send_policy(policy, cx)
+            }));
+        let el = if active {
+            base.bg(t.accent_soft)
+                .border_color(t.accent_line)
+                .child(icon(Ic::Check, t.accent_text, 10.))
+                .child(semibold(policy.label(), 11., t.accent_text))
+        } else {
+            base.bg(t.input)
+                .border_color(t.line)
+                .hover(move |s| s.bg(t.panel_2))
+                .child(normal(policy.label(), 11., t.text_muted))
+        };
+        el.into_any_element()
+    };
 
     let form = col()
         .w_full()
@@ -4739,9 +4776,31 @@ fn settings_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>)
                 )),
         )
         .child(div().w_full().h(px(1.)).bg(t.line))
+        .child(
+            col()
+                .gap(px(6.))
+                .child(field_label(&t, "重复发送（同一请求仍在等待响应时）"))
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .child(duplicate_chip(
+                            DuplicateSendPolicy::CancelPrevious,
+                            "setting-duplicate-cancel",
+                        ))
+                        .child(duplicate_chip(
+                            DuplicateSendPolicy::Parallel,
+                            "setting-duplicate-parallel",
+                        )),
+                )
+                .child(hint_text(
+                    &t,
+                    "取消前一次（默认）：点击「重新发送」会取消仍在等待的前一次请求并立即发送新请求；并行发送：可同时发送多次，仅最新一次发起的结果更新响应区，较早完成的结果仍写入历史。每个标签页独立保存响应与测试结果。",
+                )),
+        )
+        .child(div().w_full().h(px(1.)).bg(t.line))
         .child(hint_text(
             &t,
-            "自动解压 gzip / deflate / br / zstd（默认开启）。以上设置均按请求独立保存并随集合同步。",
+            "自动解压 gzip / deflate / br / zstd（默认开启）。以上设置均按请求独立保存并随集合同步；重复发送策略保存在本机应用设置中。",
         ));
 
     div()
@@ -5019,6 +5078,11 @@ fn loading_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
         .gap(px(9.))
         .child(bold("响应", 13., t.text))
         .child(pill(&t, Tone::Neutral, Some(Ic::Refresh), "请求中…"))
+        .child(
+            button(&t, BtnKind::Secondary, Some(Ic::Stop), "取消请求", 26., true)
+                .id("res-cancel")
+                .on_click(cx.listener(|this, _, _, cx| this.cancel_active_request(cx))),
+        )
         .child(div().flex_1())
         .child(response_actions(app, &t, cx));
     let body = div()
@@ -5038,7 +5102,11 @@ fn loading_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
                 .gap(px(8.))
                 .child(icon(Ic::Refresh, t.accent_text, 20.))
                 .child(semibold("正在发送请求…", 12.5, t.text_2))
-                .child(normal("等待服务器响应", 11., t.text_faint)),
+                .child(normal(
+                    "等待服务器响应 · 可按 Esc 或点击「取消请求」停止等待",
+                    11.,
+                    t.text_faint,
+                )),
         );
     col()
         .flex_1()
@@ -5056,12 +5124,17 @@ fn loading_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
 
 fn error_panel(app: &ApilogueApp, t: &Tokens, message: &str, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
+    let cancelled = message.starts_with("已取消请求");
     let head = row()
         .h(px(28.))
         .mb(px(8.))
         .gap(px(9.))
         .child(bold("响应", 13., t.text))
-        .child(pill(&t, Tone::Danger, Some(Ic::Alert), "请求失败"))
+        .child(if cancelled {
+            pill(&t, Tone::Warn, Some(Ic::Stop), "已取消")
+        } else {
+            pill(&t, Tone::Danger, Some(Ic::Alert), "请求失败")
+        })
         .child(div().flex_1())
         .child(response_actions(app, &t, cx));
     let body = div()
@@ -5079,14 +5152,34 @@ fn error_panel(app: &ApilogueApp, t: &Tokens, message: &str, cx: &mut Context<Ap
             col()
                 .w(px(560.))
                 .gap(px(8.))
-                .child(icon_box(Ic::Alert, t.danger_text, 20., 42., 12., t.danger_soft))
-                .child(bold("请求发送失败", 13.5, t.text))
+                .child(if cancelled {
+                    icon_box(Ic::Stop, t.warn_text, 20., 42., 12., t.warn_soft)
+                } else {
+                    icon_box(Ic::Alert, t.danger_text, 20., 42., 12., t.danger_soft)
+                })
+                .child(bold(
+                    if cancelled {
+                        "请求已取消"
+                    } else {
+                        "请求发送失败"
+                    },
+                    13.5,
+                    t.text,
+                ))
                 .child(
                     div()
                         .w(px(540.))
                         .child(div().child(paragraph(message.to_string(), 12., t.text_muted))),
                 )
-                .child(normal("请检查 URL、网络连接与超时设置后重试", 11., t.text_faint)),
+                .child(normal(
+                    if cancelled {
+                        "已停止等待响应；后台请求如果稍后完成，其结果会被忽略且不写入历史。"
+                    } else {
+                        "请检查 URL、网络连接与超时设置后重试"
+                    },
+                    11.,
+                    t.text_faint,
+                )),
         );
     col()
         .flex_1()

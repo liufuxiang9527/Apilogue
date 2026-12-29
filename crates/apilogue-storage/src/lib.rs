@@ -980,6 +980,9 @@ pub struct AppStateData {
     /// SEC-08: omit request bodies from history snapshots when the request
     /// carries sensitive headers (default true; local only).
     pub history_redact_sensitive: bool,
+    /// REQ-28: repeated-send behavior while a request is loading
+    /// (`cancel_previous` default | `parallel`; local only).
+    pub duplicate_send_policy: String,
     /// MOCK-02/03/07/08 local Mock Server settings and routing rules.
     pub mock: MockSettingsData,
     /// UX-22: whether the first-run onboarding guide has been completed or
@@ -1046,6 +1049,7 @@ impl Default for AppStateData {
             auto_backup: AutoBackupData::default(),
             git_friendly_store: false,
             history_redact_sensitive: true,
+            duplicate_send_policy: "cancel_previous".into(),
             mock: MockSettingsData::default(),
             onboarding_completed: false,
             ui_scale: 100,

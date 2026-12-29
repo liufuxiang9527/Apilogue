@@ -1,4 +1,4 @@
-﻿//! Application state + shared chrome (titlebar, status bar, overlay host).
+//! Application state + shared chrome (titlebar, status bar, overlay host).
 
 use crate::fonts::MonoFont;
 use crate::icons::{icon, Ic};
@@ -273,12 +273,114 @@ pub enum View {
 }
 
 /// State of the response viewer in the workspace screen.
+#[derive(Clone)]
 pub enum ResponseState {
     /// Initial design mock shown before the first real request is sent.
     Sample,
     Loading,
     Success(apilogue_http::HttpResponseData),
     Error(String),
+}
+
+/// Tab id used for the response state while no request tab is open (draft).
+pub(crate) const DRAFT_TAB_KEY: &str = "__draft__";
+
+/// Per-tab response / test state so switching tabs restores each request's
+/// own result independently (REQ-28) while requests keep running in background.
+#[derive(Clone)]
+pub struct TabResponseState {
+    pub response: ResponseState,
+    pub test_results: Vec<apilogue_script::TestResult>,
+    pub script_logs: Vec<apilogue_script::ConsoleEntry>,
+    pub script_error: Option<String>,
+    pub response_preview_image: Option<PathBuf>,
+    pub response_saved: Option<String>,
+    pub copied: bool,
+    pub snapshot_saved: bool,
+    pub example_saved: Option<String>,
+}
+
+impl TabResponseState {
+    fn with_response(response: ResponseState) -> Self {
+        Self {
+            response,
+            test_results: Vec::new(),
+            script_logs: Vec::new(),
+            script_error: None,
+            response_preview_image: None,
+            response_saved: None,
+            copied: false,
+            snapshot_saved: false,
+            example_saved: None,
+        }
+    }
+}
+
+/// REQ-28: behavior when the same request is sent again while still loading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DuplicateSendPolicy {
+    CancelPrevious,
+    Parallel,
+}
+
+impl DuplicateSendPolicy {
+    pub const ALL: [DuplicateSendPolicy; 2] = [
+        DuplicateSendPolicy::CancelPrevious,
+        DuplicateSendPolicy::Parallel,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            DuplicateSendPolicy::CancelPrevious => "cancel_previous",
+            DuplicateSendPolicy::Parallel => "parallel",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DuplicateSendPolicy::CancelPrevious => "取消前一次",
+            DuplicateSendPolicy::Parallel => "并行发送",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            DuplicateSendPolicy::CancelPrevious => {
+                "同一请求仍在等待响应时再次发送，会取消前一次请求并立即发送新请求（默认）"
+            }
+            DuplicateSendPolicy::Parallel => {
+                "允许同一请求同时发送多次；仅最新一次发起的结果更新响应区，较早完成的结果仍写入历史"
+            }
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "parallel" => DuplicateSendPolicy::Parallel,
+            _ => DuplicateSendPolicy::CancelPrevious,
+        }
+    }
+}
+
+/// How to handle a completed request run (REQ-28 / RES-09).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendResultDisposition {
+    /// Run was cancelled — drop the result without touching history or UI.
+    Ignore,
+    /// Superseded by a newer run (parallel policy) — record history only.
+    HistoryOnly,
+    /// Latest run for its tab — update response / tests and record history.
+    Apply,
+}
+
+pub fn send_result_disposition(cancelled: bool, is_latest: bool) -> SendResultDisposition {
+    if cancelled {
+        SendResultDisposition::Ignore
+    } else if !is_latest {
+        SendResultDisposition::HistoryOnly
+    } else {
+        SendResultDisposition::Apply
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1863,6 +1965,14 @@ pub struct ApilogueApp {
     pub sidebar_drag_grab: f32,
     pub sidebar_tab: SidebarTab,
     pub response: ResponseState,
+    /// REQ-28: behavior when the same request is sent again while loading.
+    pub duplicate_send_policy: DuplicateSendPolicy,
+    /// REQ-28 / RES-09: monotonic run ids + latest run per tab + cancelled set.
+    request_run_seq: u64,
+    active_request_runs: BTreeMap<String, u64>,
+    cancelled_request_runs: BTreeSet<u64>,
+    /// Per-tab response / test states keyed by request id (REQ-28).
+    tab_responses: BTreeMap<String, TabResponseState>,
     /// Test results / console output from the latest Pre-request + Tests run.
     pub test_results: Vec<apilogue_script::TestResult>,
     pub script_logs: Vec<apilogue_script::ConsoleEntry>,
@@ -3757,6 +3867,7 @@ impl ApilogueApp {
         };
         let window_placement =
             crate::window_state::placement_from_window_bounds(&window.window_bounds());
+        let duplicate_send_policy = DuplicateSendPolicy::from_id(&saved.duplicate_send_policy);
 
         let mut app = Self {
             view,
@@ -3881,6 +3992,11 @@ impl ApilogueApp {
             sidebar_drag_grab: 0.0,
             sidebar_tab,
             response: ResponseState::Sample,
+            duplicate_send_policy,
+            request_run_seq: 0,
+            active_request_runs: BTreeMap::new(),
+            cancelled_request_runs: BTreeSet::new(),
+            tab_responses: BTreeMap::new(),
             test_results: Vec::new(),
             script_logs: Vec::new(),
             script_error: None,
@@ -4951,6 +5067,125 @@ impl ApilogueApp {
         self.clean_request_snapshot = Some(req.clone());
     }
 
+    /// REQ-28: change the repeated-send policy and persist it.
+    pub fn set_duplicate_send_policy(
+        &mut self,
+        policy: DuplicateSendPolicy,
+        cx: &mut Context<Self>,
+    ) {
+        if self.duplicate_send_policy == policy {
+            return;
+        }
+        self.duplicate_send_policy = policy;
+        self.persist(cx);
+        self.push_toast(
+            ToastTone::Info,
+            format!("重复发送策略已设为「{}」", policy.label()),
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn tab_response_key(&self) -> String {
+        self.active_request
+            .clone()
+            .unwrap_or_else(|| DRAFT_TAB_KEY.to_string())
+    }
+
+    fn current_visible_tab_state(&self) -> TabResponseState {
+        TabResponseState {
+            response: self.response.clone(),
+            test_results: self.test_results.clone(),
+            script_logs: self.script_logs.clone(),
+            script_error: self.script_error.clone(),
+            response_preview_image: self.response_preview_image.clone(),
+            response_saved: self.response_saved.clone(),
+            copied: self.copied,
+            snapshot_saved: self.snapshot_saved,
+            example_saved: self.example_saved.clone(),
+        }
+    }
+
+    fn apply_tab_state_visible(&mut self, state: TabResponseState) {
+        self.response = state.response;
+        self.test_results = state.test_results;
+        self.script_logs = state.script_logs;
+        self.script_error = state.script_error;
+        self.response_preview_image = state.response_preview_image;
+        self.response_saved = state.response_saved;
+        self.copied = state.copied;
+        self.snapshot_saved = state.snapshot_saved;
+        self.example_saved = state.example_saved;
+    }
+
+    /// Save visible response / test state into the per-tab map (REQ-28).
+    fn save_visible_tab_state(&mut self) {
+        let key = self.tab_response_key();
+        let state = self.current_visible_tab_state();
+        self.tab_responses.insert(key, state);
+    }
+
+    fn restore_tab_response(&mut self, key: &str) {
+        let state = self
+            .tab_responses
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| TabResponseState::with_response(ResponseState::Sample));
+        self.apply_tab_state_visible(state);
+    }
+
+    /// Load `req` into the editor, saving the previous tab's response state and
+    /// restoring the target tab's own response state (REQ-28). Sets active_request.
+    fn load_tab_into_editor(
+        &mut self,
+        req: &RequestData,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_visible_tab_state();
+        self.load_request_into_editor(req, window, cx);
+        self.active_request = Some(req.id.clone());
+        self.restore_tab_response(&req.id);
+    }
+
+    /// Remove per-tab state and cancel any in-flight run when a tab is closed.
+    fn discard_tab_state(&mut self, id: &str) {
+        self.tab_responses.remove(id);
+        if let Some(run_id) = self.active_request_runs.remove(id) {
+            self.cancelled_request_runs.insert(run_id);
+        }
+    }
+
+    /// Finish a request run that failed synchronously before spawning the
+    /// background HTTP worker (pre-request / OAuth / prepare errors).
+    fn finish_sync_request_error(&mut self, key: &str, run_id: u64, message: String) {
+        if self.active_request_runs.get(key) == Some(&run_id) {
+            self.active_request_runs.remove(key);
+        }
+        self.response = ResponseState::Error(message);
+        let state = self.current_visible_tab_state();
+        self.tab_responses.insert(key.to_string(), state);
+    }
+
+    /// RES-09: cancel the current tab's in-flight request. The background
+    /// worker may finish later but its result is ignored (no history / UI).
+    pub fn cancel_active_request(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.response, ResponseState::Loading) {
+            return;
+        }
+        let key = self.tab_response_key();
+        if let Some(run_id) = self.active_request_runs.remove(&key) {
+            self.cancelled_request_runs.insert(run_id);
+        }
+        let state = TabResponseState::with_response(ResponseState::Error(
+            "已取消请求".to_string(),
+        ));
+        self.apply_tab_state_visible(state.clone());
+        self.tab_responses.insert(key, state);
+        self.push_toast(ToastTone::Info, "已取消请求", cx);
+        cx.notify();
+    }
+
     /// Ask the unsaved-changes prompt before performing `action` (COL-08).
     fn request_unsaved(&mut self, action: PendingAction, cx: &mut Context<Self>) {
         self.pending_action = Some(action);
@@ -5047,8 +5282,7 @@ impl ApilogueApp {
         };
         if self.active_request.as_deref() != Some(id.as_str()) {
             self.persist(cx);
-            self.load_request_into_editor(&req, window, cx);
-            self.active_request = Some(id.clone());
+            self.load_tab_into_editor(&req, window, cx);
             self.dirty = false;
         }
         if !self.open_tabs.contains(&id) {
@@ -5090,16 +5324,25 @@ impl ApilogueApp {
             match next {
                 Some(next_id) => {
                     let req = request_in(&self.collections, &next_id).cloned();
-                    self.active_request = Some(next_id);
                     if let Some(req) = req {
-                        self.load_request_into_editor(&req, window, cx);
+                        self.load_tab_into_editor(&req, window, cx);
+                    } else {
+                        self.active_request = Some(next_id);
+                        let key = self
+                            .active_request
+                            .clone()
+                            .unwrap_or_else(|| DRAFT_TAB_KEY.to_string());
+                        self.restore_tab_response(&key);
                     }
+                    self.discard_tab_state(id);
                 }
                 None => {
                     // No tabs left: keep the editor content as an unsaved draft.
+                    self.discard_tab_state(id);
                     self.active_request = None;
                     self.dirty = false;
                     self.clean_request_snapshot = None;
+                    self.restore_tab_response(DRAFT_TAB_KEY);
                 }
             }
             self.persist(cx);
@@ -5131,12 +5374,23 @@ impl ApilogueApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let removed: Vec<String> = self
+            .open_tabs
+            .iter()
+            .filter(|id| id.as_str() != keep_id)
+            .cloned()
+            .collect();
         self.open_tabs.retain(|id| id == keep_id);
         if self.active_request.as_deref() != Some(keep_id) {
             if let Some(req) = request_in(&self.collections, keep_id).cloned() {
+                self.load_tab_into_editor(&req, window, cx);
+            } else {
                 self.active_request = Some(keep_id.to_string());
-                self.load_request_into_editor(&req, window, cx);
+                self.restore_tab_response(keep_id);
             }
+        }
+        for id in removed {
+            self.discard_tab_state(&id);
         }
         self.persist(cx);
         cx.notify();
@@ -5155,11 +5409,16 @@ impl ApilogueApp {
     }
 
     fn perform_close_all_tabs(&mut self, cx: &mut Context<Self>) {
+        let ids = self.open_tabs.clone();
+        for id in &ids {
+            self.discard_tab_state(id);
+        }
         self.open_tabs.clear();
         self.active_request = None;
         self.rename_target = None;
         self.dirty = false;
         self.clean_request_snapshot = None;
+        self.restore_tab_response(DRAFT_TAB_KEY);
         self.persist(cx);
         cx.notify();
     }
@@ -5344,16 +5603,26 @@ impl ApilogueApp {
             match next {
                 Some(next_id) => {
                     let req = request_in(&self.collections, &next_id).cloned();
-                    self.active_request = Some(next_id);
                     if let Some(req) = req {
-                        self.load_request_into_editor(&req, window, cx);
+                        self.load_tab_into_editor(&req, window, cx);
+                    } else {
+                        self.active_request = Some(next_id);
+                        let key = self
+                            .active_request
+                            .clone()
+                            .unwrap_or_else(|| DRAFT_TAB_KEY.to_string());
+                        self.restore_tab_response(&key);
                     }
                 }
                 None => {
                     self.active_request = None;
                     self.dirty = false;
+                    self.restore_tab_response(DRAFT_TAB_KEY);
                 }
             }
+        }
+        for removed_id in &removed_ids {
+            self.discard_tab_state(removed_id);
         }
         self.persist(cx);
         cx.notify();
@@ -6126,16 +6395,26 @@ impl ApilogueApp {
             match next {
                 Some(next_id) => {
                     let req = request_in(&self.collections, &next_id).cloned();
-                    self.active_request = Some(next_id);
                     if let Some(req) = req {
-                        self.load_request_into_editor(&req, window, cx);
+                        self.load_tab_into_editor(&req, window, cx);
+                    } else {
+                        self.active_request = Some(next_id);
+                        let key = self
+                            .active_request
+                            .clone()
+                            .unwrap_or_else(|| DRAFT_TAB_KEY.to_string());
+                        self.restore_tab_response(&key);
                     }
                 }
                 None => {
                     self.active_request = None;
                     self.dirty = false;
+                    self.restore_tab_response(DRAFT_TAB_KEY);
                 }
             }
+        }
+        for removed_id in &removed_requests {
+            self.discard_tab_state(removed_id);
         }
         self.persist(cx);
         cx.notify();
@@ -6487,16 +6766,27 @@ impl ApilogueApp {
             match next {
                 Some(next_id) => {
                     let req = request_in(&self.collections, &next_id).cloned();
-                    self.active_request = Some(next_id);
                     if let Some(req) = req {
-                        self.load_request_into_editor(&req, window, cx);
+                        self.load_tab_into_editor(&req, window, cx);
+                    } else {
+                        self.active_request = Some(next_id);
+                        let key = self
+                            .active_request
+                            .clone()
+                            .unwrap_or_else(|| DRAFT_TAB_KEY.to_string());
+                        self.restore_tab_response(&key);
                     }
+                    self.discard_tab_state(id);
                 }
                 None => {
+                    self.discard_tab_state(id);
                     self.active_request = None;
                     self.dirty = false;
+                    self.restore_tab_response(DRAFT_TAB_KEY);
                 }
             }
+        } else {
+            self.discard_tab_state(id);
         }
         self.persist(cx);
         cx.notify();
@@ -11130,6 +11420,8 @@ impl ApilogueApp {
         if plan.settings || plan.collections {
             self.dirty = false;
             if plan.collections {
+                self.tab_responses.clear();
+                self.active_request_runs.clear();
                 let active_req = self
                     .active_request
                     .as_deref()
@@ -11137,6 +11429,11 @@ impl ApilogueApp {
                     .cloned();
                 if let Some(req) = active_req {
                     self.load_request_into_editor(&req, window, cx);
+                    let key = self
+                        .active_request
+                        .clone()
+                        .unwrap_or_else(|| DRAFT_TAB_KEY.to_string());
+                    self.restore_tab_response(&key);
                 } else {
                     self.description_input
                         .update(cx, |s, cx| s.set_value(String::new(), window, cx));
@@ -11261,9 +11558,8 @@ impl ApilogueApp {
         if !self.open_tabs.contains(&copy_id) {
             self.open_tabs.push(copy_id.clone());
         }
-        self.active_request = Some(copy_id);
         let loaded = copy.clone();
-        self.load_request_into_editor(&loaded, window, cx);
+        self.load_tab_into_editor(&loaded, window, cx);
         self.persist(cx);
         let msg = format!(
             "正在编辑的请求「{original_name}」在远端已不存在，本地未保存内容已保留为副本请求「{}」",
@@ -13974,6 +14270,7 @@ impl ApilogueApp {
             auto_backup,
             git_friendly_store: self.git_friendly_store,
             history_redact_sensitive: self.history_redact_sensitive,
+            duplicate_send_policy: self.duplicate_send_policy.id().to_string(),
             mock: self.mock.clone(),
             onboarding_completed: self.onboarding_completed,
         }
@@ -15868,9 +16165,29 @@ impl ApilogueApp {
     }
 
     pub fn send_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.response, ResponseState::Loading) {
-            return;
+        let send_tab_key = self.tab_response_key();
+        if matches!(self.response, ResponseState::Loading)
+            && self.duplicate_send_policy == DuplicateSendPolicy::CancelPrevious
+        {
+            if let Some(prev_run) = self.active_request_runs.remove(&send_tab_key) {
+                self.cancelled_request_runs.insert(prev_run);
+            }
+            self.push_toast(ToastTone::Info, "已取消前一次请求并重新发送", cx);
         }
+        self.request_run_seq = self.request_run_seq.wrapping_add(1);
+        let run_id = self.request_run_seq;
+        if let Some(prev_run) = self.active_request_runs.insert(send_tab_key.clone(), run_id) {
+            if prev_run != run_id
+                && self.duplicate_send_policy == DuplicateSendPolicy::CancelPrevious
+            {
+                self.cancelled_request_runs.insert(prev_run);
+            }
+        }
+        self.response = ResponseState::Loading;
+        self.tab_responses.insert(
+            send_tab_key.clone(),
+            TabResponseState::with_response(ResponseState::Loading),
+        );
         self.copied = false;
         self.response_saved = None;
         self.response_preview_image = None;
@@ -15959,7 +16276,7 @@ impl ApilogueApp {
                     false,
                     Some(history_request.clone()),
                 );
-                self.response = ResponseState::Error(message);
+                self.finish_sync_request_error(&send_tab_key, run_id, message);
                 self.persist(cx);
                 cx.notify();
                 return;
@@ -16101,7 +16418,7 @@ impl ApilogueApp {
                             false,
                             Some(history_request.clone()),
                         );
-                        self.response = ResponseState::Error(message);
+                        self.finish_sync_request_error(&send_tab_key, run_id, message);
                         self.persist(cx);
                         cx.notify();
                         return;
@@ -16138,7 +16455,6 @@ impl ApilogueApp {
                         now_unix(),
                     );
                 }
-                self.response = ResponseState::Loading;
                 self.persist(cx);
                 cx.notify();
 
@@ -16158,10 +16474,21 @@ impl ApilogueApp {
                 let history_snapshot = history_request;
                 let script_cid = active_cid.clone();
                 let script_send_timeout_ms = timeout_ms;
+                let send_tab_key_bg = send_tab_key.clone();
                 let background = cx.background_spawn(async move { apilogue_http::send(&prepared) });
                 cx.spawn_in(window, async move |this, cx| {
                     let result = background.await;
                     let _ = this.update_in(cx, |this, window, cx| {
+                        let cancelled = this.cancelled_request_runs.remove(&run_id);
+                        let is_latest =
+                            this.active_request_runs.get(&send_tab_key_bg) == Some(&run_id);
+                        let disposition = send_result_disposition(cancelled, is_latest);
+                        if disposition == SendResultDisposition::Ignore {
+                            return;
+                        }
+                        if is_latest {
+                            this.active_request_runs.remove(&send_tab_key_bg);
+                        }
                         if let Ok(data) = &result {
                             if this.cookie_jar_enabled && !data.set_cookies.is_empty() {
                                 let records: Vec<(String, String)> = data
@@ -16175,6 +16502,31 @@ impl ApilogueApp {
                                     now_unix(),
                                 );
                             }
+                        }
+                        let (status, elapsed, ok) = match &result {
+                            Ok(data) => (Some(data.status), Some(data.elapsed_ms as u64), true),
+                            Err(_) => (None, None, false),
+                        };
+                        this.push_history(
+                            method_str,
+                            raw_url,
+                            status,
+                            elapsed,
+                            ok,
+                            Some(history_snapshot),
+                        );
+                        if disposition == SendResultDisposition::HistoryOnly {
+                            // REQ-28 parallel policy: newer run is still latest —
+                            // record this completed run in history only.
+                            this.persist(cx);
+                            cx.notify();
+                            return;
+                        }
+                        let target_active = this.tab_response_key() == send_tab_key_bg;
+                        let mut extra_logs = Vec::new();
+                        let mut extra_tests = Vec::new();
+                        let mut extra_error: Option<String> = None;
+                        if let Ok(data) = &result {
                             if scripts_enabled && !test_script.trim().is_empty() {
                                 let script_resp = apilogue_script::ScriptResponse {
                                     code: data.status,
@@ -16204,8 +16556,8 @@ impl ApilogueApp {
                                 if let Some(jar) = &outcome.cookie_jar {
                                     this.apply_script_cookie_jar(jar);
                                 }
-                                this.script_logs.extend(outcome.logs);
-                                this.test_results.extend(outcome.tests);
+                                extra_logs.extend(outcome.logs);
+                                extra_tests.extend(outcome.tests);
                                 if !outcome.mutations.is_empty() {
                                     this.apply_script_mutations(
                                         &outcome.mutations,
@@ -16215,8 +16567,8 @@ impl ApilogueApp {
                                     );
                                 }
                                 if let Some(err) = outcome.error {
-                                    this.script_error = Some(format!("Tests 脚本错误：{err}"));
-                                    this.test_results.push(apilogue_script::TestResult {
+                                    extra_error = Some(format!("Tests 脚本错误：{err}"));
+                                    extra_tests.push(apilogue_script::TestResult {
                                         name: "Tests 脚本执行错误".into(),
                                         passed: false,
                                         error: Some(err),
@@ -16226,26 +16578,41 @@ impl ApilogueApp {
                                 }
                             }
                         }
-                        let (status, elapsed, ok) = match &result {
-                            Ok(data) => (Some(data.status), Some(data.elapsed_ms as u64), true),
-                            Err(_) => (None, None, false),
-                        };
-                        this.push_history(
-                            method_str,
-                            raw_url,
-                            status,
-                            elapsed,
-                            ok,
-                            Some(history_snapshot),
-                        );
-                        this.response_preview_image = match &result {
+                        let response_preview_image = match &result {
                             Ok(data) => this.prepare_image_preview(data),
                             Err(_) => None,
                         };
-                        this.response = match result {
+                        let response_state = match result {
                             Ok(data) => ResponseState::Success(data),
                             Err(err) => ResponseState::Error(err.to_string()),
                         };
+                        if target_active {
+                            this.response = response_state;
+                            this.response_preview_image = response_preview_image;
+                            this.script_logs.extend(extra_logs);
+                            this.test_results.extend(extra_tests);
+                            if let Some(err) = extra_error {
+                                this.script_error = Some(err);
+                            }
+                            let state = this.current_visible_tab_state();
+                            this.tab_responses.insert(send_tab_key_bg.clone(), state);
+                        } else {
+                            let mut state = this
+                                .tab_responses
+                                .get(&send_tab_key_bg)
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    TabResponseState::with_response(ResponseState::Sample)
+                                });
+                            state.response = response_state;
+                            state.response_preview_image = response_preview_image;
+                            state.script_logs.extend(extra_logs);
+                            state.test_results.extend(extra_tests);
+                            if let Some(err) = extra_error {
+                                state.script_error = Some(err);
+                            }
+                            this.tab_responses.insert(send_tab_key_bg.clone(), state);
+                        }
                         this.persist(cx);
                         cx.notify();
                     });
@@ -16263,7 +16630,7 @@ impl ApilogueApp {
                     false,
                     Some(history_request.clone()),
                 );
-                self.response = ResponseState::Error(err.to_string());
+                self.finish_sync_request_error(&send_tab_key, run_id, err.to_string());
                 self.persist(cx);
                 cx.notify();
             }
@@ -18559,6 +18926,11 @@ impl Render for ApilogueApp {
                         } else if this.show_response_view {
                             cx.stop_propagation();
                             this.close_response_view_panel(cx);
+                        } else if matches!(this.view, View::Main(MainScreen::Workspace))
+                            && matches!(this.response, ResponseState::Loading)
+                        {
+                            cx.stop_propagation();
+                            this.cancel_active_request(cx);
                         }
                     }
                 },
@@ -28186,6 +28558,45 @@ function FindProxyForURL(url, host) {
         let value: serde_json::Value = serde_json::from_str(&fallback).unwrap();
         assert_eq!(value["variables"], "{ bad json");
         assert_eq!(value["query"], "{ viewer { login } }");
+    }
+
+    #[test]
+    fn duplicate_send_policy_and_result_disposition_helpers() {
+        use super::{send_result_disposition, DuplicateSendPolicy, SendResultDisposition};
+        assert_eq!(
+            DuplicateSendPolicy::from_id("cancel_previous"),
+            DuplicateSendPolicy::CancelPrevious
+        );
+        assert_eq!(
+            DuplicateSendPolicy::from_id("parallel"),
+            DuplicateSendPolicy::Parallel
+        );
+        assert_eq!(
+            DuplicateSendPolicy::from_id("unknown"),
+            DuplicateSendPolicy::CancelPrevious
+        );
+        assert_eq!(DuplicateSendPolicy::CancelPrevious.id(), "cancel_previous");
+        assert_eq!(DuplicateSendPolicy::Parallel.id(), "parallel");
+        assert_eq!(DuplicateSendPolicy::ALL.len(), 2);
+        assert!(!DuplicateSendPolicy::CancelPrevious.label().is_empty());
+        assert!(!DuplicateSendPolicy::Parallel.description().is_empty());
+
+        assert_eq!(
+            send_result_disposition(true, true),
+            SendResultDisposition::Ignore
+        );
+        assert_eq!(
+            send_result_disposition(true, false),
+            SendResultDisposition::Ignore
+        );
+        assert_eq!(
+            send_result_disposition(false, false),
+            SendResultDisposition::HistoryOnly
+        );
+        assert_eq!(
+            send_result_disposition(false, true),
+            SendResultDisposition::Apply
+        );
     }
 }
 
