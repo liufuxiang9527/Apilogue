@@ -80,7 +80,8 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                                 .gap(px(12.))
                                 .child(proxy_card(app, &t, &network, &proxy_result, cx))
                                 .child(tls_card(app, &t, cx))
-                                .child(certs_card(app, &t, cx)),
+                                .child(certs_card(app, &t, cx))
+                                .child(dangerous_protocols_card(app, &t, cx)),
                         ),
                 )
                 .child(
@@ -553,6 +554,89 @@ fn certs_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
         .into_any_element()
 }
 
+/// SEC-09 危险协议保护：默认拦截 file:// / data:// 等非 http(s) 请求。
+fn dangerous_protocols_card(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let allowed = app.network_allow_dangerous_protocols;
+    card(t)
+        .child(card_head(
+            t,
+            Ic::Shield,
+            "危险协议保护",
+            if allowed {
+                "SEC-09 · 已允许（不推荐）"
+            } else {
+                "SEC-09 · 默认禁止"
+            },
+        ))
+        .child(
+            col()
+                .px(px(16.))
+                .pt(px(12.))
+                .pb(px(16.))
+                .gap(px(10.))
+                .child(
+                    row()
+                        .id("network-allow-dangerous")
+                        .items_start()
+                        .gap(px(10.))
+                        .p(px(10.))
+                        .rounded(px(9.))
+                        .bg(if allowed { t.danger_soft } else { t.panel_2 })
+                        .border_1()
+                        .border_color(if allowed {
+                            t.danger_text
+                        } else {
+                            t.line
+                        })
+                        .cursor_pointer()
+                        .hover(move |s| s.border_color(t.accent_line))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_network_allow_dangerous_protocols(cx)
+                        }))
+                        .child(checkbox_box(allowed, t))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(3.))
+                                .child(semibold(
+                                    if allowed {
+                                        "已允许非 http/https 协议（不推荐）"
+                                    } else {
+                                        "仅允许 http / https（已禁止 file:// / data:// 等危险协议）"
+                                    },
+                                    12.,
+                                    if allowed { t.danger_text } else { t.text },
+                                ))
+                                .child(paragraph(
+                                    if allowed {
+                                        "发送 / 预览 / 运行器会跳过应用层协议拦截并显示 SEC-09 警告；底层 HTTP 客户端仍只支持 http / https，无法真正发送 file:// / data:// 请求。调试完成后请重新关闭。"
+                                    } else {
+                                        "发送、最终请求预览与集合运行器会在准备阶段拦截 file://、data://、javascript: 等非 http / https 请求并给出中文错误；重定向到本地 / 内网地址时继续显示安全提示。"
+                                    },
+                                    10.5,
+                                    if allowed { t.danger_text } else { t.text_muted },
+                                )),
+                        )
+                        .child(icon(
+                            if allowed { Ic::Alert } else { Ic::Shield },
+                            if allowed { t.danger_text } else { t.text_faint },
+                            14.,
+                        )),
+                )
+                .child(paragraph(
+                    "脚本 pm.sendRequest 始终禁止危险协议（不受此开关影响）；WebSocket / SSE 页各自校验 ws / wss / http(s)。仅在明确了解本地文件与数据 URI 风险时临时开启。",
+                    10.5,
+                    t.text_faint,
+                )),
+        )
+        .into_any_element()
+}
+
 fn info_row(t: &Tokens, label: &'static str, value: String, value_color: Rgba) -> AnyElement {
     row()
         .items_start()
@@ -653,6 +737,20 @@ fn effective_card(
                 .child(info_row(t, "TLS 校验", tls_text, tls_color))
                 .child(info_row(
                     t,
+                    "危险协议",
+                    if network.allow_dangerous_protocols {
+                        "已显式允许非 http/https（不推荐）".to_string()
+                    } else {
+                        "已禁止（仅 http / https）".to_string()
+                    },
+                    if network.allow_dangerous_protocols {
+                        t.danger_text
+                    } else {
+                        t.ok_text
+                    },
+                ))
+                .child(info_row(
+                    t,
                     "自定义 CA",
                     if network.ca_cert_path.trim().is_empty() {
                         "未配置（使用系统根证书）".to_string()
@@ -698,7 +796,7 @@ fn effective_card(
 }
 
 fn rules_card(t: &Tokens) -> AnyElement {
-    let rules: [(&str, &str); 6] = [
+    let rules: [(&str, &str); 7] = [
         (
             "代理优先级",
             "请求「设置」中的 HTTP 代理 > 全局自定义代理 > PAC 自动配置（显式脚本或系统 AutoConfigURL）> HTTPS_PROXY / HTTP_PROXY / ALL_PROXY 环境变量 > 系统代理；NO_PROXY / 绕过列表命中时优先直连。",
@@ -722,6 +820,10 @@ fn rules_card(t: &Tokens) -> AnyElement {
         (
             "自定义证书",
             "自定义 CA（PEM 多证书块）与客户端证书（PKCS#12 需密码 / PEM 需 PKCS#8 私钥 + 证书）仅对本机主请求、预览与运行器生效；加载失败直接报错，不回退为跳过校验。",
+        ),
+        (
+            "危险协议（SEC-09）",
+            "默认在 prepare 阶段拦截 file:// / data:// / javascript: 等非 http / https 协议；可在「危险协议保护」卡显式允许（仅解除应用层拦截，底层 HTTP 客户端仍无法发送）；pm.sendRequest 始终禁止；重定向到本地 / 内网地址继续给出安全提示。",
         ),
     ];
     let mut list = col().px(px(16.)).pt(px(10.)).pb(px(14.)).gap(px(10.));

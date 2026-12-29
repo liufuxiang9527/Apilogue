@@ -744,6 +744,13 @@ pub fn send_with_limit(
     req: &PreparedRequest,
     max_body_bytes: usize,
 ) -> Result<HttpResponseData, HttpError> {
+    // SEC-09: the HTTP transport only speaks http / https. This is the final
+    // guard after the explicit "allow dangerous protocols" opt-in in prepare.
+    if let Some(scheme) = apilogue_core::restricted_url_scheme(&req.url) {
+        return Err(HttpError::RequestBuild(format!(
+            "无法发送 `{scheme}://` 请求：底层 HTTP 客户端仅支持 http / https（SEC-09 危险协议防护）"
+        )));
+    }
     let max_body_bytes = max_body_bytes.max(1);
     let mut method = reqwest::Method::from_bytes(req.method.as_str().as_bytes())
         .map_err(|e| HttpError::RequestBuild(e.to_string()))?;
@@ -1160,6 +1167,28 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn dangerous_url_schemes_are_rejected_by_http_transport() {
+        for url in [
+            "file:///C:/Windows/win.ini",
+            "data:text/plain,hello",
+            "ftp://example.com/x",
+        ] {
+            let mut spec = apilogue_core::RequestSpec::new(apilogue_core::Method::Get, url);
+            spec.allow_dangerous_protocols = true;
+            let (prepared, warnings) =
+                apilogue_core::prepare(&spec, &std::collections::BTreeMap::new()).unwrap();
+            assert!(warnings.iter().any(|w| w.contains("SEC-09")), "{warnings:?}");
+            let err = send(&prepared).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains("仅支持 http / https"),
+                "message={message}"
+            );
+            assert!(message.contains("SEC-09"), "message={message}");
+        }
+    }
 
     #[test]
     fn header_map_preserves_duplicate_headers_and_custom_content_type() {

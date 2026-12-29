@@ -228,6 +228,11 @@
 - 代理与网络页「全局 HTTP 代理」卡在绕过列表下方新增「PAC 自动配置（可选，留空自动读取系统 PAC）」输入行：输入框（绝对路径 / URL）右侧为 Secondary Folder「选择文件…」按钮（`network-pac-pick`），下方 10.5px `text_faint` 说明支持 PAC URL（5 秒超时，缓存 60 秒）/ 本地文件、优先级与 SOCKS 限制。
 - 右侧「当前生效配置」的系统代理模式显示「系统代理 / PAC / 环境变量」或「系统代理 + PAC / 环境变量」，新增「PAC 脚本」行（未配置显示「自动（系统 PAC，如已配置）」）；「规则与限制」更新代理优先级并新增「PAC 支持」条目。
 
+### 03n 危险协议保护（SEC-09）
+
+- 代理与网络页左列「自定义 CA 与客户端证书」卡下方新增「危险协议保护」卡：标题 `SEC-09 · 默认禁止` / `SEC-09 · 已允许（不推荐）`；整行可点击开关 `network-allow-dangerous`（`checkbox_box` + 标题 + 说明 + Shield / Alert 图标），默认 `panel_2` 底 + 「仅允许 http / https（已禁止 file:// / data:// 等危险协议）」，显式允许后切换为 `danger_soft` 底 + `danger_text` 描边 + 「已允许非 http/https 协议（不推荐）」并弹 Error Toast。
+- 底部说明 `pm.sendRequest` 始终禁止危险协议与 WebSocket / SSE 各自校验；右侧「当前生效配置」新增「危险协议」行（已禁止 / 已显式允许非 http/https），「规则与限制」新增「危险协议（SEC-09）」条目。
+
 ### 03l 平台快捷键与右键菜单（UX-21）
 
 - 快捷键标签区分平台：Windows / Linux 显示 `Ctrl+…`，macOS 显示 `Cmd+…`（标题栏搜索、状态栏提示、首次启动快捷键清单、查找替换页脚、自动备份说明均动态生成，UX-06 起随用户自定义绑定更新）；按键匹配使用 `Modifiers::secondary`。

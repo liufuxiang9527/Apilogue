@@ -568,6 +568,13 @@ fn native_send_request(
         if url.is_empty() {
             return Err("URL 为空".to_string());
         }
+        // SEC-09: scripts may only send http / https requests (no file:// /
+        // data:// / other local schemes), regardless of network settings.
+        if let Some(scheme) = apilogue_core::restricted_url_scheme(url) {
+            return Err(format!(
+                "SEC-09：已拦截危险协议 `{scheme}://`；pm.sendRequest 仅允许 http / https 请求"
+            ));
+        }
         let method_name = method.trim().to_ascii_uppercase();
         let method = reqwest::Method::from_bytes(method_name.as_bytes())
             .map_err(|e| format!("无效的请求方法 `{method_name}`：{e}"))?;
@@ -1994,6 +2001,28 @@ mod tests {
         );
         assert_eq!(out.next_request, None);
         assert!(!out.skip_request);
+    }
+
+    #[test]
+    fn pm_send_request_blocks_dangerous_url_schemes() {
+        let out = run_tests(
+            r#"
+            let fileErr = "";
+            let dataErr = "";
+            try { await pm.sendRequest("file:///etc/passwd"); } catch (e) { fileErr = String(e); }
+            try { await pm.sendRequest("data:text/plain,hello"); } catch (e) { dataErr = String(e); }
+            pm.test("blocks file and data schemes", () => {
+                pm.expect(fileErr).to.include("危险协议");
+                pm.expect(fileErr).to.include("file://");
+                pm.expect(fileErr).to.include("仅允许 http / https");
+                pm.expect(dataErr).to.include("危险协议");
+                pm.expect(dataErr).to.include("data://");
+                pm.expect(dataErr).to.include("仅允许 http / https");
+            });
+            "#,
+        );
+        assert!(out.error.is_none(), "error={:?}", out.error);
+        assert!(out.tests.iter().all(|t| t.passed), "tests={:?}", out.tests);
     }
 
     #[test]

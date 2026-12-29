@@ -124,7 +124,7 @@ impl fmt::Display for PrepareError {
             }
             PrepareError::UnsupportedScheme { scheme } => write!(
                 f,
-                "不支持的协议 `{scheme}`：仅允许 http / https（安全策略禁止 file:// 等协议）"
+                "已拦截危险协议 `{scheme}://`（SEC-09）：默认仅允许 http / https 请求；如确需测试，请在「设置 → 代理与网络」开启「允许非 http / https 协议（不推荐）」"
             ),
             PrepareError::InvalidHeader { name } => {
                 write!(f, "Header 名称非法：`{name}`")
@@ -161,6 +161,20 @@ pub fn large_file_warning(subject: &str, path: &str, size: u64) -> Option<String
         "{subject}：文件 `{path}` 较大（{}），已完整读入内存，上传可能较慢或失败",
         human_size(usize::try_from(size).unwrap_or(usize::MAX))
     ))
+}
+
+/// SEC-09: return the lower-cased scheme of `url` when it is anything other
+/// than `http` / `https` (`file`, `data`, `javascript`, `ftp`, ...). Returns
+/// `None` for http/https URLs or unparseable input (which [`prepare`] reports
+/// as an invalid URL instead).
+pub fn restricted_url_scheme(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme == "http" || scheme == "https" {
+        None
+    } else {
+        Some(scheme)
+    }
 }
 
 /// Resolve a template and append readable warnings for undefined variables and
@@ -203,18 +217,24 @@ pub fn prepare(
         reason: e.to_string(),
     })?;
     match parsed.scheme() {
-        "http" | "https" => {}
+        "http" | "https" => {
+            if parsed.host_str().is_none() {
+                return Err(PrepareError::InvalidUrl {
+                    url: resolved.text.clone(),
+                    reason: "缺少主机名".into(),
+                });
+            }
+        }
+        other if request.allow_dangerous_protocols => {
+            warnings.push(format!(
+                "SEC-09：已显式允许非 http / https 协议 `{other}://`；底层 HTTP 客户端仍只支持 http / https，实际发送会被拒绝"
+            ));
+        }
         other => {
             return Err(PrepareError::UnsupportedScheme {
                 scheme: other.to_string(),
             })
         }
-    }
-    if parsed.host_str().is_none() {
-        return Err(PrepareError::InvalidUrl {
-            url: resolved.text.clone(),
-            reason: "缺少主机名".into(),
-        });
     }
 
     let mut headers: Vec<(String, String)> = Vec::new();
@@ -769,6 +789,46 @@ mod tests {
 
         let err = prepare(&RequestSpec::new(Method::Get, "file:///etc/passwd"), &empty).unwrap_err();
         assert_eq!(err, PrepareError::UnsupportedScheme { scheme: "file".into() });
+        // SEC-09: readable Chinese error mentions the blocked scheme + opt-in hint.
+        let message = err.to_string();
+        assert!(message.contains("已拦截危险协议 `file://`"), "message={message}");
+        assert!(message.contains("SEC-09"), "message={message}");
+        assert!(message.contains("允许非 http / https 协议"), "message={message}");
+        let data_err = prepare(&RequestSpec::new(Method::Get, "data:text/plain,hello"), &empty)
+            .unwrap_err();
+        assert_eq!(
+            data_err,
+            PrepareError::UnsupportedScheme { scheme: "data".into() }
+        );
+
+        // SEC-09: explicit opt-in lets restricted schemes pass prepare with a warning.
+        let mut allowed = RequestSpec::new(Method::Get, "file:///C:/Windows/win.ini");
+        allowed.allow_dangerous_protocols = true;
+        let (prepared, warnings) = prepare(&allowed, &empty).unwrap();
+        assert!(prepared.url.starts_with("file:///"), "url={}", prepared.url);
+        assert!(warnings.iter().any(|w| w.contains("SEC-09")), "warnings={warnings:?}");
+        let mut allowed_data = RequestSpec::new(Method::Get, "data:text/plain,hello");
+        allowed_data.allow_dangerous_protocols = true;
+        let (prepared, warnings) = prepare(&allowed_data, &empty).unwrap();
+        assert!(prepared.url.starts_with("data:"), "url={}", prepared.url);
+        assert!(warnings.iter().any(|w| w.contains("SEC-09")));
+
+        // restricted_url_scheme helper (used by http / script / app guards).
+        assert_eq!(restricted_url_scheme("https://example.com/x"), None);
+        assert_eq!(restricted_url_scheme("HTTP://example.com"), None);
+        assert_eq!(
+            restricted_url_scheme("file:///etc/passwd"),
+            Some("file".into())
+        );
+        assert_eq!(
+            restricted_url_scheme("data:text/plain,hi"),
+            Some("data".into())
+        );
+        assert_eq!(
+            restricted_url_scheme("javascript:alert(1)"),
+            Some("javascript".into())
+        );
+        assert_eq!(restricted_url_scheme("not a url"), None);
 
         let err = prepare(
             &RequestSpec::new(Method::Get, "https://example.com").with_header("Bad Header", "1"),

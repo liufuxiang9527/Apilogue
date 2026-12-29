@@ -2410,6 +2410,9 @@ pub struct ApilogueApp {
     /// SEC-10: optional PAC script URL / local file path (empty = system PAC).
     pub network_pac_input: Entity<InputState>,
     pub network_verify_tls: bool,
+    /// SEC-09: explicit opt-in allowing non-http(s) schemes in `prepare`
+    /// (default false = file:// / data:// / ... are blocked).
+    pub network_allow_dangerous_protocols: bool,
     /// SEC-04 custom CA bundle + client certificate inputs.
     pub network_ca_cert_input: Entity<InputState>,
     pub network_client_cert_input: Entity<InputState>,
@@ -3579,6 +3582,7 @@ impl ApilogueApp {
                 .placeholder("PAC 脚本 URL 或本地 .pac 文件（留空使用系统 PAC / 环境代理）")
         });
         let network_verify_tls = saved_network.verify_tls;
+        let network_allow_dangerous_protocols = saved_network.allow_dangerous_protocols;
         let network_ca_cert_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_network.ca_cert_path.clone())
@@ -4481,6 +4485,7 @@ impl ApilogueApp {
             network_proxy_bypass_input,
             network_pac_input,
             network_verify_tls,
+            network_allow_dangerous_protocols,
             network_ca_cert_input,
             network_client_cert_input,
             network_client_cert_pass_input,
@@ -10980,6 +10985,7 @@ impl ApilogueApp {
             let v = network.client_cert_password.trim();
             if v.is_empty() { None } else { Some(v.to_string()) }
         };
+        let runner_allow_dangerous_protocols = network.allow_dangerous_protocols;
         if let Some(warning) = proxy_warning {
             self.push_runner_log(RunnerLogKind::Info, format!("代理配置提示：{warning}"));
         }
@@ -11039,6 +11045,7 @@ impl ApilogueApp {
                 runner_client_cert,
                 runner_client_cert_password,
                 runner_pac_script,
+                runner_allow_dangerous_protocols,
             )
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -11350,6 +11357,7 @@ impl ApilogueApp {
                 .to_string(),
             pac_url: self.network_pac_input.read(cx).value().trim().to_string(),
             verify_tls: self.network_verify_tls,
+            allow_dangerous_protocols: self.network_allow_dangerous_protocols,
             ca_cert_path: self.network_ca_cert_input.read(cx).value().trim().to_string(),
             client_cert_path: self
                 .network_client_cert_input
@@ -11453,6 +11461,28 @@ impl ApilogueApp {
     pub fn toggle_network_verify_tls(&mut self, cx: &mut Context<Self>) {
         self.network_verify_tls = !self.network_verify_tls;
         self.persist(cx);
+        cx.notify();
+    }
+
+    /// SEC-09: explicit opt-in allowing non-http(s) protocols to pass the
+    /// `prepare` guard (default off; the HTTP transport still only supports
+    /// http / https). The script `pm.sendRequest` bridge always blocks them.
+    pub fn toggle_network_allow_dangerous_protocols(&mut self, cx: &mut Context<Self>) {
+        self.network_allow_dangerous_protocols = !self.network_allow_dangerous_protocols;
+        self.persist(cx);
+        if self.network_allow_dangerous_protocols {
+            self.push_toast(
+                ToastTone::Error,
+                "已允许非 http/https 协议（不推荐）：file:// / data:// 等将跳过应用层拦截，底层 HTTP 客户端仍仅支持 http / https",
+                cx,
+            );
+        } else {
+            self.push_toast(
+                ToastTone::Info,
+                "已恢复禁止非 http/https 协议（SEC-09）",
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -18234,6 +18264,7 @@ impl ApilogueApp {
 
         let mut spec = RequestSpec::new(self.method, raw_url.clone());
         spec.headers = headers;
+        spec.allow_dangerous_protocols = self.network_allow_dangerous_protocols;
         let form_fields = self.form_spec_fields(cx);
         let binary_path = self.binary_path_input.read(cx).value().trim().to_string();
         spec.body = match self.request_body_kind {
@@ -18560,6 +18591,7 @@ impl ApilogueApp {
 
         let mut spec = RequestSpec::new(self.method, raw_url.clone());
         spec.headers = headers;
+        spec.allow_dangerous_protocols = self.network_allow_dangerous_protocols;
         let form_fields = self.form_spec_fields(cx);
         let binary_path = self.binary_path_input.read(cx).value().trim().to_string();
         spec.body = match self.request_body_kind {
@@ -24871,6 +24903,7 @@ fn execute_runner_request(
     client_cert_path: Option<String>,
     client_cert_password: Option<String>,
     pac_script: Option<String>,
+    allow_dangerous_protocols: bool,
 ) -> RunnerJobOutput {
     let mut mutations: Vec<apilogue_script::VariableMutation> = Vec::new();
     let mut logs: Vec<apilogue_script::ConsoleEntry> = Vec::new();
@@ -24980,6 +25013,7 @@ fn execute_runner_request(
 
     let method = Method::from_name(&request.method).unwrap_or(Method::Get);
     let mut spec = RequestSpec::new(method, request.url.clone());
+    spec.allow_dangerous_protocols = allow_dangerous_protocols;
     spec.headers = headers;
     spec.body = runner_body_from_request(&request);
     spec.timeout_ms = Some(request.timeout_ms.max(1));
@@ -29254,6 +29288,7 @@ mod tests {
             None,
             None,
             None,
+             false,
         );
         let captured = server.join().expect("mock thread");
         assert!(output.result.ok, "error={:?}", output.result.error);
@@ -29398,6 +29433,7 @@ mod tests {
             None,
             None,
             None,
+             false,
         );
         assert!(output.result.skipped, "error={:?}", output.result.error);
         assert!(!output.result.passed());
@@ -29454,6 +29490,7 @@ mod tests {
             None,
             None,
             None,
+             false,
         );
         server.join().expect("mock thread");
         assert!(output.result.ok, "error={:?}", output.result.error);
@@ -29566,6 +29603,7 @@ mod tests {
             None,
             None,
             None,
+             false,
         );
         let captured = server.join().expect("mock thread");
         assert!(output.result.ok, "error={:?}", output.result.error);
@@ -29765,6 +29803,7 @@ mod tests {
             None,
             None,
             None,
+             false,
         );
         let seen = server.join().expect("mock server");
         assert!(
@@ -30278,6 +30317,7 @@ mod tests {
             client_cert_path: String::new(),
             client_cert_password: String::new(),
             pac_url: String::new(),
+            allow_dangerous_protocols: false,
         };
         assert_eq!(encode_proxy_userinfo("user-._~"), "user-._~");
         assert_eq!(encode_proxy_userinfo("p@ss word:1"), "p%40ss%20word%3A1");

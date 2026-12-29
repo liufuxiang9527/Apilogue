@@ -412,6 +412,10 @@ pub struct NetworkSettingsData {
     /// SEC-10: optional PAC script source (URL or local file path, empty =
     /// system PAC / environment / system proxy).
     pub pac_url: String,
+    /// SEC-09: explicit opt-in allowing non-http(s) schemes (`file://`,
+    /// `data://`, ...) to pass `prepare` (default false = blocked; the HTTP
+    /// transport still only supports http / https).
+    pub allow_dangerous_protocols: bool,
 }
 
 impl Default for NetworkSettingsData {
@@ -428,6 +432,7 @@ impl Default for NetworkSettingsData {
             client_cert_path: String::new(),
             client_cert_password: String::new(),
             pac_url: String::new(),
+            allow_dangerous_protocols: false,
         }
     }
 }
@@ -2851,6 +2856,7 @@ mod tests {
         let defaults = NetworkSettingsData::default();
         assert_eq!(defaults.proxy_mode, "system");
         assert!(defaults.verify_tls);
+        assert!(!defaults.allow_dangerous_protocols);
         assert!(!defaults.uses_custom_proxy());
         assert!(defaults.proxy_host.is_empty() && defaults.proxy_password.is_empty());
         assert!(NetworkSettingsData {
@@ -2873,6 +2879,7 @@ mod tests {
             client_cert_path: "C:\\certs\\client.p12".into(),
             client_cert_password: "network-client-cert-secret".into(),
             pac_url: "http://127.0.0.1:18888/proxy.pac".into(),
+            allow_dangerous_protocols: true,
         };
         save_state(&dir, &state).unwrap();
         let raw = fs::read_to_string(dir.join(STATE_FILE)).unwrap();
@@ -2886,6 +2893,7 @@ mod tests {
         assert_eq!(loaded.network.client_cert_path, "C:\\certs\\client.p12");
         assert_eq!(loaded.network.client_cert_password, "network-client-cert-secret");
         assert_eq!(loaded.network.pac_url, "http://127.0.0.1:18888/proxy.pac");
+        assert!(loaded.network.allow_dangerous_protocols);
         let _ = fs::remove_dir_all(&dir);
     }
 

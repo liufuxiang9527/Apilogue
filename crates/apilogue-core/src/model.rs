@@ -149,6 +149,11 @@ pub struct RequestSpec {
     pub proxy_bypass: Option<String>,
     /// `"auto"` (default) / `"http1"` / `"http2"`.
     pub http_version: String,
+    /// SEC-09: explicit opt-in that lets non-http(s) schemes (`file://`,
+    /// `data://`, ...) pass [`prepare`] with a warning instead of being
+    /// rejected (default `false`). The HTTP transport still only supports
+    /// http / https.
+    pub allow_dangerous_protocols: bool,
 }
 
 impl RequestSpec {
@@ -165,6 +170,7 @@ impl RequestSpec {
             proxy: None,
             proxy_bypass: None,
             http_version: "auto".to_string(),
+            allow_dangerous_protocols: false,
         }
     }
 
