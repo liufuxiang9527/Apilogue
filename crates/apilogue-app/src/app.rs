@@ -36,6 +36,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// THM-07: map the OS window appearance to the base light / dark theme.
+pub fn system_theme_from_window(window: &Window) -> ThemeMode {
+    match window.appearance() {
+        WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeMode::Dark,
+        _ => ThemeMode::Light,
+    }
+}
+
 /// User-facing application version shown in the status bar and `.apilogue` bundles.
 pub const APP_VERSION: &str = "0.6.2";
 /// Build metadata embedded by `build.rs` (UX-16).
@@ -1528,6 +1536,8 @@ pub struct VariableCompletionState {
 pub struct ApilogueApp {
     pub view: View,
     pub theme: ThemeMode,
+    /// THM-07: when true the effective theme follows the OS light / dark mode.
+    pub follow_system_theme: bool,
     pub show_update: bool,
     /// UX-22: first-run onboarding guide modal + persisted completion flag.
     pub show_onboarding: bool,
@@ -2182,14 +2192,16 @@ impl ApilogueApp {
                 .unwrap_or("collections"),
         );
 
-        let theme = match std::env::var("APILOGUE_THEME") {
-            Ok(v) if v == "light" => ThemeMode::Light,
-            Ok(_) => ThemeMode::Dark,
+        let system_theme = system_theme_from_window(window);
+        let (theme, follow_system_theme) = match std::env::var("APILOGUE_THEME") {
+            Ok(v) if v.eq_ignore_ascii_case("light") => (ThemeMode::Light, false),
+            Ok(v) if v.eq_ignore_ascii_case("system") => (system_theme, true),
+            Ok(_) => (ThemeMode::Dark, false),
             Err(_) => {
-                if saved.theme == "daylight" {
-                    ThemeMode::Light
+                if saved.follow_system_theme {
+                    (system_theme, true)
                 } else {
-                    ThemeMode::Dark
+                    (ThemeMode::from_id(&saved.theme), false)
                 }
             }
         };
@@ -3221,6 +3233,16 @@ impl ApilogueApp {
             this.persist_layout();
             cx.notify();
         }));
+        // THM-07: follow OS light / dark appearance changes in real time.
+        subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
+            if this.follow_system_theme {
+                let next = system_theme_from_window(window);
+                if next != this.theme {
+                    this.theme = next;
+                    cx.notify();
+                }
+            }
+        }));
 
         let mut environments = saved.environments;
         if environments.is_empty() {
@@ -3241,6 +3263,7 @@ impl ApilogueApp {
         let mut app = Self {
             view,
             theme,
+            follow_system_theme,
             show_update: start == "update",
             show_onboarding: !onboarding_completed
                 && start.is_empty()
@@ -3640,9 +3663,10 @@ impl ApilogueApp {
                 self.send_request(window, cx);
             }
             MenuCommand::ToggleTheme => {
-                let next = match self.theme {
-                    ThemeMode::Dark => ThemeMode::Light,
-                    ThemeMode::Light => ThemeMode::Dark,
+                let next = if self.theme.is_dark() {
+                    ThemeMode::Light
+                } else {
+                    ThemeMode::Dark
                 };
                 self.set_theme(next, cx);
             }
@@ -7707,11 +7731,8 @@ impl ApilogueApp {
                 let collections_empty = state.collections.is_empty();
                 let globals_empty = state.globals.is_empty();
                 self.history = state.history.clone();
-                self.theme = if state.theme == "daylight" {
-                    ThemeMode::Light
-                } else {
-                    ThemeMode::Dark
-                };
+                self.theme = ThemeMode::from_id(&state.theme);
+                self.follow_system_theme = false;
                 let webdav = state.webdav.clone();
                 self.webdav_url_input
                     .update(cx, |s, cx| s.set_value(webdav.base_url, window, cx));
@@ -7883,7 +7904,7 @@ impl ApilogueApp {
             SearchAction::OpenEnvironmentPage => self.go(View::Main(MainScreen::Environment), cx),
             SearchAction::OpenWebdav => self.go(View::Settings(SettingsTab::WebDav), cx),
             SearchAction::ToggleTheme => {
-                let mode = if self.theme == ThemeMode::Dark {
+                let mode = if self.theme.is_dark() {
                     ThemeMode::Light
                 } else {
                     ThemeMode::Dark
@@ -12879,10 +12900,8 @@ impl ApilogueApp {
         }
         AppStateData {
             schema_version: apilogue_storage::STATE_SCHEMA_VERSION,
-            theme: match self.theme {
-                ThemeMode::Dark => "midnight".to_string(),
-                ThemeMode::Light => "daylight".to_string(),
-            },
+            theme: self.theme.id().to_string(),
+            follow_system_theme: self.follow_system_theme,
             method: self.method.as_str().to_string(),
             url: self.url_input.read(cx).value().to_string(),
             headers_text: self.headers_input.read(cx).value().to_string(),
@@ -15326,6 +15345,22 @@ impl ApilogueApp {
 
     pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         self.theme = mode;
+        self.follow_system_theme = false;
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// THM-07: enable / disable following the OS light / dark appearance.
+    pub fn set_follow_system_theme(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.follow_system_theme = enabled;
+        if enabled {
+            self.theme = system_theme_from_window(window);
+        }
         self.persist(cx);
         cx.notify();
     }

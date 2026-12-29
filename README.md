@@ -745,7 +745,7 @@ cargo run -p apilogue-app
 | 侧栏底部「WebDAV 已同步」卡片 / 标题栏设置图标 | 打开「03 WebDAV 同步设置」 |
 | 设置侧栏「外观与语言」 | 打开「07 外观与语言」 |
 | 设置侧栏「关于 Apilogue」 | 打开「关于」页（版本 / 构建号 / commit / 更新通道 / 开源许可，UX-16） |
-| 主题卡片「深邃午夜 / 晨光白」 | **实时切换深色 / 亮色主题**（全局生效） |
+| 主题卡片（深邃午夜 / 晨光白 / 高对比度 / 暖色护眼 / OLED 纯黑 / 跟随系统） | **实时切换主题**（全局生效；跟随系统监听系统深浅色变化） |
 | 状态栏版本号 `v0.6.2` | 打开「06 在线更新弹窗」（点关闭 / 跳过 / 取消返回） |
 
 ### 开发调试开关
@@ -754,7 +754,7 @@ cargo run -p apilogue-app
 
 ```powershell
 $env:APILOGUE_START  = "workspace|env|runner|import|webdav|appearance|about|update"
-$env:APILOGUE_THEME  = "dark|light"
+$env:APILOGUE_THEME  = "dark|light|system"
 cargo run -p apilogue-app
 ```
 
@@ -866,7 +866,16 @@ powershell -ExecutionPolicy Bypass -File scripts/shot.ps1 -Start workspace -Them
 | 06 | 在线更新弹窗 | 深色 | 版本说明、签名校验、下载进度、默认检查提示 |
 | 07 | 外观与语言 | 深色 | 主题卡片、实时预览、显示与语言、主题 Token、后续主题计划 |
 
-全部界面支持深色 / 亮色两套主题（见 `docs/design/DESIGN.md` §3.5）。
+全部界面支持 5 套内置主题（`deep` 深邃午夜、`daylight` 晨光白、`high_contrast` 高对比度、`warm` 暖色护眼、`oled` OLED 纯黑）与「跟随系统」外观模式（见 `docs/design/DESIGN.md` §3.5）。
+
+### 主题管理与跟随系统外观（M18）
+
+- **主题资源**：`crates/apilogue-app/themes/<id>.json` 声明 `id`、`name`（zh-CN / en-US）、`mode`（dark / light）、全部语义 `tokens` 与 `syntax` 高亮色；`build.rs` 自动嵌入注册表，新增主题只需新增 JSON 文件。
+- **主题模式**：`ThemeMode::{Dark, Light, HighContrast, Warm, Oled}`，`ThemeMode::ALL` 列出内置 5 套，`id()` / `from_id()` 往返，未知 id 回退 `midnight`；`is_dark()` 由资源 `mode` 决定。
+- **跟随系统（THM-07）**：`AppStateData.follow_system_theme: bool`（默认 false）；`system_theme_from_window(window)` 按 `WindowAppearance` 在深浅色间选择；`cx.observe_window_appearance` 在跟随模式下实时切换主题并重绘；`set_follow_system_theme` 持久化；`APILOGUE_THEME=system` 可直达该模式。
+- **外观页（THM-05）**：主题卡以 `ThemeMode::ALL` 渲染 5 张主题卡（`theme-dark / theme-light / theme-high-contrast / theme-warm / theme-oled`，各自缩略预览与真实名称 / 明暗标签 / 选中对勾）与「跟随系统」卡（`theme-auto`，激活时显示「当前系统：{主题名}」）；右侧卡片展示当前主题 Token 色板、语法高亮、主题架构、内置主题清单与对比度基线。
+- **对比度基线（THM-10）**：`theme::tests::builtin_theme_registry_covers_all_modes_and_contrast_baseline` 校验 5 套主题主文本与背景对比度 ≥ 4.5:1、名称非空、`from_id` 往返与未知回退。
+- **数据包 / 同步**：数据包与 WebDAV 快照保存主题 id；覆盖导入时重置为明确主题（`follow_system_theme=false`）。
 
 ## 工程结构
 

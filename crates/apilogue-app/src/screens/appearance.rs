@@ -37,7 +37,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                         format!(
                             "当前：{} · {}",
                             mode.name(),
-                            if mode == ThemeMode::Dark { "深色" } else { "亮色" }
+                            if mode.is_dark() { "深色" } else { "亮色" }
                         ),
                         11.5,
                         t.text_muted,
@@ -62,7 +62,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                                 .flex_1()
                                 .min_w(px(0.))
                                 .gap(px(12.))
-                                .child(theme_card(&t, mode, cx))
+                                .child(theme_card(app, &t, cx))
                                 .child(display_card(app, &t, cx))
                                 .child(live_preview_card(app, &t, mode)),
                         )
@@ -173,21 +173,8 @@ fn mini(p: &Tokens) -> AnyElement {
         .into_any_element()
 }
 
-fn preview_dark(t: &Tokens) -> AnyElement {
-    let p = tokens(ThemeMode::Dark);
-    div()
-        .w_full()
-        .h(px(138.))
-        .rounded(px(8.))
-        .overflow_hidden()
-        .border_1()
-        .border_color(t.line)
-        .child(mini(&p))
-        .into_any_element()
-}
-
-fn preview_light(t: &Tokens) -> AnyElement {
-    let p = tokens(ThemeMode::Light);
+fn preview_theme(t: &Tokens, mode: ThemeMode) -> AnyElement {
+    let p = tokens(mode);
     div()
         .w_full()
         .h(px(138.))
@@ -282,7 +269,7 @@ fn tcard_base(t: &Tokens, active: bool) -> Div {
     }
 }
 
-fn tmeta(t: &Tokens, name: &'static str, sub: &'static str, active: bool) -> AnyElement {
+fn tmeta(t: &Tokens, name: &str, sub: &str, active: bool) -> AnyElement {
     row()
         .gap(px(8.))
         .px(px(2.))
@@ -301,66 +288,45 @@ fn tmeta(t: &Tokens, name: &'static str, sub: &'static str, active: bool) -> Any
 
 /* ----------------------------- theme card ----------------------------- */
 
-fn theme_card(t: &Tokens, mode: ThemeMode, cx: &mut Context<ApilogueApp>) -> AnyElement {
+fn theme_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
-    let dark_active = mode == ThemeMode::Dark;
-    let light_active = mode == ThemeMode::Light;
+    let active_theme = app.theme;
+    let follow = app.follow_system_theme;
 
-    let dark_card = tcard_base(&t, dark_active)
-        .id("theme-dark")
-        .cursor_pointer()
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.set_theme(ThemeMode::Dark, cx)
-        }))
-        .child(preview_dark(&t))
-        .child(tmeta(&t, "深邃午夜", "深色 · 默认", dark_active));
+    let mut cards = row().flex_wrap().items_stretch().gap(px(10.));
+    for mode in ThemeMode::ALL {
+        let active = !follow && active_theme == mode;
+        let id = match mode {
+            ThemeMode::Dark => "theme-dark",
+            ThemeMode::Light => "theme-light",
+            ThemeMode::HighContrast => "theme-high-contrast",
+            ThemeMode::Warm => "theme-warm",
+            ThemeMode::Oled => "theme-oled",
+        };
+        let card_el = tcard_base(&t, active)
+            .id(id)
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.set_theme(mode, cx)))
+            .child(preview_theme(&t, mode))
+            .child(tmeta(&t, mode.name(), mode.mode_label(), active));
+        cards = cards.child(card_el);
+    }
 
-    let light_card = tcard_base(&t, light_active)
-        .id("theme-light")
-        .cursor_pointer()
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.set_theme(ThemeMode::Light, cx)
-        }))
-        .child(preview_light(&t))
-        .child(tmeta(&t, "晨光白", "亮色", light_active));
-
-    let auto_card = tcard_base(&t, false)
+    let auto_active = follow;
+    let auto_sub = if auto_active {
+        format!("当前系统：{}", active_theme.name())
+    } else {
+        "随系统深浅色实时切换".to_string()
+    };
+    let auto_card = tcard_base(&t, auto_active)
         .id("theme-auto")
         .cursor_pointer()
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.set_follow_system_theme(true, window, cx)
+        }))
         .child(preview_auto(&t))
-        .child(tmeta(&t, "跟随系统", "随系统深浅色切换 · P1", false));
-
-    let more_card = col()
-        .flex_none()
-        .w(px(204.))
-        .items_center()
-        .justify_center()
-        .gap(px(6.))
-        .p(px(8.))
-        .rounded(px(11.))
-        .border_1()
-        .border_dashed()
-        .border_color(t.line_2)
-        .child(
-            div()
-                .size(px(32.))
-                .rounded(px(10.))
-                .border_1()
-                .border_dashed()
-                .border_color(t.line_3)
-                .bg(t.panel)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(Ic::Plus, t.text_muted, 14.)),
-        )
-        .child(semibold("更多主题", 12., t.text_2))
-        .child(
-            col()
-                .items_center()
-                .child(normal("高对比度 · 暖色护眼", 10.5, t.text_faint))
-                .child(normal("OLED 纯黑 · 自定义主题包", 10.5, t.text_faint)),
-        );
+        .child(tmeta(&t, "跟随系统", &auto_sub, auto_active));
+    cards = cards.child(auto_card);
 
     card(&t)
         .child(
@@ -374,19 +340,16 @@ fn theme_card(t: &Tokens, mode: ThemeMode, cx: &mut Context<ApilogueApp>) -> Any
                         .child(icon(Ic::Sun, t.text_muted, 14.))
                         .child(bold("主题", 12.5, t.text)),
                 )
-                .child(normal("内置 2 套 + 跟随系统 · 更多主题可扩展", 11., t.text_faint)),
+                .child(normal(
+                    format!("内置 {} 套 + 跟随系统 · 点击即时生效", ThemeMode::ALL.len()),
+                    11.,
+                    t.text_faint,
+                )),
         )
         .child(
-            row()
-                .flex_wrap()
-                .items_stretch()
-                .gap(px(10.))
+            cards
                 .px(px(16.))
-                .pt(px(12.))
-                .child(dark_card)
-                .child(light_card)
-                .child(auto_card)
-                .child(more_card),
+                .pt(px(12.)),
         )
         .child(
             row()
@@ -398,7 +361,7 @@ fn theme_card(t: &Tokens, mode: ThemeMode, cx: &mut Context<ApilogueApp>) -> Any
                 .child(icon(Ic::Info, t.text_faint, 13.))
                 .child(
                     div().flex_1().min_w(px(0.)).child(paragraph(
-                        "主题由语义 Token 驱动：新增主题只需添加 themes/<id>.json 资源文件，无需修改业务代码，切换后全局即时生效。",
+                        "主题由语义 Token 驱动：新增主题只需添加 themes/<id>.json 资源文件，无需修改业务代码；跟随系统会监听系统深浅色变化并实时切换。",
                         11.5,
                         t.text_muted,
                     )),
@@ -750,7 +713,7 @@ fn live_preview_card(app: &ApilogueApp, t: &Tokens, mode: ThemeMode) -> AnyEleme
                     format!(
                         "当前主题 · {}（{}）",
                         mode.name(),
-                        if mode == ThemeMode::Dark { "深色" } else { "亮色" }
+                        if mode.is_dark() { "深色" } else { "亮色" }
                     ),
                     11.,
                     t.text_faint,
@@ -965,27 +928,27 @@ fn right_column(t: &Tokens) -> AnyElement {
                     row()
                         .gap(px(7.))
                         .child(icon(Ic::Sun, t.text_muted, 14.))
-                        .child(bold("后续主题计划", 12.5, t.text)),
+                        .child(bold("内置主题与扩展", 12.5, t.text)),
                 )
-                .child(normal("按需扩展", 11., t.text_faint)),
+                .child(normal("已内置 5 套 · THM-11", 11., t.text_faint)),
         )
         .child(plan_row(
             [rgb(0x0a0a0a), rgb(0xffffff), rgb(0xffd400)],
             "高对比度",
-            "P2",
+            "已内置",
             true,
         ))
         .child(plan_row(
             [rgb(0xf5ecd9), rgb(0x3b2f26), rgb(0xc2703d)],
             "暖色护眼",
-            "P2",
-            false,
+            "已内置",
+            true,
         ))
         .child(plan_row(
             [rgb(0x000000), rgb(0x34d399), rgb(0xe5e7eb)],
             "OLED 纯黑",
-            "P2",
-            false,
+            "已内置",
+            true,
         ))
         .child(plan_row(
             [t.panel, t.panel_2, t.panel_3],

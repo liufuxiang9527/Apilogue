@@ -724,6 +724,8 @@ pub struct AppStateData {
     pub schema_version: u32,
     /// Theme id, e.g. `midnight` / `daylight`.
     pub theme: String,
+    /// THM-07: follow the operating system light / dark appearance.
+    pub follow_system_theme: bool,
     pub method: String,
     pub url: String,
     pub headers_text: String,
@@ -818,6 +820,7 @@ impl Default for AppStateData {
         Self {
             schema_version: STATE_SCHEMA_VERSION,
             theme: "midnight".into(),
+            follow_system_theme: false,
             method: "POST".into(),
             url: String::new(),
             headers_text: String::new(),
@@ -1961,6 +1964,7 @@ mod tests {
         fs::write(state_path(&dir), br#"{"theme":"daylight","url":"https://example.com"}"#).unwrap();
         let loaded = load_state(&dir).unwrap();
         assert_eq!(loaded.theme, "daylight");
+        assert!(!loaded.follow_system_theme);
         assert_eq!(loaded.url, "https://example.com");
         assert_eq!(loaded.method, "POST"); // serde(default)
         assert!(loaded.history.is_empty());

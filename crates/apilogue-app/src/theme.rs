@@ -18,14 +18,39 @@ include!(concat!(env!("OUT_DIR"), "/themes_index.rs"));
 pub enum ThemeMode {
     Dark,
     Light,
+    HighContrast,
+    Warm,
+    Oled,
 }
 
 impl ThemeMode {
+    /// All built-in themes (THM-02 / THM-11); each maps to a `themes/*.json`.
+    pub const ALL: [ThemeMode; 5] = [
+        ThemeMode::Dark,
+        ThemeMode::Light,
+        ThemeMode::HighContrast,
+        ThemeMode::Warm,
+        ThemeMode::Oled,
+    ];
+
     /// Built-in theme ids (see `themes/*.json`).
     pub fn id(self) -> &'static str {
         match self {
             ThemeMode::Dark => "midnight",
             ThemeMode::Light => "daylight",
+            ThemeMode::HighContrast => "high_contrast",
+            ThemeMode::Warm => "warm",
+            ThemeMode::Oled => "oled",
+        }
+    }
+
+    pub fn from_id(id: &str) -> ThemeMode {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "daylight" | "light" => ThemeMode::Light,
+            "high_contrast" | "high-contrast" | "contrast" => ThemeMode::HighContrast,
+            "warm" | "warm_paper" => ThemeMode::Warm,
+            "oled" | "oled_black" => ThemeMode::Oled,
+            _ => ThemeMode::Dark,
         }
     }
 
@@ -37,7 +62,14 @@ impl ThemeMode {
         match self {
             ThemeMode::Dark => "深色 · 默认",
             ThemeMode::Light => "亮色",
+            ThemeMode::HighContrast => "高对比度 · 深色",
+            ThemeMode::Warm => "暖色护眼 · 深色",
+            ThemeMode::Oled => "OLED 纯黑",
         }
+    }
+
+    pub fn is_dark(self) -> bool {
+        theme_by_id(self.id()).mode == "dark"
     }
 }
 
@@ -240,4 +272,38 @@ pub fn dark() -> Tokens {
 
 pub fn light() -> Tokens {
     tokens(ThemeMode::Light)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{registry, theme_by_id, ThemeMode};
+    use gpui_kit::Rgba;
+
+    #[test]
+    fn builtin_theme_registry_covers_all_modes_and_contrast_baseline() {
+        assert!(registry().len() >= ThemeMode::ALL.len());
+        for mode in ThemeMode::ALL {
+            assert_eq!(ThemeMode::from_id(mode.id()), mode);
+            let def = theme_by_id(mode.id());
+            assert!(!def.name_zh.is_empty() && !def.name_en.is_empty());
+            assert_eq!(def.mode == "dark", mode.is_dark());
+            // THM-10: primary text is clearly separated from the base background.
+            let bg = def.tokens.bg;
+            let text = def.tokens.text;
+            let lum = |c: Rgba| -> f32 {
+                let f = |v: u8| {
+                    let s = v as f32 / 255.0;
+                    if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+                };
+                0.2126 * f((c.r * 255.0).round() as u8)
+                    + 0.7152 * f((c.g * 255.0) as u8)
+                    + 0.0722 * f((c.b * 255.0) as u8)
+            };
+            let (l1, l2) = (lum(text).max(lum(bg)), lum(text).min(lum(bg)));
+            let ratio = (l1 + 0.05) / (l2 + 0.05);
+            assert!(ratio >= 4.5, "{} contrast ratio {ratio}", mode.id());
+        }
+        assert_eq!(ThemeMode::from_id("unknown"), ThemeMode::Dark);
+        assert_eq!(ThemeMode::from_id("high-contrast"), ThemeMode::HighContrast);
+    }
 }
