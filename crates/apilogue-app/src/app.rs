@@ -22,8 +22,9 @@ use apilogue_storage::{
     MockSettingsData, NetworkSettingsData,
     PathVarData, RequestData, RequestDraftData, ResponseExampleData, ResponseLayout,
     ResponseSnapshotData, ResponseViewData, RunnerConfigData, SnapshotResponseData, TrashEntry,
-    TrashKind, UpdateSettingsData, VariableData, WebDavData, WebSocketSavedRequestData,
-    WebSocketSettingsData, WorkspaceLayoutData, MAX_COOKIES, MAX_HISTORY,
+    SseSavedRequestData, SseSettingsData, TrashKind, UpdateSettingsData, VariableData,
+    WebDavData, WebSocketSavedRequestData, WebSocketSettingsData, WorkspaceLayoutData,
+    MAX_COOKIES, MAX_HISTORY,
     MAX_RESPONSE_EXAMPLES, MAX_SNAPSHOTS, MAX_TRASH,
 };
 use base64::Engine as _;
@@ -37,6 +38,11 @@ use crate::ws::{
     ws_request_name, ws_worker_main, WsCommand, WsDirection, WsEvent, WsLogEntry, WsSendFormat,
     WsStatus, WS_MAX_LOGS,
 };
+use crate::sse::{
+    parse_sse_max_event_bytes, parse_sse_retry_ms, sse_worker_main, SseLogEntry, SseStatus,
+    SseWorkerEvent, SSE_MAX_EVENTS, SSE_STREAM_READ_TIMEOUT_MS,
+};
+use apilogue_sse::SseConnectOptions;
 use apilogue_websocket::{WsConnectOptions, WsMessage};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -247,6 +253,7 @@ pub enum MainScreen {
     Runner,
     Import,
     WebSocket,
+    Sse,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -828,6 +835,7 @@ pub enum SearchAction {
     FindReplace,
     CheckUpdate,
     OpenWebSocket,
+    OpenSse,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1939,6 +1947,21 @@ pub struct ApilogueApp {
     ws_control_tx: Option<Sender<WsCommand>>,
     ws_event_rx: Option<Arc<Mutex<Receiver<WsEvent>>>>,
     ws_generation: u64,
+    /// PRO-05 / PRO-12 SSE debugger state (session + persisted input/saved).
+    pub sse_url_input: Entity<InputState>,
+    pub sse_headers_input: Entity<TextareaState>,
+    pub sse_retry_input: Entity<InputState>,
+    pub sse_max_event_input: Entity<InputState>,
+    pub sse_auto_reconnect: bool,
+    pub sse_filter_input: Entity<InputState>,
+    pub sse_status: SseStatus,
+    pub sse_events: Vec<SseLogEntry>,
+    pub sse_feedback: Option<(bool, String)>,
+    pub sse_last_event_id: Option<String>,
+    pub sse_saved: Vec<SseSavedRequestData>,
+    sse_cancel: Option<Arc<AtomicBool>>,
+    sse_event_rx: Option<Arc<Mutex<Receiver<SseWorkerEvent>>>>,
+    sse_generation: u64,
     /// AUTO-04: keep a Git-friendly mirror under `<data_dir>/git/` on persist.
     pub git_friendly_store: bool,
     /// Last Git-friendly mirror write result (session only).
@@ -2181,6 +2204,7 @@ impl ApilogueApp {
             "appearance" => View::Settings(SettingsTab::Appearance),
             "about" => View::Settings(SettingsTab::About),
             "websocket" | "ws" => View::Main(MainScreen::WebSocket),
+            "sse" | "eventsource" => View::Main(MainScreen::Sse),
             _ => View::Main(MainScreen::Workspace),
         };
         let (data_dir, data_dir_mode) = apilogue_storage::default_data_dir_with_mode();
@@ -3071,6 +3095,32 @@ impl ApilogueApp {
         let ws_filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("筛选消息（方向 / 类型 / 内容）")
         });
+        // PRO-05 / PRO-12 SSE debugger inputs.
+        let saved_sse = saved.sse.normalized();
+        let sse_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_sse.url.clone())
+                .placeholder("SSE 地址，例如 http://127.0.0.1:9002/events 或 https://…")
+        });
+        let sse_headers_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(4)
+                .default_value(saved_sse.headers_text.clone())
+                .placeholder("每行一个 Header，例如：Authorization: Bearer {{token}}")
+        });
+        let sse_retry_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_sse.retry_ms.to_string())
+                .placeholder("重连间隔 ms（0 = 使用服务器 retry / 默认 3000）")
+        });
+        let sse_max_event_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_sse.max_event_bytes.to_string())
+                .placeholder("单条事件上限字节（1024–16777216）")
+        });
+        let sse_filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("筛选事件（类型 / id / 内容）")
+        });
 
         // MOCK-02/03/07/08 local Mock Server inputs.
         let saved_mock = saved.mock.normalized();
@@ -3338,6 +3388,36 @@ impl ApilogueApp {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
                 }
+            },
+        ));
+        // SSE debugger inputs: notify on change; persist settings on blur.
+        form_subs.push(cx.subscribe_in(
+            &sse_filter_input,
+            window,
+            |_this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
+        for input in [&sse_url_input, &sse_retry_input, &sse_max_event_input] {
+            form_subs.push(cx.subscribe_in(
+                input,
+                window,
+                |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::Blur => this.persist_sse_fields(cx),
+                    _ => {}
+                },
+            ));
+        }
+        form_subs.push(cx.subscribe_in(
+            &sse_headers_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::Blur => this.persist_sse_fields(cx),
+                _ => {}
             },
         ));
         let tree_filter_input = cx.new(|cx| {
@@ -3703,6 +3783,20 @@ impl ApilogueApp {
             ws_control_tx: None,
             ws_event_rx: None,
             ws_generation: 0,
+            sse_url_input,
+            sse_headers_input,
+            sse_retry_input,
+            sse_max_event_input,
+            sse_auto_reconnect: saved_sse.auto_reconnect,
+            sse_filter_input,
+            sse_status: SseStatus::Disconnected,
+            sse_events: Vec::new(),
+            sse_feedback: None,
+            sse_last_event_id: None,
+            sse_saved: saved_sse.saved.clone(),
+            sse_cancel: None,
+            sse_event_rx: None,
+            sse_generation: 0,
             git_friendly_store: saved.git_friendly_store,
             git_store_feedback: None,
             script_timeout_ms: saved.script_timeout_ms.clamp(50, 600_000),
@@ -4014,6 +4108,7 @@ impl ApilogueApp {
                 self.check_for_update(true, cx);
             }
             MenuCommand::OpenWebSocket => self.go(View::Main(MainScreen::WebSocket), cx),
+            MenuCommand::OpenSse => self.go(View::Main(MainScreen::Sse), cx),
             MenuCommand::Quit => cx.quit(),
         }
         cx.notify();
@@ -8264,6 +8359,9 @@ impl ApilogueApp {
             }
             SearchAction::OpenWebSocket => {
                 self.go(View::Main(MainScreen::WebSocket), cx);
+            }
+            SearchAction::OpenSse => {
+                self.go(View::Main(MainScreen::Sse), cx);
             }
         }
         cx.notify();
@@ -13309,6 +13407,7 @@ impl ApilogueApp {
             update_channel: self.update_channel.id().to_string(),
             update: self.update_settings_snapshot(cx),
             websocket: self.websocket_settings_snapshot(cx),
+            sse: self.sse_settings_snapshot(cx),
             cleanup: cleanup_policy,
             auto_backup,
             git_friendly_store: self.git_friendly_store,
@@ -16801,6 +16900,342 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    /* ----------------------------- SSE debugger (PRO-05 / PRO-12) ----------------------------- */
+
+    pub fn sse_settings_snapshot(&self, cx: &App) -> SseSettingsData {
+        let (retry_ms, _) = parse_sse_retry_ms(&self.sse_retry_input.read(cx).value());
+        let (max_bytes, _) =
+            parse_sse_max_event_bytes(&self.sse_max_event_input.read(cx).value());
+        SseSettingsData {
+            url: self.sse_url_input.read(cx).value().trim().to_string(),
+            headers_text: self.sse_headers_input.read(cx).value().trim_end().to_string(),
+            auto_reconnect: self.sse_auto_reconnect,
+            retry_ms,
+            max_event_bytes: max_bytes,
+            saved: self.sse_saved.clone(),
+        }
+        .normalized()
+    }
+
+    fn persist_sse_fields(&mut self, cx: &App) {
+        if self.instance_lock.is_none() {
+            return;
+        }
+        let sse = self.sse_settings_snapshot(cx);
+        if let Some(mut state) = apilogue_storage::load_state(&self.data_dir) {
+            state.sse = sse;
+            if let Err(err) = apilogue_storage::save_state(&self.data_dir, &state) {
+                eprintln!("apilogue: failed to save sse settings: {err}");
+            }
+        }
+    }
+
+    pub fn toggle_sse_auto_reconnect(&mut self, cx: &mut Context<Self>) {
+        self.sse_auto_reconnect = !self.sse_auto_reconnect;
+        self.persist_sse_fields(cx);
+        self.push_toast(
+            ToastTone::Info,
+            if self.sse_auto_reconnect {
+                "已开启 SSE 自动重连（遵循服务器 retry / 自定义间隔）"
+            } else {
+                "已关闭 SSE 自动重连"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn sse_clear_events(&mut self, cx: &mut Context<Self>) {
+        self.sse_events.clear();
+        self.sse_last_event_id = None;
+        self.sse_feedback = None;
+        cx.notify();
+    }
+
+    pub fn sse_toggle_connection(&mut self, cx: &mut Context<Self>) {
+        if self.sse_status.is_active() || self.sse_cancel.is_some() {
+            self.sse_disconnect(cx);
+        } else {
+            self.sse_connect(cx);
+        }
+    }
+
+    pub fn sse_disconnect(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.sse_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.sse_generation = self.sse_generation.wrapping_add(1);
+        self.sse_event_rx = None;
+        self.sse_status = SseStatus::Disconnected;
+        self.sse_feedback = Some((true, "已停止监听 SSE 事件流".into()));
+        cx.notify();
+    }
+
+    pub fn sse_connect(&mut self, cx: &mut Context<Self>) {
+        if self.sse_status.is_active() || self.sse_cancel.is_some() {
+            return;
+        }
+        let raw_url = self.sse_url_input.read(cx).value().trim().to_string();
+        if raw_url.is_empty() {
+            self.sse_feedback = Some((
+                false,
+                "请先填写 SSE 地址（http:// 或 https://，响应需为 text/event-stream）".into(),
+            ));
+            cx.notify();
+            return;
+        }
+        let vars = self.active_variable_map(cx);
+        let resolved_url = apilogue_core::resolve_template(&raw_url, &vars);
+        let url = resolved_url.text;
+        let mut warnings: Vec<String> = Vec::new();
+        if !resolved_url.missing.is_empty() {
+            warnings.push(format!(
+                "URL 中变量未定义：{}",
+                resolved_url.missing.join(", ")
+            ));
+        }
+        if !resolved_url.cycles.is_empty() {
+            warnings.push(format!(
+                "URL 中存在循环引用：{}",
+                format_ws_cycles(&resolved_url.cycles)
+            ));
+        }
+        let (header_kvs, header_warnings) =
+            parse_headers_text(&self.sse_headers_input.read(cx).value());
+        warnings.extend(header_warnings);
+        let mut headers = Vec::new();
+        for kv in header_kvs {
+            let name_res = apilogue_core::resolve_template(&kv.name, &vars);
+            let value_res = apilogue_core::resolve_template(&kv.value, &vars);
+            for (label, missing, cycles) in [
+                ("Header 名称", &name_res.missing, &name_res.cycles),
+                ("Header 值", &value_res.missing, &value_res.cycles),
+            ] {
+                if !missing.is_empty() {
+                    warnings.push(format!(
+                        "{label} `{}` 中变量未定义：{}",
+                        kv.name,
+                        missing.join(", ")
+                    ));
+                }
+                if !cycles.is_empty() {
+                    warnings.push(format!(
+                        "{label} `{}` 中存在循环引用：{}",
+                        kv.name,
+                        format_ws_cycles(cycles)
+                    ));
+                }
+            }
+            headers.push((name_res.text, value_res.text));
+        }
+        let (retry_ms, retry_warning) =
+            parse_sse_retry_ms(&self.sse_retry_input.read(cx).value());
+        if let Some(warning) = retry_warning {
+            warnings.push(warning);
+        }
+        let (max_bytes, max_warning) =
+            parse_sse_max_event_bytes(&self.sse_max_event_input.read(cx).value());
+        if let Some(warning) = max_warning {
+            warnings.push(warning);
+        }
+        let net = self.update_net_config(cx, &url);
+        let options = SseConnectOptions {
+            url: url.clone(),
+            headers,
+            last_event_id: None,
+            read_timeout_ms: SSE_STREAM_READ_TIMEOUT_MS,
+            max_event_bytes: max_bytes,
+            verify_tls: net.verify_tls,
+            ca_cert_path: net.ca_cert_path,
+            proxy: net.proxy,
+            direct: net.direct,
+            ..Default::default()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (event_tx, event_rx) = mpsc::channel();
+        self.sse_generation = self.sse_generation.wrapping_add(1);
+        let generation = self.sse_generation;
+        self.sse_cancel = Some(cancel.clone());
+        let rx_arc = Arc::new(Mutex::new(event_rx));
+        self.sse_event_rx = Some(rx_arc.clone());
+        self.sse_status = SseStatus::Connecting;
+        self.sse_feedback = if warnings.is_empty() {
+            None
+        } else {
+            Some((
+                true,
+                format!("已发起连接，共 {} 条提示（{}）", warnings.len(), warnings.join("；")),
+            ))
+        };
+        let auto_reconnect = self.sse_auto_reconnect;
+        std::thread::spawn(move || {
+            sse_worker_main(options, auto_reconnect, retry_ms, cancel, event_tx)
+        });
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(70))
+                .await;
+            let events: Vec<SseWorkerEvent> = match rx_arc.lock() {
+                Ok(rx) => {
+                    let mut out = Vec::new();
+                    while let Ok(event) = rx.try_recv() {
+                        out.push(event);
+                    }
+                    out
+                }
+                Err(_) => Vec::new(),
+            };
+            if events.is_empty() {
+                let alive = this
+                    .update(cx, |this, _cx| {
+                        this.sse_generation == generation && this.sse_cancel.is_some()
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+                continue;
+            }
+            let alive = this
+                .update(cx, |this, cx| {
+                    if this.sse_generation != generation {
+                        return false;
+                    }
+                    for event in events {
+                        this.sse_handle_event(event);
+                    }
+                    cx.notify();
+                    this.sse_cancel.is_some()
+                })
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn sse_handle_event(&mut self, event: SseWorkerEvent) {
+        match event {
+            SseWorkerEvent::Connected { content_type } => {
+                self.sse_status = SseStatus::Connected;
+                let label = match content_type {
+                    Some(ct) => format!("已开始监听 SSE 事件流（{ct}）"),
+                    None => "已开始监听 SSE 事件流".to_string(),
+                };
+                self.sse_feedback = Some((true, label));
+            }
+            SseWorkerEvent::Reconnecting { attempt, delay_ms } => {
+                self.sse_status = SseStatus::Reconnecting { attempt, delay_ms };
+                self.sse_feedback = Some((
+                    true,
+                    format!("第 {attempt} 次自动重连，等待 {delay_ms} ms…"),
+                ));
+            }
+            SseWorkerEvent::Message(event) => {
+                if let Some(id) = &event.id {
+                    self.sse_last_event_id = Some(id.clone());
+                }
+                let bytes = event.data.len();
+                let id = event.id.clone();
+                let retry_ms = event.retry_ms;
+                let event_name = event.event.clone();
+                self.sse_events.insert(
+                    0,
+                    SseLogEntry {
+                        time: now_hms(),
+                        event: event_name.clone(),
+                        data: truncate_chars(&event.data, 8000),
+                        id,
+                        retry_ms,
+                        bytes,
+                    },
+                );
+                self.sse_events.truncate(SSE_MAX_EVENTS);
+                self.sse_feedback =
+                    Some((true, format!("已接收事件「{event_name}」· {bytes} 字节")));
+            }
+            SseWorkerEvent::Error(message) => {
+                self.sse_feedback = Some((false, message));
+            }
+            SseWorkerEvent::Closed { reason } => {
+                self.sse_status = SseStatus::Disconnected;
+                self.sse_cancel = None;
+                self.sse_event_rx = None;
+                if reason == "客户端断开" {
+                    self.sse_feedback = Some((true, "已停止监听事件流".into()));
+                } else {
+                    self.sse_feedback = Some((false, format!("事件流已关闭：{reason}")));
+                }
+            }
+        }
+    }
+
+    pub fn sse_save_request(&mut self, cx: &mut Context<Self>) {
+        let url = self.sse_url_input.read(cx).value().trim().to_string();
+        if url.is_empty() {
+            self.sse_feedback = Some((false, "请先填写 SSE URL 再保存".into()));
+            cx.notify();
+            return;
+        }
+        let headers_text = self.sse_headers_input.read(cx).value().trim().to_string();
+        if let Some(existing) = self
+            .sse_saved
+            .iter()
+            .find(|item| item.url == url && item.headers_text == headers_text)
+        {
+            self.sse_feedback = Some((true, format!("该连接已保存为「{}」", existing.name)));
+            cx.notify();
+            return;
+        }
+        let base = ws_request_name(&url);
+        let mut name = base.clone();
+        let mut suffix = 2;
+        while self.sse_saved.iter().any(|item| item.name == name) {
+            name = format!("{base} ({suffix})");
+            suffix += 1;
+        }
+        self.sse_saved.insert(
+            0,
+            SseSavedRequestData {
+                id: new_id("sse"),
+                name: name.clone(),
+                url,
+                headers_text,
+            },
+        );
+        self.sse_saved.truncate(50);
+        self.sse_feedback = Some((true, format!("已保存 SSE 请求「{name}」")));
+        self.persist_sse_fields(cx);
+        self.push_toast(ToastTone::Success, format!("已保存 SSE 请求「{name}」"), cx);
+        cx.notify();
+    }
+
+    pub fn sse_load_saved(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(saved) = self.sse_saved.iter().find(|item| item.id == id).cloned() else {
+            return;
+        };
+        self.sse_url_input
+            .update(cx, |state, cx| state.set_value(saved.url.clone(), window, cx));
+        self.sse_headers_input.update(cx, |state, cx| {
+            state.set_value(saved.headers_text.clone(), window, cx)
+        });
+        self.sse_feedback = Some((true, format!("已载入保存的 SSE 请求「{}」", saved.name)));
+        self.persist_sse_fields(cx);
+        cx.notify();
+    }
+
+    pub fn sse_delete_saved(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(pos) = self.sse_saved.iter().position(|item| item.id == id) else {
+            return;
+        };
+        let removed = self.sse_saved.remove(pos);
+        self.sse_feedback = Some((true, format!("已删除保存的 SSE 请求「{}」", removed.name)));
+        self.persist_sse_fields(cx);
+        cx.notify();
+    }
+
     pub fn is_settings(&self) -> bool {
         matches!(self.view, View::Settings(_))
     }
@@ -16859,6 +17294,7 @@ impl ApilogueApp {
 
         let settings_active = self.is_settings();
         let ws_active = matches!(self.view, View::Main(MainScreen::WebSocket));
+        let sse_active = matches!(self.view, View::Main(MainScreen::Sse));
         let (sync_dot, sync_text) = match &self.sync_status {
             SyncStatus::Idle => (t.text_faint, "WebDAV 未同步".to_string()),
             SyncStatus::Busy(_) => (t.accent, "正在同步…".to_string()),
@@ -16894,6 +17330,20 @@ impl ApilogueApp {
                     .child(icon_btn(
                         Ic::Plug,
                         if ws_active { t.accent_text } else { t.text_muted },
+                        15.,
+                        28.,
+                        t.panel_2,
+                    )),
+            )
+            .child(
+                div()
+                    .id("tb-sse")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.go(View::Main(MainScreen::Sse), cx)
+                    }))
+                    .child(icon_btn(
+                        Ic::Rss,
+                        if sse_active { t.accent_text } else { t.text_muted },
                         15.,
                         28.,
                         t.panel_2,
@@ -17034,6 +17484,17 @@ impl ApilogueApp {
                     .child(icon(Ic::Plug, ws_dot, 11.))
                     .child(normal(format!("WebSocket · {ws_text}"), 11., muted));
             }
+            View::Main(MainScreen::Sse) => {
+                let (sse_dot, sse_text) = match &self.sse_status {
+                    SseStatus::Disconnected => (faint, "未监听".to_string()),
+                    SseStatus::Connecting => (t.accent, "连接中…".to_string()),
+                    SseStatus::Connected => (t.ok, "监听中".to_string()),
+                    SseStatus::Reconnecting { .. } => (t.warn, self.sse_status.label()),
+                };
+                left = left
+                    .child(icon(Ic::Rss, sse_dot, 11.))
+                    .child(normal(format!("SSE · {sse_text}"), 11., muted));
+            }
             _ => {
                 left = left
                     .child(icon(Ic::Shield, faint, 11.))
@@ -17073,6 +17534,11 @@ impl ApilogueApp {
             View::Main(MainScreen::WebSocket) => {
                 right = right
                     .child(self.status_item(Some(Ic::Plug), "WebSocket · RFC 6455", faint))
+                    .child(sync_chip());
+            }
+            View::Main(MainScreen::Sse) => {
+                right = right
+                    .child(self.status_item(Some(Ic::Rss), "SSE · text/event-stream", faint))
                     .child(sync_chip());
             }
             View::Settings(SettingsTab::Network) => {
@@ -17219,6 +17685,7 @@ impl ApilogueApp {
             View::Settings(SettingsTab::Appearance) => screens::appearance::render(self, &t, cx),
             View::Settings(SettingsTab::About) => screens::about::render(self, &t, cx),
             View::Main(MainScreen::WebSocket) => screens::websocket::render(self, &t, cx),
+            View::Main(MainScreen::Sse) => screens::sse::render(self, &t, cx),
         }
     }
 }
@@ -19324,7 +19791,7 @@ pub fn search_workspace(
     let all_terms = |hay: &str| terms.iter().all(|t| hay.contains(t));
     let mut hits: Vec<SearchHit> = Vec::new();
 
-    let commands: [(&str, &str, SearchAction); 12] = [
+    let commands: [(&str, &str, SearchAction); 13] = [
         (
             "新建集合",
             "new collection add 集合 新建",
@@ -19384,6 +19851,11 @@ pub fn search_workspace(
             "打开 WebSocket 调试",
             "websocket ws wss socket 长连接 实时 协议",
             SearchAction::OpenWebSocket,
+        ),
+        (
+            "打开 SSE 事件流调试",
+            "sse eventsource event-stream 事件流 推送 实时 协议",
+            SearchAction::OpenSse,
         ),
     ];
     for (title, keywords, action) in commands {
@@ -23791,7 +24263,7 @@ mod tests {
 
         // Empty query shows every built-in command.
         let commands = search_workspace(&collections, &environments, &globals, "   ");
-        assert_eq!(commands.len(), 12);
+        assert_eq!(commands.len(), 13);
         assert!(commands.iter().all(|h| h.kind == SearchKind::Command));
         assert!(commands
             .iter()
@@ -23799,6 +24271,13 @@ mod tests {
         assert!(commands
             .iter()
             .any(|h| h.action == SearchAction::OpenWebSocket));
+        assert!(commands
+            .iter()
+            .any(|h| h.action == SearchAction::OpenSse));
+        let sse_hits = search_workspace(&collections, &environments, &globals, "SSE 事件流");
+        assert!(sse_hits
+            .iter()
+            .any(|h| h.action == SearchAction::OpenSse));
         let ws_hits = search_workspace(&collections, &environments, &globals, "websocket");
         assert!(ws_hits
             .iter()

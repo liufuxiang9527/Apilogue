@@ -17,6 +17,7 @@ pub mod runner;
 pub mod search;
 pub mod settings_common;
 pub mod snippets;
+pub mod sse;
 pub mod toast;
 pub mod update;
 pub mod webdav;

@@ -11,6 +11,7 @@ members = [
     "crates/apilogue-script",
     "crates/apilogue-update",
     "crates/apilogue-websocket",
+    "crates/apilogue-sse",
 ]
 
 [workspace.package]

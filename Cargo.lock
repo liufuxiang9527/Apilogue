@@ -292,6 +292,7 @@ dependencies = [
  "apilogue-http",
  "apilogue-mock",
  "apilogue-script",
+ "apilogue-sse",
  "apilogue-storage",
  "apilogue-sync",
  "apilogue-update",
@@ -361,6 +362,15 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "apilogue-sse"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "native-tls",
+ "url",
 ]
 
 [[package]]

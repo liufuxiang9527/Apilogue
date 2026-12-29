@@ -518,6 +518,55 @@ impl WebSocketSettingsData {
     }
 }
 
+/// PRO-05: one saved SSE (Server-Sent Events) request preset.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct SseSavedRequestData {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub headers_text: String,
+}
+
+/// PRO-05 / PRO-12 SSE debugger settings (local only).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SseSettingsData {
+    pub url: String,
+    pub headers_text: String,
+    pub auto_reconnect: bool,
+    /// 0 = use server `retry:` field or default 3000 ms.
+    pub retry_ms: u64,
+    pub max_event_bytes: usize,
+    pub saved: Vec<SseSavedRequestData>,
+}
+
+impl Default for SseSettingsData {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            headers_text: String::new(),
+            auto_reconnect: true,
+            retry_ms: 0,
+            max_event_bytes: 1024 * 1024,
+            saved: Vec::new(),
+        }
+    }
+}
+
+impl SseSettingsData {
+    pub fn normalized(self) -> Self {
+        Self {
+            url: self.url.trim().to_string(),
+            headers_text: self.headers_text.trim_end().to_string(),
+            auto_reconnect: self.auto_reconnect,
+            retry_ms: self.retry_ms.min(600_000),
+            max_event_bytes: self.max_event_bytes.clamp(1024, 16 * 1024 * 1024),
+            saved: self.saved.into_iter().take(50).collect(),
+        }
+    }
+}
+
 /// One local Mock Server routing rule (MOCK-02 / MOCK-03).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -897,6 +946,8 @@ pub struct AppStateData {
     pub update: UpdateSettingsData,
     /// PRO-04 / PRO-09 WebSocket debugger settings and saved requests.
     pub websocket: WebSocketSettingsData,
+    /// PRO-05 / PRO-12 SSE debugger settings and saved requests.
+    pub sse: SseSettingsData,
     /// DATA-12 storage cleanup policy (limits / retention days / log caps).
     pub cleanup: CleanupPolicyData,
     /// DATA-05 automatic local backup snapshots (`.apilogue` files).
@@ -966,6 +1017,7 @@ impl Default for AppStateData {
             update_channel: "stable".into(),
             update: UpdateSettingsData::default(),
             websocket: WebSocketSettingsData::default(),
+            sse: SseSettingsData::default(),
             cleanup: CleanupPolicyData::default(),
             auto_backup: AutoBackupData::default(),
             git_friendly_store: false,
@@ -2070,6 +2122,24 @@ mod tests {
         assert_eq!(ws_default.max_message_bytes, 1024 * 1024);
         assert!(!ws_default.auto_reconnect);
         assert!(ws_default.saved.is_empty());
+        let sse_default = SseSettingsData::default();
+        assert!(sse_default.auto_reconnect);
+        assert_eq!(sse_default.retry_ms, 0);
+        assert_eq!(sse_default.max_event_bytes, 1024 * 1024);
+        assert!(sse_default.saved.is_empty());
+        state.sse = SseSettingsData {
+            url: "http://127.0.0.1:9002/events".into(),
+            headers_text: "Authorization: Bearer demo".into(),
+            auto_reconnect: false,
+            retry_ms: 2000,
+            max_event_bytes: 8192,
+            saved: vec![SseSavedRequestData {
+                id: "sse-1".into(),
+                name: "通知流".into(),
+                url: "http://127.0.0.1:9002/events".into(),
+                headers_text: "Authorization: Bearer demo".into(),
+            }],
+        };
         state.websocket = WebSocketSettingsData {
             url: "ws://127.0.0.1:9001/echo".into(),
             headers_text: "X-Trace: abc".into(),
@@ -2111,6 +2181,7 @@ mod tests {
         assert_eq!(loaded.mono_font, "cascadia_code");
         assert_eq!(loaded.update, state.update);
         assert_eq!(loaded.websocket, state.websocket);
+        assert_eq!(loaded.sse, state.sse);
         assert_eq!(loaded.history.len(), 1);
         assert_eq!(loaded.history[0].status, Some(201));
         let snapshot = loaded.history[0].request.as_ref().expect("history request snapshot");

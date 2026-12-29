@@ -28,6 +28,7 @@ actions!(
         MenuOpenAbout,
         MenuCheckUpdate,
         MenuOpenWebSocket,
+        MenuOpenSse,
         MenuQuit,
     ]
 );
@@ -97,6 +98,7 @@ pub enum MenuCommand {
     OpenAbout,
     CheckUpdate,
     OpenWebSocket,
+    OpenSse,
     Quit,
 }
 
@@ -140,6 +142,7 @@ pub fn register_global_menu_handlers(cx: &mut App) {
     register!(MenuOpenAbout, MenuCommand::OpenAbout);
     register!(MenuCheckUpdate, MenuCommand::CheckUpdate);
     register!(MenuOpenWebSocket, MenuCommand::OpenWebSocket);
+    register!(MenuOpenSse, MenuCommand::OpenSse);
     register!(MenuQuit, MenuCommand::Quit);
 }
 
@@ -171,6 +174,7 @@ pub fn menus() -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("集合运行器", MenuOpenRunner),
             MenuItem::action("WebSocket 调试", MenuOpenWebSocket),
+            MenuItem::action("SSE 事件流调试", MenuOpenSse),
             MenuItem::action("环境与变量", MenuOpenEnvironment),
             MenuItem::action("WebDAV 同步", MenuOpenWebdav),
             MenuItem::action("数据与备份", MenuOpenData),

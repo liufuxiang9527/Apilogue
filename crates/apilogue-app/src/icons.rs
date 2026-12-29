@@ -65,6 +65,7 @@ pub enum Ic {
     SplitColumns,
     Clipboard,
     Plug,
+    Rss,
     LogoA,
 }
 
@@ -127,6 +128,7 @@ impl Ic {
             Ic::SplitRows => r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 12h18"/>"#,
             Ic::SplitColumns => r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>"#,
             Ic::Plug => r#"<path d="M9 2v6M15 2v6M7 8h10v4a5 5 0 0 1-5 5 5 5 0 0 1-5-5V8ZM12 17v5"/>"#,
+            Ic::Rss => r#"<path d="M4 11a9 9 0 0 1 9 9M4 4a16 16 0 0 1 16 16M5 19h.01"/><circle cx="5" cy="19" r="1"/>"#,
             Ic::LogoA => r#"<path d="M5 19.5 12 4.5l7 15M8.1 13.6h7.8" stroke-width="2.6"/>"#,
         }
     }

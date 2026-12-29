@@ -7,6 +7,7 @@ mod scale;
 mod screens;
 mod script_snippets;
 mod shortcuts;
+mod sse;
 mod theme;
 mod ui;
 mod window_state;

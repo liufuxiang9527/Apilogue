@@ -310,6 +310,13 @@
 - 右列（328px，`h_full`）：**连接设置卡**（Headers 92px 多行 Textarea、子协议输入、Ping 间隔 118px + 单条消息上限并排、自动重连开关「自动重连（已开启 / 已关闭）」+ 退避说明、代理 / TLS / 超时说明）；**已保存的请求卡**（`flex_1`：计数 `N / 50`、Primary「保存当前」`ws-save-request`；保存列表每行名称 + URL / 子协议截断、载入箭头 `ws-load-{id}`、删除 `ws-del-{id}`；空态「暂无保存的请求」）。
 - 状态栏 WebSocket 分支：左侧插头图标 +「WebSocket · 已连接/重连中…/未连接」，右侧「WebSocket · RFC 6455」+ WebDAV 同步状态；主题、缩放与代码字号沿用现有 Token 体系。
 
+### 06c SSE 事件流调试页（PRO-05 / PRO-12）
+
+- 入口：标题栏 RSS 图标 `tb-sse`（新增自绘 `i-rss`）、命令面板「打开 SSE 事件流调试」、原生菜单「视图 → SSE 事件流调试」、`APILOGUE_START=sse`；布局复用 WebSocket 调试页：标题「SSE 事件流调试」+ 说明 + 状态胶囊（未监听 / 连接中… / 监听中 / 重连中（第 N 次，X ms））+ 清空事件按钮。
+- 左列：**连接卡**（RSS 图标、URL 输入、开始监听 / 停止监听按钮 `sse-connect`、反馈条、`Last-Event-ID` 标签）、**事件记录卡**（`flex_1`：计数、筛选输入、清空；事件行显示时间、事件类型 tag、`id:` tag、`retry:` tag、字节数与等宽多行 data；空态「尚未监听或收到事件」）。
+- 右列（328px）：**连接设置卡**（Headers 多行输入、重连间隔 144px 与单条事件上限并排输入、自动重连开关 `sse-auto-reconnect-toggle`、代理 / TLS 说明）、**已保存的请求卡**（`sse-save-request`、载入 / 删除行与空态、`N / 50` 计数）。
+- 状态栏 SSE 分支：左侧 RSS 图标 +「SSE · 监听中/重连中…/未监听」，右侧「SSE · text/event-stream」+ WebDAV 同步状态。
+
 ### 07 外观与语言（主题设置）
 
 - 设置导航中「外观与语言」选中；页头右侧显示当前主题胶囊「当前：深邃午夜 · 深色」。
