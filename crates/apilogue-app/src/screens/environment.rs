@@ -442,7 +442,7 @@ fn var_input(
         .text_size(px(12.))
         .text_color(color);
     let input = if mono_font {
-        input.font_family(MONO_FONT)
+        input.font_family(mono_family())
     } else {
         input
     };
@@ -1172,7 +1172,7 @@ fn scope_card(
                                 .child(format!("{} = {}", res.key, display))
                                 .text_size(px(10.5))
                                 .text_color(t.text_2)
-                                .font_family(MONO_FONT)
+                                .font_family(mono_family())
                                 .line_height(relative(1.4)),
                         );
                     if !res.overridden.is_empty() {
@@ -1445,7 +1445,7 @@ pub fn env_batch_modal(
                     .h(px(278.))
                     .w_full()
                     .text_size(px(12.))
-                    .font_family(MONO_FONT)
+                    .font_family(mono_family())
                     .text_color(t.text),
             ),
         );

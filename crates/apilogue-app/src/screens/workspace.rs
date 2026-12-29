@@ -195,7 +195,7 @@ impl Render for VariableTip {
                     .child(display)
                     .text_size(px(11.))
                     .text_color(t.text)
-                    .font_family(MONO_FONT)
+                    .font_family(mono_family())
                     .line_height(relative(1.45)),
             );
             if self.secret {
@@ -2105,7 +2105,7 @@ fn request_panel(
                             .h(px(38.))
                             .w_full()
                             .text_size(px(app.code_font_size as f32))
-                            .font_family(MONO_FONT)
+                            .font_family(mono_family())
                             .text_color(t.text),
                     ),
                 ),
@@ -2559,7 +2559,7 @@ fn raw_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>)
                         .h_full()
                         .w_full()
                         .text_size(px(app.code_font_size as f32))
-                        .font_family(MONO_FONT)
+                        .font_family(mono_family())
                         .text_color(t.code_fg),
                 ),
         )
@@ -2596,7 +2596,7 @@ fn body_input_widget(entity: &Entity<gpui_kit::component::input::InputState>, co
         .h(px(28.))
         .w_full()
         .text_size(px(12.))
-        .font_family(MONO_FONT)
+        .font_family(mono_family())
         .text_color(color)
 }
 
@@ -2863,7 +2863,7 @@ fn binary_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueAp
                                     .h(px(32.))
                                     .w_full()
                                     .text_size(px(12.))
-                                    .font_family(MONO_FONT)
+                                    .font_family(mono_family())
                                     .text_color(t.text),
                             ),
                         ),
@@ -2931,7 +2931,7 @@ fn script_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
                                     .h_full()
                                     .w_full()
                                     .text_size(px(code_size))
-                                    .font_family(MONO_FONT)
+                                    .font_family(mono_family())
                                     .text_color(t.code_fg),
                             ),
                     )
@@ -3221,7 +3221,7 @@ fn markdown_inline_text(
                             ..Default::default()
                         },
                     ));
-                    mono_ranges.push((range, SharedString::from(MONO_FONT)));
+                    mono_ranges.push((range, SharedString::from(mono_family())));
                 }
             }
             InlineSpan::Link { text, url } => {
@@ -3421,7 +3421,7 @@ fn description_editor(
                                 .h_full()
                                 .w_full()
                                 .text_size(px(app.code_font_size as f32))
-                                .font_family(MONO_FONT)
+                                .font_family(mono_family())
                                 .text_color(t.code_fg),
                         ),
                 )
@@ -3511,7 +3511,7 @@ fn path_variables_card(app: &ApilogueApp, t: &Tokens, _cx: &mut Context<Apilogue
             .h(px(30.))
             .w_full()
             .text_size(px(12.))
-            .font_family(MONO_FONT)
+            .font_family(mono_family())
             .text_color(t.text);
         rows = rows.child(
             row()
@@ -3646,7 +3646,7 @@ fn params_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
             .h(px(28.))
             .w_full()
             .text_size(px(12.))
-            .font_family(MONO_FONT)
+            .font_family(mono_family())
             .text_color(t.text);
         let value_input = Input::new(&row_data.value)
             .appearance(false)
@@ -3655,7 +3655,7 @@ fn params_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
             .h(px(28.))
             .w_full()
             .text_size(px(12.))
-            .font_family(MONO_FONT)
+            .font_family(mono_family())
             .text_color(t.text_2);
         rows = rows.child(
             row()
@@ -3770,7 +3770,7 @@ fn form_input(
         .text_size(px(12.))
         .text_color(t.text);
     let input = if mono_font {
-        input.font_family(MONO_FONT)
+        input.font_family(mono_family())
     } else {
         input
     };
@@ -4365,7 +4365,7 @@ fn headers_editor(app: &ApilogueApp, t: &Tokens, header_count: usize) -> AnyElem
                                 .h_full()
                                 .w_full()
                                 .text_size(px(app.code_font_size as f32))
-                                .font_family(MONO_FONT)
+                                .font_family(mono_family())
                                 .text_color(t.code_fg),
                         ),
                 ),
@@ -4886,7 +4886,7 @@ fn tests_panel(app: &ApilogueApp, t: &Tokens) -> AnyElement {
                                 .min_w(px(0.))
                                 .child(
                                     paragraph(entry.message.clone(), code_size, t.text_2)
-                                        .font_family(MONO_FONT),
+                                        .font_family(mono_family()),
                                 ),
                         ),
                 );
@@ -8073,7 +8073,7 @@ pub fn request_preview_modal(
             .child(text)
             .text_size(px(11.5))
             .text_color(color)
-            .font_family(MONO_FONT)
+            .font_family(mono_family())
             .line_height(relative(1.5))
     };
     let header = row()
@@ -8378,7 +8378,7 @@ pub fn curl_import_modal(
                     .h(px(198.))
                     .w_full()
                     .text_size(px(app.code_font_size as f32))
-                    .font_family(MONO_FONT)
+                    .font_family(mono_family())
                     .text_color(t.text),
             ),
         );
@@ -8595,7 +8595,7 @@ pub fn collection_scripts_modal(
                                     .h(px(130.))
                                     .w_full()
                                     .text_size(px(app.code_font_size as f32))
-                                    .font_family(MONO_FONT)
+                                    .font_family(mono_family())
                                     .text_color(t.code_fg),
                             ),
                         ),
@@ -8750,7 +8750,7 @@ fn modal_input(
         .text_size(px(11.5))
         .text_color(color);
     let input = if mono_font {
-        input.font_family(MONO_FONT)
+        input.font_family(mono_family())
     } else {
         input
     };
@@ -10505,7 +10505,7 @@ fn snapshot_section(t: &Tokens, title: &'static str, content: &str) -> AnyElemen
                 .overflow_hidden()
                 .child(
                     paragraph(content.to_string(), 11., t.code_fg)
-                        .font_family(MONO_FONT)
+                        .font_family(mono_family())
                         .w_full()
                         .min_w(px(0.))
                         .line_height(relative(1.45)),

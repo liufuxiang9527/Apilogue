@@ -341,7 +341,7 @@ fn source_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
         .h(px(32.))
         .w_full()
         .text_size(px(12.))
-        .font_family(MONO_FONT)
+        .font_family(mono_family())
         .text_color(t.text);
 
     let status: AnyElement = if let Some(job) = &app.import_job {

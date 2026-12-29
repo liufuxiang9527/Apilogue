@@ -512,7 +512,7 @@ fn display_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
                 )),
         );
 
-    let select = |label: &'static str, mono_font: bool| -> Div {
+    let select = |label: &'static str| -> Div {
         row()
             .h(px(34.))
             .px(px(10.))
@@ -521,14 +521,32 @@ fn display_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
             .bg(t.input)
             .border_1()
             .border_color(t.line)
-            .child(if mono_font {
-                mono(label, 11.5, t.text, FontWeight::NORMAL)
-            } else {
-                normal(label, 12., t.text)
-            })
+            .child(normal(label, 12., t.text))
             .child(div().flex_1())
             .child(icon(Ic::ChevDown, t.text_faint, 13.))
     };
+
+    let mut mono_chips = row().flex_wrap().gap(px(4.));
+    for font in crate::fonts::MonoFont::ALL {
+        let active = app.mono_font == font;
+        let base = row()
+            .id(SharedString::from(format!("display-mono-{}", font.id())))
+            .h(px(28.))
+            .px(px(8.))
+            .rounded(px(6.))
+            .border_1()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.set_mono_font(font, cx)));
+        let label = mono(font.label(), 10.5, if active { t.accent_text } else { t.text_muted }, FontWeight::MEDIUM)
+            .font_family(font.family());
+        mono_chips = mono_chips.child(if active {
+            base.bg(t.accent_soft)
+                .border_color(t.accent_line)
+                .child(label)
+        } else {
+            base.bg(t.input).border_color(t.line).child(label)
+        });
+    }
 
     card(&t)
         .child(
@@ -586,7 +604,15 @@ fn display_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
                                 .min_w(px(0.))
                                 .gap(px(6.))
                                 .child(tile_label(&t, Ic::Braces, "等宽字体"))
-                                .child(select("Cascadia Code", true)),
+                                .child(mono_chips)
+                                .child(normal(
+                                    format!(
+                                        "当前 {} · 中文回退 Microsoft YaHei / NSimSun",
+                                        app.mono_font.label()
+                                    ),
+                                    10.5,
+                                    t.text_faint,
+                                )),
                         )
                         .child(
                             col()
@@ -594,7 +620,7 @@ fn display_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
                                 .min_w(px(0.))
                                 .gap(px(6.))
                                 .child(tile_label(&t, Ic::Globe, "界面语言"))
-                                .child(select("简体中文（默认）", false))
+                                .child(select("简体中文（默认）"))
                                 .child(normal("English 随安装包内置 · 详细设置见多语言", 10.5, t.text_faint)),
                         ),
                 ),

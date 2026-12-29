@@ -101,7 +101,7 @@ fn data_input(entity: &Entity<InputState>, t: &Tokens) -> Div {
         .h(px(30.))
         .w_full()
         .text_size(px(12.))
-        .font_family(MONO_FONT)
+        .font_family(mono_family())
         .text_color(t.text);
     row()
         .h(px(32.))
@@ -224,7 +224,7 @@ fn overview_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
                                 .border_color(t.line)
                                 .child(
                                     paragraph(app.data_dir.display().to_string(), 10.5, t.text_2)
-                                        .font_family(MONO_FONT)
+                                        .font_family(mono_family())
                                         .line_height(relative(1.45)),
                                 ),
                         ),
@@ -313,7 +313,7 @@ fn data_dir_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
                         .border_color(t.line)
                         .child(
                             paragraph(app.data_dir.display().to_string(), 10.5, t.text_2)
-                                .font_family(MONO_FONT)
+                                .font_family(mono_family())
                                 .line_height(relative(1.45)),
                         ),
                 ),
@@ -513,7 +513,7 @@ fn instance_lock_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueAp
                 .border_color(t.line)
                 .child(
                     paragraph(detail, 10.5, t.text_2)
-                        .font_family(MONO_FONT)
+                        .font_family(mono_family())
                         .line_height(relative(1.45)),
                 ),
         );
@@ -974,7 +974,7 @@ fn auto_backup_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
                         .border_color(t.line)
                         .child(
                             paragraph(backup_dir.display().to_string(), 10.5, t.text_2)
-                                .font_family(MONO_FONT)
+                                .font_family(mono_family())
                                 .line_height(relative(1.45)),
                         ),
                 )
@@ -1226,7 +1226,7 @@ fn files_row(t: &Tokens, label: &'static str, value: String) -> AnyElement {
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .child(paragraph(value, 10.5, t.text_2).font_family(MONO_FONT)),
+                .child(paragraph(value, 10.5, t.text_2).font_family(mono_family())),
         )
         .into_any_element()
 }

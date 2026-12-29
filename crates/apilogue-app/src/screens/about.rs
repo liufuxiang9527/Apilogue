@@ -295,7 +295,7 @@ fn local_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                         .border_color(t.line)
                         .child(
                             paragraph(app.data_dir.display().to_string(), 10.5, t.text_2)
-                                .font_family(MONO_FONT)
+                                .font_family(mono_family())
                                 .line_height(relative(1.45)),
                         ),
                 ),
@@ -351,7 +351,7 @@ fn local_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                     .border_color(t.line)
                     .child(
                         paragraph(git_dir.display().to_string(), 10.5, t.text_2)
-                            .font_family(MONO_FONT)
+                            .font_family(mono_family())
                             .line_height(relative(1.45)),
                     ),
             );
@@ -437,7 +437,7 @@ fn diagnostics_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
                 .border_color(t.line)
                 .child(
                     paragraph(crash_path.display().to_string(), 10., t.text_2)
-                        .font_family(MONO_FONT)
+                        .font_family(mono_family())
                         .line_height(relative(1.45)),
                 ),
         )

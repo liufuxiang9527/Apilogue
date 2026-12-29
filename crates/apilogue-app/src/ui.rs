@@ -7,8 +7,8 @@ use crate::theme::Tokens;
 use gpui_kit::*;
 use crate::scale::px;
 
-pub const UI_FONT: &str = "Microsoft YaHei UI";
-pub const MONO_FONT: &str = "Consolas";
+pub const UI_FONT: &str = crate::fonts::UI_FONT_FAMILY;
+pub use crate::fonts::{mono_family, mono_text_font, ui_text_font};
 
 pub fn row() -> Div {
     div().flex().flex_row().items_center()
@@ -56,6 +56,7 @@ pub fn card(t: &Tokens) -> Div {
 pub fn txt(s: impl Into<SharedString>, size: f32, color: Rgba, weight: FontWeight) -> Div {
     div()
         .child(s.into())
+        .font(ui_text_font())
         .text_size(px(size))
         .text_color(color)
         .font_weight(weight)
@@ -64,13 +65,16 @@ pub fn txt(s: impl Into<SharedString>, size: f32, color: Rgba, weight: FontWeigh
 }
 
 pub fn mono(s: impl Into<SharedString>, size: f32, color: Rgba, weight: FontWeight) -> Div {
-    txt(s, size, color, weight).font_family(MONO_FONT)
+    txt(s, size, color, weight)
+        .font(mono_text_font())
+        .font_weight(weight)
 }
 
 /// Wrapping paragraph text (for descriptions and notes).
 pub fn paragraph(s: impl Into<SharedString>, size: f32, color: Rgba) -> Div {
     div()
         .child(s.into())
+        .font(ui_text_font())
         .text_size(px(size))
         .text_color(color)
         .font_weight(FontWeight::NORMAL)
@@ -80,6 +84,7 @@ pub fn paragraph(s: impl Into<SharedString>, size: f32, color: Rgba) -> Div {
 pub fn paragraph_muted(s: impl Into<SharedString>, size: f32, color: Rgba) -> Div {
     div()
         .child(s.into())
+        .font(ui_text_font())
         .text_size(px(size))
         .text_color(color)
         .font_weight(FontWeight::MEDIUM)

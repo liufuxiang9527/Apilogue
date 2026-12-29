@@ -218,7 +218,7 @@ pub fn examples_modal(
                         format!("{name}: {value}"),
                         10.5,
                         t.text_2,
-                    ).font_family(MONO_FONT));
+                    ).font_family(mono_family()));
                 }
             }
             let mut detail_actions = row()
@@ -342,7 +342,7 @@ pub fn examples_modal(
                                 .border_color(t.line)
                                 .child(
                                     paragraph(example.body_text.clone(), 11., t.code_fg)
-                                        .font_family(MONO_FONT)
+                                        .font_family(mono_family())
                                         .line_height(relative(1.45)),
                                 ),
                         ),

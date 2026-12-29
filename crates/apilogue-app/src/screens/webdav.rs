@@ -110,7 +110,7 @@ fn wd_input(
         .text_size(px(11.5))
         .text_color(t.text);
     let input = if mono_font {
-        input.font_family(MONO_FONT)
+        input.font_family(mono_family())
     } else {
         input
     };

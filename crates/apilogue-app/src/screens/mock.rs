@@ -117,7 +117,7 @@ fn mock_input(entity: &Entity<InputState>, t: &Tokens, mono: bool) -> Div {
         .text_size(px(11.5))
         .text_color(t.text);
     let input = if mono {
-        input.font_family(MONO_FONT)
+        input.font_family(mono_family())
     } else {
         input
     };

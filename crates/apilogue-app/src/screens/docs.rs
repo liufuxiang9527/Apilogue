@@ -77,7 +77,7 @@ fn request_doc_card(request: &RequestData, t: &Tokens) -> AnyElement {
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .child(paragraph(request.url.clone(), 10.5, t.text_muted).font_family(MONO_FONT)),
+                        .child(paragraph(request.url.clone(), 10.5, t.text_muted).font_family(mono_family())),
                 )
                 .child(
                     div()

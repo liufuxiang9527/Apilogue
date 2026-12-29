@@ -211,6 +211,11 @@
 
 > 非界面产物（AUTO-01 / AUTO-02 / AUTO-03）：CLI Runner `crates/apilogue-cli` 与 CI 模板 `docs/ci-examples/`（GitHub Actions / GitLab CI）无独立 UI 页面，仅命令行与报告文件；详见 README。
 
+### 03j 中文输入法与字体（UX-17）
+
+- 字体系统：UI 与等宽文本分别声明 CJK 回退链（界面 Microsoft YaHei UI / PingFang SC / Noto Sans CJK SC / SimSun；等宽 Sarasa Mono SC / NSimSun / SimSun），代码区中文按 2 列宽度换行与对齐；输入控件在 IME 组合态（`prefer_character_input`）下不触发全局快捷键。
+- 外观页「等宽字体」由 4 个 chip（`display-mono-consolas / cascadia_code / jetbrains_mono / courier_new`）组成，激活项 `accent_soft` 底 + `accent_line` 边框 + 强调色文字，未激活 `input` 底 + `line` 边框；chip 文字按对应字体族显示，下方 10.5px `text_faint` 显示「当前 X · 中文回退 Microsoft YaHei / NSimSun」。
+
 ### 03i 单实例与文件关联（UX-19）
 
 - 无新增界面元素；命令行传入 `.apilogue` 时复用「导入配置数据包」弹窗，传入 `.json/.yaml/.yml` 集合文件时进入导入页并显示解析预览，传入 cURL / HTTP / URL 时在工作区新建并打开请求并弹出 Toast 提示；第二实例不新建只读窗口，而是转发请求给已有实例并唤起其窗口后退出。

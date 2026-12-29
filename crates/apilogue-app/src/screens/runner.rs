@@ -214,7 +214,7 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
         .h(px(26.))
         .w_full()
         .text_size(px(11.5))
-        .font_family(MONO_FONT)
+        .font_family(mono_family())
         .text_color(t.text);
     let delay_input = Input::new(&app.runner_delay_input)
         .appearance(false)
@@ -223,7 +223,7 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
         .h(px(26.))
         .w_full()
         .text_size(px(11.5))
-        .font_family(MONO_FONT)
+        .font_family(mono_family())
         .text_color(t.text);
     let retries_input = Input::new(&app.runner_retries_input)
         .appearance(false)
@@ -232,7 +232,7 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
         .h(px(26.))
         .w_full()
         .text_size(px(11.5))
-        .font_family(MONO_FONT)
+        .font_family(mono_family())
         .text_color(t.text);
 
     let top = row()
@@ -393,7 +393,7 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
         .h(px(26.))
         .w_full()
         .text_size(px(11.))
-        .font_family(MONO_FONT)
+        .font_family(mono_family())
         .text_color(t.text_2);
     let info_el: AnyElement = match &app.runner_data_info {
         Some(info) if info.error.is_some() => row()

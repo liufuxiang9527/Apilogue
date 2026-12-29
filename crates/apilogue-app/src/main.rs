@@ -1,5 +1,6 @@
 mod app;
 mod docs;
+mod fonts;
 mod icons;
 mod launch;
 mod scale;

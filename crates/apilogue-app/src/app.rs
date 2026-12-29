@@ -1,5 +1,6 @@
 //! Application state + shared chrome (titlebar, status bar, overlay host).
 
+use crate::fonts::MonoFont;
 use crate::icons::{icon, Ic};
 use crate::launch::LaunchRequest;
 use crate::screens;
@@ -1527,6 +1528,8 @@ pub struct ApilogueApp {
     /// UX-10: global code font size in pixels (10–18), shared by editors,
     /// response code viewer and consoles.
     pub code_font_size: u32,
+    /// UX-17: selected monospace font family (Consolas / Cascadia Code / …).
+    pub mono_font: MonoFont,
     /// UX-09: latest observed desktop window placement (persisted to
     /// `layout.json` with a short debounce after moves / resizes).
     pub window_placement: crate::window_state::WindowPlacement,
@@ -2030,6 +2033,7 @@ impl ApilogueApp {
         let saved_layout = apilogue_storage::load_layout(&data_dir);
         let ui_scale = normalize_ui_scale(saved.ui_scale);
         let code_font_size = normalize_code_font_size(saved.code_font_size);
+        let mono_font = MonoFont::from_id(&saved.mono_font);
         let mut response_view = normalized_response_view(saved.response_view);
         // UX-10: the global code font size is the single source of truth; keep
         // the legacy response-view font field in sync for older helpers/tests.
@@ -3214,6 +3218,7 @@ impl ApilogueApp {
             onboarding_completed,
             ui_scale,
             code_font_size,
+            mono_font,
             window_placement,
             window_save_gen: 0,
             url_input,
@@ -12693,6 +12698,7 @@ impl ApilogueApp {
             response_view: normalized_response_view(self.response_view.clone()),
             ui_scale: self.ui_scale,
             code_font_size: self.code_font_size,
+            mono_font: self.mono_font.id().to_string(),
             trash: self.trash.clone(),
             snapshots: self.snapshots.clone(),
             cookies: self.cookies.clone(),
@@ -13166,6 +13172,21 @@ impl ApilogueApp {
     pub fn step_code_font_size(&mut self, delta: i32, cx: &mut Context<Self>) {
         let size = crate::scale::stepped_code_font_size(self.code_font_size, delta);
         self.set_code_font_size(size, cx);
+    }
+
+    /// Switch the monospace font family used by code editors, response viewer,
+    /// logs and script previews (UX-17). Persisted to `state.json`.
+    pub fn set_mono_font(&mut self, font: MonoFont, cx: &mut Context<Self>) {
+        if font != self.mono_font {
+            self.mono_font = font;
+            self.persist(cx);
+            self.push_toast(
+                ToastTone::Info,
+                format!("等宽字体已切换为 {}", font.label()),
+                cx,
+            );
+            cx.notify();
+        }
     }
 
     /// Set the interface zoom (90 / 100 / 110 / 125%; UX-10). Takes effect on
@@ -15445,6 +15466,7 @@ impl Render for ApilogueApp {
         // UX-10: publish the interface zoom before building any elements so
         // every `px(...)` in UI modules scales consistently.
         crate::scale::set_ui_scale(self.ui_scale);
+        crate::fonts::set_mono_font(self.mono_font);
         let t = self.t();
         let content = self.content(&t, cx);
         let titlebar = self.titlebar(&t, cx);
@@ -15599,9 +15621,15 @@ impl Render for ApilogueApp {
             .overflow_hidden()
             .bg(t.bg)
             .text_color(t.text)
-            .font_family(UI_FONT)
+            .font(crate::fonts::ui_text_font())
             .on_key_down(cx.listener(
                 |this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    // UX-17: during IME composition / dead-key / AltGr character
+                    // input let the focused input consume the key instead of
+                    // triggering global shortcuts or closing overlays with Esc.
+                    if event.prefer_character_input {
+                        return;
+                    }
                     let key = event.keystroke.key.to_ascii_lowercase();
                     let primary = event.keystroke.modifiers.secondary(cx);
                     if primary

@@ -290,7 +290,7 @@ fn value_block(
                 .border_color(t.line)
                 .child(
                     paragraph(value.to_string(), 11., fg)
-                        .font_family(MONO_FONT)
+                        .font_family(mono_family())
                         .w_full()
                         .min_w(px(0.))
                         .line_height(relative(1.45)),

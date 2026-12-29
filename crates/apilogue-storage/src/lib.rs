@@ -804,6 +804,9 @@ pub struct AppStateData {
     /// UX-10: code font size in pixels (10–18, default 13); applies to the
     /// request / script / description editors, response viewer and consoles.
     pub code_font_size: u32,
+    /// UX-17: selected monospace font id (consolas / cascadia_code /
+    /// jetbrains_mono / courier_new; default consolas).
+    pub mono_font: String,
 }
 
 impl Default for AppStateData {
@@ -855,6 +858,7 @@ impl Default for AppStateData {
             onboarding_completed: false,
             ui_scale: 100,
             code_font_size: 13,
+            mono_font: "consolas".into(),
         }
     }
 }
@@ -1793,10 +1797,12 @@ mod tests {
         assert!(!AppStateData::default().onboarding_completed);
         assert_eq!(AppStateData::default().ui_scale, 100);
         assert_eq!(AppStateData::default().code_font_size, 13);
+        assert_eq!(AppStateData::default().mono_font, "consolas");
         state.history_redact_sensitive = false;
         state.onboarding_completed = true;
         state.ui_scale = 125;
         state.code_font_size = 15;
+        state.mono_font = "cascadia_code".into();
         save_state(&dir, &state).unwrap();
         let loaded = load_state(&dir).expect("state should load");
         // schema_version is always refreshed on save.
@@ -1807,6 +1813,7 @@ mod tests {
         assert!(loaded.onboarding_completed);
         assert_eq!(loaded.ui_scale, 125);
         assert_eq!(loaded.code_font_size, 15);
+        assert_eq!(loaded.mono_font, "cascadia_code");
         assert_eq!(loaded.history.len(), 1);
         assert_eq!(loaded.history[0].status, Some(201));
         let snapshot = loaded.history[0].request.as_ref().expect("history request snapshot");

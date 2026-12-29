@@ -124,7 +124,7 @@ fn net_input(entity: &Entity<InputState>, t: &Tokens, mono_font: bool) -> Div {
         .text_size(px(11.5))
         .text_color(t.text);
     let input = if mono_font {
-        input.font_family(MONO_FONT)
+        input.font_family(mono_family())
     } else {
         input
     };
