@@ -303,6 +303,13 @@
 - **Downloaded 状态**：绿色成功卡「v0.7.0 更新包已通过 SHA-256 与 Ed25519 签名校验」；路径块 + 大小 / SHA-256 / 「签名 Ed25519 · 已通过」标签；平台安装说明（Windows EXE / MSI、macOS 未签名 ZIP 需手动放行 Gatekeeper、Linux 手动安装）；操作：稍后 / 打开所在文件夹 / Primary「运行安装包」。
 - 顶部右上角关闭按钮 `update-close`；状态栏版本号 `v0.6.2` 可点击打开弹窗并触发检查（`open_update_modal`）；存在待更新时版本号左侧显示 `status-update-badge`（`发现 vX` / `下载更新 N%` / `更新 vX 已就绪`）。
 
+### 06b WebSocket 调试页（PRO-04 / PRO-09）
+
+- 入口：标题栏插头图标 `tb-websocket`（新增自绘 `i-plug`）、命令面板「打开 WebSocket 调试」、原生菜单「视图 → WebSocket 调试」、`APILOGUE_START=websocket`；页面沿用主内容区（无设置侧栏），标题「WebSocket 调试」+ 11.5px 说明 + 右侧状态胶囊（未连接 / 连接中… / 已连接 · 子协议 chat / 重连中（第 N 次，X ms））与「清空记录」Secondary 按钮。
+- 左列（flex_1，`h_full`）：**连接卡**（Plug 图标 +「连接」标题 + 右侧提示；等宽 URL 输入 + Primary「连接」（连接中为 `DangerSoft`「断开连接」`ws-connect`）；反馈条 `ok_soft` / `danger_soft`）；**消息记录卡**（`flex_1` 自适应高度：标题 + `filtered / total` 计数、170px 筛选输入 `ws_filter_input`、`清空`；列表 `ws-log-scroll` 最新在前，每条为 `panel_2` 圆角卡：时间 mono + 方向标签（发送 accent / 接收 ok / 系统 neutral）+ 类型标签（TEXT / JSON 发送 / BINARY / PING / PONG / CLOSE / CONNECTED / RECONNECTING / WARN / ERROR）+ 字节数 + 等宽消息文本；空态插头图标与引导）；**发送消息卡**（标题 + 文本 / JSON / 二进制（Hex）chips + Ping（Secondary）+ 发送（Primary）；86px 多行等宽 Textarea；格式提示与未连接提示）。
+- 右列（328px，`h_full`）：**连接设置卡**（Headers 92px 多行 Textarea、子协议输入、Ping 间隔 118px + 单条消息上限并排、自动重连开关「自动重连（已开启 / 已关闭）」+ 退避说明、代理 / TLS / 超时说明）；**已保存的请求卡**（`flex_1`：计数 `N / 50`、Primary「保存当前」`ws-save-request`；保存列表每行名称 + URL / 子协议截断、载入箭头 `ws-load-{id}`、删除 `ws-del-{id}`；空态「暂无保存的请求」）。
+- 状态栏 WebSocket 分支：左侧插头图标 +「WebSocket · 已连接/重连中…/未连接」，右侧「WebSocket · RFC 6455」+ WebDAV 同步状态；主题、缩放与代码字号沿用现有 Token 体系。
+
 ### 07 外观与语言（主题设置）
 
 - 设置导航中「外观与语言」选中；页头右侧显示当前主题胶囊「当前：深邃午夜 · 深色」。

@@ -10,6 +10,7 @@ mod shortcuts;
 mod theme;
 mod ui;
 mod window_state;
+mod ws;
 
 use app::ApilogueApp;
 use gpui_kit::*;

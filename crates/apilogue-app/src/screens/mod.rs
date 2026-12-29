@@ -20,4 +20,5 @@ pub mod snippets;
 pub mod toast;
 pub mod update;
 pub mod webdav;
+pub mod websocket;
 pub mod workspace;

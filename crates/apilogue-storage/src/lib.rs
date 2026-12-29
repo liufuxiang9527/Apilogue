@@ -459,6 +459,60 @@ impl UpdateSettingsData {
     }
 }
 
+/// PRO-04: one saved WebSocket request / connection preset.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct WebSocketSavedRequestData {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub headers_text: String,
+    pub subprotocol: String,
+}
+
+/// PRO-04 / PRO-09 WebSocket debugger settings (local only).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct WebSocketSettingsData {
+    pub url: String,
+    pub headers_text: String,
+    pub subprotocol: String,
+    pub ping_interval_ms: u64,
+    pub max_message_bytes: usize,
+    pub auto_reconnect: bool,
+    pub saved: Vec<WebSocketSavedRequestData>,
+}
+
+impl Default for WebSocketSettingsData {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            headers_text: String::new(),
+            subprotocol: String::new(),
+            ping_interval_ms: 30_000,
+            max_message_bytes: 1024 * 1024,
+            auto_reconnect: false,
+            saved: Vec::new(),
+        }
+    }
+}
+
+impl WebSocketSettingsData {
+    pub fn normalized(self) -> Self {
+        Self {
+            url: self.url.trim().to_string(),
+            headers_text: self.headers_text.trim_end().to_string(),
+            subprotocol: self.subprotocol.trim().to_string(),
+            ping_interval_ms: self.ping_interval_ms.min(600_000),
+            max_message_bytes: self
+                .max_message_bytes
+                .clamp(1024, 64 * 1024 * 1024),
+            auto_reconnect: self.auto_reconnect,
+            saved: self.saved.into_iter().take(50).collect(),
+        }
+    }
+}
+
 /// One local Mock Server routing rule (MOCK-02 / MOCK-03).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -836,6 +890,8 @@ pub struct AppStateData {
     pub update_channel: String,
     /// M16 online update settings (default auto-check on, 6h interval).
     pub update: UpdateSettingsData,
+    /// PRO-04 / PRO-09 WebSocket debugger settings and saved requests.
+    pub websocket: WebSocketSettingsData,
     /// DATA-12 storage cleanup policy (limits / retention days / log caps).
     pub cleanup: CleanupPolicyData,
     /// DATA-05 automatic local backup snapshots (`.apilogue` files).
@@ -904,6 +960,7 @@ impl Default for AppStateData {
             runner_stop_on_script_error: false,
             update_channel: "stable".into(),
             update: UpdateSettingsData::default(),
+            websocket: WebSocketSettingsData::default(),
             cleanup: CleanupPolicyData::default(),
             auto_backup: AutoBackupData::default(),
             git_friendly_store: false,
@@ -1857,6 +1914,26 @@ mod tests {
         assert_eq!(UpdateSettingsData { interval_minutes: 1, ..Default::default() }.normalized().interval_minutes, 30);
         assert_eq!(UpdateSettingsData { interval_minutes: 99999, ..Default::default() }.normalized().interval_minutes, 10_080);
         assert_eq!(UpdateSettingsData { skipped_version: " v0.7.0 ".into(), ..Default::default() }.normalized().skipped_version, "0.7.0");
+        let ws_default = WebSocketSettingsData::default();
+        assert_eq!(ws_default.ping_interval_ms, 30_000);
+        assert_eq!(ws_default.max_message_bytes, 1024 * 1024);
+        assert!(!ws_default.auto_reconnect);
+        assert!(ws_default.saved.is_empty());
+        state.websocket = WebSocketSettingsData {
+            url: "ws://127.0.0.1:9001/echo".into(),
+            headers_text: "X-Trace: abc".into(),
+            subprotocol: "chat".into(),
+            ping_interval_ms: 15_000,
+            max_message_bytes: 4096,
+            auto_reconnect: true,
+            saved: vec![WebSocketSavedRequestData {
+                id: "ws-1".into(),
+                name: "回显服务".into(),
+                url: "ws://127.0.0.1:9001/echo".into(),
+                headers_text: "X-Trace: abc".into(),
+                subprotocol: "chat".into(),
+            }],
+        };
         state.update = UpdateSettingsData {
             auto_check: false,
             interval_minutes: 120,
@@ -1882,6 +1959,7 @@ mod tests {
         assert_eq!(loaded.code_font_size, 15);
         assert_eq!(loaded.mono_font, "cascadia_code");
         assert_eq!(loaded.update, state.update);
+        assert_eq!(loaded.websocket, state.websocket);
         assert_eq!(loaded.history.len(), 1);
         assert_eq!(loaded.history[0].status, Some(201));
         let snapshot = loaded.history[0].request.as_ref().expect("history request snapshot");

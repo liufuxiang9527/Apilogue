@@ -22,8 +22,8 @@ use apilogue_storage::{
     MockSettingsData, NetworkSettingsData,
     PathVarData, RequestData, RequestDraftData, ResponseExampleData, ResponseLayout,
     ResponseSnapshotData, ResponseViewData, RunnerConfigData, SnapshotResponseData, TrashEntry,
-    TrashKind, UpdateSettingsData, VariableData, WebDavData, WorkspaceLayoutData, MAX_COOKIES,
-    MAX_HISTORY,
+    TrashKind, UpdateSettingsData, VariableData, WebDavData, WebSocketSavedRequestData,
+    WebSocketSettingsData, WorkspaceLayoutData, MAX_COOKIES, MAX_HISTORY,
     MAX_RESPONSE_EXAMPLES, MAX_SNAPSHOTS, MAX_TRASH,
 };
 use base64::Engine as _;
@@ -32,9 +32,16 @@ use gpui_kit::*;
 use crate::scale::px;
 use crate::scale::{normalize_code_font_size, normalize_ui_scale};
 use crate::shortcuts::{primary_label, shortcut_label, MenuCommand};
+use crate::ws::{
+    decode_hex_input, hex_preview, parse_ws_max_message, parse_ws_ping_interval, truncate_chars,
+    ws_request_name, ws_worker_main, WsCommand, WsDirection, WsEvent, WsLogEntry, WsSendFormat,
+    WsStatus, WS_MAX_LOGS,
+};
+use apilogue_websocket::{WsConnectOptions, WsMessage};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 /// THM-07: map the OS window appearance to the base light / dark theme.
@@ -73,6 +80,14 @@ pub fn first_dropped_file(paths: &[PathBuf]) -> Option<&PathBuf> {
         .iter()
         .find(|path| path.is_file())
         .or_else(|| paths.first())
+}
+
+fn format_ws_cycles(cycles: &[Vec<String>]) -> String {
+    cycles
+        .iter()
+        .map(|cycle| cycle.join(" → "))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 fn dropped_file_label(path: &Path) -> String {
@@ -231,6 +246,7 @@ pub enum MainScreen {
     Environment,
     Runner,
     Import,
+    WebSocket,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -810,6 +826,7 @@ pub enum SearchAction {
     NewCollection,
     FindReplace,
     CheckUpdate,
+    OpenWebSocket,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1904,6 +1921,23 @@ pub struct ApilogueApp {
     update_check_generation: u64,
     update_download_generation: u64,
     update_download_control: Option<Arc<UpdateDownloadControl>>,
+    /// PRO-04 / PRO-09 WebSocket debugger state (session + persisted input/saved).
+    pub ws_url_input: Entity<InputState>,
+    pub ws_headers_input: Entity<TextareaState>,
+    pub ws_subprotocol_input: Entity<InputState>,
+    pub ws_ping_input: Entity<InputState>,
+    pub ws_max_message_input: Entity<InputState>,
+    pub ws_auto_reconnect: bool,
+    pub ws_message_input: Entity<TextareaState>,
+    pub ws_filter_input: Entity<InputState>,
+    pub ws_send_format: WsSendFormat,
+    pub ws_status: WsStatus,
+    pub ws_logs: Vec<WsLogEntry>,
+    pub ws_feedback: Option<(bool, String)>,
+    pub ws_saved: Vec<WebSocketSavedRequestData>,
+    ws_control_tx: Option<Sender<WsCommand>>,
+    ws_event_rx: Option<Arc<Mutex<Receiver<WsEvent>>>>,
+    ws_generation: u64,
     /// AUTO-04: keep a Git-friendly mirror under `<data_dir>/git/` on persist.
     pub git_friendly_store: bool,
     /// Last Git-friendly mirror write result (session only).
@@ -2145,6 +2179,7 @@ impl ApilogueApp {
             "data" => View::Settings(SettingsTab::Data),
             "appearance" => View::Settings(SettingsTab::Appearance),
             "about" => View::Settings(SettingsTab::About),
+            "websocket" | "ws" => View::Main(MainScreen::WebSocket),
             _ => View::Main(MainScreen::Workspace),
         };
         let (data_dir, data_dir_mode) = apilogue_storage::default_data_dir_with_mode();
@@ -2997,6 +3032,42 @@ impl ApilogueApp {
                 .default_value(saved_update.mirror_url.clone())
                 .placeholder("下载镜像源前缀（例如 https://mirror.example/apilogue）")
         });
+        // PRO-04 / PRO-09 WebSocket debugger inputs.
+        let saved_ws = saved.websocket.normalized();
+        let ws_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_ws.url.clone())
+                .placeholder("WebSocket 地址，例如 ws://127.0.0.1:9001/echo 或 wss://…")
+        });
+        let ws_headers_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(4)
+                .default_value(saved_ws.headers_text.clone())
+                .placeholder("每行一个 Header，例如：Authorization: Bearer {{token}}")
+        });
+        let ws_subprotocol_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_ws.subprotocol.clone())
+                .placeholder("子协议（逗号分隔），例如 chat, json")
+        });
+        let ws_ping_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_ws.ping_interval_ms.to_string())
+                .placeholder("Ping 间隔 ms（0 = 关闭，默认 30000）")
+        });
+        let ws_max_message_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_ws.max_message_bytes.to_string())
+                .placeholder("单条消息上限字节（1024–16777216）")
+        });
+        let ws_message_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(4)
+                .placeholder("输入要发送的消息；二进制模式请输入十六进制字节，例如 48 65 6c 6c 6f")
+        });
+        let ws_filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("筛选消息（方向 / 类型 / 内容）")
+        });
 
         // MOCK-02/03/07/08 local Mock Server inputs.
         let saved_mock = saved.mock.normalized();
@@ -3221,6 +3292,51 @@ impl ApilogueApp {
                 },
             ));
         }
+        // WebSocket debugger inputs: notify on change; persist settings on blur.
+        let ws_filter_sub = cx.subscribe_in(
+            &ws_filter_input,
+            window,
+            |_this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        form_subs.push(ws_filter_sub);
+        for input in [
+            &ws_url_input,
+            &ws_subprotocol_input,
+            &ws_ping_input,
+            &ws_max_message_input,
+        ] {
+            form_subs.push(cx.subscribe_in(
+                input,
+                window,
+                |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::Blur => this.persist_websocket_fields(cx),
+                    _ => {}
+                },
+            ));
+        }
+        form_subs.push(cx.subscribe_in(
+            &ws_headers_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::Blur => this.persist_websocket_fields(cx),
+                _ => {}
+            },
+        ));
+        form_subs.push(cx.subscribe_in(
+            &ws_message_input,
+            window,
+            |_this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
         let tree_filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("筛选集合 / 请求 / 方法 / URL…")
         });
@@ -3568,6 +3684,22 @@ impl ApilogueApp {
             update_check_generation: 0,
             update_download_generation: 0,
             update_download_control: None,
+            ws_url_input,
+            ws_headers_input,
+            ws_subprotocol_input,
+            ws_ping_input,
+            ws_max_message_input,
+            ws_auto_reconnect: saved_ws.auto_reconnect,
+            ws_message_input,
+            ws_filter_input,
+            ws_send_format: WsSendFormat::Text,
+            ws_status: WsStatus::Disconnected,
+            ws_logs: Vec::new(),
+            ws_feedback: None,
+            ws_saved: saved_ws.saved.clone(),
+            ws_control_tx: None,
+            ws_event_rx: None,
+            ws_generation: 0,
             git_friendly_store: saved.git_friendly_store,
             git_store_feedback: None,
             script_timeout_ms: saved.script_timeout_ms.clamp(50, 600_000),
@@ -3833,6 +3965,7 @@ impl ApilogueApp {
                 self.go(View::Settings(SettingsTab::About), cx);
                 self.check_for_update(true, cx);
             }
+            MenuCommand::OpenWebSocket => self.go(View::Main(MainScreen::WebSocket), cx),
             MenuCommand::Quit => cx.quit(),
         }
         cx.notify();
@@ -8080,6 +8213,9 @@ impl ApilogueApp {
             SearchAction::CheckUpdate => {
                 self.go(View::Settings(SettingsTab::About), cx);
                 self.check_for_update(true, cx);
+            }
+            SearchAction::OpenWebSocket => {
+                self.go(View::Main(MainScreen::WebSocket), cx);
             }
         }
         cx.notify();
@@ -13124,6 +13260,7 @@ impl ApilogueApp {
             runner_stop_on_script_error: self.runner_stop_on_script_error,
             update_channel: self.update_channel.id().to_string(),
             update: self.update_settings_snapshot(cx),
+            websocket: self.websocket_settings_snapshot(cx),
             cleanup: cleanup_policy,
             auto_backup,
             git_friendly_store: self.git_friendly_store,
@@ -16138,6 +16275,484 @@ impl ApilogueApp {
         }
     }
 
+    /* ----------------------------- WebSocket debugger (PRO-04 / PRO-09) ----------------------------- */
+
+    /// Persisted snapshot of the WebSocket debugger inputs + saved requests.
+    pub fn websocket_settings_snapshot(&self, cx: &App) -> WebSocketSettingsData {
+        let ping_raw = self.ws_ping_input.read(cx).value();
+        let (ping_ms, _) = parse_ws_ping_interval(&ping_raw);
+        let max_raw = self.ws_max_message_input.read(cx).value();
+        let (max_bytes, _) = parse_ws_max_message(&max_raw);
+        WebSocketSettingsData {
+            url: self.ws_url_input.read(cx).value().trim().to_string(),
+            headers_text: self.ws_headers_input.read(cx).value().trim_end().to_string(),
+            subprotocol: self.ws_subprotocol_input.read(cx).value().trim().to_string(),
+            ping_interval_ms: ping_ms,
+            max_message_bytes: max_bytes,
+            auto_reconnect: self.ws_auto_reconnect,
+            saved: self.ws_saved.clone(),
+        }
+        .normalized()
+    }
+
+    /// Persist only the WebSocket section of `state.json`.
+    fn persist_websocket_fields(&mut self, cx: &App) {
+        if self.instance_lock.is_none() {
+            return;
+        }
+        let ws = self.websocket_settings_snapshot(cx);
+        if let Some(mut state) = apilogue_storage::load_state(&self.data_dir) {
+            state.websocket = ws;
+            if let Err(err) = apilogue_storage::save_state(&self.data_dir, &state) {
+                eprintln!("apilogue: failed to save websocket settings: {err}");
+            }
+        }
+    }
+
+    pub fn toggle_ws_auto_reconnect(&mut self, cx: &mut Context<Self>) {
+        self.ws_auto_reconnect = !self.ws_auto_reconnect;
+        self.persist_websocket_fields(cx);
+        self.push_toast(
+            ToastTone::Info,
+            if self.ws_auto_reconnect {
+                "已开启 WebSocket 自动重连（1s → 2s → 4s → 8s 退避）"
+            } else {
+                "已关闭 WebSocket 自动重连"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn set_ws_send_format(&mut self, format: WsSendFormat, cx: &mut Context<Self>) {
+        self.ws_send_format = format;
+        cx.notify();
+    }
+
+    fn ws_append_log(
+        &mut self,
+        direction: WsDirection,
+        kind: impl Into<String>,
+        text: impl Into<String>,
+        bytes: usize,
+    ) {
+        self.ws_logs.insert(
+            0,
+            WsLogEntry::new(now_hms(), direction, kind, text, bytes),
+        );
+        self.ws_logs.truncate(WS_MAX_LOGS);
+    }
+
+    pub fn ws_clear_logs(&mut self, cx: &mut Context<Self>) {
+        self.ws_logs.clear();
+        self.ws_feedback = None;
+        cx.notify();
+    }
+
+    pub fn ws_toggle_connection(&mut self, cx: &mut Context<Self>) {
+        if self.ws_status.is_active() || self.ws_control_tx.is_some() {
+            self.ws_disconnect(cx);
+        } else {
+            self.ws_connect(cx);
+        }
+    }
+
+    pub fn ws_disconnect(&mut self, cx: &mut Context<Self>) {
+        if let Some(tx) = self.ws_control_tx.take() {
+            let _ = tx.send(WsCommand::Shutdown);
+        }
+        self.ws_generation = self.ws_generation.wrapping_add(1);
+        self.ws_event_rx = None;
+        self.ws_status = WsStatus::Disconnected;
+        self.ws_append_log(
+            WsDirection::System,
+            "DISCONNECTED",
+            "连接已断开",
+            0,
+        );
+        self.ws_feedback = Some((true, "已断开 WebSocket 连接".into()));
+        cx.notify();
+    }
+
+    pub fn ws_connect(&mut self, cx: &mut Context<Self>) {
+        if self.ws_status.is_active() || self.ws_control_tx.is_some() {
+            return;
+        }
+        let raw_url = self.ws_url_input.read(cx).value().trim().to_string();
+        if raw_url.is_empty() {
+            let message = "请先填写 WebSocket 地址（ws:// 或 wss://）".to_string();
+            self.ws_feedback = Some((false, message.clone()));
+            self.ws_append_log(WsDirection::System, "ERROR", message, 0);
+            cx.notify();
+            return;
+        }
+        let vars = self.active_variable_map(cx);
+        let resolved_url = apilogue_core::resolve_template(&raw_url, &vars);
+        let url = resolved_url.text;
+        let mut warnings: Vec<String> = Vec::new();
+        if !resolved_url.missing.is_empty() {
+            warnings.push(format!(
+                "URL 中变量未定义：{}",
+                resolved_url.missing.join(", ")
+            ));
+        }
+        if !resolved_url.cycles.is_empty() {
+            warnings.push(format!(
+                "URL 中存在循环引用：{}",
+                format_ws_cycles(&resolved_url.cycles)
+            ));
+        }
+        let (header_kvs, header_warnings) =
+            parse_headers_text(&self.ws_headers_input.read(cx).value());
+        warnings.extend(header_warnings);
+        let mut headers = Vec::new();
+        for kv in header_kvs {
+            let name_res = apilogue_core::resolve_template(&kv.name, &vars);
+            let value_res = apilogue_core::resolve_template(&kv.value, &vars);
+            for (label, missing, cycles) in [
+                ("Header 名称", &name_res.missing, &name_res.cycles),
+                ("Header 值", &value_res.missing, &value_res.cycles),
+            ] {
+                if !missing.is_empty() {
+                    warnings.push(format!(
+                        "{label} `{}` 中变量未定义：{}",
+                        kv.name,
+                        missing.join(", ")
+                    ));
+                }
+                if !cycles.is_empty() {
+                    warnings.push(format!(
+                        "{label} `{}` 中存在循环引用：{}",
+                        kv.name,
+                        format_ws_cycles(cycles)
+                    ));
+                }
+            }
+            headers.push((name_res.text, value_res.text));
+        }
+        let (ping_ms, ping_warning) =
+            parse_ws_ping_interval(&self.ws_ping_input.read(cx).value());
+        if let Some(w) = ping_warning {
+            warnings.push(w);
+        }
+        let (max_bytes, max_warning) =
+            parse_ws_max_message(&self.ws_max_message_input.read(cx).value());
+        if let Some(w) = max_warning {
+            warnings.push(w);
+        }
+        let subprotocols = self.ws_subprotocol_input.read(cx).value().trim().to_string();
+        let net = self.update_net_config(cx, &url);
+        let options = WsConnectOptions {
+            url: url.clone(),
+            headers,
+            subprotocols,
+            connect_timeout_ms: 10_000,
+            max_message_bytes: max_bytes,
+            verify_tls: net.verify_tls,
+            ca_cert_path: net.ca_cert_path,
+            proxy: net.proxy,
+            direct: net.direct,
+            ping_interval_ms: ping_ms,
+            auto_reconnect: self.ws_auto_reconnect,
+        };
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        self.ws_generation = self.ws_generation.wrapping_add(1);
+        let generation = self.ws_generation;
+        self.ws_control_tx = Some(cmd_tx);
+        let rx_arc = Arc::new(Mutex::new(evt_rx));
+        self.ws_event_rx = Some(rx_arc.clone());
+        self.ws_status = WsStatus::Connecting;
+        self.ws_feedback = None;
+        self.ws_append_log(
+            WsDirection::System,
+            "CONNECTING",
+            format!("正在连接 {url}（Ping 间隔 {ping_ms} ms · 单条上限 {max_bytes} 字节）"),
+            0,
+        );
+        for warning in &warnings {
+            self.ws_append_log(WsDirection::System, "WARN", warning.clone(), 0);
+        }
+        if !warnings.is_empty() {
+            self.ws_feedback = Some((
+                true,
+                format!("已发起连接，共 {} 条提示，详见消息记录", warnings.len()),
+            ));
+        }
+        std::thread::spawn(move || ws_worker_main(options, cmd_rx, evt_tx));
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(70))
+                .await;
+            let events: Vec<WsEvent> = match rx_arc.lock() {
+                Ok(rx) => {
+                    let mut out = Vec::new();
+                    while let Ok(ev) = rx.try_recv() {
+                        out.push(ev);
+                    }
+                    out
+                }
+                Err(_) => Vec::new(),
+            };
+            if events.is_empty() {
+                // Avoid continuous full-window redraws while idle; only check
+                // whether the connection was torn down externally.
+                let alive = this
+                    .update(cx, |this, _cx| {
+                        this.ws_generation == generation && this.ws_control_tx.is_some()
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+                continue;
+            }
+            let alive = this
+                .update(cx, |this, cx| {
+                    if this.ws_generation != generation {
+                        return false;
+                    }
+                    for event in events {
+                        this.ws_handle_event(event);
+                    }
+                    cx.notify();
+                    this.ws_control_tx.is_some()
+                })
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn ws_handle_event(&mut self, event: WsEvent) {
+        match event {
+            WsEvent::Connected { protocol } => {
+                let label = match &protocol {
+                    Some(p) => format!("已连接 WebSocket（子协议 {p}）"),
+                    None => "已连接 WebSocket".to_string(),
+                };
+                self.ws_status = WsStatus::Connected { protocol: protocol.clone() };
+                self.ws_feedback = Some((true, label.clone()));
+                self.ws_append_log(WsDirection::System, "CONNECTED", label, 0);
+            }
+            WsEvent::Reconnecting { attempt, delay_ms } => {
+                self.ws_status = WsStatus::Reconnecting { attempt, delay_ms };
+                self.ws_append_log(
+                    WsDirection::System,
+                    "RECONNECTING",
+                    format!("第 {attempt} 次自动重连，等待 {delay_ms} ms…"),
+                    0,
+                );
+            }
+            WsEvent::Message(message) => {
+                let (text, bytes) = match &message {
+                    WsMessage::Text(text) => (truncate_chars(text, 4000), text.len()),
+                    WsMessage::Binary(bytes) => (hex_preview(bytes), bytes.len()),
+                    WsMessage::Ping(payload) => (
+                        format!("PING {}", String::from_utf8_lossy(payload)),
+                        payload.len(),
+                    ),
+                    WsMessage::Pong(payload) => (
+                        format!("PONG {}", String::from_utf8_lossy(payload)),
+                        payload.len(),
+                    ),
+                    WsMessage::Close { code, reason } => (
+                        format!(
+                            "{} {}",
+                            code.map(|code| code.to_string())
+                                .unwrap_or_else(|| "无状态码".into()),
+                            reason
+                        )
+                        .trim()
+                        .to_string(),
+                        reason.len(),
+                    ),
+                };
+                self.ws_append_log(WsDirection::Incoming, message.kind(), text, bytes);
+            }
+            WsEvent::Sent { kind, text, bytes } => {
+                self.ws_append_log(WsDirection::Outgoing, kind, text, bytes);
+            }
+            WsEvent::Error(message) => {
+                self.ws_feedback = Some((false, message.clone()));
+                self.ws_append_log(WsDirection::System, "ERROR", message, 0);
+            }
+            WsEvent::Closed { code, reason } => {
+                self.ws_status = WsStatus::Disconnected;
+                self.ws_control_tx = None;
+                self.ws_event_rx = None;
+                let detail = match code {
+                    Some(code) => format!("连接已关闭（{code} {reason}）"),
+                    None => format!("连接已关闭（{reason}）"),
+                };
+                if reason != "客户端断开" {
+                    self.ws_feedback = Some((false, detail.clone()));
+                }
+                self.ws_append_log(WsDirection::System, "CLOSED", detail, 0);
+            }
+        }
+    }
+
+    pub fn ws_send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tx) = self.ws_control_tx.clone() else {
+            self.ws_feedback = Some((false, "请先连接 WebSocket 再发送消息".into()));
+            cx.notify();
+            return;
+        };
+        if !self.ws_status.is_connected() {
+            self.ws_feedback = Some((false, "当前尚未连接，无法发送消息".into()));
+            cx.notify();
+            return;
+        }
+        let raw = self.ws_message_input.read(cx).value().to_string();
+        let vars = self.active_variable_map(cx);
+        let resolved = apilogue_core::resolve_template(&raw, &vars).text;
+        let mut clear_input = false;
+        match self.ws_send_format {
+            WsSendFormat::Text => {
+                if resolved.is_empty() {
+                    self.ws_feedback = Some((false, "消息内容不能为空".into()));
+                } else {
+                    match tx.send(WsCommand::SendText(resolved)) {
+                        Ok(()) => {
+                            self.ws_feedback = Some((true, "已发送文本消息".into()));
+                            clear_input = true;
+                        }
+                        Err(_) => self.ws_feedback = Some((false, "连接已关闭，发送失败".into())),
+                    }
+                }
+            }
+            WsSendFormat::Json => {
+                if resolved.trim().is_empty() {
+                    self.ws_feedback = Some((false, "JSON 消息不能为空".into()));
+                } else {
+                    match serde_json::from_str::<serde_json::Value>(&resolved) {
+                        Err(err) => {
+                            self.ws_feedback = Some((false, format!("JSON 格式无效：{err}")));
+                        }
+                        Ok(_) => match tx.send(WsCommand::SendText(resolved)) {
+                            Ok(()) => {
+                                self.ws_feedback = Some((true, "已发送 JSON 消息".into()));
+                                clear_input = true;
+                            }
+                            Err(_) => {
+                                self.ws_feedback = Some((false, "连接已关闭，发送失败".into()))
+                            }
+                        },
+                    }
+                }
+            }
+            WsSendFormat::BinaryHex => match decode_hex_input(&resolved) {
+                Err(err) => self.ws_feedback = Some((false, err)),
+                Ok(bytes) if bytes.is_empty() => {
+                    self.ws_feedback = Some((false, "二进制消息不能为空，请输入十六进制字节".into()))
+                }
+                Ok(bytes) => match tx.send(WsCommand::SendBinary(bytes)) {
+                    Ok(()) => {
+                        self.ws_feedback = Some((true, "已发送二进制消息".into()));
+                        clear_input = true;
+                    }
+                    Err(_) => self.ws_feedback = Some((false, "连接已关闭，发送失败".into())),
+                },
+            },
+        }
+        if clear_input {
+            self.ws_message_input
+                .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn ws_send_ping(&mut self, cx: &mut Context<Self>) {
+        let Some(tx) = self.ws_control_tx.clone() else {
+            self.ws_feedback = Some((false, "请先连接 WebSocket 再发送 Ping".into()));
+            cx.notify();
+            return;
+        };
+        if !self.ws_status.is_connected() {
+            self.ws_feedback = Some((false, "当前尚未连接，无法发送 Ping".into()));
+        } else if tx.send(WsCommand::SendPing).is_err() {
+            self.ws_feedback = Some((false, "连接已关闭，Ping 发送失败".into()));
+        } else {
+            self.ws_feedback = Some((true, "已发送 Ping".into()));
+        }
+        cx.notify();
+    }
+
+    pub fn ws_save_request(&mut self, cx: &mut Context<Self>) {
+        let url = self.ws_url_input.read(cx).value().trim().to_string();
+        if url.is_empty() {
+            self.ws_feedback = Some((false, "请先填写 WebSocket URL 再保存".into()));
+            cx.notify();
+            return;
+        }
+        let headers_text = self.ws_headers_input.read(cx).value().trim().to_string();
+        let subprotocol = self.ws_subprotocol_input.read(cx).value().trim().to_string();
+        if let Some(existing) = self.ws_saved.iter().find(|s| {
+            s.url == url && s.headers_text == headers_text && s.subprotocol == subprotocol
+        }) {
+            self.ws_feedback = Some((
+                true,
+                format!("该连接已保存为「{}」", existing.name),
+            ));
+            cx.notify();
+            return;
+        }
+        let base = ws_request_name(&url);
+        let mut name = base.clone();
+        let mut suffix = 2;
+        while self.ws_saved.iter().any(|s| s.name == name) {
+            name = format!("{base} ({suffix})");
+            suffix += 1;
+        }
+        let id = new_id("ws");
+        self.ws_saved.insert(
+            0,
+            WebSocketSavedRequestData {
+                id,
+                name: name.clone(),
+                url,
+                headers_text,
+                subprotocol,
+            },
+        );
+        self.ws_saved.truncate(50);
+        self.ws_feedback = Some((true, format!("已保存请求「{name}」")));
+        self.persist_websocket_fields(cx);
+        self.push_toast(ToastTone::Success, format!("已保存 WebSocket 请求「{name}」"), cx);
+        cx.notify();
+    }
+
+    pub fn ws_load_saved(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(saved) = self.ws_saved.iter().find(|s| s.id == id).cloned() else {
+            return;
+        };
+        self.ws_url_input
+            .update(cx, |state, cx| state.set_value(saved.url.clone(), window, cx));
+        self.ws_headers_input.update(cx, |state, cx| {
+            state.set_value(saved.headers_text.clone(), window, cx)
+        });
+        self.ws_subprotocol_input.update(cx, |state, cx| {
+            state.set_value(saved.subprotocol.clone(), window, cx)
+        });
+        self.ws_feedback = Some((true, format!("已载入保存的请求「{}」", saved.name)));
+        self.persist_websocket_fields(cx);
+        cx.notify();
+    }
+
+    pub fn ws_delete_saved(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(pos) = self.ws_saved.iter().position(|s| s.id == id) else {
+            return;
+        };
+        let removed = self.ws_saved.remove(pos);
+        self.ws_feedback = Some((true, format!("已删除保存的请求「{}」", removed.name)));
+        self.persist_websocket_fields(cx);
+        cx.notify();
+    }
+
     pub fn is_settings(&self) -> bool {
         matches!(self.view, View::Settings(_))
     }
@@ -16195,6 +16810,7 @@ impl ApilogueApp {
             .child(kbd(&t, "K"));
 
         let settings_active = self.is_settings();
+        let ws_active = matches!(self.view, View::Main(MainScreen::WebSocket));
         let (sync_dot, sync_text) = match &self.sync_status {
             SyncStatus::Idle => (t.text_faint, "WebDAV 未同步".to_string()),
             SyncStatus::Busy(_) => (t.accent, "正在同步…".to_string()),
@@ -16220,6 +16836,20 @@ impl ApilogueApp {
                     .hover(move |s| s.bg(t.panel_2))
                     .child(icon(Ic::Globe, t.text_muted, 13.))
                     .child(normal("简体中文", 12., t.text_muted)),
+            )
+            .child(
+                div()
+                    .id("tb-websocket")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.go(View::Main(MainScreen::WebSocket), cx)
+                    }))
+                    .child(icon_btn(
+                        Ic::Plug,
+                        if ws_active { t.accent_text } else { t.text_muted },
+                        15.,
+                        28.,
+                        t.panel_2,
+                    )),
             )
             .child(
                 div()
@@ -16345,6 +16975,17 @@ impl ApilogueApp {
                     .child(icon(Ic::Shield, faint, 11.))
                     .child(normal("离线优先 · 数据仅存本地", 11., faint));
             }
+            View::Main(MainScreen::WebSocket) => {
+                let (ws_dot, ws_text) = match &self.ws_status {
+                    WsStatus::Disconnected => (faint, "未连接".to_string()),
+                    WsStatus::Connecting => (t.accent, "连接中…".to_string()),
+                    WsStatus::Connected { .. } => (t.ok, self.ws_status.label()),
+                    WsStatus::Reconnecting { .. } => (t.warn, self.ws_status.label()),
+                };
+                left = left
+                    .child(icon(Ic::Plug, ws_dot, 11.))
+                    .child(normal(format!("WebSocket · {ws_text}"), 11., muted));
+            }
             _ => {
                 left = left
                     .child(icon(Ic::Shield, faint, 11.))
@@ -16379,6 +17020,11 @@ impl ApilogueApp {
             View::Main(MainScreen::Import) | View::Settings(SettingsTab::WebDav) => {
                 right = right
                     .child(self.status_item(Some(Ic::Globe), "简体中文", faint))
+                    .child(sync_chip());
+            }
+            View::Main(MainScreen::WebSocket) => {
+                right = right
+                    .child(self.status_item(Some(Ic::Plug), "WebSocket · RFC 6455", faint))
                     .child(sync_chip());
             }
             View::Settings(SettingsTab::Network) => {
@@ -16524,6 +17170,7 @@ impl ApilogueApp {
             View::Settings(SettingsTab::Data) => screens::data::render(self, &t, cx),
             View::Settings(SettingsTab::Appearance) => screens::appearance::render(self, &t, cx),
             View::Settings(SettingsTab::About) => screens::about::render(self, &t, cx),
+            View::Main(MainScreen::WebSocket) => screens::websocket::render(self, &t, cx),
         }
     }
 }
@@ -18629,7 +19276,7 @@ pub fn search_workspace(
     let all_terms = |hay: &str| terms.iter().all(|t| hay.contains(t));
     let mut hits: Vec<SearchHit> = Vec::new();
 
-    let commands: [(&str, &str, SearchAction); 11] = [
+    let commands: [(&str, &str, SearchAction); 12] = [
         (
             "新建集合",
             "new collection add 集合 新建",
@@ -18684,6 +19331,11 @@ pub fn search_workspace(
             "检查更新",
             "update upgrade version 更新 升级 版本 update",
             SearchAction::CheckUpdate,
+        ),
+        (
+            "打开 WebSocket 调试",
+            "websocket ws wss socket 长连接 实时 协议",
+            SearchAction::OpenWebSocket,
         ),
     ];
     for (title, keywords, action) in commands {
@@ -23070,11 +23722,18 @@ mod tests {
 
         // Empty query shows every built-in command.
         let commands = search_workspace(&collections, &environments, &globals, "   ");
-        assert_eq!(commands.len(), 11);
+        assert_eq!(commands.len(), 12);
         assert!(commands.iter().all(|h| h.kind == SearchKind::Command));
         assert!(commands
             .iter()
             .any(|h| h.action == SearchAction::CheckUpdate));
+        assert!(commands
+            .iter()
+            .any(|h| h.action == SearchAction::OpenWebSocket));
+        let ws_hits = search_workspace(&collections, &environments, &globals, "websocket");
+        assert!(ws_hits
+            .iter()
+            .any(|h| h.action == SearchAction::OpenWebSocket));
         let update_hits = search_workspace(&collections, &environments, &globals, "检查更新");
         assert!(update_hits
             .iter()

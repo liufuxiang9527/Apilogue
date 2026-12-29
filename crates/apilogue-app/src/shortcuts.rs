@@ -27,6 +27,7 @@ actions!(
         MenuOpenAppearance,
         MenuOpenAbout,
         MenuCheckUpdate,
+        MenuOpenWebSocket,
         MenuQuit,
     ]
 );
@@ -95,6 +96,7 @@ pub enum MenuCommand {
     OpenAppearance,
     OpenAbout,
     CheckUpdate,
+    OpenWebSocket,
     Quit,
 }
 
@@ -137,6 +139,7 @@ pub fn register_global_menu_handlers(cx: &mut App) {
     register!(MenuOpenAppearance, MenuCommand::OpenAppearance);
     register!(MenuOpenAbout, MenuCommand::OpenAbout);
     register!(MenuCheckUpdate, MenuCommand::CheckUpdate);
+    register!(MenuOpenWebSocket, MenuCommand::OpenWebSocket);
     register!(MenuQuit, MenuCommand::Quit);
 }
 
@@ -167,6 +170,7 @@ pub fn menus() -> Vec<Menu> {
             MenuItem::action("切换深色 / 亮色主题", MenuToggleTheme),
             MenuItem::separator(),
             MenuItem::action("集合运行器", MenuOpenRunner),
+            MenuItem::action("WebSocket 调试", MenuOpenWebSocket),
             MenuItem::action("环境与变量", MenuOpenEnvironment),
             MenuItem::action("WebDAV 同步", MenuOpenWebdav),
             MenuItem::action("数据与备份", MenuOpenData),

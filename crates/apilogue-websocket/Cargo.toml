@@ -1,0 +1,12 @@
+[package]
+name = "apilogue-websocket"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+base64 = "0.22"
+native-tls = "0.2"
+ring = "0.17"
+sha1 = "0.10"
+url = "2"
