@@ -1707,7 +1707,20 @@ pub fn bundle_import_modal(
         .child(stat_box(&t, format!("{}", bundle.environments.len()), "环境", false))
         .child(stat_box(&t, bundle.globals.len().to_string(), "全局变量", false));
 
-    let meta = col()
+    let integrity_ok = !bundle.checksum.is_empty();
+    let checksum_preview: String = bundle.checksum.chars().take(12).collect();
+    let integrity_text = if integrity_ok {
+        format!(
+            "Schema v{} · SHA-256 校验通过（{}…）",
+            bundle.schema_version, checksum_preview
+        )
+    } else {
+        format!(
+            "Schema v{}（已从旧版兼容升级）· 旧版数据包未包含校验和，已按兼容规则读取",
+            bundle.schema_version
+        )
+    };
+    let mut meta = col()
         .gap(px(3.))
         .child(normal(
             format!(
@@ -1729,6 +1742,11 @@ pub fn bundle_import_modal(
             t.text_muted,
         ))
         .child(normal(
+            integrity_text,
+            11.,
+            if integrity_ok { t.ok_text } else { t.warn_text },
+        ))
+        .child(normal(
             if bundle.includes_credentials {
                 "包含明文凭据：Auth / Secret 变量 / WebDAV 密码会随数据包恢复。".to_string()
             } else {
@@ -1741,6 +1759,9 @@ pub fn bundle_import_modal(
                 t.text_muted
             },
         ));
+    for note in &bundle.validation_notes {
+        meta = meta.child(normal(format!("兼容性提示：{note}"), 10.5, t.warn_text));
+    }
 
     // IO-13: per-collection / per-environment checkboxes for incremental import.
     let total_cols = bundle.collections.len();

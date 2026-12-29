@@ -8481,6 +8481,7 @@ impl ApilogueApp {
                             } else {
                                 msg.push_str("；已剔除凭据");
                             }
+                            msg.push_str("；schema v2 · SHA-256 校验和已写入");
                             msg.push('）');
                             this.bundle_feedback = Some((true, msg));
                             this.push_toast(ToastTone::Success, "配置数据包已导出", cx);

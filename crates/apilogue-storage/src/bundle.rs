@@ -15,7 +15,13 @@ use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const BUNDLE_FORMAT: &str = "apilogue-bundle";
+/// Envelope / format version (IO-10). Kept stable for wire compatibility.
 pub const BUNDLE_VERSION: u32 = 1;
+/// Payload schema version (IO-12). v1 = legacy bundles without checksum;
+/// v2 = current schema with `checksum` (SHA-256 of the normalized payload).
+pub const BUNDLE_SCHEMA_VERSION: u32 = 2;
+/// Checksum algorithm identifier written into bundle metadata.
+pub const BUNDLE_CHECKSUM_ALGORITHM: &str = "sha256";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -90,6 +96,11 @@ impl Default for BundleSettings {
 pub struct BundleData {
     pub format: String,
     pub version: u32,
+    /// IO-12 payload schema version (current = [`BUNDLE_SCHEMA_VERSION`]).
+    pub schema_version: u32,
+    /// IO-12 SHA-256 hex checksum of the normalized bundle payload with an
+    /// empty `checksum` field. Empty on legacy v1 bundles.
+    pub checksum: String,
     pub app_version: String,
     /// Unix milliseconds when the bundle was exported.
     pub exported_at: u64,
@@ -100,6 +111,9 @@ pub struct BundleData {
     pub globals: Vec<VariableData>,
     pub settings: BundleSettings,
     pub history: Vec<HistoryEntry>,
+    /// IO-12 validation / migration notes for the importer (not serialized).
+    #[serde(skip)]
+    pub validation_notes: Vec<String>,
 }
 
 impl Default for BundleData {
@@ -107,6 +121,8 @@ impl Default for BundleData {
         Self {
             format: BUNDLE_FORMAT.into(),
             version: BUNDLE_VERSION,
+            schema_version: BUNDLE_SCHEMA_VERSION,
+            checksum: String::new(),
             app_version: env!("CARGO_PKG_VERSION").into(),
             exported_at: 0,
             includes_history: false,
@@ -116,8 +132,27 @@ impl Default for BundleData {
             globals: Vec::new(),
             settings: BundleSettings::default(),
             history: Vec::new(),
+            validation_notes: Vec::new(),
         }
     }
+}
+
+/// IO-12: SHA-256 checksum (lowercase hex) of the bundle payload with the
+/// `checksum` field cleared. Format: `sha256:<64 hex>`? No — the raw 64-char
+/// hex digest is stored in `checksum` (algorithm documented in
+/// [`BUNDLE_CHECKSUM_ALGORITHM`]).
+pub fn bundle_checksum(bundle: &BundleData) -> String {
+    use sha2::{Digest, Sha256};
+    let mut copy = bundle.clone();
+    copy.checksum.clear();
+    copy.validation_notes.clear();
+    let bytes = serde_json::to_vec(&copy).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -260,9 +295,11 @@ pub fn bundle_from_state(state: &AppStateData, options: BundleExportOptions) -> 
     };
     bundle.version = BUNDLE_VERSION;
     bundle.format = BUNDLE_FORMAT.into();
+    bundle.schema_version = BUNDLE_SCHEMA_VERSION;
     if !options.include_credentials {
         scrub_bundle_credentials(&mut bundle);
     }
+    bundle.checksum = bundle_checksum(&bundle);
     bundle
 }
 
@@ -313,12 +350,23 @@ fn scrub_bundle_credentials(bundle: &mut BundleData) {
     }
 }
 
-/// Serialize a bundle as pretty JSON (`.apilogue` file content).
+/// Serialize a bundle as pretty JSON (`.apilogue` file content). IO-12: always
+/// stamps the current schema version and a fresh SHA-256 checksum.
 pub fn bundle_to_json(bundle: &BundleData) -> Result<String, String> {
-    crate::stable_pretty_json(bundle).map_err(|e| format!("序列化数据包失败：{e}"))
+    let mut normalized = bundle.clone();
+    normalized.format = BUNDLE_FORMAT.into();
+    normalized.version = BUNDLE_VERSION;
+    normalized.schema_version = BUNDLE_SCHEMA_VERSION;
+    normalized.validation_notes.clear();
+    normalized.checksum = bundle_checksum(&normalized);
+    crate::stable_pretty_json(&normalized).map_err(|e| format!("序列化数据包失败：{e}"))
 }
 
-/// Parse and validate an `.apilogue` JSON document.
+/// Parse and validate an `.apilogue` JSON document (IO-12):
+/// - envelope `format` / `version` checks;
+/// - `schema_version` future rejection and legacy v1 migration;
+/// - SHA-256 `checksum` verification for schema v2+ (legacy v1 without
+///   checksum is accepted with a validation note).
 pub fn parse_bundle_json(text: &str) -> Result<BundleData, String> {
     let value: Value =
         serde_json::from_str(text).map_err(|e| format!("数据包不是合法 JSON：{e}"))?;
@@ -343,8 +391,58 @@ pub fn parse_bundle_json(text: &str) -> Result<BundleData, String> {
             "数据包版本 {version} 高于当前支持版本 {BUNDLE_VERSION}，请升级 Apilogue 后再导入"
         ));
     }
-    let bundle: BundleData = serde_json::from_value(value)
+    // IO-12: inspect raw schema_version before deserialization so legacy
+    // bundles (missing field) are detected instead of taking Default.
+    let raw_schema = match obj.get("schema_version") {
+        None | Some(Value::Null) => 1u64,
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .ok_or_else(|| "数据包 schema_version 字段无效（应为非负整数）".to_string())?,
+        Some(_) => {
+            return Err("数据包 schema_version 字段无效（应为非负整数）".into());
+        }
+    };
+    if raw_schema == 0 {
+        return Err("数据包 schema_version 必须从 1 开始".into());
+    }
+    if raw_schema > BUNDLE_SCHEMA_VERSION as u64 {
+        return Err(format!(
+            "数据包 schema 版本 {raw_schema} 高于当前支持版本 {BUNDLE_SCHEMA_VERSION}，请升级 Apilogue 后再导入"
+        ));
+    }
+    let raw_checksum = match obj.get("checksum") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.trim().to_ascii_lowercase(),
+        Some(_) => return Err("数据包 checksum 字段无效（应为字符串）".into()),
+    };
+    if raw_schema >= 2 && raw_checksum.is_empty() {
+        return Err("数据包缺少 checksum 校验和字段，无法验证完整性".into());
+    }
+    let mut bundle: BundleData = serde_json::from_value(value)
         .map_err(|e| format!("数据包字段格式无效：{e}"))?;
+    bundle.validation_notes.clear();
+    if raw_schema < 2 {
+        bundle.validation_notes.push(format!(
+            "旧版数据包 schema v{raw_schema} 已按兼容规则升级到 v{BUNDLE_SCHEMA_VERSION}"
+        ));
+    }
+    if raw_checksum.is_empty() {
+        bundle.checksum.clear();
+        bundle
+            .validation_notes
+            .push("旧版数据包未包含 SHA-256 校验和，已通过向后兼容校验".to_string());
+    } else {
+        let expected = bundle_checksum(&bundle);
+        if expected != raw_checksum {
+            return Err(format!(
+                "数据包校验和不匹配（SHA-256 校验失败：文件中为 {}…，实际应为 {}…），文件可能已损坏或被修改",
+                &raw_checksum[..raw_checksum.len().min(12)],
+                &expected[..expected.len().min(12)]
+            ));
+        }
+        bundle.checksum = raw_checksum;
+    }
+    bundle.schema_version = BUNDLE_SCHEMA_VERSION;
     if bundle.collections.is_empty()
         && bundle.environments.is_empty()
         && bundle.globals.is_empty()
@@ -830,6 +928,115 @@ mod tests {
         assert!(parse_bundle_json(r#"{"format":"apilogue-bundle","version":1}"#)
             .unwrap_err()
             .contains("没有任何集合"));
+    }
+
+    #[test]
+    fn bundle_checksum_detects_tampering_and_rejects_future_schema() {
+        let state = sample_state();
+        let bundle = bundle_from_state(
+            &state,
+            BundleExportOptions {
+                include_history: false,
+                include_credentials: false,
+            },
+        );
+        assert_eq!(bundle.schema_version, BUNDLE_SCHEMA_VERSION);
+        assert_eq!(bundle.checksum.len(), 64);
+        assert!(bundle.checksum.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(bundle.checksum, bundle_checksum(&bundle));
+
+        let json = bundle_to_json(&bundle).unwrap();
+        assert!(json.contains("\"schema_version\": 2"));
+        assert!(json.contains("\"checksum\""));
+
+        // Tampering any payload field while keeping the old checksum fails.
+        let mut value: Value = serde_json::from_str(&json).unwrap();
+        value["settings"]["url"] = Value::String("https://evil.example/".into());
+        let err = parse_bundle_json(&value.to_string()).unwrap_err();
+        assert!(err.contains("校验和不匹配"), "unexpected error: {err}");
+
+        // A syntactically valid but wrong checksum is rejected as well.
+        let mut value: Value = serde_json::from_str(&json).unwrap();
+        value["checksum"] = Value::String("0".repeat(64));
+        assert!(parse_bundle_json(&value.to_string())
+            .unwrap_err()
+            .contains("校验和不匹配"));
+
+        // Future schema version is rejected before checksum verification.
+        let mut value: Value = serde_json::from_str(&json).unwrap();
+        value["schema_version"] = serde_json::json!(99);
+        let err = parse_bundle_json(&value.to_string()).unwrap_err();
+        assert!(err.contains("schema 版本 99") && err.contains("高于当前支持版本"));
+
+        // v2 bundle must include a checksum to prove integrity.
+        let mut value: Value = serde_json::from_str(&json).unwrap();
+        value.as_object_mut().unwrap().remove("checksum");
+        assert!(parse_bundle_json(&value.to_string())
+            .unwrap_err()
+            .contains("缺少 checksum"));
+
+        // Non-string checksum / invalid schema types produce clear errors.
+        let mut value: Value = serde_json::from_str(&json).unwrap();
+        value["checksum"] = serde_json::json!(123);
+        assert!(parse_bundle_json(&value.to_string())
+            .unwrap_err()
+            .contains("checksum 字段无效"));
+        let mut value: Value = serde_json::from_str(&json).unwrap();
+        value["schema_version"] = Value::String("two".into());
+        assert!(parse_bundle_json(&value.to_string())
+            .unwrap_err()
+            .contains("schema_version 字段无效"));
+    }
+
+    #[test]
+    fn legacy_v1_bundle_without_schema_or_checksum_is_migrated_with_notes() {
+        let state = sample_state();
+        let bundle = bundle_from_state(
+            &state,
+            BundleExportOptions {
+                include_history: true,
+                include_credentials: false,
+            },
+        );
+        let json = bundle_to_json(&bundle).unwrap();
+        // Simulate a pre-IO-12 bundle: no schema_version and no checksum.
+        let mut value: Value = serde_json::from_str(&json).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("schema_version");
+        obj.remove("checksum");
+        let legacy_json = serde_json::to_string_pretty(&value).unwrap();
+        let parsed = parse_bundle_json(&legacy_json).unwrap();
+        assert_eq!(parsed.schema_version, BUNDLE_SCHEMA_VERSION);
+        assert!(parsed.checksum.is_empty());
+        assert_eq!(parsed.collections.len(), bundle.collections.len());
+        assert!(parsed
+            .validation_notes
+            .iter()
+            .any(|n| n.contains("旧版数据包 schema v1")));
+        assert!(parsed
+            .validation_notes
+            .iter()
+            .any(|n| n.contains("未包含 SHA-256 校验和")));
+
+        // Explicit schema_version 1 without checksum is also treated as legacy.
+        value["schema_version"] = serde_json::json!(1);
+        let explicit_v1 = parse_bundle_json(&value.to_string()).unwrap();
+        assert!(explicit_v1.checksum.is_empty());
+        assert!(explicit_v1
+            .validation_notes
+            .iter()
+            .any(|n| n.contains("schema v1")));
+
+        // Re-exporting migrates to current schema with a fresh checksum.
+        let reexported = bundle_to_json(&parsed).unwrap();
+        let reparsed = parse_bundle_json(&reexported).unwrap();
+        assert_eq!(reparsed.schema_version, BUNDLE_SCHEMA_VERSION);
+        assert_eq!(reparsed.checksum.len(), 64);
+        assert_eq!(reparsed.checksum, bundle_checksum(&reparsed));
+        assert!(reparsed.validation_notes.is_empty());
+        assert_eq!(reparsed.collections, bundle.collections);
+        assert_eq!(reparsed.environments, bundle.environments);
+        assert_eq!(reparsed.globals, bundle.globals);
     }
 
     #[test]

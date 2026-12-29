@@ -65,7 +65,7 @@ Apilogue/
 | `state.json` 内 `history[].timestamp_ms` / `snapshots[].saved_at_ms` | 发送请求 / 保存快照时写入 Unix 毫秒 | 旧版记录为 `0` | 清理策略按天数清理时不会删除时间戳为 `0` 的旧记录 |
 | `instance.lock` / `instance.json` | 启动获取写锁时 / 正常退出释放时删除 `instance.json` | `instance.json` 为稳定 JSON `{ pid, acquired_at_ms }` | 第二实例无法获取锁时把启动请求写入 `instance-request.json`、唤起已有窗口并立即退出；仅当 I/O 异常等无法转发时才可能以只读模式启动；文件随进程退出释放 |
 | `instance-request.json` | 第二实例启动并成功转发打开文件 / cURL 请求时原子写入 | 临时 JSON `{ "request": { "kind": "OpenBundle|OpenCollection|ImportCurl", "value": ... } }` | 主实例每 250ms 轮询读取并立即删除，只执行一次；损坏内容会被消费忽略 |
-| `backups/apilogue-backup-<stamp>[-N].apilogue` | 开启自动备份后按间隔触发、点击「立即备份」；每次写入后按保留数量清理最旧文件 | UTC 时间戳 `YYYYMMDD-HHMMSS`；同一秒重复备份追加 `-2`、`-3`…；文件为 `.apilogue` 配置数据包（稳定 JSON） | 默认包含历史、不包含凭据；开启「包含凭据」才写入明文凭据；可用导入页「配置数据包」恢复 |
+| `backups/apilogue-backup-<stamp>[-N].apilogue` | 开启自动备份后按间隔触发、点击「立即备份」；每次写入后按保留数量清理最旧文件 | UTC 时间戳 `YYYYMMDD-HHMMSS`；同一秒重复备份追加 `-2`、`-3`…；文件为 `.apilogue` 配置数据包（稳定 JSON，`schema_version: 2`，含 `checksum` SHA-256 载荷校验和） | 默认包含历史、不包含凭据；开启「包含凭据」才写入明文凭据；可用导入页「配置数据包」恢复；IO-12 导入时校验 schema 与 checksum，旧版 v1 无校验和数据包按兼容规则读取 |
 | `git/collections/<id>.json` 等 | 开启「Git 友好存储」后每次保存 | 文件名按集合 / 环境 id 转小写白名单 `[a-z0-9._-]`、非法或空回退 `unnamed`、截断 80 字符、大小写冲突追加 `-2`；全部 2 空格缩进 + `\n` | 仅单向生成（不回写），凭据 / Secret / 敏感头 / URL 敏感参数已脱敏；不进入 `.apilogue` 或 WebDAV 同步 |
 | `crash.log` | 全局 panic hook | 纯文本：时间戳（Unix ms）/ Message / Location / Backtrace | 只保留最近一次；关于页可查看大小并导出诊断报告 |
 | `sync-conflict-<unix_ms>.json` | WebDAV 冲突策略为「保留较新」遇到冲突且内容不同，或首次同步向导选择「保留双方副本」 | Unix 毫秒时间戳 + `.json`，内容为远端快照 pretty JSON | 不自动清理，可手动删除或作为参考合并 |
