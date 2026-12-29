@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod bundle;
 mod diagnostics;
 mod git_store;
+mod migrate;
 mod secrets;
 
 pub use diagnostics::{
@@ -31,13 +32,17 @@ pub use git_store::{
     write_git_friendly_store, GitStoreSummary, GIT_STORE_DIR, GIT_STORE_FORMAT,
     GIT_STORE_VERSION,
 };
+pub use migrate::{
+    migration_notice_path, take_migration_notice, MigrationNotice, MIGRATION_BACKUP_DIR,
+    MIGRATION_LOG_FILE, MIGRATION_NOTICE_FILE,
+};
 
 pub const STATE_FILE: &str = "state.json";
 pub const DRAFT_FILE: &str = "draft.json";
 /// Workspace layout state kept separately so toggling collapsed nodes never
 /// saves or discards unsaved request edits (COL-11).
 pub const LAYOUT_FILE: &str = "layout.json";
-pub const STATE_SCHEMA_VERSION: u32 = 1;
+pub const STATE_SCHEMA_VERSION: u32 = 2;
 pub const MAX_HISTORY: usize = 50;
 /// Maximum number of soft-deleted items kept in the recycle bin (COL-12).
 pub const MAX_TRASH: usize = 50;
@@ -1075,7 +1080,7 @@ impl RetentionCleanup {
     }
 }
 
-fn current_unix_ms() -> u64 {
+pub(crate) fn current_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
@@ -1510,22 +1515,168 @@ pub fn state_path(dir: &Path) -> PathBuf {
     dir.join(STATE_FILE)
 }
 
+fn finalize_loaded_state(mut state: AppStateData, dir: &Path) -> AppStateData {
+    enforce_retention(&mut state, current_unix_ms());
+    if state.cookies.len() > MAX_COOKIES {
+        state.cookies.truncate(MAX_COOKIES);
+    }
+    secrets::unprotect_state(&mut state, dir);
+    state
+}
+
+fn parse_state_text_for_fallback(text: &str, dir: &Path, path: &Path) -> Option<AppStateData> {
+    match serde_json::from_str::<AppStateData>(text) {
+        Ok(state) => Some(finalize_loaded_state(state, dir)),
+        Err(err) => {
+            eprintln!(
+                "apilogue: ignoring corrupted state file {}: {err}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+/// Read-only parse used before the single-instance lock is acquired (e.g. to
+/// inspect onboarding state). Never migrates or writes any file.
+pub fn load_state_readonly(dir: &Path) -> Option<AppStateData> {
+    let path = state_path(dir);
+    let text = fs::read_to_string(&path).ok()?;
+    parse_state_text_for_fallback(&text, dir, &path)
+}
+
 /// Load state; returns `None` when the file is missing, unreadable or corrupted
 /// (a corrupt file must never prevent the app from starting).
+///
+/// DATA-02 / UPD-19: older schema versions are backed up under `backups/`,
+/// migrated in memory after validation, and written atomically. Any failure
+/// leaves the original file untouched and returns the legacy state parsed with
+/// serde defaults while recording a one-shot notice. Future schema versions are
+/// rejected without touching the file.
 pub fn load_state(dir: &Path) -> Option<AppStateData> {
     let path = state_path(dir);
     let text = fs::read_to_string(&path).ok()?;
-    match serde_json::from_str::<AppStateData>(&text) {
-        Ok(mut state) => {
-            enforce_retention(&mut state, current_unix_ms());
-            if state.cookies.len() > MAX_COOKIES {
-                state.cookies.truncate(MAX_COOKIES);
-            }
-            secrets::unprotect_state(&mut state, dir);
-            Some(state)
-        }
+    let parsed_value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
         Err(err) => {
-            eprintln!("apilogue: ignoring corrupted state file {}: {err}", path.display());
+            eprintln!(
+                "apilogue: ignoring corrupted state file {}: {err}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    let from_version = parsed_value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        .map(|value| value as u32)
+        .unwrap_or(1);
+    let now = current_unix_ms();
+    if from_version > STATE_SCHEMA_VERSION {
+        let error = format!(
+            "数据文件来自更新版本 v{from_version}（当前支持 v{STATE_SCHEMA_VERSION}），已拒绝加载以避免数据损坏"
+        );
+        eprintln!("apilogue: {error}");
+        let notice = migrate::MigrationNotice {
+            from_version,
+            to_version: STATE_SCHEMA_VERSION,
+            status: "future".into(),
+            backup_path: None,
+            notes: Vec::new(),
+            error: Some(error),
+            timestamp_ms: now,
+        };
+        migrate::write_migration_notice(dir, &notice);
+        migrate::append_migration_log(dir, &notice);
+        return None;
+    }
+    if from_version < STATE_SCHEMA_VERSION {
+        let backup = match migrate::backup_pre_migration_state(
+            dir,
+            from_version,
+            STATE_SCHEMA_VERSION,
+            &text,
+            now,
+        ) {
+            Ok(path) => path,
+            Err(err) => {
+                let message = format!("迁移前备份失败：{err}");
+                eprintln!("apilogue: {message}");
+                let notice = migrate::MigrationNotice {
+                    from_version,
+                    to_version: STATE_SCHEMA_VERSION,
+                    status: "failed".into(),
+                    backup_path: None,
+                    notes: Vec::new(),
+                    error: Some(message),
+                    timestamp_ms: now,
+                };
+                migrate::write_migration_notice(dir, &notice);
+                migrate::append_migration_log(dir, &notice);
+                return parse_state_text_for_fallback(&text, dir, &path);
+            }
+        };
+        let mut migrated = parsed_value.clone();
+        let migration = migrate::migrate_state_value(&mut migrated, from_version);
+        let write_result: Result<(Vec<String>, AppStateData), String> = match migration {
+            Ok((to_version, notes)) => {
+                match serde_json::from_value::<AppStateData>(migrated.clone()) {
+                    Ok(state) => match stable_pretty_json(&migrated) {
+                        Ok(bytes) => match atomic_write(&path, bytes.as_bytes()) {
+                            Ok(()) => Ok((notes, state)),
+                            Err(err) => Err(format!("写入迁移结果失败：{err}")),
+                        },
+                        Err(err) => Err(err),
+                    },
+                    Err(err) => Err(format!("迁移后的状态校验失败：{err}")),
+                }
+                .map(|(notes, state)| {
+                    let _ = to_version;
+                    (notes, state)
+                })
+            }
+            Err(err) => Err(err),
+        };
+        match write_result {
+            Ok((notes, state)) => {
+                let notice = migrate::MigrationNotice {
+                    from_version,
+                    to_version: STATE_SCHEMA_VERSION,
+                    status: "migrated".into(),
+                    backup_path: Some(backup.display().to_string()),
+                    notes,
+                    error: None,
+                    timestamp_ms: now,
+                };
+                migrate::write_migration_notice(dir, &notice);
+                migrate::append_migration_log(dir, &notice);
+                return Some(finalize_loaded_state(state, dir));
+            }
+            Err(err) => {
+                // Original file was either untouched or remains valid; fall
+                // back to parsing the original text with serde defaults.
+                let notice = migrate::MigrationNotice {
+                    from_version,
+                    to_version: STATE_SCHEMA_VERSION,
+                    status: "failed".into(),
+                    backup_path: Some(backup.display().to_string()),
+                    notes: Vec::new(),
+                    error: Some(err),
+                    timestamp_ms: now,
+                };
+                migrate::write_migration_notice(dir, &notice);
+                migrate::append_migration_log(dir, &notice);
+                return parse_state_text_for_fallback(&text, dir, &path);
+            }
+        }
+    }
+    match serde_json::from_value::<AppStateData>(parsed_value) {
+        Ok(state) => Some(finalize_loaded_state(state, dir)),
+        Err(err) => {
+            eprintln!(
+                "apilogue: ignoring corrupted state file {}: {err}",
+                path.display()
+            );
             None
         }
     }

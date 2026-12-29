@@ -29,11 +29,14 @@ Apilogue/
 ├── instance-request.json              # 第二实例转发的启动请求（打开文件 / 导入 cURL；主实例读取后立即删除）}
 ├── crash.log                          # 最近一次崩溃的 panic 报告（存在崩溃时才有）
 ├── crash.pending                      # 待提示崩溃标记（启动提示后自动删除）
+├── migration-notice.json              # 一次性数据迁移结果提示（启动后读取并删除）
+├── migration.log                      # 数据迁移历史记录（时间戳 / 版本 / 状态 / 备份路径或错误）
 ├── credentials.key                    # 仅非 Windows 平台：ring AES-256-GCM 凭据密钥（Unix 0600）
 ├── response-preview.<ext>             # 图片响应预览临时文件（png / jpg / gif / webp，按需生成）
 ├── sync-conflict-<unix_ms>.json       # WebDAV 冲突保留副本（保留较新冲突 / 首次同步选择保留双方时写出）
-├── backups/                           # 自动 / 手动备份目录（DATA-05）
-│   └── apilogue-backup-YYYYMMDD-HHMMSS[-N].apilogue
+├── backups/                           # 自动 / 手动备份与迁移前备份目录（DATA-05 / UPD-19）
+│   ├── apilogue-backup-YYYYMMDD-HHMMSS[-N].apilogue
+│   └── state-pre-migration-v1-to-v2-<unix_ms>.json   # 旧版本 state.json 原始备份
 └── git/                               # Git 友好镜像目录（AUTO-04，可关闭）
     ├── collections/
     │   └── <sanitized-id>.json        # 每个集合一个文件（脱敏）
@@ -53,7 +56,10 @@ Apilogue/
 
 | 文件 / 目录 | 写入方与写入时机 | 命名与格式 | 说明 |
 |---|---|---|---|
-| `state.json` | 每次保存（Ctrl+S、发送请求、修改环境 / 设置、切换清理策略等） | 稳定 pretty JSON：2 空格缩进、结构体固定字段顺序、`\n` 换行、单个结尾换行 | 写入前按清理策略裁剪历史 / 快照 / 回收站；凭据字段加密为 `enc:v1:<base64>`；`schema_version` 当前为 `1`，旧字段由 `serde(default)` 兼容 |
+| `state.json` | 每次保存（Ctrl+S、发送请求、修改环境 / 设置、切换清理策略等） | 稳定 pretty JSON：2 空格缩进、结构体固定字段顺序、`\n` 换行、单个结尾换行 | 写入前按清理策略裁剪历史 / 快照 / 回收站；凭据字段加密为 `enc:v1:<base64>`；`schema_version` 当前为 `2`，旧版本启动时自动备份并迁移（见下节），旧字段同时由 `serde(default)` 兼容 |
+| `backups/state-pre-migration-v{from}-to-v{to}-<unix_ms>[-N].json` | 启动加载旧版本 `state.json` 时、迁移之前 | 原始 `state.json` 文本逐字节备份；Unix 毫秒时间戳，同毫秒重复追加 `-2`… | 备份失败则中止迁移并回退旧状态；不会被自动备份保留策略清理 |
+| `migration-notice.json` | 迁移成功 / 失败 / 拒绝未来版本时写入 | `MigrationNotice` JSON（`from_version`、`to_version`、`status`、`backup_path`、`notes`、`error`、`timestamp_ms`） | 启动时由 `take_migration_notice` 读取并立即删除（一次性提示），随后在右上角显示 Info / Error Toast |
+| `migration.log` | 每次迁移 / 失败 / 未来版本拒绝时追加一行 | 文本：`<timestamp_ms> v<from> -> v<to> <migrated|failed|future> <备份路径或错误>` | 仅追加，用于排查历史版本迁移问题 |
 | `draft.json` | 请求编辑器任意输入变更时（`mark_dirty`）写入；显式保存 / 丢弃后删除 | 同上稳定 JSON；`request.auth` 加密 | 只保留最后编辑的请求；下次启动自动恢复并标记未保存 |
 | `layout.json` | 折叠集合 / 文件夹、调整侧栏宽度、切换侧栏页签、窗口移动 / 缩放 / 最大化（约 300ms 防抖）时 | 同上稳定 JSON；含 `window { x, y, width, height, maximized }` | 独立于 `state.json`，拖拽 / 折叠 / 调整窗口不会触发请求保存或清空草稿；窗口离屏时启动会居中到主显示器 |
 | `state.json` 内 `history[].timestamp_ms` / `snapshots[].saved_at_ms` | 发送请求 / 保存快照时写入 Unix 毫秒 | 旧版记录为 `0` | 清理策略按天数清理时不会删除时间戳为 `0` 的旧记录 |
@@ -69,14 +75,28 @@ Apilogue/
 
 - 所有 JSON 文件通过 `atomic_write` 写入：同目录隐藏临时文件 `.<文件名>.tmp` → `fsync` → 原子 rename；写入失败会清理临时文件，不会留下半截 JSON。
 - `state.json` 损坏时应用启动仍可继续（忽略损坏文件并按默认状态启动，不覆盖原文件直到下次保存）。
-- 清理策略（DATA-12）只裁剪 `state.json` 内列表与会话日志；除 `backups/` 自动按保留数量轮转外，不会自动删除 `draft.json` / `layout.json` / `git/` / `crash.log` / `sync-conflict-*.json`。
+- 清理策略（DATA-12）只裁剪 `state.json` 内列表与会话日志；除 `backups/apilogue-backup-*.apilogue` 自动按保留数量轮转外，不会自动删除 `draft.json` / `layout.json` / `git/` / `crash.log` / `sync-conflict-*.json` / `state-pre-migration-*.json`。
+
+### 数据版本迁移（DATA-02 / UPD-19）
+
+`state.json` 的 `schema_version` 当前为 `2`。启动加载时：
+
+1. 原始 `schema_version` 缺失按旧版 `v1` 处理；`v1` 先备份原始文件到 `backups/state-pre-migration-v1-to-v2-<unix_ms>.json`，再执行迁移并原子写回：
+   - 主题别名规范化（`light → daylight`、`dark/空 → midnight`、`system → midnight + follow_system_theme=true`、未知回退 `midnight`）；
+   - 更新通道未知值回退 `stable`；`update.interval_minutes` 钳制 `30–10080`；
+   - `cleanup` / `auto_backup` / `websocket` 设置按 `normalized()` 归一化；网络字符串路径字段去除首尾空白。
+2. 迁移后的 JSON 先校验可反序列化为 `AppStateData` 再写回；写入或校验失败时原 `state.json` 保持不变，回退按旧数据兼容解析并在下次保存时写为 v2，同时通过 Toast 提示失败原因（备份文件保留）。
+3. 若 `schema_version` 高于当前支持版本（如 `99`），应用拒绝加载以避免数据损坏，不修改原文件，并提示错误。
+4. 每次迁移结果写入 `migration.log`；成功 / 失败 / 未来版本的提示在启动时以 Toast 显示一次后删除 `migration-notice.json`。
+5. 注意：`load_state_readonly` 在获取单实例写锁之前仅用于读取引导标记，不触发迁移、不写任何文件；迁移只在持有写锁的实例中执行。
 
 ## 4. 备份方式
 
 1. **配置数据包 `.apilogue`（IO-10 / IO-11）**：导入页「配置数据包」卡片可导出全部或勾选历史 / 凭据，默认剔除字面量凭据与 Secret 变量值；可 Merge / Copy / Replace 导入恢复。
 2. **自动备份（DATA-05）**：数据与备份页开启后，每次保存时若距上次备份超过间隔，就在 `backups/` 写入一份 `.apilogue` 备份并保留最近 `max_files` 份；「立即备份」不受开关与间隔限制。
-3. **Git 友好镜像（AUTO-04）**：开启后 `git/` 下为脱敏、稳定排序的分文件 JSON，可直接纳入仓库版本管理。
-4. **整目录快照**：关闭应用后直接复制整个数据目录（见下节），作为最完整的离线备份。
+3. **迁移前备份（UPD-19）**：旧版本 `state.json` 首次被新版本打开时自动保留原始 `backups/state-pre-migration-v{from}-to-v{to}-<unix_ms>.json`，便于手工回退到旧版本应用。
+4. **Git 友好镜像（AUTO-04）**：开启后 `git/` 下为脱敏、稳定排序的分文件 JSON，可直接纳入仓库版本管理。
+5. **整目录快照**：关闭应用后直接复制整个数据目录（见下节），作为最完整的离线备份。
 
 ## 5. 整目录迁移（直接复制目录即可）
 

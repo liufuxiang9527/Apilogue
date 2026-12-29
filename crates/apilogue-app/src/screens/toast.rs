@@ -52,7 +52,7 @@ pub fn toast_overlay(
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .child(normal(toast.message.clone(), 11.5, t.text_2)),
+                        .child(paragraph(toast.message.clone(), 11.5, t.text_2)),
                 )
                 .child(icon(Ic::Close, t.text_faint, 11.)),
         );

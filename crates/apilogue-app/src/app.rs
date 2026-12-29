@@ -2184,7 +2184,7 @@ impl ApilogueApp {
             _ => View::Main(MainScreen::Workspace),
         };
         let (data_dir, data_dir_mode) = apilogue_storage::default_data_dir_with_mode();
-        let onboarding_completed = apilogue_storage::load_state(&data_dir)
+        let onboarding_completed = apilogue_storage::load_state_readonly(&data_dir)
             .map(|state| state.onboarding_completed)
             .unwrap_or(false);
         // DATA-11: acquire the exclusive write lock for this data directory;
@@ -2202,6 +2202,8 @@ impl ApilogueApp {
         let writable_at_startup = instance_lock.is_some();
         let pending_crash_notice = apilogue_storage::take_crash_notice(&data_dir);
         let saved = apilogue_storage::load_state(&data_dir).unwrap_or_default();
+        // DATA-02 / UPD-19: one-shot migration result notice (backup path / failure).
+        let pending_migration_notice = apilogue_storage::take_migration_notice(&data_dir);
         let saved_layout = apilogue_storage::load_layout(&data_dir);
         let ui_scale = normalize_ui_scale(saved.ui_scale);
         let code_font_size = normalize_code_font_size(saved.code_font_size);
@@ -3868,6 +3870,51 @@ impl ApilogueApp {
         app.update_display_metrics(window, cx);
         if let Some(notice) = pending_crash_notice {
             app.push_toast(ToastTone::Error, notice, cx);
+        }
+        if let Some(notice) = pending_migration_notice {
+            match notice.status.as_str() {
+                "migrated" => {
+                    let backup = notice
+                        .backup_file_name()
+                        .map(|name| format!("，已备份旧数据到 backups/{name}"))
+                        .unwrap_or_default();
+                    let notes = if notice.notes.is_empty() {
+                        String::new()
+                    } else {
+                        format!("（{} 项规范化）", notice.notes.len())
+                    };
+                    app.push_toast(
+                        ToastTone::Info,
+                        format!(
+                            "已完成数据迁移 v{} → v{}{notes}{backup}",
+                            notice.from_version, notice.to_version
+                        ),
+                        cx,
+                    );
+                }
+                "failed" => app.push_toast(
+                    ToastTone::Error,
+                    format!(
+                        "数据迁移失败，已回退到 v{} 旧数据：{}",
+                        notice.from_version,
+                        notice
+                            .error
+                            .unwrap_or_else(|| "未知错误".to_string())
+                    ),
+                    cx,
+                ),
+                "future" => app.push_toast(
+                    ToastTone::Error,
+                    notice.error.unwrap_or_else(|| {
+                        format!(
+                            "数据文件来自更新版本 v{}，已拒绝加载以避免数据损坏",
+                            notice.from_version
+                        )
+                    }),
+                    cx,
+                ),
+                _ => {}
+            }
         }
         if app.instance_lock.is_none() {
             let message = if let Some(holder) = &app.instance_lock_holder {
@@ -26811,6 +26858,10 @@ function FindProxyForURL(url, host) {
             "draft.json",
             "layout.json",
             "instance.lock / instance.json",
+            "migration-notice.json",
+            "migration.log",
+            "backups/state-pre-migration-v{from}-to-v{to}-",
+            "schema_version = 2",
             "credentials.key",
             "backups/apilogue-backup-YYYYMMDD-HHMMSS[-N].apilogue",
             "git/collections/<sanitized-id>.json",
@@ -27706,6 +27757,9 @@ draft.json                              未保存请求草稿（保存后删除�
 layout.json                             侧栏宽度/折叠状态/页签（布局独立落盘）\n\
 instance.lock / instance.json           单实例独占写锁与持有者 PID 元数据\n\
 crash.log / crash.pending               最近崩溃报告与待提示标记\n\
+migration-notice.json                   一次性数据迁移结果提示（读取后删除）\n\
+migration.log                           数据迁移历史记录（版本 / 状态 / 备份路径）\n\
+backups/state-pre-migration-v{{from}}-to-v{{to}}-<unix_ms>.json  旧版本 state.json 原始备份\n\
 credentials.key                         仅非 Windows：AES-256-GCM 凭据密钥\n\
 response-preview.<ext>                  图片响应临时预览（png/jpg/gif/webp）\n\
 sync-conflict-<unix_ms>.json            WebDAV 冲突保留副本\n\
@@ -27715,7 +27769,8 @@ git/environments/<sanitized-id>.json    环境镜像（Secret 值清空）\n\
 git/globals.json / manifest.json / README.md              全局变量、无时间戳清单与说明\n\
 ```\n\n\
 写入约定：UTF-8、`\\n` 换行、2 空格缩进 + 单个结尾换行；所有 JSON 通过同目录 `.临时文件` + fsync + rename 原子写入；凭据加密为 `enc:v1:<base64>`。\n\n\
-备份方式：配置数据包 `.apilogue`（默认剔除凭据）、自动备份 `backups/`（默认含历史、不含凭据，可切换）、Git 友好镜像（单向脱敏）、关闭应用后整目录复制。\n\n\
+数据版本：`state.json` 当前 `schema_version = 2`；启动时旧版本先备份到 `backups/` 再迁移，失败自动回退旧文件并提示；高于当前版本的数据文件拒绝加载且不修改原文件。\n\n\
+备份方式：配置数据包 `.apilogue`（默认剔除凭据）、自动备份 `backups/`（默认含历史、不含凭据，可切换）、迁移前备份、Git 友好镜像（单向脱敏）、关闭应用后整目录复制。\n\n\
 整目录迁移：退出应用后复制整个数据目录到新机器；Windows DPAPI 加密的凭据跨系统无法解密需重新填写；非 Windows 需同时复制 `credentials.key`；可通过「更改数据目录…」、平台默认目录、便携模式（`apilogue.portable` + `data/`）或 `APILOGUE_DATA_DIR` 指向复制目录。\n\n\
 完整说明见仓库文档 `docs/DATA_DIRECTORY.md`。\n",
         data_dir.display()
