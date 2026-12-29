@@ -53,6 +53,22 @@ pub const APP_BUILT_AT_RAW: &str = match option_env!("APILOGUE_BUILT_AT") {
     None => "0",
 };
 
+/// UX-20: pick the file a drop should act on: prefer the first existing
+/// regular file, otherwise fall back to the first dropped path so callers can
+/// surface a readable error.
+pub fn first_dropped_file(paths: &[PathBuf]) -> Option<&PathBuf> {
+    paths
+        .iter()
+        .find(|path| path.is_file())
+        .or_else(|| paths.first())
+}
+
+fn dropped_file_label(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string_lossy().to_string())
+}
+
 /// Update channel preference shown on the About page (UX-16).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UpdateChannel {
@@ -6677,6 +6693,99 @@ impl ApilogueApp {
             });
         })
         .detach();
+    }
+
+    /// UX-20: accept OS file drop on the Import page — fill the path input and
+    /// start parsing/previewing the dropped file (same pipeline as「选择文件…」).
+    pub fn accept_import_drop(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = first_dropped_file(paths) else {
+            return;
+        };
+        let label = dropped_file_label(path);
+        let text = path.to_string_lossy().to_string();
+        self.import_path_input
+            .update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+        self.preview_postman_path(&text, cx);
+        self.push_toast(ToastTone::Info, format!("已拖入文件：{label}"), cx);
+        cx.notify();
+    }
+
+    /// UX-20: accept OS file drop onto a form-data file field row.
+    pub fn drop_file_on_form_row(
+        &mut self,
+        index: usize,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = first_dropped_file(paths) else {
+            return;
+        };
+        let Some(row) = self.form_rows.get(index) else {
+            return;
+        };
+        if !row.is_file {
+            return;
+        }
+        let label = dropped_file_label(path);
+        let text = path.to_string_lossy().to_string();
+        let value = row.value.clone();
+        value.update(cx, |state, cx| state.set_value(text, window, cx));
+        self.body_format_feedback = None;
+        self.mark_dirty(cx);
+        self.push_toast(ToastTone::Info, format!("已拖入文件：{label}"), cx);
+        cx.notify();
+    }
+
+    /// UX-20: accept OS file drop anywhere in the form-data editor. Fills the
+    /// first existing file field, or creates a new file field when none exists.
+    pub fn drop_file_on_form_body(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = first_dropped_file(paths) else {
+            return;
+        };
+        if let Some(index) = self.form_rows.iter().position(|row| row.is_file) {
+            self.drop_file_on_form_row(index, paths, window, cx);
+            return;
+        }
+        let label = dropped_file_label(path);
+        let text = path.to_string_lossy().to_string();
+        let mut fields = self.current_form_fields(cx);
+        fields.push(FormFieldData::new("file", &text, true, true));
+        self.rebuild_form_rows(&fields, window, cx);
+        self.body_format_feedback = None;
+        self.mark_dirty(cx);
+        self.push_toast(ToastTone::Info, format!("已拖入文件：{label}"), cx);
+        cx.notify();
+    }
+
+    /// UX-20: accept OS file drop onto the binary body file path field.
+    pub fn drop_file_on_binary(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = first_dropped_file(paths) else {
+            return;
+        };
+        let label = dropped_file_label(path);
+        let text = path.to_string_lossy().to_string();
+        self.binary_path_input
+            .update(cx, |state, cx| state.set_value(text, window, cx));
+        self.body_format_feedback = None;
+        self.mark_dirty(cx);
+        self.push_toast(ToastTone::Info, format!("已拖入文件：{label}"), cx);
+        cx.notify();
     }
 
     pub fn pick_import_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -19958,7 +20067,7 @@ mod tests {
         curl_request_contains_credentials, parse_script_memory_limit_mb, parse_script_timeout_ms,
         postman_script_compat, redact_sensitive_url, request_variable_names, resolve_runner_next,
         resolve_scope_precedence, runner_script_error, saved_runner_response,
-        template_variable_names, variable_counts, RequestPreview, UpdateChannel, APP_BUILD_NUMBER,
+        template_variable_names, variable_counts, first_dropped_file, RequestPreview, UpdateChannel, APP_BUILD_NUMBER,
         APP_COMMIT, APP_VERSION,
         RunnerAdvance, RunnerVarBaseline, RUNNER_SAVED_BODY_LIMIT, VariableCompletionItem,
         find_replace_matches, find_replace_matches_checked, apply_find_replace,
@@ -24398,6 +24507,29 @@ mod tests {
         assert_eq!(prepared.ca_cert_path.as_deref(), Some("C:\\certs\\ca.pem"));
         assert_eq!(prepared.client_cert_path, None);
         assert_eq!(prepared.client_cert_password, None);
+    }
+
+    #[test]
+    fn dropped_file_picker_prefers_existing_files_and_falls_back() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "apilogue-drop-picker-{}-{stamp}",
+            std::process::id()
+        ));
+        let dir = base.join("folder");
+        let file = base.join("openapi.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, "{}").unwrap();
+        assert_eq!(
+            first_dropped_file(&[dir.clone(), file.clone()]),
+            Some(&file)
+        );
+        assert_eq!(first_dropped_file(&[dir.clone()]), Some(&dir));
+        assert_eq!(first_dropped_file(&[]), None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -24,7 +24,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 .child(bold("导入与迁移", 18., t.text))
                 .child(
                     div().mt(px(4.)).child(normal(
-                        "导入 Postman Collection v2.0 / v2.1 或 OpenAPI 3.x / Swagger 2.0（YAML / JSON）：先解析并预览兼容性，确认后写入本地集合并可随 WebDAV 同步；右侧可导出集合与 .apilogue 数据包",
+                        "导入 Postman Collection v2.0 / v2.1 或 OpenAPI 3.x / Swagger 2.0（YAML / JSON）：先解析并预览兼容性，确认后写入本地集合并可随 WebDAV 同步；支持直接把文件拖入本页解析，右侧可导出集合与 .apilogue 数据包",
                         12.,
                         t.text_muted,
                     )),
@@ -42,13 +42,23 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
         .child(aside(app, &t, cx));
 
     col()
+        .id("import-drop-zone")
         .flex_1()
         .min_h(px(0.))
         .w_full()
         .px(px(22.))
         .pt(px(16.))
         .pb(px(14.))
+        .rounded(px(12.))
+        .border_1()
+        .border_color(t.bg)
         .overflow_hidden()
+        .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+            this.accept_import_drop(paths.paths(), window, cx);
+        }))
+        .drag_over::<ExternalPaths>(move |style, _, _, _| {
+            style.bg(t.accent_soft).border_color(t.accent)
+        })
         .child(head)
         .child(body)
         .into_any_element()
@@ -1060,6 +1070,7 @@ fn dialog_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
         }
     }
 
+    let drop_t = *t;
     card(t)
         .flex_1()
         .min_w(px(0.))
@@ -1099,6 +1110,12 @@ fn dialog_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                    this.accept_import_drop(paths.paths(), window, cx);
+                }))
+                .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                    style.bg(drop_t.accent_soft).border_color(drop_t.accent)
+                })
                 .child(middle),
         )
         .child(footer(app, t, cx))

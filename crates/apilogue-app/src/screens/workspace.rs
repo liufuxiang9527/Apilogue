@@ -26,6 +26,15 @@ use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::*;
 use crate::scale::px;
 use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+/// UX-20: text payload dragged out of the app as a real file (GPUI's external
+/// drag payload supports files), e.g. response body → `response-body.txt`.
+#[derive(Clone)]
+struct DragOutText {
+    text: String,
+    path: PathBuf,
+}
 
 /// Floating ghost shown under the pointer while dragging a request / folder.
 struct DragGhost {
@@ -43,6 +52,35 @@ impl DragGhost {
             pos,
             t: *t,
         }
+    }
+
+    fn label(name: impl Into<String>, pos: Point<Pixels>, t: &Tokens) -> Self {
+        Self {
+            name: name.into(),
+            is_folder: false,
+            pos,
+            t: *t,
+        }
+    }
+}
+
+/// Small tooltip view used by toolbar drag handles.
+struct TextTip {
+    text: String,
+    t: Tokens,
+}
+
+impl Render for TextTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let t = self.t;
+        div()
+            .px(px(8.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .bg(t.panel_3)
+            .border_1()
+            .border_color(t.line_2)
+            .child(normal(self.text.clone(), 10.5, t.text_2))
     }
 }
 
@@ -2573,6 +2611,7 @@ fn form_row(
         return div().into_any_element();
     };
     let mut row_el = row()
+        .id(SharedString::from(format!("form-row-{idx}")))
         .h(px(38.))
         .px(px(10.))
         .gap(px(8.))
@@ -2643,6 +2682,12 @@ fn form_row(
                 .child(icon(Ic::Folder, t.text_muted, 11.))
                 .child(normal("选择", 10.5, t.text_muted)),
         );
+        let drop_t = *t;
+        row_el = row_el
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                this.drop_file_on_form_row(idx, paths.paths(), window, cx);
+            }))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drop_t.accent_soft));
     }
     row_el = row_el.child(
         div()
@@ -2729,7 +2774,7 @@ fn form_body_editor(
     }
     footer = footer.child(div().flex_1()).child(normal(
         if allow_files {
-            "multipart/form-data；Content-Type 与 boundary 发送时自动生成"
+            "multipart/form-data；发送时自动生成 boundary · 文件字段支持直接拖入文件"
         } else {
             "application/x-www-form-urlencoded；发送时按键值对编码"
         },
@@ -2737,7 +2782,9 @@ fn form_body_editor(
         t.text_faint,
     ));
 
+    let drop_t = t;
     div()
+        .id("form-data-drop-zone")
         .flex_1()
         .min_h(px(0.))
         .w_full()
@@ -2748,12 +2795,24 @@ fn form_body_editor(
         .border_color(t.line)
         .rounded(px(10.))
         .overflow_hidden()
+        .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+            if allow_files {
+                this.drop_file_on_form_body(paths.paths(), window, cx);
+            }
+        }))
+        .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drop_t.accent_soft))
         .child(
             div()
                 .id("form-table-scroll")
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
+                .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                    if allow_files {
+                        this.drop_file_on_form_body(paths.paths(), window, cx);
+                    }
+                }))
+                .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(drop_t.accent_soft))
                 .child(rows),
         )
         .child(footer)
@@ -2764,7 +2823,7 @@ fn binary_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueAp
     let t = *t;
     let path = app.binary_path_input.read(cx).value().trim().to_string();
     let hint = if path.is_empty() {
-        "尚未选择文件；发送前请填写或选择文件路径".to_string()
+        "尚未选择文件；发送前请选择文件路径，或把文件直接拖入下方输入区域".to_string()
     } else {
         format!(
             "将以文件原始字节发送；Content-Type 自动推断为 {}",
@@ -2777,7 +2836,12 @@ fn binary_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueAp
         .gap(px(10.))
         .child(
             row()
+                .id("binary-drop-zone")
                 .gap(px(8.))
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                    this.drop_file_on_binary(paths.paths(), window, cx);
+                }))
+                .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(t.accent_soft))
                 .child(
                     row()
                         .flex_1()
@@ -4339,6 +4403,53 @@ fn status_tone(status: u16) -> Tone {
     }
 }
 
+/// UX-20: drag handle that exports the current response text as a real text
+/// file via the OS drag session (can be dropped into Explorer / editors).
+fn drag_out_response_text(app: &ApilogueApp, t: &Tokens) -> AnyElement {
+    let t = *t;
+    let ResponseState::Success(data) = &app.response else {
+        return div()
+            .id("res-drag-text")
+            .rounded(px(7.))
+            .child(icon_btn(Ic::Upload, t.text_faint, 13., 24., t.panel_2))
+            .into_any_element();
+    };
+    let drag = DragOutText {
+        text: data.body_text.clone(),
+        path: std::env::temp_dir()
+            .join("apilogue-drag-out")
+            .join("response-body.txt"),
+    };
+    let ghost_t = t;
+    let tip_t = t;
+    div()
+        .id("res-drag-text")
+        .rounded(px(7.))
+        .cursor_pointer()
+        .tooltip(move |_, cx| {
+            let view = cx.new(|_| TextTip {
+                text: "按住拖动：把响应文本导出为文件，可拖到资源管理器或编辑器".into(),
+                t: tip_t,
+            });
+            view.into()
+        })
+        .on_drag(drag, move |info: &DragOutText, position, _, cx| {
+            if let Some(parent) = info.path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&info.path, info.text.as_bytes());
+            cx.new(|_| DragGhost::label("拖出响应文本", position, &ghost_t))
+        })
+        .external_drag_payload(|info: &DragOutText, _, _| {
+            Some(ExternalDragPayload::Files(FileDragPaths::new([(
+                info.path.clone(),
+                false,
+            )])))
+        })
+        .child(icon_btn(Ic::Upload, t.text_muted, 13., 24., t.panel_2))
+        .into_any_element()
+}
+
 fn response_actions(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let vertical = app.response_view.layout == ResponseLayout::Vertical;
     row()
@@ -4373,6 +4484,7 @@ fn response_actions(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
                 .on_click(cx.listener(|this, _, window, cx| this.save_response_file(window, cx)))
                 .child(icon_btn(Ic::Save, t.text_muted, 13., 24., t.panel_2)),
         )
+        .child(drag_out_response_text(app, t))
         .child(
             div()
                 .id("res-snapshot")

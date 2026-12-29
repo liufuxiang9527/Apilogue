@@ -211,6 +211,11 @@
 
 > 非界面产物（AUTO-01 / AUTO-02 / AUTO-03）：CLI Runner `crates/apilogue-cli` 与 CI 模板 `docs/ci-examples/`（GitHub Actions / GitLab CI）无独立 UI 页面，仅命令行与报告文件；详见 README。
 
+### 03h 拖拽体验（UX-20）
+
+- 文件拖入：导入页主内容区 / 滚动区在 OS 文件拖入时以 `accent_soft` 底色 + `accent` 描边高亮；导入页副标题提示支持把文件拖入本页解析。form-data 编辑区与 binary 输入行同样支持文件拖入（高亮风格一致），文件字段页脚提示「文件字段支持直接拖入文件」。
+- 拖出文本：响应工具栏在保存图标右侧新增 Upload 图标按钮（`res-drag-text`，非成功响应置灰，hover 显示「按住拖动：把响应文本导出为文件，可拖到资源管理器或编辑器」），拖动时跟随指针显示「拖出响应文本」浮标，释放到系统生成 `response-body.txt`。
+
 ### 03g 窗口状态持久化（UX-09）
 
 - 应用窗口默认 1568×968、位于 `(24, 24)`，最小 1360×860；窗口的位置、大小与最大化状态随工作区布局写入 `layout.json`，不改变视觉样式与 token。
