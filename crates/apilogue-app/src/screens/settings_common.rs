@@ -85,6 +85,13 @@ pub fn settings_page(
                     this.go(View::Settings(SettingsTab::Network), cx)
                 })),
         )
+        .child(
+            nav_item(&t, Ic::Terminal, "本地 Mock 服务", active == SettingsTab::Mock, false)
+                .id("nav-mock")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.go(View::Settings(SettingsTab::Mock), cx)
+                })),
+        )
         .child(div().h(px(12.)))
         .child(nav_label(&t, "数据"))
         .child(

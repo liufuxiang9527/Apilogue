@@ -318,6 +318,7 @@ pub(crate) fn protect_state(state: &mut AppStateData, dir: &Path) -> Result<(), 
     protect_value(&mut state.webdav.password, &vault)?;
     protect_value(&mut state.network.proxy_password, &vault)?;
     protect_value(&mut state.network.client_cert_password, &vault)?;
+    protect_value(&mut state.mock.identity_password, &vault)?;
     for env in &mut state.environments {
         for var in &mut env.variables {
             if var.secret {
@@ -371,6 +372,7 @@ pub(crate) fn unprotect_state(state: &mut AppStateData, dir: &Path) {
     unprotect_value(&mut state.webdav.password, &vault);
     unprotect_value(&mut state.network.proxy_password, &vault);
     unprotect_value(&mut state.network.client_cert_password, &vault);
+    unprotect_value(&mut state.mock.identity_password, &vault);
     for env in &mut state.environments {
         for var in &mut env.variables {
             if var.secret {

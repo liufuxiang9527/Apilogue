@@ -290,6 +290,7 @@ version = "0.1.0"
 dependencies = [
  "apilogue-core",
  "apilogue-http",
+ "apilogue-mock",
  "apilogue-script",
  "apilogue-storage",
  "apilogue-sync",
@@ -322,6 +323,14 @@ dependencies = [
  "http",
  "reqwest",
  "zstd",
+]
+
+[[package]]
+name = "apilogue-mock"
+version = "0.1.0"
+dependencies = [
+ "apilogue-core",
+ "native-tls",
 ]
 
 [[package]]

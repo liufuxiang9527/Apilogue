@@ -1,0 +1,9 @@
+[package]
+name = "apilogue-mock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+apilogue-core = { path = "../apilogue-core" }
+native-tls = "0.2"

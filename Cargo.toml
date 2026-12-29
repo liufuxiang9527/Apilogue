@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/apilogue-app",
     "crates/apilogue-core",
+    "crates/apilogue-mock",
     "crates/apilogue-http",
     "crates/apilogue-storage",
     "crates/apilogue-sync",

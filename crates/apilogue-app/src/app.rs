@@ -16,7 +16,8 @@ use apilogue_storage::{
     apply_bundle_with_selection, bundle_from_state, bundle_to_json, enforce_retention,
     parse_bundle_json, AppStateData, AuthData, AutoBackupData, BundleApplySummary, BundleData,
     BundleExportOptions, BundleImportMode, BundleSelection, CleanupPolicyData, CollectionData,
-    CookieData, EnvironmentData, FolderData, FormFieldData, HistoryEntry, NetworkSettingsData,
+    CookieData, EnvironmentData, FolderData, FormFieldData, HistoryEntry, MockRuleData,
+    MockSettingsData, NetworkSettingsData,
     PathVarData, RequestData, RequestDraftData, ResponseExampleData, ResponseLayout,
     ResponseSnapshotData, ResponseViewData, RunnerConfigData, SnapshotResponseData, TrashEntry,
     TrashKind, VariableData, WebDavData, WorkspaceLayoutData, MAX_COOKIES, MAX_HISTORY,
@@ -111,6 +112,7 @@ pub enum SettingsTab {
     WebDav,
     Appearance,
     Network,
+    Mock,
     Data,
     About,
 }
@@ -1795,6 +1797,22 @@ pub struct ApilogueApp {
     pub network_ca_cert_input: Entity<InputState>,
     pub network_client_cert_input: Entity<InputState>,
     pub network_client_cert_pass_input: Entity<InputState>,
+    /// MOCK-02/03/07/08 local Mock Server configuration and runtime state.
+    pub mock: MockSettingsData,
+    pub mock_port_input: Entity<InputState>,
+    pub mock_delay_input: Entity<InputState>,
+    pub mock_identity_input: Entity<InputState>,
+    pub mock_identity_pass_input: Entity<InputState>,
+    pub mock_server: Option<apilogue_mock::MockServer>,
+    pub mock_base_url: String,
+    pub mock_feedback: Option<(bool, String)>,
+    pub mock_selected_rule: Option<String>,
+    pub mock_rule_name_input: Entity<InputState>,
+    pub mock_rule_method_input: Entity<InputState>,
+    pub mock_rule_path_input: Entity<InputState>,
+    pub mock_rule_example_input: Entity<InputState>,
+    pub mock_rule_status_input: Entity<InputState>,
+    pub mock_rule_delay_input: Entity<InputState>,
     /// DATA-12 cleanup / retention policy and editable inputs.
     pub cleanup_policy: CleanupPolicyData,
     pub cleanup_history_max_input: Entity<InputState>,
@@ -1948,6 +1966,7 @@ impl ApilogueApp {
             "import" => View::Main(MainScreen::Import),
             "webdav" => View::Settings(SettingsTab::WebDav),
             "network" => View::Settings(SettingsTab::Network),
+            "mock" => View::Settings(SettingsTab::Mock),
             "data" => View::Settings(SettingsTab::Data),
             "appearance" => View::Settings(SettingsTab::Appearance),
             "about" => View::Settings(SettingsTab::About),
@@ -2766,6 +2785,47 @@ impl ApilogueApp {
                 .placeholder("客户端证书密码（PKCS#12 可选，保存时加密）")
         });
 
+        // MOCK-02/03/07/08 local Mock Server inputs.
+        let saved_mock = saved.mock.normalized();
+        let mock = saved_mock.clone();
+        let mock_port_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_mock.port.to_string())
+                .placeholder("18080")
+        });
+        let mock_delay_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_mock.default_delay_ms.to_string())
+                .placeholder("默认延迟毫秒，例如 0")
+        });
+        let mock_identity_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_mock.identity_path.clone())
+                .placeholder("PKCS#12 服务器证书（启用 HTTPS 时必填）")
+        });
+        let mock_identity_pass_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_mock.identity_password.clone())
+                .placeholder("PKCS#12 密码（可选，保存时加密）")
+        });
+        let mock_rule_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("规则名称（留空使用请求名称）")
+        });
+        let mock_rule_method_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("方法覆盖（留空使用请求方法）")
+        });
+        let mock_rule_path_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("路径覆盖，例如 /v1/users/:id（留空自动从请求 URL 推导）")
+        });
+        let mock_rule_example_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("示例名（留空使用最新示例；也可填完整或部分名称）")
+        });
+        let mock_rule_status_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("状态码覆盖（留空/0 使用示例状态码）")
+        });
+        let mock_rule_delay_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("延迟毫秒（0 使用全局默认延迟）")
+        });
         // DATA-12 storage cleanup policy inputs.
         let saved_cleanup = saved.cleanup.normalized();
         let cleanup_policy = saved_cleanup.clone();
@@ -2819,6 +2879,24 @@ impl ApilogueApp {
         });
 
         let mut form_subs = Vec::new();
+        for input in [
+            &mock_rule_name_input,
+            &mock_rule_method_input,
+            &mock_rule_path_input,
+            &mock_rule_example_input,
+            &mock_rule_status_input,
+            &mock_rule_delay_input,
+        ] {
+            form_subs.push(cx.subscribe_in(
+                input,
+                window,
+                |_this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ));
+        }
         let auth_completion_inputs: Vec<(Entity<InputState>, CompletionTarget)> = vec![
             (auth_token_input.clone(), CompletionTarget::AuthToken),
             (auth_user_input.clone(), CompletionTarget::AuthUser),
@@ -2902,6 +2980,10 @@ impl ApilogueApp {
             &network_ca_cert_input,
             &network_client_cert_input,
             &network_client_cert_pass_input,
+            &mock_port_input,
+            &mock_delay_input,
+            &mock_identity_input,
+            &mock_identity_pass_input,
             &cleanup_history_max_input,
             &cleanup_snapshot_max_input,
             &cleanup_trash_max_input,
@@ -3266,6 +3348,21 @@ impl ApilogueApp {
             network_ca_cert_input,
             network_client_cert_input,
             network_client_cert_pass_input,
+            mock,
+            mock_port_input,
+            mock_delay_input,
+            mock_identity_input,
+            mock_identity_pass_input,
+            mock_server: None,
+            mock_base_url: String::new(),
+            mock_feedback: None,
+            mock_selected_rule: None,
+            mock_rule_name_input,
+            mock_rule_method_input,
+            mock_rule_path_input,
+            mock_rule_example_input,
+            mock_rule_status_input,
+            mock_rule_delay_input,
             cleanup_policy,
             cleanup_history_max_input,
             cleanup_snapshot_max_input,
@@ -8621,6 +8718,529 @@ impl ApilogueApp {
         );
     }
 
+    /* ----------------------------- local Mock Server (MOCK-02/03/07/08) ----------------------------- */
+
+    /// Parse the Mock configuration inputs while keeping flags / rules.
+    pub fn mock_setting(&self, cx: &App) -> (MockSettingsData, Vec<String>) {
+        let mut warnings = Vec::new();
+        let raw_port = self.mock_port_input.read(cx).value().trim().to_string();
+        let (port, warning) = parse_cleanup_limit(&raw_port, 1, 65_535, 18080, "Mock 服务端口");
+        warnings.extend(warning);
+        let raw_delay = self.mock_delay_input.read(cx).value().trim().to_string();
+        let (delay_ms, warning) =
+            parse_cleanup_limit(&raw_delay, 0, 60_000, 0, "Mock 默认延迟（毫秒）");
+        warnings.extend(warning);
+        (
+            MockSettingsData {
+                port: port as u16,
+                auto_port: self.mock.auto_port,
+                cors_enabled: self.mock.cors_enabled,
+                default_delay_ms: delay_ms,
+                environment_id: self.mock.environment_id.clone(),
+                https_enabled: self.mock.https_enabled,
+                identity_path: self
+                    .mock_identity_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string(),
+                identity_password: self
+                    .mock_identity_pass_input
+                    .read(cx)
+                    .value()
+                    .to_string(),
+                rules: self.mock.rules.clone(),
+            }
+            .normalized(),
+            warnings,
+        )
+    }
+
+    pub fn toggle_mock_auto_port(&mut self, cx: &mut Context<Self>) {
+        self.mock.auto_port = !self.mock.auto_port;
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_mock_cors(&mut self, cx: &mut Context<Self>) {
+        self.mock.cors_enabled = !self.mock.cors_enabled;
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_mock_https(&mut self, cx: &mut Context<Self>) {
+        self.mock.https_enabled = !self.mock.https_enabled;
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Empty id / `"active"` means follow the active environment at start.
+    pub fn set_mock_environment(&mut self, environment_id: &str, cx: &mut Context<Self>) {
+        self.mock.environment_id = environment_id.to_string();
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn pick_mock_identity_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择 Mock HTTPS 服务器证书（PKCS#12）".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let text = path.to_string_lossy().to_string();
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.mock_identity_input
+                        .update(cx, |state, cx| state.set_value(text, window, cx));
+                    this.persist(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn load_mock_rule_into_form(
+        &mut self,
+        rule_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rule) = self.mock.rules.iter().find(|r| r.id == rule_id).cloned() else {
+            return;
+        };
+        self.mock_selected_rule = Some(rule.id.clone());
+        self.mock_rule_name_input
+            .update(cx, |s, cx| s.set_value(rule.name.clone(), window, cx));
+        self.mock_rule_method_input
+            .update(cx, |s, cx| s.set_value(rule.method.clone(), window, cx));
+        self.mock_rule_path_input
+            .update(cx, |s, cx| s.set_value(rule.path.clone(), window, cx));
+        self.mock_rule_example_input
+            .update(cx, |s, cx| s.set_value(rule.example_name.clone(), window, cx));
+        self.mock_rule_status_input
+            .update(cx, |s, cx| s.set_value(if rule.status == 0 { String::new() } else { rule.status.to_string() }, window, cx));
+        self.mock_rule_delay_input
+            .update(cx, |s, cx| s.set_value(if rule.delay_ms == 0 { String::new() } else { rule.delay_ms.to_string() }, window, cx));
+        cx.notify();
+    }
+
+    pub fn select_mock_rule(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_mock_rule_into_form(id, window, cx);
+    }
+
+    /// Add rules for every request that has saved response examples and no rule
+    /// yet (MOCK-02): request name as rule name, empty overrides = derived.
+    pub fn add_mock_rules_from_examples(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut added: Vec<MockRuleData> = Vec::new();
+        for collection in &self.collections {
+            for request in &collection.requests {
+                if request.examples.is_empty() {
+                    continue;
+                }
+                let exists = self.mock.rules.iter().any(|rule| {
+                    rule.collection_id == collection.id && rule.request_id == request.id
+                });
+                if exists {
+                    continue;
+                }
+                added.push(MockRuleData {
+                    id: new_id("mock-rule"),
+                    name: request.name.clone(),
+                    collection_id: collection.id.clone(),
+                    request_id: request.id.clone(),
+                    example_name: String::new(),
+                    method: String::new(),
+                    path: String::new(),
+                    status: 0,
+                    delay_ms: 0,
+                    enabled: true,
+                });
+            }
+        }
+        if added.is_empty() {
+            self.mock_feedback = Some((
+                true,
+                "没有新的响应示例可生成规则（可先在响应工具栏保存响应示例，或已有规则已覆盖全部示例请求）".into(),
+            ));
+            self.push_toast(ToastTone::Info, "没有可新增的 Mock 规则", cx);
+            cx.notify();
+            return;
+        }
+        let count = added.len();
+        let first_id = added[0].id.clone();
+        self.mock.rules.extend(added);
+        self.persist(cx);
+        self.load_mock_rule_into_form(&first_id, window, cx);
+        self.mock_feedback = Some((
+            true,
+            format!("已从响应示例添加 {count} 条 Mock 规则；可继续调整示例名 / 方法 / 路径 / 状态码 / 延迟"),
+        ));
+        self.push_toast(ToastTone::Success, format!("已添加 {count} 条 Mock 规则"), cx);
+        cx.notify();
+    }
+
+    pub fn toggle_mock_rule(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(rule) = self.mock.rules.iter_mut().find(|r| r.id == id) {
+            rule.enabled = !rule.enabled;
+            self.persist(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn delete_mock_rule(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.mock.rules.len();
+        self.mock.rules.retain(|rule| rule.id != id);
+        if before == self.mock.rules.len() {
+            return;
+        }
+        if self.mock_selected_rule.as_deref() == Some(id) {
+            self.mock_selected_rule = None;
+            for input in [
+                &self.mock_rule_name_input,
+                &self.mock_rule_method_input,
+                &self.mock_rule_path_input,
+                &self.mock_rule_example_input,
+                &self.mock_rule_status_input,
+                &self.mock_rule_delay_input,
+            ] {
+                input.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+            }
+        }
+        self.mock_feedback = Some((true, "已删除 Mock 规则（重新启动服务后生效）".into()));
+        self.persist(cx);
+        self.push_toast(ToastTone::Info, "已删除 Mock 规则", cx);
+        cx.notify();
+    }
+
+    pub fn save_mock_rule(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.mock_selected_rule.clone() else {
+            self.mock_feedback = Some((false, "请先在左侧选择一条 Mock 规则".into()));
+            self.push_toast(ToastTone::Error, "请先选择 Mock 规则", cx);
+            cx.notify();
+            return;
+        };
+        let status_raw = self.mock_rule_status_input.read(cx).value().trim().to_string();
+        let status = if status_raw.is_empty() || status_raw == "0" {
+            0u16
+        } else {
+            match status_raw.parse::<u16>() {
+                Ok(value) if (100..=599).contains(&value) => value,
+                _ => {
+                    self.mock_feedback = Some((false, format!("状态码覆盖无效：`{status_raw}`（需为 100–599 或留空）")));
+                    self.push_toast(ToastTone::Error, "Mock 规则状态码无效", cx);
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        let delay_raw = self.mock_rule_delay_input.read(cx).value().trim().to_string();
+        let delay_ms = if delay_raw.is_empty() {
+            0u32
+        } else {
+            match delay_raw.parse::<u32>() {
+                Ok(value) if value <= 60_000 => value,
+                _ => {
+                    self.mock_feedback = Some((false, format!("延迟无效：`{delay_raw}`（需为 0–60000 毫秒或留空）")));
+                    self.push_toast(ToastTone::Error, "Mock 规则延迟无效", cx);
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        let name = self.mock_rule_name_input.read(cx).value().trim().to_string();
+        let method = self
+            .mock_rule_method_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_uppercase();
+        let path = self.mock_rule_path_input.read(cx).value().trim().to_string();
+        let example_name = self
+            .mock_rule_example_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if let Some(rule) = self.mock.rules.iter_mut().find(|r| r.id == id) {
+            if !name.is_empty() {
+                rule.name = name;
+            }
+            rule.method = method;
+            rule.path = path;
+            rule.example_name = example_name;
+            rule.status = status;
+            rule.delay_ms = delay_ms;
+        }
+        let label = self
+            .mock
+            .rules
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.name.clone())
+            .unwrap_or_default();
+        self.mock_feedback = Some((
+            true,
+            format!("已保存 Mock 规则「{label}」（服务运行中时需重新启动生效）"),
+        ));
+        self.persist(cx);
+        self.push_toast(ToastTone::Success, "已保存 Mock 规则", cx);
+        cx.notify();
+    }
+
+    /// Enabled globals + selected environment variables for Mock templates.
+    fn mock_variables(&self, cx: &App) -> BTreeMap<String, String> {
+        let mut vars = BTreeMap::new();
+        let globals: Vec<VariableData> = if self.viewing_global {
+            self.current_env_variables(cx)
+        } else {
+            self.globals.clone()
+        };
+        for var in globals {
+            if var.enabled && !var.key.trim().is_empty() {
+                vars.insert(var.key.trim().to_string(), var.value);
+            }
+        }
+        let selected = if self.mock.environment_id.trim().is_empty() {
+            self.active_environment.as_str()
+        } else {
+            self.mock.environment_id.trim()
+        };
+        let env_vars: Vec<VariableData> = if !self.viewing_global
+            && selected == self.active_environment
+        {
+            self.current_env_variables(cx)
+        } else {
+            self.environments
+                .iter()
+                .find(|env| env.id == selected)
+                .map(|env| env.variables.clone())
+                .unwrap_or_default()
+        };
+        for var in env_vars {
+            if var.enabled && !var.key.trim().is_empty() {
+                vars.insert(var.key.trim().to_string(), var.value);
+            }
+        }
+        vars
+    }
+
+    /// Build server routes from enabled rules + saved response examples.
+    /// Returns routes plus skipped-rule warnings (missing request / example).
+    fn build_mock_routes(&self, cx: &App) -> (Vec<apilogue_mock::MockRoute>, Vec<String>) {
+        let vars = self.mock_variables(cx);
+        let mut routes = Vec::new();
+        let mut warnings = Vec::new();
+        for rule in &self.mock.rules {
+            if !rule.enabled {
+                continue;
+            }
+            let label = if rule.name.trim().is_empty() {
+                rule.id.clone()
+            } else {
+                rule.name.clone()
+            };
+            let Some(request) = self
+                .collections
+                .iter()
+                .find(|c| c.id == rule.collection_id)
+                .and_then(|c| c.requests.iter().find(|r| r.id == rule.request_id))
+            else {
+                warnings.push(format!("规则「{label}」引用的请求已不存在，已跳过"));
+                continue;
+            };
+            let Some(example) = find_example_for_rule(&request.examples, &rule.example_name)
+                .cloned()
+            else {
+                warnings.push(format!(
+                    "规则「{label}」未找到示例「{}」，已跳过",
+                    rule.example_name.trim()
+                ));
+                continue;
+            };
+            let method = if rule.method.trim().is_empty() {
+                request.method.trim().to_ascii_uppercase()
+            } else {
+                rule.method.trim().to_ascii_uppercase()
+            };
+            let path = if rule.path.trim().is_empty() {
+                derive_mock_path(&request.url, &vars)
+            } else {
+                rule.path.trim().to_string()
+            };
+            let mut route_vars = vars.clone();
+            for path_var in &request.path_vars {
+                if !path_var.name.trim().is_empty() {
+                    let resolved =
+                        apilogue_core::resolve_template(path_var.value.trim(), &vars).text;
+                    if !resolved.is_empty() {
+                        route_vars.insert(path_var.name.trim().to_string(), resolved);
+                    }
+                }
+            }
+            let mut headers: Vec<(String, String)> = example
+                .headers
+                .iter()
+                .filter(|(name, _)| {
+                    !matches!(
+                        name.trim().to_ascii_lowercase().as_str(),
+                        "content-length" | "connection" | "transfer-encoding" | "keep-alive"
+                    )
+                })
+                .cloned()
+                .collect();
+            if !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            {
+                headers.push(("Content-Type".into(), "application/json; charset=utf-8".into()));
+            }
+            let status = if rule.status != 0 {
+                rule.status
+            } else {
+                example.status.max(100)
+            };
+            let delay_ms = if rule.delay_ms > 0 {
+                rule.delay_ms as u64
+            } else {
+                self.mock.default_delay_ms as u64
+            };
+            routes.push(apilogue_mock::MockRoute {
+                id: rule.id.clone(),
+                name: if rule.name.trim().is_empty() {
+                    request.name.clone()
+                } else {
+                    rule.name.clone()
+                },
+                method,
+                path,
+                status,
+                headers,
+                body: example.body_text.clone(),
+                delay_ms,
+                variables: route_vars,
+            });
+        }
+        (routes, warnings)
+    }
+
+    pub fn start_mock_server(&mut self, cx: &mut Context<Self>) {
+        if self.mock_server.is_some() {
+            self.mock_feedback = Some((true, "Mock 服务已在运行中".into()));
+            cx.notify();
+            return;
+        }
+        let (settings, mut warnings) = self.mock_setting(cx);
+        self.mock = settings.clone();
+        let (routes, route_warnings) = self.build_mock_routes(cx);
+        warnings.extend(route_warnings);
+        let tls = if settings.https_enabled {
+            let path = self
+                .mock_identity_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            if path.is_empty() {
+                self.mock_feedback = Some((
+                    false,
+                    "已启用 HTTPS，但未选择 PKCS#12 服务器证书（.p12 / .pfx）".into(),
+                ));
+                self.push_toast(ToastTone::Error, "Mock HTTPS 证书未配置", cx);
+                cx.notify();
+                return;
+            }
+            Some(apilogue_mock::MockTlsConfig {
+                p12_path: path,
+                password: self.mock_identity_pass_input.read(cx).value().to_string(),
+            })
+        } else {
+            None
+        };
+        let config = apilogue_mock::MockServerConfig {
+            port: settings.port,
+            auto_port: settings.auto_port,
+            cors_enabled: settings.cors_enabled,
+            routes: routes.clone(),
+            tls,
+        };
+        match apilogue_mock::MockServer::start(config) {
+            Ok(server) => {
+                self.mock_base_url = server.base_url();
+                let port = server.local_addr().port();
+                let skipped = if warnings.is_empty() {
+                    String::new()
+                } else {
+                    format!("；已跳过：{}", warnings.join("；"))
+                };
+                let message = format!(
+                    "Mock 服务已启动：{}（{} 条路由，监听 127.0.0.1:{}{}）{skipped}",
+                    self.mock_base_url,
+                    routes.len(),
+                    port,
+                    if settings.cors_enabled {
+                        "，CORS 开启"
+                    } else {
+                        "，CORS 关闭"
+                    }
+                );
+                self.mock_server = Some(server);
+                self.mock_feedback = Some((true, message));
+                self.persist(cx);
+                self.push_toast(ToastTone::Success, "Mock 服务已启动", cx);
+            }
+            Err(err) => {
+                self.mock_feedback = Some((false, format!("Mock 服务启动失败：{err}")));
+                self.push_toast(ToastTone::Error, "Mock 服务启动失败", cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn stop_mock_server(&mut self, cx: &mut Context<Self>) {
+        if let Some(server) = self.mock_server.take() {
+            server.shutdown();
+            self.mock_base_url.clear();
+            self.mock_feedback = Some((true, "Mock 服务已停止".into()));
+            self.push_toast(ToastTone::Info, "Mock 服务已停止", cx);
+        } else {
+            self.mock_feedback = Some((true, "当前没有运行中的 Mock 服务".into()));
+        }
+        cx.notify();
+    }
+
+    pub fn clear_mock_logs(&mut self, cx: &mut Context<Self>) {
+        if let Some(server) = &self.mock_server {
+            server.clear_logs();
+        }
+        cx.notify();
+    }
+
+    pub fn refresh_mock_logs(&mut self, cx: &mut Context<Self>) {
+        // Logs are pulled directly from the running server during render;
+        // this just triggers a repaint.
+        cx.notify();
+    }
+
     /// DATA-13: copy a Markdown summary of the data directory layout / backup
     /// rules to the clipboard.
     pub fn copy_data_directory_structure(&mut self, cx: &mut Context<Self>) {
@@ -11720,6 +12340,8 @@ impl ApilogueApp {
         self.cleanup_policy = cleanup_policy.clone();
         let (auto_backup, _) = self.auto_backup_setting(cx);
         self.auto_backup = auto_backup.clone();
+        let (mock_settings, _) = self.mock_setting(cx);
+        self.mock = mock_settings.clone();
         let mut environments = self.environments.clone();
         let mut globals = self.globals.clone();
         if self.viewing_global {
@@ -11800,6 +12422,7 @@ impl ApilogueApp {
             auto_backup,
             git_friendly_store: self.git_friendly_store,
             history_redact_sensitive: self.history_redact_sensitive,
+            mock: self.mock.clone(),
         }
     }
 
@@ -14343,6 +14966,20 @@ impl ApilogueApp {
                     ))
                     .child(sync_chip());
             }
+            View::Settings(SettingsTab::Mock) => {
+                let running = self.mock_server.is_some();
+                right = right
+                    .child(self.status_item(
+                        Some(Ic::Terminal),
+                        if running {
+                            format!("Mock 运行中 · {}", self.mock_base_url)
+                        } else {
+                            "Mock 服务未运行".to_string()
+                        },
+                        if running { t.ok_text } else { faint },
+                    ))
+                    .child(sync_chip());
+            }
             View::Settings(SettingsTab::Appearance | SettingsTab::About) => {
                 right = right
                     .child(self.status_item(
@@ -14395,6 +15032,7 @@ impl ApilogueApp {
             View::Main(MainScreen::Import) => screens::import::render(self, &t, cx),
             View::Settings(SettingsTab::WebDav) => screens::webdav::render(self, &t, cx),
             View::Settings(SettingsTab::Network) => screens::network::render(self, &t, cx),
+            View::Settings(SettingsTab::Mock) => screens::mock::render(self, &t, cx),
             View::Settings(SettingsTab::Data) => screens::data::render(self, &t, cx),
             View::Settings(SettingsTab::Appearance) => screens::appearance::render(self, &t, cx),
             View::Settings(SettingsTab::About) => screens::about::render(self, &t, cx),
@@ -23594,6 +24232,61 @@ mod tests {
     }
 
     #[test]
+    fn mock_route_path_derivation_and_example_lookup_handle_overrides() {
+        use super::{derive_mock_path, find_example_for_rule};
+        use apilogue_storage::ResponseExampleData;
+        use std::collections::BTreeMap;
+
+        let mut vars = BTreeMap::new();
+        vars.insert("base_url".into(), "https://api.example.com".into());
+        vars.insert("api_version".into(), "v2".into());
+        assert_eq!(
+            derive_mock_path("{{base_url}}/{{api_version}}/users/:id?active=1", &vars),
+            "/v2/users/:id"
+        );
+        assert_eq!(
+            derive_mock_path("https://api.example.com/v2/orders#frag", &vars),
+            "/v2/orders"
+        );
+        assert_eq!(derive_mock_path("{{base_url}}", &vars), "/");
+        assert_eq!(derive_mock_path("relative/path", &vars), "/relative/path");
+        assert_eq!(
+            derive_mock_path("{{base_url}}/v1/{{tenant}}/items", &vars),
+            "/v1/:tenant/items"
+        );
+
+        let example = |name: &str, status: u16| ResponseExampleData {
+            id: name.into(),
+            name: name.into(),
+            status,
+            status_text: "OK".into(),
+            headers: Vec::new(),
+            body_text: "{}".into(),
+            body_clipped: false,
+            elapsed_ms: 1,
+            saved_at: String::new(),
+        };
+        let examples = vec![
+            example("示例 2 · 200 OK", 200),
+            example("示例 1 · 404 Not Found", 404),
+        ];
+        assert_eq!(
+            find_example_for_rule(&examples, "").map(|e| e.status),
+            Some(200)
+        );
+        assert_eq!(
+            find_example_for_rule(&examples, "示例 1 · 404 Not Found").map(|e| e.status),
+            Some(404)
+        );
+        assert_eq!(
+            find_example_for_rule(&examples, "404").map(|e| e.status),
+            Some(404)
+        );
+        assert!(find_example_for_rule(&examples, "missing").is_none());
+        assert!(find_example_for_rule(&[], "").is_none());
+    }
+
+    #[test]
     fn data_directory_structure_markdown_lists_files_and_migration_rules() {
         use super::data_directory_structure_markdown;
         let text =
@@ -24259,6 +24952,62 @@ pub fn parse_cleanup_limit(
 
 /// Maximum response-body characters stored in one saved example (MOCK-01).
 pub const RESPONSE_EXAMPLE_BODY_LIMIT: usize = 20_000;
+
+/// MOCK-02/03: derive a Mock route path pattern from a request URL template.
+/// Variables are resolved when possible, scheme + host stripped, query/fragment
+/// dropped, and still-unresolved `{{name}}` segments become `:name` params.
+pub fn derive_mock_path(url: &str, vars: &BTreeMap<String, String>) -> String {
+    let resolved = apilogue_core::resolve_template(url.trim(), vars).text;
+    let mut text = resolved.trim();
+    if let Some(scheme_pos) = text.find("://") {
+        let after = &text[scheme_pos + 3..];
+        if let Some(slash) = after.find(['/', '?', '#']) {
+            text = &after[slash..];
+        } else {
+            return "/".to_string();
+        }
+    }
+    let end = text.find(['?', '#']).unwrap_or(text.len());
+    let mut path = text[..end].trim().to_string();
+    if path.is_empty() {
+        return "/".to_string();
+    }
+    if !path.starts_with('/') {
+        path.insert(0, '/');
+    }
+    while let Some(start) = path.find("{{") {
+        let Some(end_rel) = path[start..].find("}}") else {
+            break;
+        };
+        let name = path[start + 2..start + end_rel].trim().to_string();
+        let placeholder = if name.is_empty() {
+            "*".to_string()
+        } else {
+            format!(":{}", name.trim_start_matches('$'))
+        };
+        path.replace_range(start..start + end_rel + 2, &placeholder);
+    }
+    path
+}
+
+/// MOCK-02/03: pick the example a rule refers to. Empty name = newest example;
+/// otherwise exact name match first, then case-insensitive substring match.
+pub fn find_example_for_rule<'a>(
+    examples: &'a [ResponseExampleData],
+    example_name: &str,
+) -> Option<&'a ResponseExampleData> {
+    let name = example_name.trim();
+    if name.is_empty() {
+        return examples.first();
+    }
+    if let Some(exact) = examples.iter().find(|example| example.name == name) {
+        return Some(exact);
+    }
+    let lower = name.to_ascii_lowercase();
+    examples
+        .iter()
+        .find(|example| example.name.to_ascii_lowercase().contains(&lower))
+}
 
 /// DATA-13: Markdown summary of the data directory layout, naming and backup
 /// rules (mirrors `docs/DATA_DIRECTORY.md`, copied from the Data & Backup page).

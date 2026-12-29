@@ -209,6 +209,13 @@
 - 右列：**当前生效配置**卡（键值行：代理模式 / 全局代理 / 绕过列表 / TLS 校验 / 自定义 CA / 客户端证书（带密码标记），以及本机不同步说明）与 **规则与限制**卡（5 条 Info 图标规则说明，含自定义证书）。状态栏在 Network 页显示 Wifi 图标 +「TLS 校验开启 / 已关闭」（关闭时 `warn_text`）与 WebDAV 同步状态。
 - 取色全部来自 `Tokens`（`accent_soft / accent_line / ok_soft / warn_soft / danger_soft / panel_2 / panel` 等），不使用硬编码颜色。
 
+### 03d 本地 Mock 服务（深色 / 亮色 token）
+
+- 设置侧栏「应用」分组新增「本地 Mock 服务」（`nav-mock`，Terminal 图标，激活态为 `sel` 底 + 左侧 2px 薄荷绿条）；页头标题「本地 Mock 服务」+ 说明 + 右上状态胶囊（已停止 Neutral / 运行中 Ok，含 `http://127.0.0.1:端口`）。
+- 左列 `mock-main-scroll` 可滚动：**Mock 服务**卡（状态条：停止时 `panel_2` + Info，运行时 `ok_soft` + `accent_line` + Terminal；端口 120px / 默认延迟 170px 等宽输入 + 自动换端口 / CORS 两个 Secondary/Soft 切换按钮；Mock 环境 chips（跟随当前激活环境 + 各环境名）；「可选 HTTPS（PKCS#12 服务器证书）」开关条（开启时 `accent_soft` + `accent_line`），展开证书路径输入 + Secondary Folder「选择文件…」+ 密码输入；Primary Play「启动服务」或 DangerSoft Close「停止服务」+ 路由统计提示；绿/红反馈条）；**Mock 规则**卡（标题右侧 `N / M 启用 · MOCK-03`；说明段落 + Secondary Plus「从响应示例添加规则」；空态提示卡；规则列表 `mock-rules-scroll` max 230px：每行 `panel_2`/选中 `accent_soft` + `accent_line`，左侧复选框 `mock-rule-toggle-{idx}`、中间名称 + 方法 tag + 等宽路径 + 次行请求/示例/状态/延迟摘要、右侧 Trash 删除；选中行下方分隔线 + 两行编辑表单：规则名称 / 方法覆盖 / 路径覆盖，示例名 / 状态码覆盖 / 延迟 / Primary Check「保存规则」；底部小字提示需重启生效）。
+- 右列 360px：**运行概览**卡（键值行：状态 / 监听地址 127.0.0.1（仅本机）/ 端口（未运行时显示自动 +1..+20 或报错提示）/ 路由 / 环境 / 传输与 CORS / 默认延迟 + 本机不同步说明）；**请求日志**卡（`flex_1` 撑满剩余高度，头部 Clock 图标 +「请求日志」+ Ghost「刷新」「清空」小按钮；`mock-logs-scroll` 可滚动，空态引导；每条日志 `panel_2` 卡片：方法 + 单行路径（ellipsis）+ 状态码（2xx `ok_text` / 4xx `warn_text` / 5xx `danger_text`）+ 耗时 ms，次行 `note · 路由名` 或未匹配警告文案）。
+- 状态栏 Mock 页显示 Terminal 图标 +「Mock 服务未运行」或「Mock 运行中 · URL」（`ok_text`）与 WebDAV 同步状态。
+
 ### 03c 数据与备份（深色 / 亮色 token）
 
 - 设置侧栏「数据与备份」激活（`nav-data`，Database 图标高亮 + 左侧 2px 薄荷绿标）；页面标题「数据与备份」+ 说明 + 右上「数据仅存本机」Ok 胶囊。

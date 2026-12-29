@@ -411,6 +411,96 @@ impl NetworkSettingsData {
     }
 }
 
+/// One local Mock Server routing rule (MOCK-02 / MOCK-03).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MockRuleData {
+    pub id: String,
+    pub name: String,
+    pub collection_id: String,
+    pub request_id: String,
+    /// Example name to serve; empty = newest example of the request.
+    pub example_name: String,
+    /// Method override; empty = the request method.
+    pub method: String,
+    /// Path pattern override (e.g. `/v1/users/:id`); empty = derived from URL.
+    pub path: String,
+    /// Status override; 0 = the example's status code.
+    pub status: u16,
+    /// Per-rule delay; 0 = use the global default delay.
+    pub delay_ms: u32,
+    pub enabled: bool,
+}
+
+impl Default for MockRuleData {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            collection_id: String::new(),
+            request_id: String::new(),
+            example_name: String::new(),
+            method: String::new(),
+            path: String::new(),
+            status: 0,
+            delay_ms: 0,
+            enabled: true,
+        }
+    }
+}
+
+/// Local Mock Server configuration + routing rules (MOCK-02 / MOCK-03 / MOCK-07
+/// / MOCK-08). Stored locally in `state.json`, never synced.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MockSettingsData {
+    pub port: u16,
+    pub auto_port: bool,
+    pub cors_enabled: bool,
+    pub default_delay_ms: u32,
+    /// Environment id used for template variables; empty = active environment.
+    pub environment_id: String,
+    pub https_enabled: bool,
+    /// PKCS#12 identity path for optional HTTPS.
+    pub identity_path: String,
+    /// PKCS#12 password (encrypted at rest by `secrets::protect_state`).
+    pub identity_password: String,
+    pub rules: Vec<MockRuleData>,
+}
+
+impl Default for MockSettingsData {
+    fn default() -> Self {
+        Self {
+            port: 18080,
+            auto_port: true,
+            cors_enabled: true,
+            default_delay_ms: 0,
+            environment_id: String::new(),
+            https_enabled: false,
+            identity_path: String::new(),
+            identity_password: String::new(),
+            rules: Vec::new(),
+        }
+    }
+}
+
+impl MockSettingsData {
+    /// Clamp numeric fields to valid ranges.
+    pub fn normalized(&self) -> Self {
+        let mut next = self.clone();
+        next.port = next.port.clamp(1, 65_535);
+        next.default_delay_ms = next.default_delay_ms.min(60_000);
+        next.rules.truncate(200);
+        for rule in &mut next.rules {
+            rule.delay_ms = rule.delay_ms.min(60_000);
+            if rule.status != 0 {
+                rule.status = rule.status.clamp(100, 599);
+            }
+        }
+        next
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AuthData {
@@ -704,6 +794,8 @@ pub struct AppStateData {
     /// SEC-08: omit request bodies from history snapshots when the request
     /// carries sensitive headers (default true; local only).
     pub history_redact_sensitive: bool,
+    /// MOCK-02/03/07/08 local Mock Server settings and routing rules.
+    pub mock: MockSettingsData,
 }
 
 impl Default for AppStateData {
@@ -751,6 +843,7 @@ impl Default for AppStateData {
             auto_backup: AutoBackupData::default(),
             git_friendly_store: false,
             history_redact_sensitive: true,
+            mock: MockSettingsData::default(),
         }
     }
 }
@@ -2155,6 +2248,74 @@ mod tests {
         assert_eq!(loaded.network.ca_cert_path, "C:\\certs\\corp-ca.pem");
         assert_eq!(loaded.network.client_cert_path, "C:\\certs\\client.p12");
         assert_eq!(loaded.network.client_cert_password, "network-client-cert-secret");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mock_settings_roundtrip_encrypts_identity_password_and_normalizes() {
+        let defaults = MockSettingsData::default();
+        assert_eq!(defaults.port, 18080);
+        assert!(defaults.auto_port && defaults.cors_enabled);
+        assert!(!defaults.https_enabled);
+        assert!(defaults.rules.is_empty());
+        assert_eq!(defaults.environment_id, "");
+
+        let normalized = MockSettingsData {
+            port: 0,
+            default_delay_ms: 99_999,
+            identity_password: "mock-identity-secret".into(),
+            rules: vec![MockRuleData {
+                id: "r1".into(),
+                name: "Users".into(),
+                collection_id: "col".into(),
+                request_id: "req".into(),
+                example_name: "示例 1".into(),
+                method: "GET".into(),
+                path: "/v1/users/:id".into(),
+                status: 42,
+                delay_ms: 99_999,
+                enabled: true,
+            }],
+            ..MockSettingsData::default()
+        };
+        assert_eq!(normalized.normalized().port, 1);
+        assert_eq!(normalized.normalized().default_delay_ms, 60_000);
+        assert_eq!(normalized.normalized().rules[0].status, 100);
+        assert_eq!(normalized.normalized().rules[0].delay_ms, 60_000);
+
+        let dir = temp_dir("mock-settings");
+        let mut state = sample_state();
+        state.mock = MockSettingsData {
+            port: 18123,
+            auto_port: false,
+            cors_enabled: false,
+            default_delay_ms: 250,
+            environment_id: "dev".into(),
+            https_enabled: true,
+            identity_path: "C:\\mock\\server.p12".into(),
+            identity_password: "mock-identity-secret".into(),
+            rules: vec![MockRuleData {
+                id: "mock-rule-1".into(),
+                name: "用户详情".into(),
+                collection_id: "col-users".into(),
+                request_id: "req-users-detail".into(),
+                example_name: "示例 1 · 200 OK".into(),
+                method: "GET".into(),
+                path: "/v1/users/:id".into(),
+                status: 201,
+                delay_ms: 120,
+                enabled: true,
+            }],
+        };
+        save_state(&dir, &state).unwrap();
+        let raw = fs::read_to_string(dir.join(STATE_FILE)).unwrap();
+        assert!(!raw.contains("mock-identity-secret"));
+        let loaded = load_state(&dir).unwrap();
+        assert_eq!(loaded.mock, state.mock);
+        assert_eq!(loaded.mock.port, 18123);
+        assert_eq!(loaded.mock.rules.len(), 1);
+        assert_eq!(loaded.mock.rules[0].path, "/v1/users/:id");
+        assert_eq!(loaded.mock.identity_password, "mock-identity-secret");
         let _ = fs::remove_dir_all(&dir);
     }
 

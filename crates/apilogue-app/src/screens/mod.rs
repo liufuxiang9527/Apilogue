@@ -10,6 +10,7 @@ pub mod environment;
 pub mod examples;
 pub mod find_replace;
 pub mod import;
+pub mod mock;
 pub mod network;
 pub mod runner;
 pub mod search;
