@@ -1,0 +1,50 @@
+# Apilogue CLI Runner · GitHub Actions 模板（AUTO-03）
+#
+# 使用方式：
+# 1. 把本文件复制到仓库的 `.github/workflows/apilogue-api-tests.yml`。
+# 2. 在仓库中准备 `ci-data/state.json`（推荐：从 Apilogue 导出/复制的本地 state.json，
+#    凭据使用 `{{变量}}` 占位而不是明文；不要把含真实 Token/密码/Secret 的 state.json 提交到仓库）。
+# 3. 如使用数据文件，放在 `ci-data/users.csv`（UTF-8 或 GBK 均可，亦可使用 JSON 数组）。
+# 4. 在仓库 Settings → Secrets and variables → Actions 中按需配置受保护环境变量；
+#    CLI 读取的是 state.json 内定义的环境变量，若需在 CI 注入真实凭据，可在 step 中用脚本
+#    把 Secret 写入临时 state.json，或用受保护的私有仓库保存 ci-data。
+#
+# 退出码：0 = 全部通过；1 = 存在失败请求/断言；2 = 用法或配置错误。
+name: Apilogue API Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  api-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build CLI Runner
+        run: cargo build --release -p apilogue-cli
+
+      - name: Run Apilogue collection
+        run: |
+          mkdir -p artifacts
+          ./target/release/apilogue-cli run \
+            --data-dir ./ci-data \
+            --collection "用户服务" \
+            --environment "预发布环境" \
+            --data ./ci-data/users.csv \
+            --retries 1 \
+            --delay-ms 0 \
+            --report-json artifacts/apilogue-runner-report.json \
+            --report-junit artifacts/apilogue-runner-junit.xml
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: apilogue-runner-reports
+          path: artifacts/

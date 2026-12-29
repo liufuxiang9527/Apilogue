@@ -1,0 +1,17 @@
+[package]
+name = "apilogue-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "apilogue-cli"
+path = "src/main.rs"
+
+[dependencies]
+apilogue-core = { path = "../apilogue-core" }
+apilogue-http = { path = "../apilogue-http" }
+apilogue-script = { path = "../apilogue-script" }
+apilogue-storage = { path = "../apilogue-storage" }
+base64 = "0.22"
+serde_json = "1"

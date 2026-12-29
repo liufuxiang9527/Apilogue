@@ -303,6 +303,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "apilogue-cli"
+version = "0.1.0"
+dependencies = [
+ "apilogue-core",
+ "apilogue-http",
+ "apilogue-script",
+ "apilogue-storage",
+ "base64 0.22.1",
+ "serde_json",
+]
+
+[[package]]
 name = "apilogue-core"
 version = "0.1.0"
 dependencies = [
