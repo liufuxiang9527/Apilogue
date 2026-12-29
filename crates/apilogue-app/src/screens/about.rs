@@ -1,13 +1,14 @@
 //! 设置 · 关于 Apilogue（版本、构建信息、更新通道与第三方开源许可，UX-16）
 
 use crate::app::{
-    ApilogueApp, SettingsTab, UpdateChannel, APP_BRANCH, APP_BUILD_NUMBER, APP_BUILT_AT_RAW,
-    APP_COMMIT, APP_VERSION,
+    format_backup_stamp, ApilogueApp, SettingsTab, UpdateChannel, APP_BRANCH, APP_BUILD_NUMBER,
+    APP_BUILT_AT_RAW, APP_COMMIT, APP_VERSION,
 };
 use crate::icons::{icon, Ic};
 use crate::screens::settings_common::{page_head, settings_page};
 use crate::theme::Tokens;
 use crate::ui::*;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::*;
 use crate::scale::px;
 
@@ -157,6 +158,30 @@ fn build_card(t: &Tokens) -> AnyElement {
         .into_any_element()
 }
 
+fn update_input(entity: &Entity<InputState>, t: &Tokens, mono_font: bool) -> Div {
+    let input = Input::new(entity)
+        .appearance(false)
+        .bordered(false)
+        .focus_bordered(false)
+        .h(px(30.))
+        .w_full()
+        .text_size(px(12.))
+        .text_color(t.text);
+    let input = if mono_font {
+        input.font_family(mono_family())
+    } else {
+        input
+    };
+    row()
+        .h(px(32.))
+        .px(px(10.))
+        .rounded(px(8.))
+        .bg(t.input)
+        .border_1()
+        .border_color(t.line)
+        .child(input)
+}
+
 fn update_channel_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let mut chips = row().flex_none().flex_wrap().gap(px(8.));
     for channel in UpdateChannel::ALL {
@@ -185,7 +210,18 @@ fn update_channel_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueA
         };
         chips = chips.child(chip);
     }
-    card(t)
+
+    let settings = app.update_settings_snapshot(cx);
+    let auto = app.update_auto_check;
+    let last_check = if app.update_last_check_ms > 0 {
+        format!("{} UTC", format_backup_stamp(app.update_last_check_ms))
+    } else {
+        "尚未检查".to_string()
+    };
+    let effective_url = app.update_manifest_url(cx);
+    let custom_manifest = app.update_manifest_is_custom(cx);
+
+    let mut card_el = card(t)
         .flex_none()
         .px(px(16.))
         .py(px(14.))
@@ -194,14 +230,15 @@ fn update_channel_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueA
             row()
                 .gap(px(7.))
                 .child(icon(Ic::Download, t.text_muted, 13.))
-                .child(semibold("更新通道", 12.5, t.text))
+                .child(semibold("更新通道与更新源", 12.5, t.text))
                 .child(div().flex_1())
-                .child(button(t, BtnKind::Primary, Some(Ic::Refresh), "检查更新", 30., true)
-                    .id("about-check-update")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_update = true;
-                        cx.notify();
-                    }))),
+                .child(
+                    button(t, BtnKind::Primary, Some(Ic::Refresh), "检查更新", 30., true)
+                        .id("about-check-update")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.check_for_update(true, cx);
+                        })),
+                ),
         )
         .child(
             normal(
@@ -214,9 +251,185 @@ fn update_channel_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueA
                 t.text_muted,
             ),
         )
-        .child(chips)
+        .child(chips);
+
+    if let Some((ok, msg)) = &app.update_feedback {
+        let (ic, fg, bg) = if *ok {
+            (Ic::Check, t.ok_text, t.ok_soft)
+        } else {
+            (Ic::Alert, t.danger_text, t.danger_soft)
+        };
+        card_el = card_el.child(
+            row()
+                .items_start()
+                .gap(px(6.))
+                .p(px(8.))
+                .rounded(px(7.))
+                .bg(bg)
+                .child(icon(ic, fg, 11.))
+                .child(div().flex_1().min_w(px(0.)).child(paragraph(msg.clone(), 10.5, fg))),
+        );
+    }
+
+    card_el = card_el
+        .child(div().w_full().h(px(1.)).bg(t.line))
+        .child(
+            row()
+                .id("about-update-auto-toggle")
+                .items_start()
+                .gap(px(9.))
+                .p(px(9.))
+                .rounded(px(9.))
+                .bg(if auto { t.accent_soft } else { t.panel_2 })
+                .border_1()
+                .border_color(if auto { t.accent_line } else { t.line })
+                .cursor_pointer()
+                .hover(move |s| s.border_color(t.accent_line))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_update_auto_check(cx)))
+                .child(checkbox_box(auto, t))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(3.))
+                        .child(semibold(
+                            if auto {
+                                "自动检查更新（已开启）"
+                            } else {
+                                "自动检查更新（已关闭）"
+                            },
+                            11.5,
+                            if auto { t.accent_text } else { t.text },
+                        ))
+                        .child(paragraph(
+                            "默认开启：启动后首次检查，并按间隔定时检查；关闭后仍可手动检查，「稍后」仅本次不再提示。",
+                            10.,
+                            t.text_muted,
+                        )),
+                )
+                .child(
+                    mono(
+                        format!("{} 分钟", settings.interval_minutes),
+                        11.,
+                        if auto { t.accent_text } else { t.text_faint },
+                        FontWeight::MEDIUM,
+                    ),
+                ),
+        )
+        .child(
+            row()
+                .items_start()
+                .gap(px(10.))
+                .child(
+                    col()
+                        .flex_none()
+                        .w(px(110.))
+                        .gap(px(4.))
+                        .child(normal("检查间隔（分钟）", 10.5, t.text_faint))
+                        .child(update_input(&app.update_interval_input, t, true)),
+                )
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(4.))
+                        .child(normal("自定义清单 URL（UPD-01，留空使用通道默认 GitHub Releases）", 10.5, t.text_faint))
+                        .child(update_input(&app.update_manifest_input, t, true)),
+                ),
+        )
+        .child(
+            row()
+                .items_start()
+                .gap(px(10.))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(4.))
+                        .child(normal("下载镜像源（可选，替换安装包下载来源的 域名/前缀）", 10.5, t.text_faint))
+                        .child(update_input(&app.update_mirror_input, t, true)),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_w(px(0.))
+                .gap(px(4.))
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .child(icon(Ic::Link, t.text_faint, 11.))
+                        .child(normal("当前生效清单 URL", 10.5, t.text_faint)),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .p(px(7.))
+                        .rounded(px(7.))
+                        .bg(t.bg_2)
+                        .border_1()
+                        .border_color(t.line)
+                        .child(
+                            paragraph(effective_url, 10.5, t.text_2)
+                                .font_family(mono_family())
+                                .line_height(relative(1.45)),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .child(tag(t, t.text_muted, t.panel_2, format!("状态：{}", app.update_phase.status_label())))
+                .child(tag(t, t.text_muted, t.panel_2, format!("最近检查：{last_check}")))
+                .child(tag(
+                    t,
+                    t.text_muted,
+                    t.panel_2,
+                    if custom_manifest { "清单：自定义" } else { "清单：通道默认" },
+                ))
+                .child(tag(
+                    t,
+                    t.text_muted,
+                    t.panel_2,
+                    if settings.mirror_url.is_empty() { "镜像：未配置" } else { "镜像：已配置" },
+                )),
+        );
+    if !app.update_skipped_version.is_empty() {
+        card_el = card_el.child(
+            row()
+                .items_center()
+                .gap(px(8.))
+                .p(px(8.))
+                .rounded(px(8.))
+                .bg(t.warn_soft)
+                .border_1()
+                .border_color(t.warn)
+                .child(icon(Ic::Info, t.warn_text, 12.))
+                .child(
+                    div().flex_1().min_w(px(0.)).child(normal(
+                        format!(
+                            "已跳过版本 v{}：不再自动提醒，后续新版本仍会提示。",
+                            app.update_skipped_version
+                        ),
+                        11.,
+                        t.warn_text,
+                    )),
+                )
+                .child(
+                    button(t, BtnKind::Secondary, None, "清除跳过", 26., true)
+                        .id("about-update-clear-skip")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.clear_skipped_update_version(cx)
+                        })),
+                ),
+        );
+    }
+    card_el
         .child(normal(
-            "更新检查为手动入口：点击「检查更新」打开在线更新弹窗（当前构建演示本地更新体验，不执行后台下载）。",
+            "更新请求遵循全局代理 / PAC / TLS 校验与自定义 CA 设置；仅允许 HTTPS（本机回环地址用于本地 Mock 验证）。下载后强制校验 SHA-256 与 Ed25519 签名，失败会删除临时文件。",
             10.5,
             t.text_faint,
         ))

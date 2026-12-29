@@ -26,6 +26,7 @@ actions!(
         MenuOpenData,
         MenuOpenAppearance,
         MenuOpenAbout,
+        MenuCheckUpdate,
         MenuQuit,
     ]
 );
@@ -93,6 +94,7 @@ pub enum MenuCommand {
     OpenData,
     OpenAppearance,
     OpenAbout,
+    CheckUpdate,
     Quit,
 }
 
@@ -134,6 +136,7 @@ pub fn register_global_menu_handlers(cx: &mut App) {
     register!(MenuOpenData, MenuCommand::OpenData);
     register!(MenuOpenAppearance, MenuCommand::OpenAppearance);
     register!(MenuOpenAbout, MenuCommand::OpenAbout);
+    register!(MenuCheckUpdate, MenuCommand::CheckUpdate);
     register!(MenuQuit, MenuCommand::Quit);
 }
 
@@ -143,6 +146,7 @@ pub fn menus() -> Vec<Menu> {
     vec![
         Menu::new("Apilogue").items([
             MenuItem::action("关于 Apilogue", MenuOpenAbout),
+            MenuItem::action("检查更新…", MenuCheckUpdate),
             MenuItem::separator(),
             MenuItem::action("外观与语言", MenuOpenAppearance),
             MenuItem::separator(),

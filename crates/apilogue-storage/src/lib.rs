@@ -415,6 +415,50 @@ impl NetworkSettingsData {
     }
 }
 
+/// M16 online update preferences (UPD-01 / UPD-02 / UPD-03 / UPD-11).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct UpdateSettingsData {
+    /// Startup / periodic automatic check (default on).
+    pub auto_check: bool,
+    /// Check interval in minutes (clamped to 30–10080, default 360 = 6h).
+    pub interval_minutes: u32,
+    /// Custom manifest URL; empty uses the channel's default GitHub Releases URL.
+    pub manifest_url: String,
+    /// Optional mirror base URL replacing the download origin.
+    pub mirror_url: String,
+    /// Skipped SemVer (no prompts for this version; newer releases still notify).
+    pub skipped_version: String,
+    /// Unix ms timestamp of the last automatic check attempt.
+    pub last_check_ms: u64,
+}
+
+impl Default for UpdateSettingsData {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            interval_minutes: 360,
+            manifest_url: String::new(),
+            mirror_url: String::new(),
+            skipped_version: String::new(),
+            last_check_ms: 0,
+        }
+    }
+}
+
+impl UpdateSettingsData {
+    pub fn normalized(self) -> Self {
+        Self {
+            auto_check: self.auto_check,
+            interval_minutes: self.interval_minutes.clamp(30, 10_080),
+            manifest_url: self.manifest_url.trim().to_string(),
+            mirror_url: self.mirror_url.trim().to_string(),
+            skipped_version: self.skipped_version.trim().trim_start_matches(['v', 'V']).to_string(),
+            last_check_ms: self.last_check_ms,
+        }
+    }
+}
+
 /// One local Mock Server routing rule (MOCK-02 / MOCK-03).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -790,6 +834,8 @@ pub struct AppStateData {
     pub runner_stop_on_script_error: bool,
     /// Update channel preference (`stable` / `beta` / `nightly`, UX-16).
     pub update_channel: String,
+    /// M16 online update settings (default auto-check on, 6h interval).
+    pub update: UpdateSettingsData,
     /// DATA-12 storage cleanup policy (limits / retention days / log caps).
     pub cleanup: CleanupPolicyData,
     /// DATA-05 automatic local backup snapshots (`.apilogue` files).
@@ -857,6 +903,7 @@ impl Default for AppStateData {
             scripts_enabled: true,
             runner_stop_on_script_error: false,
             update_channel: "stable".into(),
+            update: UpdateSettingsData::default(),
             cleanup: CleanupPolicyData::default(),
             auto_backup: AutoBackupData::default(),
             git_friendly_store: false,
@@ -1805,6 +1852,19 @@ mod tests {
         assert_eq!(AppStateData::default().ui_scale, 100);
         assert_eq!(AppStateData::default().code_font_size, 13);
         assert_eq!(AppStateData::default().mono_font, "consolas");
+        assert!(AppStateData::default().update.auto_check);
+        assert_eq!(AppStateData::default().update.interval_minutes, 360);
+        assert_eq!(UpdateSettingsData { interval_minutes: 1, ..Default::default() }.normalized().interval_minutes, 30);
+        assert_eq!(UpdateSettingsData { interval_minutes: 99999, ..Default::default() }.normalized().interval_minutes, 10_080);
+        assert_eq!(UpdateSettingsData { skipped_version: " v0.7.0 ".into(), ..Default::default() }.normalized().skipped_version, "0.7.0");
+        state.update = UpdateSettingsData {
+            auto_check: false,
+            interval_minutes: 120,
+            manifest_url: "https://updates.example/latest.json".into(),
+            mirror_url: "https://mirror.example/app/".into(),
+            skipped_version: "0.7.0".into(),
+            last_check_ms: 1_700_000_000_000,
+        };
         state.history_redact_sensitive = false;
         state.onboarding_completed = true;
         state.ui_scale = 125;
@@ -1821,6 +1881,7 @@ mod tests {
         assert_eq!(loaded.ui_scale, 125);
         assert_eq!(loaded.code_font_size, 15);
         assert_eq!(loaded.mono_font, "cascadia_code");
+        assert_eq!(loaded.update, state.update);
         assert_eq!(loaded.history.len(), 1);
         assert_eq!(loaded.history[0].status, Some(201));
         let snapshot = loaded.history[0].request.as_ref().expect("history request snapshot");

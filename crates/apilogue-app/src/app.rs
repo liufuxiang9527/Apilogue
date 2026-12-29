@@ -1,4 +1,4 @@
-//! Application state + shared chrome (titlebar, status bar, overlay host).
+﻿//! Application state + shared chrome (titlebar, status bar, overlay host).
 
 use crate::fonts::MonoFont;
 use crate::icons::{icon, Ic};
@@ -22,7 +22,8 @@ use apilogue_storage::{
     MockSettingsData, NetworkSettingsData,
     PathVarData, RequestData, RequestDraftData, ResponseExampleData, ResponseLayout,
     ResponseSnapshotData, ResponseViewData, RunnerConfigData, SnapshotResponseData, TrashEntry,
-    TrashKind, VariableData, WebDavData, WorkspaceLayoutData, MAX_COOKIES, MAX_HISTORY,
+    TrashKind, UpdateSettingsData, VariableData, WebDavData, WorkspaceLayoutData, MAX_COOKIES,
+    MAX_HISTORY,
     MAX_RESPONSE_EXAMPLES, MAX_SNAPSHOTS, MAX_TRASH,
 };
 use base64::Engine as _;
@@ -124,6 +125,102 @@ impl UpdateChannel {
             "beta" => UpdateChannel::Beta,
             "nightly" => UpdateChannel::Nightly,
             _ => UpdateChannel::Stable,
+        }
+    }
+}
+
+/// M16 online update UI / async state (session only).
+#[derive(Clone, Debug)]
+pub enum UpdatePhase {
+    Idle,
+    Checking,
+    /// Update available; `skipped` is true when this version was skipped
+    /// previously and the modal was opened manually.
+    Available {
+        manifest: apilogue_update::ReleaseManifest,
+        skipped: bool,
+    },
+    Skipped {
+        manifest: apilogue_update::ReleaseManifest,
+    },
+    UpToDate {
+        current: String,
+        latest: String,
+    },
+    Downloading {
+        manifest: apilogue_update::ReleaseManifest,
+        downloaded: u64,
+        total: Option<u64>,
+        speed_bps: u64,
+        started: std::time::Instant,
+        dest: PathBuf,
+    },
+    Downloaded {
+        manifest: apilogue_update::ReleaseManifest,
+        path: PathBuf,
+        bytes: u64,
+        sha256: String,
+    },
+    Error {
+        message: String,
+        manifest: Option<apilogue_update::ReleaseManifest>,
+    },
+}
+
+impl UpdatePhase {
+    pub fn is_busy(&self) -> bool {
+        matches!(self, UpdatePhase::Checking | UpdatePhase::Downloading { .. })
+    }
+
+    pub fn manifest(&self) -> Option<&apilogue_update::ReleaseManifest> {
+        match self {
+            UpdatePhase::Available { manifest, .. }
+            | UpdatePhase::Skipped { manifest }
+            | UpdatePhase::Downloading { manifest, .. }
+            | UpdatePhase::Downloaded { manifest, .. } => Some(manifest),
+            UpdatePhase::Error { manifest, .. } => manifest.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn status_label(&self) -> &'static str {
+        match self {
+            UpdatePhase::Idle => "尚未检查更新",
+            UpdatePhase::Checking => "正在检查更新…",
+            UpdatePhase::Available { .. } => "发现新版本",
+            UpdatePhase::Skipped { .. } => "已跳过此版本",
+            UpdatePhase::UpToDate { .. } => "已是最新版本",
+            UpdatePhase::Downloading { .. } => "正在下载并校验更新包…",
+            UpdatePhase::Downloaded { .. } => "更新包已下载并校验通过",
+            UpdatePhase::Error { .. } => "更新检查 / 下载失败",
+        }
+    }
+
+    /// Whether the status bar should advertise a pending update.
+    pub fn has_pending_update(&self) -> bool {
+        match self {
+            UpdatePhase::Available { skipped, .. } => !*skipped,
+            UpdatePhase::Downloading { .. } | UpdatePhase::Downloaded { .. } => true,
+            _ => false,
+        }
+    }
+}
+
+/// Shared progress atomics for a background update download.
+pub struct UpdateDownloadControl {
+    pub cancel: AtomicBool,
+    pub downloaded: AtomicU64,
+    pub total: AtomicU64,
+    pub finished: AtomicBool,
+}
+
+impl UpdateDownloadControl {
+    fn new() -> Self {
+        Self {
+            cancel: AtomicBool::new(false),
+            downloaded: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+            finished: AtomicBool::new(false),
         }
     }
 }
@@ -712,6 +809,7 @@ pub enum SearchAction {
     OpenCurlImport,
     NewCollection,
     FindReplace,
+    CheckUpdate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1793,6 +1891,19 @@ pub struct ApilogueApp {
     pub http_version: RequestHttpVersion,
     /// Selected update channel on the About page (UX-16).
     pub update_channel: UpdateChannel,
+    /// M16 online update settings (auto check / interval / manifest / mirror).
+    pub update_auto_check: bool,
+    pub update_interval_input: Entity<InputState>,
+    pub update_manifest_input: Entity<InputState>,
+    pub update_mirror_input: Entity<InputState>,
+    pub update_last_check_ms: u64,
+    pub update_skipped_version: String,
+    /// Session-only update check / download state.
+    pub update_phase: UpdatePhase,
+    pub update_feedback: Option<(bool, String)>,
+    update_check_generation: u64,
+    update_download_generation: u64,
+    update_download_control: Option<Arc<UpdateDownloadControl>>,
     /// AUTO-04: keep a Git-friendly mirror under `<data_dir>/git/` on persist.
     pub git_friendly_store: bool,
     /// Last Git-friendly mirror write result (session only).
@@ -2869,6 +2980,23 @@ impl ApilogueApp {
                 .default_value(saved_network.client_cert_password.clone())
                 .placeholder("客户端证书密码（PKCS#12 可选，保存时加密）")
         });
+        // M16 online update inputs.
+        let saved_update = saved.update.normalized();
+        let update_interval_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_update.interval_minutes.to_string())
+                .placeholder("自动检查间隔（分钟，30–10080）")
+        });
+        let update_manifest_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_update.manifest_url.clone())
+                .placeholder("自定义 latest.json 地址（留空使用当前通道默认 GitHub Releases）")
+        });
+        let update_mirror_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_update.mirror_url.clone())
+                .placeholder("下载镜像源前缀（例如 https://mirror.example/apilogue）")
+        });
 
         // MOCK-02/03/07/08 local Mock Server inputs.
         let saved_mock = saved.mock.normalized();
@@ -3066,6 +3194,9 @@ impl ApilogueApp {
             &network_ca_cert_input,
             &network_client_cert_input,
             &network_client_cert_pass_input,
+            &update_interval_input,
+            &update_manifest_input,
+            &update_mirror_input,
             &mock_port_input,
             &mock_delay_input,
             &mock_identity_input,
@@ -3426,6 +3557,17 @@ impl ApilogueApp {
             proxy_input,
             http_version: saved_http_version,
             update_channel: UpdateChannel::from_id(&saved.update_channel),
+            update_auto_check: saved_update.auto_check,
+            update_interval_input,
+            update_manifest_input,
+            update_mirror_input,
+            update_last_check_ms: saved_update.last_check_ms,
+            update_skipped_version: saved_update.skipped_version.clone(),
+            update_phase: UpdatePhase::Idle,
+            update_feedback: None,
+            update_check_generation: 0,
+            update_download_generation: 0,
+            update_download_control: None,
             git_friendly_store: saved.git_friendly_store,
             git_store_feedback: None,
             script_timeout_ms: saved.script_timeout_ms.clamp(50, 600_000),
@@ -3636,6 +3778,14 @@ impl ApilogueApp {
                         break;
                     }
                 }
+                let alive = this
+                    .update_in(cx, |this, _window, cx| {
+                        this.maybe_auto_check_update(cx);
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
             }
         })
         .detach();
@@ -3679,6 +3829,10 @@ impl ApilogueApp {
                 self.go(View::Settings(SettingsTab::Appearance), cx)
             }
             MenuCommand::OpenAbout => self.go(View::Settings(SettingsTab::About), cx),
+            MenuCommand::CheckUpdate => {
+                self.go(View::Settings(SettingsTab::About), cx);
+                self.check_for_update(true, cx);
+            }
             MenuCommand::Quit => cx.quit(),
         }
         cx.notify();
@@ -7922,6 +8076,10 @@ impl ApilogueApp {
             SearchAction::FindReplace => {
                 self.go(View::Main(MainScreen::Workspace), cx);
                 self.open_find_replace(window, cx);
+            }
+            SearchAction::CheckUpdate => {
+                self.go(View::Settings(SettingsTab::About), cx);
+                self.check_for_update(true, cx);
             }
         }
         cx.notify();
@@ -12965,6 +13123,7 @@ impl ApilogueApp {
             scripts_enabled: self.scripts_enabled,
             runner_stop_on_script_error: self.runner_stop_on_script_error,
             update_channel: self.update_channel.id().to_string(),
+            update: self.update_settings_snapshot(cx),
             cleanup: cleanup_policy,
             auto_backup,
             git_friendly_store: self.git_friendly_store,
@@ -15397,6 +15556,11 @@ impl ApilogueApp {
             return;
         }
         self.update_channel = channel;
+        // Switching channel invalidates any manifest checked for the old channel.
+        if !self.update_phase.is_busy() {
+            self.update_phase = UpdatePhase::Idle;
+            self.update_feedback = None;
+        }
         self.persist(cx);
         self.push_toast(
             ToastTone::Info,
@@ -15404,6 +15568,574 @@ impl ApilogueApp {
             cx,
         );
         cx.notify();
+    }
+
+    /* ----------------------------- online update (M16) ----------------------------- */
+
+    /// Snapshot of the M16 update settings from the editable About inputs.
+    pub fn update_settings_snapshot(&self, cx: &App) -> UpdateSettingsData {
+        let raw_interval = self.update_interval_input.read(cx).value();
+        let (interval_minutes, _) = parse_cleanup_limit(
+            &raw_interval,
+            30,
+            10_080,
+            360,
+            "更新检查间隔（分钟）",
+        );
+        UpdateSettingsData {
+            auto_check: self.update_auto_check,
+            interval_minutes,
+            manifest_url: self
+                .update_manifest_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
+            mirror_url: self
+                .update_mirror_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
+            skipped_version: self.update_skipped_version.clone(),
+            last_check_ms: self.update_last_check_ms,
+        }
+        .normalized()
+    }
+
+    /// Persist only the update settings (UPD-15) without touching the request
+    /// editor, unsaved draft or history.
+    fn persist_update_fields(&mut self, cx: &App) {
+        if self.instance_lock.is_none() {
+            return;
+        }
+        let update = self.update_settings_snapshot(cx);
+        if let Some(mut state) = apilogue_storage::load_state(&self.data_dir) {
+            state.update = update;
+            state.update_channel = self.update_channel.id().to_string();
+            if let Err(err) = apilogue_storage::save_state(&self.data_dir, &state) {
+                eprintln!("apilogue: failed to save update settings: {err}");
+            }
+        }
+    }
+
+    pub fn toggle_update_auto_check(&mut self, cx: &mut Context<Self>) {
+        self.update_auto_check = !self.update_auto_check;
+        let settings = self.update_settings_snapshot(cx);
+        self.persist_update_fields(cx);
+        if self.update_auto_check {
+            self.push_toast(
+                ToastTone::Info,
+                format!(
+                    "已开启自动检查更新（每 {} 分钟，启动时首次检查）",
+                    settings.interval_minutes
+                ),
+                cx,
+            );
+        } else {
+            self.push_toast(ToastTone::Info, "已关闭自动检查更新（仍可手动检查）", cx);
+        }
+        cx.notify();
+    }
+
+    pub fn clear_skipped_update_version(&mut self, cx: &mut Context<Self>) {
+        if self.update_skipped_version.is_empty() {
+            return;
+        }
+        self.update_skipped_version.clear();
+        if matches!(self.update_phase, UpdatePhase::Skipped { .. }) {
+            self.update_phase = UpdatePhase::Idle;
+        }
+        self.persist_update_fields(cx);
+        self.push_toast(ToastTone::Info, "已清除跳过版本，下次检查会重新提示", cx);
+        cx.notify();
+    }
+
+    /// Effective manifest URL for the selected channel (custom overrides default).
+    pub fn update_manifest_url(&self, cx: &App) -> String {
+        let custom = self
+            .update_manifest_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if custom.is_empty() {
+            apilogue_update::default_manifest_url(self.update_channel.id())
+        } else {
+            custom
+        }
+    }
+
+    pub fn update_manifest_is_custom(&self, cx: &App) -> bool {
+        !self
+            .update_manifest_input
+            .read(cx)
+            .value()
+            .trim()
+            .is_empty()
+    }
+
+    /// UPD-01: derive the update network settings from the global proxy / PAC /
+    /// TLS / custom CA configuration for a specific update URL.
+    fn update_net_config(&self, cx: &App, url: &str) -> apilogue_update::UpdateNetConfig {
+        let network = self.network_config(cx);
+        let mut direct = false;
+        let mut proxy = None;
+        if apilogue_http::url_bypasses_proxy(url, network_proxy_bypass(&network).as_deref()) {
+            direct = true;
+        } else if network.uses_custom_proxy() {
+            if let Ok(Some(value)) = build_global_proxy_url(&network) {
+                proxy = Some(value);
+            }
+        } else if let Ok(Some(script)) = resolve_pac_script(&network) {
+            if let Ok(raw) = apilogue_script::evaluate_pac_script(&script, url) {
+                if let Ok(decision) = apilogue_http::parse_pac_result(&raw) {
+                    match decision {
+                        apilogue_http::PacDecision::Direct => direct = true,
+                        apilogue_http::PacDecision::Proxy(value) => proxy = Some(value),
+                    }
+                }
+            }
+        }
+        let ca = network.ca_cert_path.trim();
+        apilogue_update::UpdateNetConfig {
+            proxy,
+            direct,
+            verify_tls: self.verify_tls && network.verify_tls,
+            ca_cert_path: (!ca.is_empty()).then(|| ca.to_string()),
+        }
+    }
+
+    /// UPD-02: periodic / startup auto check trigger (called from the 250ms
+    /// housekeeping loop).
+    fn maybe_auto_check_update(&mut self, cx: &mut Context<Self>) {
+        if !self.update_auto_check || self.show_onboarding || self.update_phase.is_busy() {
+            return;
+        }
+        if matches!(
+            self.update_phase,
+            UpdatePhase::Available { .. } | UpdatePhase::Downloaded { .. }
+        ) {
+            return;
+        }
+        let settings = self.update_settings_snapshot(cx);
+        let now = now_unix_ms() as u64;
+        let interval_ms = settings.interval_minutes as u64 * 60_000;
+        let due = settings.last_check_ms == 0
+            || now.saturating_sub(settings.last_check_ms) >= interval_ms;
+        if due {
+            self.check_for_update(false, cx);
+        }
+    }
+
+    /// UPD-02: fetch the channel manifest, evaluate version / skip rules and
+    /// open the update dialog when a newer version is available.
+    pub fn check_for_update(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.update_phase.is_busy() {
+            if manual {
+                self.show_update = true;
+                cx.notify();
+            }
+            return;
+        }
+        self.update_check_generation = self.update_check_generation.wrapping_add(1);
+        let generation = self.update_check_generation;
+        let manifest_url = self.update_manifest_url(cx);
+        let net = self.update_net_config(cx, &manifest_url);
+        let channel = self.update_channel.id().to_string();
+        let skipped = self.update_skipped_version.clone();
+        self.update_phase = UpdatePhase::Checking;
+        self.update_feedback = None;
+        if manual {
+            self.show_update = true;
+            self.push_toast(
+                ToastTone::Info,
+                format!("正在检查更新（{}）…", self.update_channel.label()),
+                cx,
+            );
+        }
+        cx.notify();
+
+        let task = cx.background_spawn(async move {
+            let manifest = apilogue_update::fetch_manifest(&manifest_url, &net)?;
+            apilogue_update::evaluate_manifest(manifest, APP_VERSION, &channel, &skipped)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.update_check_generation != generation {
+                    return;
+                }
+                this.update_last_check_ms = now_unix_ms() as u64;
+                match result {
+                    Ok(apilogue_update::CheckResult::Available { manifest }) => {
+                        let version = manifest.version.clone();
+                        this.update_phase = UpdatePhase::Available {
+                            manifest,
+                            skipped: false,
+                        };
+                        this.update_feedback =
+                            Some((true, format!("发现新版本 v{version}")));
+                        this.show_update = true;
+                        this.push_toast(
+                            ToastTone::Info,
+                            format!("发现新版本 v{version}"),
+                            cx,
+                        );
+                    }
+                    Ok(apilogue_update::CheckResult::Skipped { manifest }) => {
+                        let version = manifest.version.clone();
+                        if manual {
+                            this.update_phase = UpdatePhase::Available {
+                                manifest,
+                                skipped: true,
+                            };
+                            this.update_feedback = Some((
+                                true,
+                                format!("v{version} 已被跳过；仍可在弹窗中手动下载或清除跳过"),
+                            ));
+                            this.show_update = true;
+                        } else {
+                            this.update_phase = UpdatePhase::Skipped { manifest };
+                            this.update_feedback = Some((
+                                true,
+                                format!("已是最新可用版本（v{version} 已跳过）"),
+                            ));
+                        }
+                    }
+                    Ok(apilogue_update::CheckResult::UpToDate { current, latest }) => {
+                        this.update_phase = UpdatePhase::UpToDate {
+                            current: current.clone(),
+                            latest: latest.clone(),
+                        };
+                        this.update_feedback =
+                            Some((true, format!("当前已是最新版本 v{current}")));
+                        if manual {
+                            this.show_update = true;
+                            this.push_toast(
+                                ToastTone::Info,
+                                format!("当前已是最新版本 v{current}"),
+                                cx,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        let message = err.to_string();
+                        this.update_phase = UpdatePhase::Error {
+                            message: message.clone(),
+                            manifest: None,
+                        };
+                        this.update_feedback = Some((false, message.clone()));
+                        if manual {
+                            this.show_update = true;
+                            this.push_toast(
+                                ToastTone::Error,
+                                format!("检查更新失败：{message}"),
+                                cx,
+                            );
+                        }
+                    }
+                }
+                this.persist_update_fields(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Open the update dialog; triggers a manual check when nothing is known yet.
+    pub fn open_update_modal(&mut self, cx: &mut Context<Self>) {
+        let should_check = match &self.update_phase {
+            UpdatePhase::Idle | UpdatePhase::UpToDate { .. } | UpdatePhase::Skipped { .. } => {
+                true
+            }
+            UpdatePhase::Error { manifest: None, .. } => true,
+            _ => false,
+        };
+        if should_check {
+            self.check_for_update(true, cx);
+        } else {
+            self.show_update = true;
+            cx.notify();
+        }
+    }
+
+    /// UPD-05 / UPD-06 / UPD-07: background streaming download with progress,
+    /// cancellation, SHA-256 + Ed25519 verification.
+    pub fn start_update_download(&mut self, cx: &mut Context<Self>) {
+        if self.update_download_control.is_some() {
+            return;
+        }
+        let Some(manifest) = self.update_phase.manifest().cloned() else {
+            return;
+        };
+        let manifest_url = self.update_manifest_url(cx);
+        let mirror = self
+            .update_mirror_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let download_url = match apilogue_update::resolve_download_url(
+            &manifest_url,
+            &manifest,
+            &mirror,
+        ) {
+            Ok(url) => url,
+            Err(err) => {
+                let message = err.to_string();
+                self.update_phase = UpdatePhase::Error {
+                    message: message.clone(),
+                    manifest: Some(manifest),
+                };
+                self.update_feedback = Some((false, message.clone()));
+                self.push_toast(
+                    ToastTone::Error,
+                    format!("无法开始下载：{message}"),
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+        };
+        if let Err(err) = apilogue_update::validate_update_url(&download_url) {
+            let message = err.to_string();
+            self.update_phase = UpdatePhase::Error {
+                message: message.clone(),
+                manifest: Some(manifest),
+            };
+            self.update_feedback = Some((false, message.clone()));
+            self.push_toast(
+                ToastTone::Error,
+                format!("无法开始下载：{message}"),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        let net = self.update_net_config(cx, &download_url);
+        let public_key = apilogue_update::effective_public_key();
+        let dest = self
+            .data_dir
+            .join("updates")
+            .join(apilogue_update::installer_file_name(&manifest, &download_url));
+        self.update_download_generation = self.update_download_generation.wrapping_add(1);
+        let generation = self.update_download_generation;
+        let control = Arc::new(UpdateDownloadControl::new());
+        self.update_download_control = Some(control.clone());
+        let initial_total = (manifest.size > 0).then_some(manifest.size);
+        self.update_phase = UpdatePhase::Downloading {
+            manifest: manifest.clone(),
+            downloaded: 0,
+            total: initial_total,
+            speed_bps: 0,
+            started: std::time::Instant::now(),
+            dest: dest.clone(),
+        };
+        self.update_feedback = None;
+        self.show_update = true;
+        cx.notify();
+
+        let url_bg = download_url.clone();
+        let dest_bg = dest.clone();
+        let manifest_bg = manifest.clone();
+        let net_bg = net.clone();
+        let key_bg = public_key.clone();
+        let ctl_bg = control.clone();
+        let task = cx.background_spawn(async move {
+            let spec = apilogue_update::DownloadSpec {
+                url: &url_bg,
+                dest: &dest_bg,
+                expected_sha256: &manifest_bg.sha256,
+                signature_b64: &manifest_bg.signature,
+                public_key_b64: &key_bg,
+                net: &net_bg,
+                cancel: Some(&ctl_bg.cancel),
+            };
+            let result = apilogue_update::download_and_verify(&spec, &mut |downloaded, total| {
+                ctl_bg.downloaded.store(downloaded, Ordering::Relaxed);
+                if let Some(total) = total {
+                    ctl_bg.total.store(total, Ordering::Relaxed);
+                }
+            });
+            ctl_bg.finished.store(true, Ordering::Relaxed);
+            result
+        });
+
+        let ctl_poll = control.clone();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(80))
+                .await;
+            if ctl_poll.finished.load(Ordering::Relaxed) {
+                break;
+            }
+            let downloaded = ctl_poll.downloaded.load(Ordering::Relaxed);
+            let total_raw = ctl_poll.total.load(Ordering::Relaxed);
+            let total_opt = if total_raw > 0 {
+                Some(total_raw)
+            } else if manifest.size > 0 {
+                Some(manifest.size)
+            } else {
+                None
+            };
+            let alive = this
+                .update(cx, |this, cx| {
+                    if this.update_download_generation != generation {
+                        return false;
+                    }
+                    if let UpdatePhase::Downloading {
+                        downloaded: cur,
+                        total,
+                        speed_bps,
+                        started,
+                        ..
+                    } = &mut this.update_phase
+                    {
+                        *cur = downloaded;
+                        *total = total_opt;
+                        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                        *speed_bps = (downloaded as f64 / elapsed) as u64;
+                        cx.notify();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
+        })
+        .detach();
+
+        let ctl_res = control.clone();
+        let manifest_res = manifest;
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            ctl_res.finished.store(true, Ordering::Relaxed);
+            let _ = this.update(cx, |this, cx| {
+                if this.update_download_generation != generation {
+                    return;
+                }
+                this.update_download_control = None;
+                match result {
+                    Ok(done) => {
+                        this.update_phase = UpdatePhase::Downloaded {
+                            manifest: manifest_res.clone(),
+                            path: done.path.clone(),
+                            bytes: done.bytes,
+                            sha256: done.sha256.clone(),
+                        };
+                        this.update_feedback = Some((
+                            true,
+                            format!(
+                                "更新包已通过 SHA-256 与 Ed25519 签名校验：{}",
+                                done.path.display()
+                            ),
+                        ));
+                        this.push_toast(
+                            ToastTone::Success,
+                            "更新包已下载并通过 SHA-256 与 Ed25519 校验",
+                            cx,
+                        );
+                    }
+                    Err(apilogue_update::UpdateError::Cancelled) => {
+                        this.update_phase = UpdatePhase::Available {
+                            manifest: manifest_res,
+                            skipped: false,
+                        };
+                        this.update_feedback = Some((false, "已取消下载，临时文件已清理".into()));
+                        this.push_toast(ToastTone::Info, "已取消下载更新", cx);
+                    }
+                    Err(err) => {
+                        let message = err.to_string();
+                        this.update_phase = UpdatePhase::Error {
+                            message: message.clone(),
+                            manifest: Some(manifest_res),
+                        };
+                        this.update_feedback = Some((false, message.clone()));
+                        this.push_toast(
+                            ToastTone::Error,
+                            format!("更新下载失败：{message}"),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn cancel_update_download(&mut self, cx: &mut Context<Self>) {
+        if let Some(control) = &self.update_download_control {
+            control.cancel.store(true, Ordering::Relaxed);
+            self.update_feedback = Some((false, "正在取消下载并清理临时文件…".into()));
+            cx.notify();
+        }
+    }
+
+    pub fn skip_update_version(&mut self, version: String, cx: &mut Context<Self>) {
+        if self.update_phase.is_busy() {
+            return;
+        }
+        self.update_skipped_version = version
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .to_string();
+        if let Some(manifest) = self.update_phase.manifest().cloned() {
+            self.update_phase = UpdatePhase::Skipped { manifest };
+        }
+        self.show_update = false;
+        self.persist_update_fields(cx);
+        self.push_toast(
+            ToastTone::Info,
+            format!("已跳过 v{}，后续版本仍会提醒", self.update_skipped_version),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn reveal_downloaded_update(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.downloaded_update_path() else {
+            return;
+        };
+        match reveal_path_in_file_manager(&path) {
+            Ok(()) => {
+                self.push_toast(ToastTone::Info, "已在文件管理器中显示更新包", cx);
+            }
+            Err(err) => {
+                self.push_toast(ToastTone::Error, format!("无法打开文件管理器：{err}"), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn run_downloaded_update(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.downloaded_update_path() else {
+            return;
+        };
+        match launch_installer_file(&path) {
+            Ok(()) => {
+                self.push_toast(
+                    ToastTone::Info,
+                    "已启动下载的安装包；安装完成后请重启 Apilogue（会话与草稿会自动恢复）",
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.push_toast(ToastTone::Error, format!("无法启动更新包：{err}"), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn downloaded_update_path(&self) -> Option<PathBuf> {
+        match &self.update_phase {
+            UpdatePhase::Downloaded { path, .. } => Some(path.clone()),
+            _ => None,
+        }
     }
 
     pub fn is_settings(&self) -> bool {
@@ -15714,12 +16446,50 @@ impl ApilogueApp {
             .px(px(4.))
             .hover(move |s| s.bg(t.panel_2))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.show_update = true;
-                cx.notify();
+                this.open_update_modal(cx);
             }))
             .child(normal(format!("v{APP_VERSION}"), 11., faint));
 
-        div()
+        // UPD-09: status bar update indicator while an update is pending or downloading.
+        let update_badge = self.update_phase.has_pending_update().then(|| {
+            let label = match &self.update_phase {
+                UpdatePhase::Available { manifest, .. } => {
+                    format!("发现 v{}", manifest.version)
+                }
+                UpdatePhase::Downloading {
+                    downloaded, total, ..
+                } => match total {
+                    Some(total) if *total > 0 => format!(
+                        "下载更新 {}%",
+                        (downloaded.saturating_mul(100) / total).min(100)
+                    ),
+                    _ => "下载更新中…".to_string(),
+                },
+                UpdatePhase::Downloaded { manifest, .. } => {
+                    format!("更新 v{} 已就绪", manifest.version)
+                }
+                _ => "有新版本".to_string(),
+            };
+            div()
+                .id("status-update-badge")
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(9.))
+                .bg(t.accent_soft)
+                .border_1()
+                .border_color(t.accent_line)
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.panel_2))
+                .on_click(cx.listener(|this, _, _, cx| this.open_update_modal(cx)))
+                .child(icon(Ic::Download, t.accent_text, 10.))
+                .child(normal(label, 10.5, t.accent_text))
+                .into_any_element()
+        });
+
+        let mut bar = div()
             .flex_none()
             .h(px(26.))
             .w_full()
@@ -15732,9 +16502,11 @@ impl ApilogueApp {
             .border_color(t.line)
             .child(left)
             .child(div().flex_1())
-            .child(right)
-            .child(version)
-            .into_any_element()
+            .child(right);
+        if let Some(badge) = update_badge {
+            bar = bar.child(badge);
+        }
+        bar.child(version).into_any_element()
     }
 
     /* ----------------------------- content ----------------------------- */
@@ -15767,7 +16539,7 @@ impl Render for ApilogueApp {
         let titlebar = self.titlebar(&t, cx);
         let statusbar = self.statusbar(&t, cx);
         let update = if self.show_update {
-            Some(screens::update::render(&t, cx))
+            Some(screens::update::render(self, &t, cx))
         } else {
             None
         };
@@ -17857,7 +18629,7 @@ pub fn search_workspace(
     let all_terms = |hay: &str| terms.iter().all(|t| hay.contains(t));
     let mut hits: Vec<SearchHit> = Vec::new();
 
-    let commands: [(&str, &str, SearchAction); 10] = [
+    let commands: [(&str, &str, SearchAction); 11] = [
         (
             "新建集合",
             "new collection add 集合 新建",
@@ -17907,6 +18679,11 @@ pub fn search_workspace(
             "打开导入历史",
             "history 历史",
             SearchAction::OpenImport,
+        ),
+        (
+            "检查更新",
+            "update upgrade version 更新 升级 版本 update",
+            SearchAction::CheckUpdate,
         ),
     ];
     for (title, keywords, action) in commands {
@@ -19153,6 +19930,84 @@ fn now_unix_ms() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0)
+}
+
+/// UPD-08: reveal a downloaded file in the platform file manager (non-blocking).
+fn reveal_path_in_file_manager(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let arg = format!("/select,{}", path.display());
+        std::process::Command::new("explorer")
+            .arg(arg)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .args(["-R", &path.to_string_lossy()])
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = path.parent().unwrap_or(path);
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// UPD-08: launch a verified installer package with the OS default handler.
+fn launch_installer_file(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err(format!("更新包不存在：{}", path.display()));
+    }
+    #[cfg(windows)]
+    {
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "msi" => std::process::Command::new("msiexec")
+                .arg("/i")
+                .arg(path)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            "exe" => std::process::Command::new(path)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            _ => std::process::Command::new("explorer")
+                .arg(path)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+        std::process::Command::new(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// Append cookies from the local Cookie Jar that match `url` to the prepared
@@ -20538,7 +21393,7 @@ mod tests {
         curl_request_contains_credentials, parse_script_memory_limit_mb, parse_script_timeout_ms,
         postman_script_compat, redact_sensitive_url, request_variable_names, resolve_runner_next,
         resolve_scope_precedence, runner_script_error, saved_runner_response,
-        template_variable_names, variable_counts, first_dropped_file, RequestPreview, UpdateChannel, APP_BUILD_NUMBER,
+        template_variable_names, variable_counts, first_dropped_file, RequestPreview, UpdateChannel, UpdatePhase, PathBuf, APP_BUILD_NUMBER,
         APP_COMMIT, APP_VERSION,
         RunnerAdvance, RunnerVarBaseline, RUNNER_SAVED_BODY_LIMIT, VariableCompletionItem,
         find_replace_matches, find_replace_matches_checked, apply_find_replace,
@@ -21218,6 +22073,74 @@ mod tests {
         assert!(!APP_VERSION.is_empty());
         assert!(!APP_COMMIT.is_empty());
         assert!(!APP_BUILD_NUMBER.is_empty());
+    }
+
+    #[test]
+    fn update_phase_labels_pending_flags_and_default_channels() {
+        assert_eq!(UpdatePhase::Idle.status_label(), "尚未检查更新");
+        assert!(!UpdatePhase::Idle.is_busy());
+        assert!(!UpdatePhase::Idle.has_pending_update());
+        assert!(UpdatePhase::Checking.is_busy());
+        assert!(!UpdatePhase::Checking.has_pending_update());
+
+        let manifest = apilogue_update::ReleaseManifest {
+            schema: 1,
+            channel: Some("stable".into()),
+            version: "0.7.0".into(),
+            release_date: "2026-12-26".into(),
+            security: false,
+            notes: "notes".into(),
+            url: "https://example.com/Apilogue-0.7.0.exe".into(),
+            size: 1024,
+            sha256: "a".repeat(64),
+            signature: "sig".into(),
+        };
+        let available = UpdatePhase::Available {
+            manifest: manifest.clone(),
+            skipped: false,
+        };
+        assert!(available.has_pending_update());
+        assert!(available.manifest().is_some());
+        assert!(!available.is_busy());
+        let skipped = UpdatePhase::Available {
+            manifest: manifest.clone(),
+            skipped: true,
+        };
+        assert!(!skipped.has_pending_update());
+        assert_eq!(UpdatePhase::Skipped { manifest: manifest.clone() }.status_label(), "已跳过此版本");
+        assert_eq!(
+            UpdatePhase::UpToDate {
+                current: "0.6.2".into(),
+                latest: "0.6.2".into()
+            }
+            .status_label(),
+            "已是最新版本"
+        );
+        let downloading = UpdatePhase::Downloading {
+            manifest: manifest.clone(),
+            downloaded: 10,
+            total: Some(100),
+            speed_bps: 5,
+            started: std::time::Instant::now(),
+            dest: PathBuf::from("pkg"),
+        };
+        assert!(downloading.is_busy());
+        assert!(downloading.has_pending_update());
+        assert_eq!(
+            UpdatePhase::Error {
+                message: "boom".into(),
+                manifest: Some(manifest)
+            }
+            .manifest()
+            .map(|m| m.version.as_str()),
+            Some("0.7.0")
+        );
+        assert_eq!(
+            apilogue_update::default_manifest_url("stable"),
+            "https://github.com/await-ll/Apilogue/releases/latest/download/latest.json"
+        );
+        assert!(apilogue_update::default_manifest_url("beta").contains("beta"));
+        assert!(apilogue_update::default_manifest_url("nightly").contains("nightly"));
     }
 
     #[test]
@@ -22147,8 +23070,15 @@ mod tests {
 
         // Empty query shows every built-in command.
         let commands = search_workspace(&collections, &environments, &globals, "   ");
-        assert_eq!(commands.len(), 10);
+        assert_eq!(commands.len(), 11);
         assert!(commands.iter().all(|h| h.kind == SearchKind::Command));
+        assert!(commands
+            .iter()
+            .any(|h| h.action == SearchAction::CheckUpdate));
+        let update_hits = search_workspace(&collections, &environments, &globals, "检查更新");
+        assert!(update_hits
+            .iter()
+            .any(|h| h.action == SearchAction::CheckUpdate && h.kind == SearchKind::Command));
 
         // Multi-term query matches request name + folder path, ranked first.
         let hits = search_workspace(&collections, &environments, &globals, "users GET");

@@ -294,6 +294,7 @@ dependencies = [
  "apilogue-script",
  "apilogue-storage",
  "apilogue-sync",
+ "apilogue-update",
  "base64 0.22.1",
  "gpui-kit",
  "regex",
@@ -379,6 +380,22 @@ dependencies = [
  "apilogue-http",
  "apilogue-storage",
  "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "url",
+]
+
+[[package]]
+name = "apilogue-update"
+version = "0.1.0"
+dependencies = [
+ "apilogue-http",
+ "base64 0.22.1",
+ "hex",
+ "reqwest",
+ "ring",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",

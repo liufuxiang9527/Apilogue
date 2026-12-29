@@ -1,31 +1,179 @@
-//! 06 · 在线更新弹窗（覆盖在当前页面之上）
+//! 06 · 在线更新弹窗（M16：真实检查 / 下载 / 校验状态）
+//!
+//! Covers UPD-02 ~ UPD-10: version check result, Markdown release notes,
+//! security badge, streaming download progress, SHA-256 + Ed25519 verification,
+//! skip version, retry and launching / revealing the verified installer.
 
-use crate::app::ApilogueApp;
+use crate::app::{ApilogueApp, UpdatePhase, APP_VERSION};
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
 use crate::ui::*;
+use apilogue_core::parse_markdown;
 use gpui_kit::*;
 use crate::scale::px;
 
-pub fn render(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn short_hash(sha: &str) -> String {
+    if sha.len() >= 16 {
+        format!("{}…{}", &sha[..8], &sha[sha.len() - 4..])
+    } else {
+        sha.to_string()
+    }
+}
+
+fn info_box(_t: &Tokens, icon_v: Ic, fg: Rgba, bg: Rgba, border: Rgba, text: String) -> AnyElement {
+    row()
+        .items_start()
+        .w_full()
+        .gap(px(8.))
+        .p(px(10.))
+        .rounded(px(9.))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .child(icon(icon_v, fg, 14.))
+        .child(div().flex_1().min_w(px(0.)).child(paragraph(text, 11.5, fg)))
+        .into_any_element()
+}
+
+fn meta_chip(t: &Tokens, label: String, mono_value: bool) -> AnyElement {
+    row()
+        .flex_none()
+        .px(px(7.))
+        .py(px(3.))
+        .rounded(px(6.))
+        .bg(t.panel_2)
+        .border_1()
+        .border_color(t.line)
+        .child(if mono_value {
+            mono(label, 10.5, t.text_muted, FontWeight::MEDIUM).into_any_element()
+        } else {
+            normal(label, 10.5, t.text_muted).into_any_element()
+        })
+        .into_any_element()
+}
+
+pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
+    let phase = app.update_phase.clone();
+    let busy = phase.is_busy();
 
     let close = |this: &mut ApilogueApp, _: &ClickEvent, _: &mut Window, cx: &mut Context<ApilogueApp>| {
         this.show_update = false;
         cx.notify();
     };
 
+    let (ico_ic, ico_fg, ico_bg, ico_border, kicker, title) = match &phase {
+        UpdatePhase::Idle => (
+            Ic::Download,
+            t.accent_text,
+            t.accent_soft,
+            t.accent_line,
+            "在线更新",
+            "检查更新".to_string(),
+        ),
+        UpdatePhase::Checking => (
+            Ic::Refresh,
+            t.accent_text,
+            t.accent_soft,
+            t.accent_line,
+            "在线更新 · 正在请求清单",
+            "正在检查更新…".to_string(),
+        ),
+        UpdatePhase::Available { manifest, skipped } => (
+            Ic::Download,
+            t.accent_text,
+            t.accent_soft,
+            t.accent_line,
+            if manifest.security {
+                "在线更新 · 安全更新"
+            } else {
+                "在线更新 · 发现新版本"
+            },
+            if *skipped {
+                format!("已跳过的版本 v{}", manifest.version)
+            } else {
+                format!("发现新版本 v{}", manifest.version)
+            },
+        ),
+        UpdatePhase::Skipped { manifest } => (
+            Ic::Info,
+            t.text_muted,
+            t.panel_2,
+            t.line,
+            "在线更新 · 已跳过",
+            format!("已跳过 v{}", manifest.version),
+        ),
+        UpdatePhase::UpToDate { .. } => (
+            Ic::Check,
+            t.ok_text,
+            t.ok_soft,
+            t.accent_line,
+            "在线更新",
+            "当前已是最新版本".to_string(),
+        ),
+        UpdatePhase::Downloading { manifest, .. } => (
+            Ic::Download,
+            t.accent_text,
+            t.accent_soft,
+            t.accent_line,
+            "在线更新 · 下载中",
+            format!("正在下载 v{}…", manifest.version),
+        ),
+        UpdatePhase::Downloaded { manifest, .. } => (
+            Ic::Check,
+            t.ok_text,
+            t.ok_soft,
+            t.line,
+            "在线更新 · 校验通过",
+            format!("v{} 已下载并通过校验", manifest.version),
+        ),
+        UpdatePhase::Error { .. } => (
+            Ic::Alert,
+            t.danger_text,
+            t.danger_soft,
+            t.danger,
+            "在线更新 · 失败",
+            "检查 / 下载更新失败".to_string(),
+        ),
+    };
+
     let ico = div()
         .flex_none()
         .size(px(48.))
         .rounded(px(13.))
-        .bg(t.accent_soft)
+        .bg(ico_bg)
         .border_1()
-        .border_color(t.accent_line)
+        .border_color(ico_border)
         .flex()
         .items_center()
         .justify_center()
-        .child(icon(Ic::Download, t.accent_text, 22.));
+        .child(icon(ico_ic, ico_fg, 22.));
+
+    let mut meta_parts = vec![format!("当前版本 v{APP_VERSION}"), format!("通道 {}", app.update_channel.label())];
+    if let Some(manifest) = phase.manifest() {
+        let mut latest = format!("最新 v{}", manifest.version);
+        if !manifest.release_date.trim().is_empty() {
+            latest.push_str(&format!(" · 发布于 {}", manifest.release_date.trim()));
+        }
+        if manifest.size > 0 {
+            latest.push_str(&format!(" · {}", format_bytes(manifest.size)));
+        }
+        meta_parts.push(latest);
+    } else if let UpdatePhase::UpToDate { latest, .. } = &phase {
+        meta_parts.push(format!("清单版本 v{latest}"));
+    }
 
     let top = row()
         .items_start()
@@ -37,14 +185,13 @@ pub fn render(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
             col()
                 .flex_1()
                 .min_w(px(0.))
-                .child(txt("在线更新", 10.5, t.accent_text, FontWeight::BOLD))
-                .child(div().mt(px(4.)).child(bold("发现新版本 v0.7.0", 20., t.text)))
+                .child(txt(kicker, 10.5, ico_fg, FontWeight::BOLD))
+                .child(div().mt(px(4.)).child(bold(title, 20., t.text)))
                 .child(
-                    div().mt(px(5.)).child(mono(
-                        "当前版本 v0.6.2 · 发布于 2026-12-26 · 42.6 MB",
+                    div().mt(px(5.)).child(paragraph(
+                        meta_parts.join(" · "),
                         11.5,
                         t.text_muted,
-                        FontWeight::NORMAL,
                     )),
                 ),
         )
@@ -54,130 +201,509 @@ pub fn render(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
                 .on_click(cx.listener(close)),
         );
 
-    let new_tag = || {
-        row()
-            .flex_none()
-            .ml(px(3.))
-            .px(px(5.))
-            .py(px(1.))
-            .rounded(px(4.))
-            .bg(t.accent_soft)
-            .child(mono("新", 9.5, t.accent_text, FontWeight::BOLD))
-    };
+    /* ----------------------------- dynamic body ----------------------------- */
 
-    let cl_item = |text: &'static str, tag: bool| -> AnyElement {
-        let mut r = row()
-            .items_start()
-            .gap(px(8.))
-            .py(px(2.))
-            .child(div().flex_none().mt(px(7.)).size(px(5.)).rounded(px(3.)).bg(t.accent))
-            .child(normal(text, 12.5, t.text_2));
-        if tag {
-            r = r.child(new_tag());
+    let mut body = col().px(px(24.)).pt(px(16.)).gap(px(10.));
+
+    match &phase {
+        UpdatePhase::Idle => {
+            body = body
+                .child(info_box(
+                    &t,
+                    Ic::Info,
+                    t.text_muted,
+                    t.panel_2,
+                    t.line,
+                    format!(
+                        "将读取 {} 通道的 latest.json 清单并比较 SemVer；更新请求会遵循全局代理 / PAC / TLS 设置。",
+                        app.update_channel.label()
+                    ),
+                ))
+                .child(normal(
+                    "提示：更新源、镜像源、自动检查间隔与已跳过版本可在「关于 Apilogue」配置。",
+                    11.,
+                    t.text_faint,
+                ));
         }
-        r.into_any_element()
-    };
+        UpdatePhase::Checking => {
+            body = body
+                .child(info_box(
+                    &t,
+                    Ic::Refresh,
+                    t.accent_text,
+                    t.accent_soft,
+                    t.accent_line,
+                    format!(
+                        "正在获取 {} 通道的 latest.json 并校验版本与通道一致性…",
+                        app.update_channel.label()
+                    ),
+                ))
+                .child(normal(
+                    "请求超时 15 秒；失败时不会修改本地数据。",
+                    11.,
+                    t.text_faint,
+                ));
+        }
+        UpdatePhase::Available { manifest, skipped } => {
+            if *skipped {
+                body = body.child(info_box(
+                    &t,
+                    Ic::Info,
+                    t.warn_text,
+                    t.warn_soft,
+                    t.warn,
+                    format!(
+                        "v{} 此前已被跳过；你仍可手动下载，或在关于页清除跳过记录。",
+                        manifest.version
+                    ),
+                ));
+            }
+            if manifest.security {
+                body = body.child(info_box(
+                    &t,
+                    Ic::Alert,
+                    t.danger_text,
+                    t.danger_soft,
+                    t.danger,
+                    "这是一次安全更新，建议尽快安装以修复已披露的问题。".to_string(),
+                ));
+            }
 
-    let changelog = col()
-        .rounded(px(11.))
-        .bg(t.bg)
-        .border_1()
-        .border_color(t.line)
-        .px(px(14.))
-        .pt(px(12.))
-        .pb(px(11.))
-        .child(div().mb(px(7.)).child(normal("本次更新", 11., t.text_muted)))
-        .child(cl_item("新增 WebDAV 自动同步与冲突差异预览", true))
-        .child(cl_item("集合运行器支持并行迭代与失败重试", true))
-        .child(cl_item("优化大响应虚拟滚动，100 MB JSON 也能流畅查看", false))
-        .child(cl_item("修复 GBK 编码响应在 Pretty 视图下显示乱码的问题", false));
+            let facts = row()
+                .flex_wrap()
+                .gap(px(6.))
+                .child(meta_chip(&t, format!("版本 v{}", manifest.version), true))
+                .child(meta_chip(
+                    &t,
+                    if manifest.release_date.trim().is_empty() {
+                        "发布日期未提供".to_string()
+                    } else {
+                        format!("发布日期 {}", manifest.release_date.trim())
+                    },
+                    false,
+                ))
+                .child(meta_chip(
+                    &t,
+                    if manifest.size > 0 {
+                        format!("安装包 {}", format_bytes(manifest.size))
+                    } else {
+                        "安装包大小未提供".to_string()
+                    },
+                    false,
+                ))
+                .child(meta_chip(
+                    &t,
+                    format!("SHA-256 {}", short_hash(&manifest.sha256)),
+                    true,
+                ));
+            body = body.child(facts);
 
-    let verify = row()
-        .gap(px(7.))
-        .mt(px(11.))
-        .px(px(2.))
-        .child(icon(Ic::Shield, t.ok, 13.))
-        .child(normal("更新包已通过 Ed25519 签名校验", 11.5, t.text_muted))
-        .child(
-            div()
-                .px(px(5.))
-                .py(px(1.))
+            let notes_blocks = parse_markdown(manifest.notes.trim());
+            let notes_content: AnyElement = if manifest.notes.trim().is_empty() {
+                normal("此次发布未提供更新说明。", 12., t.text_faint).into_any_element()
+            } else {
+                crate::screens::workspace::markdown_preview(&t, &notes_blocks)
+            };
+            body = body.child(
+                col()
+                    .w_full()
+                    .rounded(px(11.))
+                    .bg(t.bg)
+                    .border_1()
+                    .border_color(t.line)
+                    .overflow_hidden()
+                    .child(
+                        row()
+                            .justify_between()
+                            .px(px(14.))
+                            .pt(px(11.))
+                            .pb(px(6.))
+                            .child(normal("本次更新 · 发布说明", 11., t.text_muted))
+                            .child(normal(
+                                format!("Markdown · {} 字", manifest.notes.chars().count()),
+                                10.5,
+                                t.text_faint,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("update-notes-scroll")
+                            .max_h(px(250.))
+                            .overflow_y_scroll()
+                            .px(px(14.))
+                            .pb(px(12.))
+                            .child(notes_content),
+                    ),
+            );
+            body = body.child(
+                row()
+                    .items_center()
+                    .gap(px(7.))
+                    .px(px(2.))
+                    .child(icon(Ic::Shield, t.ok, 13.))
+                    .child(normal(
+                        "下载完成后强制校验 SHA-256 与 Ed25519 签名，失败自动删除临时文件",
+                        11.5,
+                        t.text_muted,
+                    )),
+            );
+        }
+        UpdatePhase::Skipped { manifest } => {
+            body = body.child(info_box(
+                &t,
+                Ic::Info,
+                t.text_muted,
+                t.panel_2,
+                t.line,
+                format!(
+                    "v{} 已加入跳过列表：自动检查不再弹出提醒，后续新版本仍会正常提示。",
+                    manifest.version
+                ),
+            ));
+        }
+        UpdatePhase::UpToDate { current, latest } => {
+            body = body
+                .child(info_box(
+                    &t,
+                    Ic::Check,
+                    t.ok_text,
+                    t.ok_soft,
+                    t.accent_line,
+                    format!("当前版本 v{current} 已是最新（清单版本 v{latest}）。"),
+                ))
+                .child(normal(
+                    format!(
+                        "最近检查时间：{} UTC · 通道：{}",
+                        if app.update_last_check_ms > 0 {
+                            format!("{}", crate::app::format_backup_stamp(app.update_last_check_ms))
+                        } else {
+                            "尚未检查".to_string()
+                        },
+                        app.update_channel.label()
+                    ),
+                    11.,
+                    t.text_faint,
+                ));
+        }
+        UpdatePhase::Downloading {
+            manifest,
+            downloaded,
+            total,
+            speed_bps,
+            dest,
+            ..
+        } => {
+            let pct = match total {
+                Some(total) if *total > 0 => {
+                    (*downloaded).saturating_mul(100) / (*total).max(1)
+                }
+                _ => 0,
+            }
+            .min(100);
+            let width = 592.0 * (pct as f32 / 100.0);
+            let dl_line = row()
+                .justify_between()
+                .child(normal(format!("正在下载 v{}…", manifest.version), 12., t.text_2))
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .child(mono(format!("{pct}%"), 12., t.accent_text, FontWeight::BOLD))
+                        .child(mono(
+                            match total {
+                                Some(total) if *total > 0 => format!(
+                                    "{} / {} · {}/s",
+                                    format_bytes(*downloaded),
+                                    format_bytes(*total),
+                                    format_bytes(*speed_bps)
+                                ),
+                                _ => format!("{} · {}/s", format_bytes(*downloaded), format_bytes(*speed_bps)),
+                            },
+                            11.,
+                            t.text_muted,
+                            FontWeight::NORMAL,
+                        )),
+                );
+            let dl_bar = div()
+                .mt(px(7.))
+                .h(px(8.))
+                .w_full()
                 .rounded(px(4.))
-                .bg(alpha_hex(0x94a3b8, 0.12))
-                .child(mono("SHA-256 9f3c…a71e", 10.5, t.text_muted, FontWeight::MEDIUM)),
-        );
+                .bg(t.input)
+                .border_1()
+                .border_color(t.line)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w(px(width.max(if *downloaded > 0 { 4.0 } else { 0.0 })))
+                        .h_full()
+                        .rounded(px(4.))
+                        .bg(t.accent),
+                );
+            let remaining = match (total, *speed_bps) {
+                (Some(total), speed) if *total > *downloaded && speed > 0 => {
+                    format!(
+                        "预计剩余约 {} 秒",
+                        ((total - downloaded) / speed).max(1)
+                    )
+                }
+                _ => "正在估算剩余时间".to_string(),
+            };
+            body = body
+                .child(
+                    col()
+                        .w_full()
+                        .rounded(px(11.))
+                        .bg(t.bg)
+                        .border_1()
+                        .border_color(t.line)
+                        .p(px(14.))
+                        .child(dl_line)
+                        .child(dl_bar),
+                )
+                .child(
+                    row()
+                        .justify_between()
+                        .child(
+                            row()
+                                .gap(px(5.))
+                                .child(icon(Ic::Info, t.text_faint, 12.))
+                                .child(normal(remaining, 11., t.text_faint)),
+                        )
+                        .child(paragraph(
+                            dest.parent()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default(),
+                            10.5,
+                            t.text_faint,
+                        )),
+                )
+                .child(normal(
+                    "下载在后台线程进行，可随时取消；点击「关闭」不会中断下载，状态栏会继续显示进度。",
+                    11.,
+                    t.text_faint,
+                ));
+        }
+        UpdatePhase::Downloaded {
+            manifest,
+            path,
+            bytes,
+            sha256,
+        } => {
+            body = body
+                .child(info_box(
+                    &t,
+                    Ic::Check,
+                    t.ok_text,
+                    t.ok_soft,
+                    t.accent_line,
+                    format!(
+                        "v{} 更新包已通过 SHA-256 与 Ed25519 签名校验，可运行安装包并按提示完成更新。",
+                        manifest.version
+                    ),
+                ))
+                .child(
+                    col()
+                        .w_full()
+                        .gap(px(5.))
+                        .p(px(10.))
+                        .rounded(px(9.))
+                        .bg(t.bg_2)
+                        .border_1()
+                        .border_color(t.line)
+                        .child(paragraph(path.display().to_string(), 11., t.text_2).font_family(mono_family()))
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .child(meta_chip(&t, format!("大小 {}", format_bytes(*bytes)), false))
+                                .child(meta_chip(&t, format!("SHA-256 {}", short_hash(sha256)), true))
+                                .child(meta_chip(&t, "签名 Ed25519 · 已通过".into(), false)),
+                        ),
+                )
+                .child(info_box(
+                    &t,
+                    Ic::Info,
+                    t.text_muted,
+                    t.panel_2,
+                    t.line,
+                    if cfg!(target_os = "macos") {
+                        "macOS 更新包未做 Apple 代码签名与公证：打开 ZIP 后如遇 Gatekeeper 提示需手动放行。安装完成后重启 Apilogue，标签页与未保存草稿会自动恢复。".to_string()
+                    } else if cfg!(windows) {
+                        "Windows 将运行下载的 EXE / MSI 安装包；安装完成后重启 Apilogue，标签页与未保存草稿会自动恢复。".to_string()
+                    } else {
+                        "Linux 将提示手动安装 AppImage / 包管理器安装；安装完成后重启 Apilogue，标签页与未保存草稿会自动恢复。".to_string()
+                    },
+                ));
+        }
+        UpdatePhase::Error { message, manifest } => {
+            body = body.child(info_box(
+                &t,
+                Ic::Alert,
+                t.danger_text,
+                t.danger_soft,
+                t.danger,
+                message.clone(),
+            ));
+            body = body.child(normal(
+                if manifest.is_some() {
+                    "校验失败的临时文件已被删除；可重试下载或检查网络 / 镜像源设置。"
+                } else {
+                    "可检查网络、自定义清单 URL、镜像源与全局代理 / CA 设置后重试；任何失败都不会影响当前安装与本地数据。"
+                },
+                11.,
+                t.text_faint,
+            ));
+        }
+    }
 
-    let dl_line = row()
-        .justify_between()
-        .child(normal("正在下载更新…", 12., t.text_2))
-        .child(
-            row()
-                .gap(px(8.))
-                .child(mono("68%", 12., t.accent_text, FontWeight::BOLD))
-                .child(mono("28.9 / 42.6 MB · 2.1 MB/s", 11., t.text_muted, FontWeight::NORMAL)),
-        );
+    /* ----------------------------- footer ----------------------------- */
 
-    let dl_bar = div()
-        .mt(px(7.))
-        .h(px(8.))
-        .w_full()
-        .rounded(px(4.))
-        .bg(t.input)
-        .border_1()
-        .border_color(t.line)
-        .overflow_hidden()
-        .child(div().w(px(363.)).h_full().rounded(px(4.)).bg(t.accent));
+    let mut foot = row().items_center().px(px(24.)).pt(px(16.)).pb(px(18.)).gap(px(8.));
 
-    let dl_meta = row()
-        .justify_between()
-        .mt(px(7.))
-        .child(
-            row()
-                .gap(px(5.))
-                .child(icon(Ic::Info, t.text_faint, 12.))
-                .child(normal("更新检查默认开启，可在 设置 › 在线更新 中关闭", 11., t.text_faint)),
-        )
-        .child(normal("预计剩余 7 秒", 11., t.text_faint));
-
-    let body = col()
-        .px(px(24.))
-        .pt(px(16.))
-        .child(changelog)
-        .child(verify)
-        .child(
-            col()
-                .mt(px(14.))
-                .child(dl_line)
-                .child(dl_bar)
-                .child(dl_meta),
-        );
-
-    let foot = row()
-        .px(px(24.))
-        .pt(px(16.))
-        .pb(px(18.))
-        .gap(px(8.))
-        .child(
-            div()
-                .id("update-skip")
-                .cursor_pointer()
-                .on_click(cx.listener(close))
-                .child(normal("跳过此版本", 12., t.text_muted)),
-        )
-        .child(div().flex_1())
-        .child(
-            button(&t, BtnKind::Ghost, None, "取消下载", 34., false)
-                .id("update-cancel")
-                .on_click(cx.listener(close)),
-        )
-        .child(
-            button(&t, BtnKind::Primary, Some(Ic::Download), "后台下载", 34., false)
-                .id("update-bg")
-                .on_click(cx.listener(close)),
-        );
+    match &phase {
+        UpdatePhase::Available { manifest, skipped } => {
+            if *skipped {
+                foot = foot.child(
+                    div()
+                        .id("update-clear-skip")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.clear_skipped_update_version(cx)))
+                        .child(normal("清除跳过记录", 12., t.text_muted)),
+                );
+            } else {
+                let version = manifest.version.clone();
+                foot = foot.child(
+                    div()
+                        .id("update-skip")
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.skip_update_version(version.clone(), cx)
+                        }))
+                        .child(normal("跳过此版本", 12., t.text_muted)),
+                );
+            }
+            foot = foot
+                .child(div().flex_1())
+                .child(
+                    button(&t, BtnKind::Ghost, None, "稍后", 34., false)
+                        .id("update-later")
+                        .on_click(cx.listener(close)),
+                )
+                .child(
+                    button(&t, BtnKind::Primary, Some(Ic::Download), "下载并校验", 34., false)
+                        .id("update-download")
+                        .on_click(cx.listener(|this, _, _, cx| this.start_update_download(cx))),
+                );
+        }
+        UpdatePhase::Downloading { .. } => {
+            foot = foot
+                .child(normal("下载在后台进行", 10.5, t.text_faint))
+                .child(div().flex_1())
+                .child(
+                    button(&t, BtnKind::DangerSoft, None, "取消下载", 34., false)
+                        .id("update-cancel")
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_update_download(cx))),
+                )
+                .child(
+                    button(&t, BtnKind::Secondary, None, "后台运行", 34., false)
+                        .id("update-bg")
+                        .on_click(cx.listener(close)),
+                );
+        }
+        UpdatePhase::Downloaded { .. } => {
+            foot = foot
+                .child(div().flex_1())
+                .child(
+                    button(&t, BtnKind::Ghost, None, "稍后", 34., false)
+                        .id("update-later")
+                        .on_click(cx.listener(close)),
+                )
+                .child(
+                    button(&t, BtnKind::Secondary, Some(Ic::Folder), "打开所在文件夹", 34., false)
+                        .id("update-reveal")
+                        .on_click(cx.listener(|this, _, _, cx| this.reveal_downloaded_update(cx))),
+                )
+                .child(
+                    button(&t, BtnKind::Primary, Some(Ic::Play), "运行安装包", 34., false)
+                        .id("update-run")
+                        .on_click(cx.listener(|this, _, _, cx| this.run_downloaded_update(cx))),
+                );
+        }
+        UpdatePhase::Error { manifest, .. } => {
+            foot = foot.child(div().flex_1());
+            if manifest.is_some() {
+                foot = foot
+                    .child(
+                        button(&t, BtnKind::Secondary, Some(Ic::Refresh), "重新检查", 34., false)
+                            .id("update-recheck")
+                            .on_click(cx.listener(|this, _, _, cx| this.check_for_update(true, cx))),
+                    )
+                    .child(
+                        button(&t, BtnKind::Primary, Some(Ic::Download), "重试下载", 34., false)
+                            .id("update-retry-download")
+                            .on_click(cx.listener(|this, _, _, cx| this.start_update_download(cx))),
+                    );
+            } else {
+                foot = foot.child(
+                    button(&t, BtnKind::Primary, Some(Ic::Refresh), "重新检查", 34., false)
+                        .id("update-recheck")
+                        .on_click(cx.listener(|this, _, _, cx| this.check_for_update(true, cx))),
+                );
+            }
+        }
+        UpdatePhase::Skipped { .. } => {
+            foot = foot
+                .child(
+                    div()
+                        .id("update-clear-skip")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.clear_skipped_update_version(cx)))
+                        .child(normal("清除跳过记录", 12., t.text_muted)),
+                )
+                .child(div().flex_1())
+                .child(
+                    button(&t, BtnKind::Primary, None, "关闭", 34., false)
+                        .id("update-close-btn")
+                        .on_click(cx.listener(close)),
+                );
+        }
+        UpdatePhase::UpToDate { .. } => {
+            foot = foot
+                .child(normal("可随时重新检查", 10.5, t.text_faint))
+                .child(div().flex_1())
+                .child(
+                    button(&t, BtnKind::Primary, Some(Ic::Refresh), "重新检查", 34., false)
+                        .id("update-recheck")
+                        .on_click(cx.listener(|this, _, _, cx| this.check_for_update(true, cx))),
+                );
+        }
+        UpdatePhase::Idle => {
+            foot = foot.child(div().flex_1()).child(
+                button(&t, BtnKind::Primary, Some(Ic::Refresh), "检查更新", 34., false)
+                    .id("update-recheck")
+                    .on_click(cx.listener(|this, _, _, cx| this.check_for_update(true, cx))),
+            );
+        }
+        UpdatePhase::Checking => {
+            foot = foot
+                .child(normal(
+                    if busy { "操作进行中，请稍候…" } else { "" },
+                    10.5,
+                    t.text_faint,
+                ))
+                .child(div().flex_1())
+                .child(
+                    button(&t, BtnKind::Secondary, None, "关闭", 34., false)
+                        .id("update-close-btn")
+                        .on_click(cx.listener(close)),
+                );
+        }
+    }
 
     let modal = col()
-        .w(px(584.))
+        .id("update-modal")
+        .w(px(640.))
+        .max_w(px(720.))
         .rounded(px(16.))
         .bg(t.panel)
         .border_1()
@@ -195,6 +721,7 @@ pub fn render(t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
         .child(foot);
 
     div()
+        .id("update-backdrop")
         .absolute()
         .top(px(0.))
         .left(px(0.))

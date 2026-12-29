@@ -9,6 +9,7 @@ members = [
     "crates/apilogue-storage",
     "crates/apilogue-sync",
     "crates/apilogue-script",
+    "crates/apilogue-update",
 ]
 
 [workspace.package]

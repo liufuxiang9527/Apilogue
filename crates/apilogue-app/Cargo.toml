@@ -12,6 +12,7 @@ apilogue-mock = { path = "../apilogue-mock" }
 apilogue-storage = { path = "../apilogue-storage" }
 apilogue-sync = { path = "../apilogue-sync" }
 apilogue-script = { path = "../apilogue-script" }
+apilogue-update = { path = "../apilogue-update" }
 base64 = "0.22"
 gpui-kit = "1.1.0"
 regex = "1"
