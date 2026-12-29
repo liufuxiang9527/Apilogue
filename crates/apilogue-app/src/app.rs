@@ -22,10 +22,11 @@ use apilogue_storage::{
     MockSettingsData, NetworkSettingsData,
     PathVarData, RequestData, RequestDraftData, ResponseExampleData, ResponseLayout,
     ResponseSnapshotData, ResponseViewData, RunnerConfigData, SnapshotResponseData, TrashEntry,
-    SseSavedRequestData, SseSettingsData, TrashKind, UpdateSettingsData, VariableData,
+    SseSavedRequestData, SseSettingsData, SyncAuditEntry, SyncAuditFileOp, TrashKind,
+    UpdateSettingsData, VariableData,
     WebDavData, WebSocketSavedRequestData, WebSocketSettingsData, WorkspaceLayoutData,
     MAX_COOKIES, MAX_HISTORY,
-    MAX_RESPONSE_EXAMPLES, MAX_SNAPSHOTS, MAX_TRASH,
+    MAX_RESPONSE_EXAMPLES, MAX_SNAPSHOTS, MAX_TRASH, SYNC_AUDIT_MAX,
 };
 use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -532,7 +533,11 @@ pub enum MergeWizardChoice {
 
 /// Result of a bidirectional WebDAV sync task.
 enum SyncRunOutcome {
-    Done(apilogue_sync::SyncOutcome, apilogue_sync::SyncChangeSummary),
+    Done(
+        apilogue_sync::SyncOutcome,
+        apilogue_sync::SyncChangeSummary,
+        bool,
+    ),
     NeedsMergeWizard(apilogue_sync::RemoteBundle),
 }
 
@@ -2238,6 +2243,8 @@ pub struct ApilogueApp {
     pub pending_remote_sync: Option<apilogue_sync::RemoteBundle>,
     pub sync_status: SyncStatus,
     pub sync_logs: Vec<SyncLogEntry>,
+    /// DAV-20: structured WebDAV sync audit (newest first, local only).
+    pub sync_audit: Vec<SyncAuditEntry>,
     /// Collections + saved requests shown in the sidebar tree (source of truth).
     pub collections: Vec<CollectionData>,
     /// Soft-deleted requests / folders / collections kept for restore (COL-12).
@@ -4188,6 +4195,11 @@ impl ApilogueApp {
             pending_remote_sync: None,
             sync_status: SyncStatus::Idle,
             sync_logs: Vec::new(),
+            sync_audit: {
+                let mut audit = saved.sync_audit;
+                audit.truncate(SYNC_AUDIT_MAX);
+                audit
+            },
             collections,
             trash: saved.trash,
             snapshots: saved.snapshots,
@@ -11185,6 +11197,72 @@ impl ApilogueApp {
         self.sync_logs.truncate(limit);
     }
 
+    fn record_sync_audit(&mut self, entry: SyncAuditEntry) {
+        self.sync_audit.insert(0, entry);
+        self.sync_audit.truncate(SYNC_AUDIT_MAX);
+    }
+
+    /// DAV-20: redacted text report (audit entries + session logs) used by
+    /// clipboard copy and log file export.
+    pub fn sync_audit_report_text(&self, cx: &App) -> String {
+        let url = self.webdav_url_input.read(cx).value().to_string();
+        let dir = self.webdav_dir_input.read(cx).value().to_string();
+        build_sync_audit_report(
+            &self.sync_audit,
+            &self.sync_logs,
+            now_unix_ms() as u64,
+            &url,
+            &dir,
+        )
+    }
+
+    pub fn copy_sync_audit(&mut self, cx: &mut Context<Self>) {
+        let report = self.sync_audit_report_text(cx);
+        cx.write_to_clipboard(ClipboardItem::new_string(report));
+        self.push_sync_log(SyncLogLevel::Info, "已复制脱敏同步审计报告到剪贴板");
+        self.push_toast(ToastTone::Success, "已复制脱敏同步审计报告", cx);
+        cx.notify();
+    }
+
+    pub fn export_sync_audit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let report = self.sync_audit_report_text(cx);
+        let directory = std::env::current_dir().unwrap_or_else(|_| self.data_dir.clone());
+        let rx = cx.prompt_for_new_path(&directory, Some("apilogue-sync-audit.log"));
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    match std::fs::write(&path, report.as_bytes()) {
+                        Ok(_) => {
+                            this.push_sync_log(
+                                SyncLogLevel::Info,
+                                format!("已导出同步审计日志：{}", path.display()),
+                            );
+                            this.push_toast(
+                                ToastTone::Success,
+                                format!("已导出同步审计日志到 {}", path.display()),
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            let msg = format!("导出同步审计日志失败：{err}");
+                            this.push_sync_log(SyncLogLevel::Error, msg.clone());
+                            this.push_toast(ToastTone::Error, msg, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn clear_sync_audit(&mut self, cx: &mut Context<Self>) {
+        self.sync_audit.clear();
+        self.push_sync_log(SyncLogLevel::Info, "已清空同步审计记录");
+        self.persist(cx);
+        cx.notify();
+    }
+
     fn build_sync_snapshot(&mut self, cx: &App) -> apilogue_sync::SyncSnapshot {
         self.sync_active_request_from_editor(cx);
         let mut environments = self.environments.clone();
@@ -11695,6 +11773,9 @@ impl ApilogueApp {
     pub fn webdav_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cfg = self.webdav_config(cx);
         let proxy_cfg = self.webdav_proxy_config(cx, &cfg.base_url);
+        let started = std::time::Instant::now();
+        let remote_url = cfg.base_url.clone();
+        let remote_dir = cfg.remote_dir.clone();
         self.sync_status = SyncStatus::Busy("正在测试连接…".into());
         cx.notify();
         let task = cx.background_spawn(async move {
@@ -11704,6 +11785,14 @@ impl ApilogueApp {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, _window, cx| {
+                let dir_path = {
+                    let d = remote_dir.trim().trim_matches('/');
+                    if d.is_empty() {
+                        "/".to_string()
+                    } else {
+                        format!("/{d}")
+                    }
+                };
                 match result {
                     Ok(info) => {
                         let summary = info.summary();
@@ -11718,16 +11807,66 @@ impl ApilogueApp {
                                 info.status
                             )
                         };
+                        let mut files = vec![SyncAuditFileOp::new(
+                            "PROPFIND",
+                            dir_path.clone(),
+                            0,
+                            format!(
+                                "HTTP {} · 目录{}",
+                                info.status,
+                                if info.exists { "已存在" } else { "未创建" }
+                            ),
+                        )];
+                        if !info.allow_methods.is_empty() || info.server.is_some() {
+                            files.push(SyncAuditFileOp::new(
+                                "OPTIONS",
+                                dir_path,
+                                0,
+                                if info.allow_methods.is_empty() {
+                                    "未返回 Allow".to_string()
+                                } else {
+                                    format!("Allow: {}", info.allow_methods.join(", "))
+                                },
+                            ));
+                        }
+                        let entry = make_sync_audit_entry(
+                            started,
+                            "test",
+                            "ok",
+                            &remote_url,
+                            &remote_dir,
+                            "—",
+                            msg.clone(),
+                            files,
+                        );
+                        this.record_sync_audit(entry);
                         this.sync_connection_info = Some(info);
                         this.push_sync_log(SyncLogLevel::Ok, msg);
                         this.sync_status = SyncStatus::Ok("连接成功".into());
                     }
                     Err(err) => {
                         let msg = err.to_string();
+                        let entry = make_sync_audit_entry(
+                            started,
+                            "test",
+                            "error",
+                            &remote_url,
+                            &remote_dir,
+                            "—",
+                            msg.clone(),
+                            vec![SyncAuditFileOp::new(
+                                "PROPFIND",
+                                dir_path,
+                                0,
+                                "连接失败",
+                            )],
+                        );
+                        this.record_sync_audit(entry);
                         this.push_sync_log(SyncLogLevel::Error, format!("连接测试失败：{msg}"));
                         this.sync_status = SyncStatus::Error(msg);
                     }
                 }
+                this.persist(cx);
                 cx.notify();
             });
         })
@@ -11752,8 +11891,11 @@ impl ApilogueApp {
         }
         let cfg = self.webdav_config(cx);
         let proxy_cfg = self.webdav_proxy_config(cx, &cfg.base_url);
+        let started = std::time::Instant::now();
+        let remote_url = cfg.base_url.clone();
+        let remote_dir = cfg.remote_dir.clone();
         let scope = self.current_sync_scope();
-        let scope_label = scope.label();
+        let scope_label = scope.label().to_string();
         let snapshot = self.build_sync_snapshot(cx);
         self.sync_status = SyncStatus::Busy("正在上传到远端…".into());
         cx.notify();
@@ -11772,14 +11914,72 @@ impl ApilogueApp {
                 scope,
             );
             let summary = apilogue_sync::summarize_snapshot_diff(&base, &merged, scope);
-            apilogue_sync::upload(&client, &merged).map(|manifest| (manifest, summary))
+            let had_remote = remote.is_some();
+            apilogue_sync::upload(&client, &merged)
+                .map(|manifest| (manifest, summary, had_remote))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, _window, cx| {
                 match result {
-                    Ok((manifest, summary)) => {
+                    Ok((manifest, summary, had_remote)) => {
                         let hash: String = manifest.sha256.chars().take(10).collect();
+                        let summary_label = summary.label();
+                        let manifest_size = serde_json::to_vec_pretty(&manifest)
+                            .map(|bytes| bytes.len() as u64)
+                            .unwrap_or(0);
+                        let dir_path = {
+                            let d = remote_dir.trim().trim_matches('/');
+                            if d.is_empty() {
+                                "/".to_string()
+                            } else {
+                                format!("/{d}")
+                            }
+                        };
+                        let mut files = vec![
+                            SyncAuditFileOp::new("MKCOL", dir_path, 0, "确保远程目录存在"),
+                            SyncAuditFileOp::new(
+                                "GET",
+                                "manifest.json",
+                                0,
+                                if had_remote {
+                                    "拉取远端基线（保留未勾选模块）"
+                                } else {
+                                    "探测远端基线（远端为空）"
+                                },
+                            ),
+                        ];
+                        if had_remote {
+                            files.push(SyncAuditFileOp::new(
+                                "GET",
+                                "workspace.json",
+                                0,
+                                "拉取远端基线",
+                            ));
+                        }
+                        files.push(SyncAuditFileOp::new(
+                            "PUT",
+                            "workspace.json",
+                            manifest.size as u64,
+                            format!("上传快照 · SHA-256 {hash}…"),
+                        ));
+                        files.push(SyncAuditFileOp::new(
+                            "PUT",
+                            "manifest.json",
+                            manifest_size,
+                            format!("写入清单 · 设备 {}", manifest.device),
+                        ));
+                        let entry = make_sync_audit_entry(
+                            started,
+                            "upload",
+                            "ok",
+                            &remote_url,
+                            &remote_dir,
+                            &scope_label,
+                            format!("上传成功（范围：{scope_label}） · 结果：{summary_label}"),
+                            files,
+                        );
+                        this.record_sync_audit(entry);
                         this.mark_initial_sync_confirmed();
                         this.sync_summary = Some(summary);
                         this.push_sync_log(
@@ -11791,16 +11991,31 @@ impl ApilogueApp {
                         );
                         this.push_sync_log(
                             SyncLogLevel::Info,
-                            format!("结果摘要：{}", summary.label()),
+                            format!("结果摘要：{summary_label}"),
                         );
                         this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
                     }
                     Err(err) => {
                         let msg = err.to_string();
+                        let entry = make_sync_audit_entry(
+                            started,
+                            "upload",
+                            "error",
+                            &remote_url,
+                            &remote_dir,
+                            &scope_label,
+                            msg.clone(),
+                            vec![
+                                SyncAuditFileOp::new("GET", "manifest.json", 0, "失败"),
+                                SyncAuditFileOp::new("PUT", "workspace.json", 0, "未完成"),
+                            ],
+                        );
+                        this.record_sync_audit(entry);
                         this.push_sync_log(SyncLogLevel::Error, format!("上传失败：{msg}"));
                         this.sync_status = SyncStatus::Error(msg);
                     }
                 }
+                this.persist(cx);
                 cx.notify();
             });
         })
@@ -11813,7 +12028,11 @@ impl ApilogueApp {
         }
         let cfg = self.webdav_config(cx);
         let proxy_cfg = self.webdav_proxy_config(cx, &cfg.base_url);
+        let started = std::time::Instant::now();
+        let remote_url = cfg.base_url.clone();
+        let remote_dir = cfg.remote_dir.clone();
         let scope = self.current_sync_scope();
+        let scope_label = scope.label().to_string();
         self.sync_status = SyncStatus::Busy("正在从远端下载…".into());
         cx.notify();
         let task = cx.background_spawn(async move {
@@ -11828,6 +12047,7 @@ impl ApilogueApp {
                         let local = this.build_sync_snapshot(cx);
                         let summary =
                             apilogue_sync::summarize_snapshot_diff(&local, &snapshot, scope);
+                        let summary_label = summary.label();
                         let applied = this.apply_sync_snapshot_with_scope(
                             snapshot, scope, false, window, cx,
                         );
@@ -11838,19 +12058,61 @@ impl ApilogueApp {
                         } else {
                             format!("下载成功 · 已应用：{}", applied.join(" / "))
                         };
+                        let files = vec![
+                            SyncAuditFileOp::new(
+                                "GET",
+                                "manifest.json",
+                                0,
+                                "读取并校验 schema 版本",
+                            ),
+                            SyncAuditFileOp::new(
+                                "GET",
+                                "workspace.json",
+                                0,
+                                "读取并校验 SHA-256",
+                            ),
+                        ];
+                        let entry = make_sync_audit_entry(
+                            started,
+                            "download",
+                            "ok",
+                            &remote_url,
+                            &remote_dir,
+                            &scope_label,
+                            format!("{msg} · 结果：{summary_label}"),
+                            files,
+                        );
+                        this.record_sync_audit(entry);
                         this.push_sync_log(SyncLogLevel::Down, msg);
                         this.push_sync_log(
                             SyncLogLevel::Info,
-                            format!("结果摘要：{}", summary.label()),
+                            format!("结果摘要：{summary_label}"),
                         );
                         this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
                     }
                     Err(err) => {
                         let msg = err.to_string();
+                        let entry = make_sync_audit_entry(
+                            started,
+                            "download",
+                            "error",
+                            &remote_url,
+                            &remote_dir,
+                            &scope_label,
+                            msg.clone(),
+                            vec![SyncAuditFileOp::new(
+                                "GET",
+                                "manifest.json",
+                                0,
+                                "失败",
+                            )],
+                        );
+                        this.record_sync_audit(entry);
                         this.push_sync_log(SyncLogLevel::Error, format!("下载失败：{msg}"));
                         this.sync_status = SyncStatus::Error(msg);
                     }
                 }
+                this.persist(cx);
                 cx.notify();
             });
         })
@@ -11863,8 +12125,11 @@ impl ApilogueApp {
         }
         let cfg = self.webdav_config(cx);
         let proxy_cfg = self.webdav_proxy_config(cx, &cfg.base_url);
+        let started = std::time::Instant::now();
+        let remote_url = cfg.base_url.clone();
+        let remote_dir = cfg.remote_dir.clone();
         let scope = self.current_sync_scope();
-        let scope_label = scope.label();
+        let scope_label = scope.label().to_string();
         let policy = self.conflict_policy;
         let confirmed = self.webdav_initial_sync_confirmed;
         let snapshot = self.build_sync_snapshot(cx);
@@ -11908,7 +12173,7 @@ impl ApilogueApp {
                 }
                 _ => apilogue_sync::SyncChangeSummary::default(),
             };
-            Ok(SyncRunOutcome::Done(outcome, summary))
+            Ok(SyncRunOutcome::Done(outcome, summary, remote_present))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -11918,27 +12183,138 @@ impl ApilogueApp {
                         this.pending_remote_sync = Some(bundle);
                         this.show_merge_wizard = true;
                         this.sync_status = SyncStatus::Idle;
-                        this.push_sync_log(
-                            SyncLogLevel::Info,
-                            "本地与远端均有数据且存在差异：请选择合并策略（首次同步向导）",
+                        let message =
+                            "本地与远端均有数据且存在差异：请选择合并策略（首次同步向导）";
+                        let entry = make_sync_audit_entry(
+                            started,
+                            "wizard",
+                            "wizard",
+                            &remote_url,
+                            &remote_dir,
+                            &scope_label,
+                            message,
+                            vec![
+                                SyncAuditFileOp::new(
+                                    "GET",
+                                    "manifest.json",
+                                    0,
+                                    "读取远端清单",
+                                ),
+                                SyncAuditFileOp::new(
+                                    "GET",
+                                    "workspace.json",
+                                    0,
+                                    "读取远端快照",
+                                ),
+                            ],
                         );
+                        this.record_sync_audit(entry);
+                        this.push_sync_log(SyncLogLevel::Info, message);
                     }
-                    Ok(SyncRunOutcome::Done(outcome, summary)) => match outcome {
+                    Ok(SyncRunOutcome::Done(outcome, summary, had_remote)) => match outcome {
                         apilogue_sync::SyncOutcome::UpToDate(_) => {
                             let summary = apilogue_sync::SyncChangeSummary::default();
+                            let summary_label = summary.label();
+                            let message =
+                                format!("本地与远端一致，无需同步（范围：{scope_label}）");
+                            let entry = make_sync_audit_entry(
+                                started,
+                                "sync",
+                                "ok",
+                                &remote_url,
+                                &remote_dir,
+                                &scope_label,
+                                format!("{message} · 结果：{summary_label}"),
+                                vec![
+                                    SyncAuditFileOp::new(
+                                        "GET",
+                                        "manifest.json",
+                                        0,
+                                        "200 OK · 本地与远端一致",
+                                    ),
+                                    SyncAuditFileOp::new(
+                                        "GET",
+                                        "workspace.json",
+                                        0,
+                                        "200 OK · SHA-256 一致",
+                                    ),
+                                ],
+                            );
+                            this.record_sync_audit(entry);
                             this.mark_initial_sync_confirmed();
                             this.sync_summary = Some(summary);
+                            this.push_sync_log(SyncLogLevel::Info, message);
                             this.push_sync_log(
                                 SyncLogLevel::Info,
-                                format!("本地与远端一致，无需同步（范围：{scope_label}）"),
-                            );
-                            this.push_sync_log(
-                                SyncLogLevel::Info,
-                                format!("结果摘要：{}", summary.label()),
+                                format!("结果摘要：{summary_label}"),
                             );
                             this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
                         }
                         apilogue_sync::SyncOutcome::Uploaded(manifest) => {
+                            let summary_label = summary.label();
+                            let hash: String = manifest.sha256.chars().take(10).collect();
+                            let manifest_size = serde_json::to_vec_pretty(&manifest)
+                                .map(|bytes| bytes.len() as u64)
+                                .unwrap_or(0);
+                            let dir_path = {
+                                let d = remote_dir.trim().trim_matches('/');
+                                if d.is_empty() {
+                                    "/".to_string()
+                                } else {
+                                    format!("/{d}")
+                                }
+                            };
+                            let entry = make_sync_audit_entry(
+                                started,
+                                "sync",
+                                "ok",
+                                &remote_url,
+                                &remote_dir,
+                                &scope_label,
+                                format!(
+                                    "双向同步：本地较新，已上传（范围：{scope_label}） · 结果：{summary_label}"
+                                ),
+                                {
+                                    let mut files = vec![SyncAuditFileOp::new(
+                                        "GET",
+                                        "manifest.json",
+                                        0,
+                                        if had_remote {
+                                            "拉取远端基线"
+                                        } else {
+                                            "探测远端基线（远端为空）"
+                                        },
+                                    )];
+                                    if had_remote {
+                                        files.push(SyncAuditFileOp::new(
+                                            "GET",
+                                            "workspace.json",
+                                            0,
+                                            "拉取远端基线",
+                                        ));
+                                    }
+                                    files.push(SyncAuditFileOp::new(
+                                        "MKCOL",
+                                        dir_path,
+                                        0,
+                                        "确保远程目录存在",
+                                    ));
+                                    files.push(SyncAuditFileOp::new(
+                                        "PUT",
+                                        "workspace.json",
+                                        manifest.size as u64,
+                                        format!("上传快照 · SHA-256 {hash}…"),
+                                    ));
+                                    files.push(SyncAuditFileOp::new(
+                                        "PUT",
+                                        "manifest.json",
+                                        manifest_size,
+                                        format!("写入清单 · 设备 {}", manifest.device),
+                                    ));
+                                    files
+                                },
+                            );
+                            this.record_sync_audit(entry);
                             this.mark_initial_sync_confirmed();
                             this.sync_summary = Some(summary);
                             this.push_sync_log(
@@ -11950,7 +12326,7 @@ impl ApilogueApp {
                             );
                             this.push_sync_log(
                                 SyncLogLevel::Info,
-                                format!("结果摘要：{}", summary.label()),
+                                format!("结果摘要：{summary_label}"),
                             );
                             this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
                         }
@@ -11958,6 +12334,7 @@ impl ApilogueApp {
                             let local = this.build_sync_snapshot(cx);
                             let summary =
                                 apilogue_sync::summarize_snapshot_diff(&local, &remote, scope);
+                            let summary_label = summary.label();
                             let applied = this.apply_sync_snapshot_with_scope(
                                 remote, scope, false, window, cx,
                             );
@@ -11968,13 +12345,39 @@ impl ApilogueApp {
                             } else {
                                 format!("已应用：{}", applied.join(" / "))
                             };
+                            let entry = make_sync_audit_entry(
+                                started,
+                                "sync",
+                                "ok",
+                                &remote_url,
+                                &remote_dir,
+                                &scope_label,
+                                format!(
+                                    "双向同步：远端较新，已下载（范围：{scope_label}）· {detail} · 结果：{summary_label}"
+                                ),
+                                vec![
+                                    SyncAuditFileOp::new(
+                                        "GET",
+                                        "manifest.json",
+                                        0,
+                                        "读取并校验 schema",
+                                    ),
+                                    SyncAuditFileOp::new(
+                                        "GET",
+                                        "workspace.json",
+                                        0,
+                                        "读取并校验 SHA-256",
+                                    ),
+                                ],
+                            );
+                            this.record_sync_audit(entry);
                             this.push_sync_log(
                                 SyncLogLevel::Down,
                                 format!("双向同步：远端较新，已下载（范围：{scope_label}）· {detail}"),
                             );
                             this.push_sync_log(
                                 SyncLogLevel::Info,
-                                format!("结果摘要：{}", summary.label()),
+                                format!("结果摘要：{summary_label}"),
                             );
                             this.sync_status = SyncStatus::Ok("已同步 · 刚刚".into());
                         }
@@ -11983,14 +12386,22 @@ impl ApilogueApp {
                                 conflicts: 1,
                                 ..Default::default()
                             };
+                            let summary_label = summary.label();
                             this.sync_summary = Some(summary);
                             this.push_sync_log(
                                 SyncLogLevel::Info,
-                                format!("结果摘要：{}", summary.label()),
+                                format!("结果摘要：{summary_label}"),
                             );
                             let path = this
                                 .data_dir
                                 .join(format!("sync-conflict-{}.json", now_unix_ms()));
+                            let conflict_name = path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "sync-conflict.json".to_string());
+                            let conflict_size = serde_json::to_vec_pretty(&remote)
+                                .map(|bytes| bytes.len() as u64)
+                                .unwrap_or(0);
                             let saved = match serde_json::to_vec_pretty(&remote) {
                                 Ok(bytes) => std::fs::write(&path, bytes),
                                 Err(err) => Err(std::io::Error::new(
@@ -12000,6 +12411,36 @@ impl ApilogueApp {
                             };
                             match saved {
                                 Ok(_) => {
+                                    let entry = make_sync_audit_entry(
+                                        started,
+                                        "sync",
+                                        "conflict",
+                                        &remote_url,
+                                        &remote_dir,
+                                        &scope_label,
+                                        "冲突：本地与远端内容不同，已保留双方副本",
+                                        vec![
+                                            SyncAuditFileOp::new(
+                                                "GET",
+                                                "manifest.json",
+                                                0,
+                                                "读取远端清单",
+                                            ),
+                                            SyncAuditFileOp::new(
+                                                "GET",
+                                                "workspace.json",
+                                                0,
+                                                "读取远端快照",
+                                            ),
+                                            SyncAuditFileOp::new(
+                                                "LOCAL",
+                                                conflict_name,
+                                                conflict_size,
+                                                "冲突副本已保存到本地 data 目录",
+                                            ),
+                                        ],
+                                    );
+                                    this.record_sync_audit(entry);
                                     this.mark_initial_sync_confirmed();
                                     this.push_sync_log(
                                         SyncLogLevel::Info,
@@ -12012,6 +12453,32 @@ impl ApilogueApp {
                                         SyncStatus::Ok("冲突 · 已保留双方副本".into());
                                 }
                                 Err(err) => {
+                                    let entry = make_sync_audit_entry(
+                                        started,
+                                        "sync",
+                                        "error",
+                                        &remote_url,
+                                        &remote_dir,
+                                        &scope_label,
+                                        format!(
+                                            "冲突：保存远端副本失败（{err}），本地与远端均保持不变"
+                                        ),
+                                        vec![
+                                            SyncAuditFileOp::new(
+                                                "GET",
+                                                "manifest.json",
+                                                0,
+                                                "读取远端清单",
+                                            ),
+                                            SyncAuditFileOp::new(
+                                                "GET",
+                                                "workspace.json",
+                                                0,
+                                                "读取远端快照",
+                                            ),
+                                        ],
+                                    );
+                                    this.record_sync_audit(entry);
                                     this.push_sync_log(
                                         SyncLogLevel::Error,
                                         format!(
@@ -12033,16 +12500,34 @@ impl ApilogueApp {
                                 conflicts: 1,
                                 ..Default::default()
                             };
+                            let summary_label = summary.label();
                             this.sync_summary = Some(summary);
                             this.push_sync_log(
                                 SyncLogLevel::Info,
-                                format!("结果摘要：{}", summary.label()),
+                                format!("结果摘要：{summary_label}"),
                             );
                         }
+                        let entry = make_sync_audit_entry(
+                            started,
+                            "sync",
+                            if is_conflict { "conflict" } else { "error" },
+                            &remote_url,
+                            &remote_dir,
+                            &scope_label,
+                            msg.clone(),
+                            vec![SyncAuditFileOp::new(
+                                "GET",
+                                "manifest.json",
+                                0,
+                                if is_conflict { "冲突，未覆盖本地" } else { "失败" },
+                            )],
+                        );
+                        this.record_sync_audit(entry);
                         this.push_sync_log(SyncLogLevel::Error, format!("同步失败：{msg}"));
                         this.sync_status = SyncStatus::Error(msg);
                     }
                 }
+                this.persist(cx);
                 cx.notify();
             });
         })
@@ -14213,6 +14698,7 @@ impl ApilogueApp {
             proxy: self.proxy_input.read(cx).value().trim().to_string(),
             http_version: self.http_version.id().to_string(),
             webdav: self.webdav_config(cx),
+            sync_audit: self.sync_audit.clone(),
             network: self.network_config(cx),
             collections: self.collections.clone(),
             open_tabs: self.open_tabs.clone(),
@@ -28599,6 +29085,77 @@ function FindProxyForURL(url, host) {
             SendResultDisposition::Apply
         );
     }
+
+    #[test]
+    fn sync_audit_report_redacts_urls_and_lists_file_operations() {
+        use super::{build_sync_audit_report, make_sync_audit_entry, SyncLogEntry, SyncLogLevel};
+        use apilogue_storage::{SyncAuditEntry, SyncAuditFileOp};
+        let started = std::time::Instant::now();
+        let entry = make_sync_audit_entry(
+            started,
+            "upload",
+            "ok",
+            "https://alice:supersecret@dav.example.com/dav?token=abc123&x=1",
+            "/Apilogue/团队/",
+            "集合 / 环境 / 全局变量",
+            "上传成功 · 结果：新增 1",
+            vec![
+                SyncAuditFileOp::new("PUT", "workspace.json", 2048, "上传快照"),
+                SyncAuditFileOp::new("PUT", "manifest.json", 180, "写入清单"),
+            ],
+        );
+        assert_eq!(entry.operation, "upload");
+        assert_eq!(entry.remote_dir, "Apilogue/团队");
+        assert_eq!(
+            entry.remote_url,
+            "https://alice:***@dav.example.com/dav?token=***&x=1"
+        );
+        assert_eq!(entry.files.len(), 2);
+        assert!(!entry.device.is_empty());
+
+        let logs = vec![
+            SyncLogEntry {
+                time: "12:00:00".into(),
+                level: SyncLogLevel::Up,
+                message: "上传成功 https://bob:topsecret@dav.example.com/dav?token=xyz".into(),
+            },
+            SyncLogEntry {
+                time: "12:00:01".into(),
+                level: SyncLogLevel::Error,
+                message: "上传失败".into(),
+            },
+        ];
+        let report = build_sync_audit_report(
+            std::slice::from_ref(&entry),
+            &logs,
+            1_700_000_000_000,
+            "https://alice:supersecret@dav.example.com/dav?token=abc123",
+            "/Apilogue/团队/",
+        );
+        assert!(report.contains("Apilogue WebDAV 同步审计报告"));
+        assert!(report.contains("上传 · 成功"));
+        assert!(report.contains("PUT workspace.json · 2048 B · 上传快照"));
+        assert!(report.contains("PUT manifest.json · 180 B · 写入清单"));
+        assert!(report.contains("alice:***@dav.example.com"));
+        assert!(report.contains("token=***"));
+        assert!(report.contains("[12:00:00] UP"));
+        assert!(!report.contains("supersecret"));
+        assert!(!report.contains("topsecret"));
+        assert!(!report.contains("token=abc123"));
+        assert!(!report.contains("token=xyz"));
+
+        let empty = build_sync_audit_report(&[], &[], 0, "", "");
+        assert!(empty.contains("（暂无同步审计记录）"));
+        assert!(empty.contains("（暂无同步日志）"));
+
+        let bare = SyncAuditEntry {
+            timestamp_ms: 1,
+            operation: "test".into(),
+            status: "ok".into(),
+            ..SyncAuditEntry::default()
+        };
+        assert!(bare.files.is_empty());
+    }
 }
 
 /// Lazily create nested folders for an imported Postman folder path and return
@@ -29596,6 +30153,173 @@ pub fn make_response_example(
         elapsed_ms,
         saved_at,
     }
+}
+
+/// DAV-20: device name recorded in sync audit entries (host name only; no
+/// user names / credentials).
+pub fn sync_device_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "unknown-device".to_string())
+}
+
+fn audit_operation_label(operation: &str) -> &str {
+    match operation {
+        "test" => "连接测试",
+        "upload" => "上传",
+        "download" => "下载",
+        "sync" => "双向同步",
+        "wizard" => "首次同步向导",
+        other => other,
+    }
+}
+
+fn audit_status_label(status: &str) -> &str {
+    match status {
+        "ok" => "成功",
+        "error" => "失败",
+        "conflict" => "冲突",
+        "wizard" => "等待选择",
+        other => other,
+    }
+}
+
+/// DAV-20: build one structured audit entry. URLs are redacted (userinfo
+/// password and sensitive query values) before storage.
+#[allow(clippy::too_many_arguments)]
+pub fn make_sync_audit_entry(
+    started: std::time::Instant,
+    operation: &str,
+    status: &str,
+    remote_url: &str,
+    remote_dir: &str,
+    scope: &str,
+    summary: impl Into<String>,
+    files: Vec<SyncAuditFileOp>,
+) -> SyncAuditEntry {
+    SyncAuditEntry {
+        timestamp_ms: now_unix_ms() as u64,
+        device: sync_device_name(),
+        operation: operation.to_string(),
+        status: status.to_string(),
+        duration_ms: started.elapsed().as_millis() as u64,
+        remote_url: redact_sensitive_url(remote_url.trim()),
+        remote_dir: remote_dir.trim().trim_matches('/').to_string(),
+        scope: scope.to_string(),
+        summary: summary.into(),
+        files,
+    }
+}
+
+/// DAV-20: redacted diagnostic report combining structured audit entries and
+/// session sync logs. Never contains WebDAV passwords, cookies or tokens; URLs
+/// in entries / messages are passed through `redact_sensitive_url`.
+pub fn build_sync_audit_report(
+    entries: &[SyncAuditEntry],
+    logs: &[SyncLogEntry],
+    generated_at_ms: u64,
+    remote_url: &str,
+    remote_dir: &str,
+) -> String {
+    let mut out = String::new();
+    out.push_str("Apilogue WebDAV 同步审计报告（DAV-20）\n");
+    out.push_str(&format!(
+        "生成时间（UTC）：{}\n",
+        format_backup_stamp(generated_at_ms)
+    ));
+    out.push_str(&format!(
+        "当前服务器：{}\n",
+        redact_sensitive_url(remote_url.trim())
+    ));
+    let dir = remote_dir.trim().trim_matches('/');
+    out.push_str(&format!(
+        "远程目录：/{}\n",
+        if dir.is_empty() { "" } else { dir }
+    ));
+    out.push_str(&format!(
+        "审计条目：{} 条 · 会话日志：{} 条 · 本机设备：{}\n",
+        entries.len(),
+        logs.len(),
+        sync_device_name()
+    ));
+    out.push_str("脱敏说明：不包含 WebDAV 密码、Token 或 Cookie；URL 中密码与敏感 Query 值已替换为 ***。\n\n");
+    out.push_str("== 同步审计（最新在前） ==\n");
+    if entries.is_empty() {
+        out.push_str("（暂无同步审计记录）\n");
+    }
+    for (idx, entry) in entries.iter().enumerate() {
+        out.push_str(&format!(
+            "[{}] #{} {} · {} · {} ms · 设备 {}\n",
+            format_backup_stamp(entry.timestamp_ms),
+            idx + 1,
+            audit_operation_label(&entry.operation),
+            audit_status_label(&entry.status),
+            entry.duration_ms,
+            if entry.device.trim().is_empty() {
+                "未知设备"
+            } else {
+                entry.device.trim()
+            },
+        ));
+        out.push_str(&format!(
+            "  服务器：{}\n",
+            redact_sensitive_url(entry.remote_url.trim())
+        ));
+        let entry_dir = entry.remote_dir.trim().trim_matches('/');
+        out.push_str(&format!(
+            "  远程目录：/{}\n",
+            if entry_dir.is_empty() { "" } else { entry_dir }
+        ));
+        if !entry.scope.trim().is_empty() && entry.scope.trim() != "—" {
+            out.push_str(&format!("  范围：{}\n", entry.scope.trim()));
+        }
+        out.push_str(&format!(
+            "  摘要：{}\n",
+            redact_sensitive_url(entry.summary.trim())
+        ));
+        if entry.files.is_empty() {
+            out.push_str("  文件操作：（无）\n");
+        } else {
+            out.push_str("  文件操作：\n");
+            for file in &entry.files {
+                let bytes = if file.bytes > 0 {
+                    format!("{} B", file.bytes)
+                } else {
+                    "—".to_string()
+                };
+                out.push_str(&format!(
+                    "    - {} {} · {} · {}\n",
+                    file.action,
+                    file.path,
+                    bytes,
+                    redact_sensitive_url(file.note.trim())
+                ));
+            }
+        }
+    }
+    out.push_str("\n== 会话同步日志（最新在前，已脱敏） ==\n");
+    if logs.is_empty() {
+        out.push_str("（暂无同步日志）\n");
+    }
+    for entry in logs {
+        let level = match entry.level {
+            SyncLogLevel::Ok => "OK",
+            SyncLogLevel::Up => "UP",
+            SyncLogLevel::Down => "DOWN",
+            SyncLogLevel::Info => "INFO",
+            SyncLogLevel::Error => "ERR",
+        };
+        out.push_str(&format!(
+            "[{}] {} {}\n",
+            entry.time,
+            level,
+            redact_sensitive_url(entry.message.trim())
+        ));
+    }
+    out
 }
 
 fn describe_bundle_summary(mode: BundleImportMode, summary: &BundleApplySummary) -> String {

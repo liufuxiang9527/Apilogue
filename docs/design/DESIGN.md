@@ -202,6 +202,8 @@
 - 右列：**同步状态**（环形对勾 + 上次同步 14:32 · 1.2 s + 新增 2 / 更新 5 / 冲突 0 + 立即同步/保存配置）、**服务器能力**（ETag、If-Match、MKCOL、PROPFIND、Basic Auth、MOVE）、**同步日志**（9 条带时间与方向符号的等宽日志，可导出诊断）。
 - 仅呈现 MVP 核心（手动双向同步、基础冲突、状态与日志）；自动同步与端到端加密（P2/P3）不在这张主界面中冒充已实现。
 
+- **同步审计与诊断（DAV-20）**：左列最后一张卡（`webdav.rs::audit_card`）标题行「Terminal 图标 + 同步审计与诊断 + DAV-20 · 最近 N / 50 条 · 本机记录」，右侧三个小按钮 `webdav-copy-audit`「复制」（Copy 图标）、`webdav-export-audit`「导出审计日志」（Download 图标，默认文件名 `apilogue-sync-audit.log`）、`webdav-clear-audit`「清空」（Ghost）；空态显示提示「尚无同步审计记录」与说明；列表 `sync-audit-scroll`（最大高 260px，最多渲染 20 条）每项 `sync-audit-entry-{idx}` 为 `bg_2` 圆角卡片：首行 UTC 紧凑时间（等宽）+ 操作中文标签（连接测试 / 上传 / 下载 / 双向同步 / 首次同步向导）+ 状态胶囊（成功绿 / 冲突琥珀 / 等待选择强调色 / 失败红，18px 高）+ 耗时 ms + 右对齐设备名；摘要段落；文件操作芯片行（`panel` 底 + `line` 边框，等宽 `ACTION path [· N B]`）；底部等宽弱化服务器 URL 与 `/远程目录`。底部说明审计仅保存在本机 `state.json`（最多 50 条）且导出内容已脱敏（URL 凭据与敏感 Query 替换为 `***`）。
+
 ### 03b 代理与网络（深色 / 亮色 token）
 
 - 设置侧栏新增「代理与网络」选中项（`nav-network`，Wifi 图标）；页面标题「代理与网络」+ 说明 + 右上「系统代理 / 自定义代理」与「TLS 校验开启 / 关闭」胶囊（关闭用 Danger 样式）。

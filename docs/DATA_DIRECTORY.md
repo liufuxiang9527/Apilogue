@@ -56,7 +56,7 @@ Apilogue/
 
 | 文件 / 目录 | 写入方与写入时机 | 命名与格式 | 说明 |
 |---|---|---|---|
-| `state.json` | 每次保存（Ctrl+S、发送请求、修改环境 / 设置、切换清理策略等） | 稳定 pretty JSON：2 空格缩进、结构体固定字段顺序、`\n` 换行、单个结尾换行 | 写入前按清理策略裁剪历史 / 快照 / 回收站；凭据字段加密为 `enc:v1:<base64>`；`schema_version` 当前为 `2`，旧版本启动时自动备份并迁移（见下节），旧字段同时由 `serde(default)` 兼容 |
+| `state.json` | 每次保存（Ctrl+S、发送请求、修改环境 / 设置、切换清理策略等） | 稳定 pretty JSON：2 空格缩进、结构体固定字段顺序、`\n` 换行、单个结尾换行 | 写入前按清理策略裁剪历史 / 快照 / 回收站；凭据字段加密为 `enc:v1:<base64>`；`schema_version` 当前为 `2`，旧版本启动时自动备份并迁移（见下节），旧字段同时由 `serde(default)` 兼容；`sync_audit`（DAV-20 同步审计）仅本机保存、加载时截断到 50 条，不进入数据包 / WebDAV 同步 |
 | `backups/state-pre-migration-v{from}-to-v{to}-<unix_ms>[-N].json` | 启动加载旧版本 `state.json` 时、迁移之前 | 原始 `state.json` 文本逐字节备份；Unix 毫秒时间戳，同毫秒重复追加 `-2`… | 备份失败则中止迁移并回退旧状态；不会被自动备份保留策略清理 |
 | `migration-notice.json` | 迁移成功 / 失败 / 拒绝未来版本时写入 | `MigrationNotice` JSON（`from_version`、`to_version`、`status`、`backup_path`、`notes`、`error`、`timestamp_ms`） | 启动时由 `take_migration_notice` 读取并立即删除（一次性提示），随后在右上角显示 Info / Error Toast |
 | `migration.log` | 每次迁移 / 失败 / 未来版本拒绝时追加一行 | 文本：`<timestamp_ms> v<from> -> v<to> <migrated|failed|future> <备份路径或错误>` | 仅追加，用于排查历史版本迁移问题 |

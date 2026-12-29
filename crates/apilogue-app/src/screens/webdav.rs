@@ -1,8 +1,8 @@
 //! 03 · WebDAV 同步设置（真实连接测试 / 上传 / 下载 / 双向同步）
 
 use crate::app::{
-    ApilogueApp, MergeWizardChoice, SettingsTab, SyncDirection, SyncLogLevel, SyncScopeItem,
-    SyncStatus,
+    format_backup_stamp, ApilogueApp, MergeWizardChoice, SettingsTab, SyncDirection,
+    SyncLogLevel, SyncScopeItem, SyncStatus,
 };
 use crate::icons::{icon, Ic};
 use crate::screens::settings_common::{page_head, settings_page};
@@ -51,7 +51,8 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                                 .child(connection_card(app, &t, cx))
                                 .child(scope_card(app, &t, cx))
                                 .child(layout_card(&t))
-                                .child(same_format_tip(&t)),
+                                .child(same_format_tip(&t))
+                                .child(audit_card(app, &t, cx)),
                         ),
                 )
                 .child(
@@ -1087,6 +1088,192 @@ fn log_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> Any
 }
 
 /// Format Unix milliseconds as `YYYY-MM-DD HH:MM UTC` for the sync wizard.
+fn audit_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let t = *t;
+    let head = row()
+        .justify_between()
+        .items_center()
+        .child(
+            row()
+                .gap(px(7.))
+                .items_center()
+                .child(icon(Ic::Terminal, t.accent_text, 13.))
+                .child(bold("同步审计与诊断", 12.5, t.text))
+                .child(normal(
+                    format!(
+                        "DAV-20 · 最近 {} / {} 条 · 本机记录",
+                        app.sync_audit.len(),
+                        apilogue_storage::SYNC_AUDIT_MAX
+                    ),
+                    10.5,
+                    t.text_faint,
+                )),
+        )
+        .child(
+            row()
+                .gap(px(6.))
+                .child(
+                    button(&t, BtnKind::Secondary, Some(Ic::Copy), "复制", 28., true)
+                        .id("webdav-copy-audit")
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_sync_audit(cx))),
+                )
+                .child(
+                    button(
+                        &t,
+                        BtnKind::Secondary,
+                        Some(Ic::Download),
+                        "导出审计日志",
+                        28.,
+                        true,
+                    )
+                    .id("webdav-export-audit")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.export_sync_audit(window, cx)
+                    })),
+                )
+                .child(
+                    button(&t, BtnKind::Ghost, None, "清空", 28., false)
+                        .id("webdav-clear-audit")
+                        .on_click(cx.listener(|this, _, _, cx| this.clear_sync_audit(cx))),
+                ),
+        );
+
+    let body: AnyElement = if app.sync_audit.is_empty() {
+        col()
+            .items_center()
+            .py(px(22.))
+            .gap(px(5.))
+            .child(icon(Ic::Terminal, t.text_faint, 18.))
+            .child(normal("尚无同步审计记录", 11.5, t.text_faint))
+            .child(normal(
+                "连接测试 / 上传 / 下载 / 双向同步后记录设备、耗时与文件级操作，可导出脱敏日志用于排障",
+                10.5,
+                t.text_faint,
+            ))
+            .into_any_element()
+    } else {
+        let mut list = col()
+            .id("sync-audit-scroll")
+            .w_full()
+            .flex_1()
+            .min_h(px(0.))
+            .max_h(px(260.))
+            .overflow_y_scroll()
+            .gap(px(6.));
+        for (idx, entry) in app.sync_audit.iter().take(20).enumerate() {
+            let op = match entry.operation.as_str() {
+                "test" => "连接测试",
+                "upload" => "上传",
+                "download" => "下载",
+                "sync" => "双向同步",
+                "wizard" => "首次同步向导",
+                other => other,
+            };
+            let (status_label, fg, bg, border) = match entry.status.as_str() {
+                "ok" => ("成功", t.ok_text, t.ok_soft, alpha_hex(0x34d399, 0.28)),
+                "conflict" => ("冲突", t.warn_text, t.warn_soft, alpha_hex(0xfbbf24, 0.30)),
+                "wizard" => ("等待选择", t.accent_text, t.accent_soft, t.accent_line),
+                _ => ("失败", t.danger_text, t.danger_soft, alpha_hex(0xf87171, 0.28)),
+            };
+            let mut files_row = row().flex_wrap().gap(px(4.));
+            for file in entry.files.iter().take(10) {
+                let bytes = if file.bytes > 0 {
+                    format!(" · {} B", file.bytes)
+                } else {
+                    String::new()
+                };
+                files_row = files_row.child(
+                    row()
+                        .h(px(20.))
+                        .px(px(6.))
+                        .gap(px(4.))
+                        .rounded(px(5.))
+                        .bg(t.panel)
+                        .border_1()
+                        .border_color(t.line)
+                        .child(mono(
+                            format!("{} {}{bytes}", file.action, file.path),
+                            9.5,
+                            t.text_muted,
+                            FontWeight::NORMAL,
+                        )),
+                );
+            }
+            let dir = entry.remote_dir.trim().trim_matches('/');
+            let device = if entry.device.trim().is_empty() {
+                "未知"
+            } else {
+                entry.device.trim()
+            };
+            list = list.child(
+                col()
+                    .id(("sync-audit-entry", idx))
+                    .w_full()
+                    .gap(px(4.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .bg(t.bg_2)
+                    .border_1()
+                    .border_color(t.line)
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(px(6.))
+                            .flex_wrap()
+                            .child(mono(
+                                format_backup_stamp(entry.timestamp_ms),
+                                10.,
+                                t.text_faint,
+                                FontWeight::NORMAL,
+                            ))
+                            .child(normal(op, 11., t.text))
+                            .child(
+                                row()
+                                    .h(px(18.))
+                                    .px(px(6.))
+                                    .rounded(px(5.))
+                                    .bg(bg)
+                                    .border_1()
+                                    .border_color(border)
+                                    .child(normal(status_label, 9.5, fg)),
+                            )
+                            .child(mono(
+                                format!("{} ms", entry.duration_ms),
+                                9.5,
+                                t.text_faint,
+                                FontWeight::NORMAL,
+                            ))
+                            .child(div().flex_1())
+                            .child(normal(format!("设备 {device}"), 10., t.text_faint)),
+                    )
+                    .child(paragraph(entry.summary.clone(), 10.5, t.text_2))
+                    .child(files_row)
+                    .child(normal(
+                        format!(
+                            "服务器 {} · 目录 /{}",
+                            entry.remote_url, dir
+                        ),
+                        9.5,
+                        t.text_faint,
+                    )),
+            );
+        }
+        list.into_any_element()
+    };
+
+    card(&t)
+        .gap(px(8.))
+        .child(head)
+        .child(body)
+        .child(normal(
+            "审计日志仅保存在本机 state.json（最多 50 条），导出内容已脱敏：不包含 WebDAV 密码 / Token / Cookie，URL 中凭据与敏感 Query 替换为 ***。",
+            10.,
+            t.text_faint,
+        ))
+        .into_any_element()
+}
+
 fn format_remote_time(ms: u64) -> String {
     let format =
         time::macros::format_description!("[year]-[month]-[day] [hour]:[minute] UTC");

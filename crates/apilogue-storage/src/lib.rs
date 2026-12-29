@@ -886,6 +886,60 @@ pub struct ResponseSnapshotData {
     pub response: SnapshotResponseData,
 }
 
+/// Maximum retained WebDAV sync audit entries (DAV-20, local only).
+pub const SYNC_AUDIT_MAX: usize = 50;
+
+/// File-level WebDAV operation recorded in the sync audit log (DAV-20).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SyncAuditFileOp {
+    /// HTTP method / action (`PROPFIND`, `OPTIONS`, `MKCOL`, `GET`, `PUT`, `COPY`, `LOCAL`).
+    pub action: String,
+    /// Remote file / directory path or local artifact name (relative to remote dir).
+    pub path: String,
+    /// Transfer size in bytes (0 when unknown / metadata only).
+    pub bytes: u64,
+    /// Short Chinese note (HTTP status, sha256 prefix, applied modules, ...).
+    pub note: String,
+}
+
+impl SyncAuditFileOp {
+    pub fn new(
+        action: impl Into<String>,
+        path: impl Into<String>,
+        bytes: u64,
+        note: impl Into<String>,
+    ) -> Self {
+        Self {
+            action: action.into(),
+            path: path.into(),
+            bytes,
+            note: note.into(),
+        }
+    }
+}
+
+/// One WebDAV sync audit entry (DAV-20): timestamp, device, operation result
+/// and file-level operations. Stored only in local `state.json`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SyncAuditEntry {
+    pub timestamp_ms: u64,
+    pub device: String,
+    /// `test` / `upload` / `download` / `sync` / `wizard`.
+    pub operation: String,
+    /// `ok` / `error` / `conflict` / `wizard`.
+    pub status: String,
+    pub duration_ms: u64,
+    /// Server URL with credentials / sensitive query values redacted.
+    pub remote_url: String,
+    pub remote_dir: String,
+    /// Sync scope label at operation time.
+    pub scope: String,
+    pub summary: String,
+    pub files: Vec<SyncAuditFileOp>,
+}
+
 /// Everything persisted between launches. All fields use `#[serde(default)]`
 /// so older files stay readable when new fields are added (DATA-02).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -933,6 +987,8 @@ pub struct AppStateData {
     pub http_version: String,
     /// WebDAV server configuration.
     pub webdav: WebDavData,
+    /// DAV-20 structured WebDAV sync audit entries (local only, newest first).
+    pub sync_audit: Vec<SyncAuditEntry>,
     /// Global proxy / TLS verification preferences (SEC-02 / SEC-03).
     pub network: NetworkSettingsData,
     /// Collections + saved requests (sidebar tree).
@@ -1027,6 +1083,7 @@ impl Default for AppStateData {
             proxy: String::new(),
             http_version: "auto".into(),
             webdav: WebDavData::default(),
+            sync_audit: Vec::new(),
             network: NetworkSettingsData::default(),
             collections: Vec::new(),
             open_tabs: Vec::new(),
@@ -1600,6 +1657,9 @@ fn finalize_loaded_state(mut state: AppStateData, dir: &Path) -> AppStateData {
     if state.cookies.len() > MAX_COOKIES {
         state.cookies.truncate(MAX_COOKIES);
     }
+    if state.sync_audit.len() > SYNC_AUDIT_MAX {
+        state.sync_audit.truncate(SYNC_AUDIT_MAX);
+    }
     secrets::unprotect_state(&mut state, dir);
     state
 }
@@ -2136,6 +2196,67 @@ mod tests {
             update_channel: "beta".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn sync_audit_roundtrips_and_truncates_to_limit_on_load() {
+        let dir = temp_dir("sync-audit");
+        let mut state = sample_state();
+        state.sync_audit = vec![
+            SyncAuditEntry {
+                timestamp_ms: 1_700_000_000_000,
+                device: "TEST-HOST".into(),
+                operation: "sync".into(),
+                status: "ok".into(),
+                duration_ms: 245,
+                remote_url: "https://dav.example.com/**redacted**".into(),
+                remote_dir: "apilogue".into(),
+                scope: "集合 / 环境 / 全局变量".into(),
+                summary: "双向同步：本地较新，已上传".into(),
+                files: vec![
+                    SyncAuditFileOp::new("GET", "manifest.json", 128, "200 OK"),
+                    SyncAuditFileOp::new("PUT", "workspace.json", 2048, "201 Created"),
+                ],
+            },
+            SyncAuditEntry {
+                timestamp_ms: 1_700_000_100_000,
+                device: "TEST-HOST".into(),
+                operation: "test".into(),
+                status: "error".into(),
+                duration_ms: 30,
+                remote_url: "https://dav.example.com/dav".into(),
+                remote_dir: "apilogue".into(),
+                scope: "—".into(),
+                summary: "连接测试失败".into(),
+                files: vec![SyncAuditFileOp::new("PROPFIND", "/dav", 0, "网络错误")],
+            },
+        ];
+        save_state(&dir, &state).unwrap();
+        let loaded = load_state(&dir).unwrap();
+        assert_eq!(loaded.sync_audit, state.sync_audit);
+        assert_eq!(loaded.sync_audit[0].files.len(), 2);
+        assert_eq!(loaded.sync_audit[0].files[1].action, "PUT");
+        assert_eq!(loaded.sync_audit[0].files[1].bytes, 2048);
+
+        // Loading clamps oversized audit logs to SYNC_AUDIT_MAX keeping newest first.
+        let mut oversized = state.clone();
+        oversized.sync_audit = (0..SYNC_AUDIT_MAX + 5)
+            .map(|idx| SyncAuditEntry {
+                timestamp_ms: idx as u64,
+                operation: "sync".into(),
+                status: "ok".into(),
+                summary: format!("entry-{idx}"),
+                ..SyncAuditEntry::default()
+            })
+            .collect();
+        save_state(&dir, &oversized).unwrap();
+        let loaded = load_state(&dir).unwrap();
+        assert_eq!(loaded.sync_audit.len(), SYNC_AUDIT_MAX);
+        assert_eq!(loaded.sync_audit[0].summary, "entry-0");
+        assert_eq!(
+            loaded.sync_audit[SYNC_AUDIT_MAX - 1].summary,
+            format!("entry-{}", SYNC_AUDIT_MAX - 1)
+        );
     }
 
     #[test]
