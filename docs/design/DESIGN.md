@@ -211,6 +211,14 @@
 
 > 非界面产物（AUTO-01 / AUTO-02 / AUTO-03）：CLI Runner `crates/apilogue-cli` 与 CI 模板 `docs/ci-examples/`（GitHub Actions / GitLab CI）无独立 UI 页面，仅命令行与报告文件；详见 README。
 
+### 03e 首次启动引导（UX-22，深色 / 亮色 token）
+
+- 首次启动时在默认工作区上方显示 780px 宽圆角模态（`onboarding-backdrop` 半透明遮罩 + `onboarding-panel`，780px 宽、圆角 16、`panel` 底 + `line` 边框，点击遮罩 / 右键 / Esc / × 关闭）。
+- 头部：`icon_box(LogoA)` 42px 圆角方块 +「欢迎使用 Apilogue」18px 粗体 + 说明「本地优先的 API 调试工作台 · 首次启动引导」+ 右上 Close 图标。
+- `onboarding-scroll` 滚动区（最大 520px）：本地优先提示条（`accent_soft` 底 + `accent_line` 边框 + Shield 图标 + 本地优先胶囊 + 动态示例集合摘要）；下方 2×2 卡片（`bg_2` 底 + `line` 边框 + 圆角 11）：**示例集合**（Layers 图标 + Secondary「打开示例集合」）、**导入已有数据**（Upload 图标 + Secondary「导入 Postman / OpenAPI」/「粘贴 cURL / URL」）、**基础快捷键**（Command 图标 + 6 行 keycap 键位标签与说明）、**数据与隐私**（Shield 图标 + 3 条 Check 说明）。卡片标题使用 24px `accent_soft` 图标方块 + 12.5px 粗体。
+- 底部 footer（上边框 `line`）：左侧 10.5px `text_faint` 提示「可在「关于 Apilogue」重新查看本引导 · 按 Esc 关闭」，右侧 Secondary「跳过引导」+ Primary Check「开始使用」。
+- 关于页页头右侧新增 Secondary Info「欢迎引导」按钮（`about-onboarding-open`），位于「本地优先 · 离线可用」胶囊左侧。
+
 ### 03d 本地 Mock 服务（深色 / 亮色 token）
 
 - 设置侧栏「应用」分组新增「本地 Mock 服务」（`nav-mock`，Terminal 图标，激活态为 `sel` 底 + 左侧 2px 薄荷绿条）；页头标题「本地 Mock 服务」+ 说明 + 右上状态胶囊（已停止 Neutral / 运行中 Ok，含 `http://127.0.0.1:端口`）。

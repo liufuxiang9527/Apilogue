@@ -796,6 +796,9 @@ pub struct AppStateData {
     pub history_redact_sensitive: bool,
     /// MOCK-02/03/07/08 local Mock Server settings and routing rules.
     pub mock: MockSettingsData,
+    /// UX-22: whether the first-run onboarding guide has been completed or
+    /// skipped (local only; false on a fresh state so the guide shows once).
+    pub onboarding_completed: bool,
 }
 
 impl Default for AppStateData {
@@ -844,6 +847,7 @@ impl Default for AppStateData {
             git_friendly_store: false,
             history_redact_sensitive: true,
             mock: MockSettingsData::default(),
+            onboarding_completed: false,
         }
     }
 }
@@ -1735,7 +1739,9 @@ mod tests {
         let dir = temp_dir("roundtrip");
         let mut state = sample_state();
         assert!(AppStateData::default().history_redact_sensitive);
+        assert!(!AppStateData::default().onboarding_completed);
         state.history_redact_sensitive = false;
+        state.onboarding_completed = true;
         save_state(&dir, &state).unwrap();
         let loaded = load_state(&dir).expect("state should load");
         // schema_version is always refreshed on save.
@@ -1743,6 +1749,7 @@ mod tests {
         expected.schema_version = STATE_SCHEMA_VERSION;
         assert_eq!(loaded, expected);
         assert!(!loaded.history_redact_sensitive);
+        assert!(loaded.onboarding_completed);
         assert_eq!(loaded.history.len(), 1);
         assert_eq!(loaded.history[0].status, Some(201));
         let snapshot = loaded.history[0].request.as_ref().expect("history request snapshot");

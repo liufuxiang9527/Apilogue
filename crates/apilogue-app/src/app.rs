@@ -1500,6 +1500,9 @@ pub struct ApilogueApp {
     pub view: View,
     pub theme: ThemeMode,
     pub show_update: bool,
+    /// UX-22: first-run onboarding guide modal + persisted completion flag.
+    pub show_onboarding: bool,
+    pub onboarding_completed: bool,
     /// Editable request URL (defaults to `{{base_url}}/{{api_version}}/users`).
     pub url_input: Entity<InputState>,
     /// Editable raw request headers (`Name: value` per line).
@@ -1973,6 +1976,9 @@ impl ApilogueApp {
             _ => View::Main(MainScreen::Workspace),
         };
         let (data_dir, data_dir_mode) = apilogue_storage::default_data_dir_with_mode();
+        let onboarding_completed = apilogue_storage::load_state(&data_dir)
+            .map(|state| state.onboarding_completed)
+            .unwrap_or(false);
         // DATA-11: acquire the exclusive write lock for this data directory;
         // when another instance owns it we start in read-only mode.
         let (instance_lock, instance_lock_holder, instance_lock_error) =
@@ -3153,6 +3159,8 @@ impl ApilogueApp {
             view,
             theme,
             show_update: start == "update",
+            show_onboarding: !onboarding_completed && start.is_empty(),
+            onboarding_completed,
             url_input,
             headers_input,
             body_input,
@@ -12423,6 +12431,7 @@ impl ApilogueApp {
             git_friendly_store: self.git_friendly_store,
             history_redact_sensitive: self.history_redact_sensitive,
             mock: self.mock.clone(),
+            onboarding_completed: self.onboarding_completed,
         }
     }
 
@@ -13610,6 +13619,7 @@ impl ApilogueApp {
     /// keyboard shortcuts (Ctrl+Enter / Ctrl+S / Ctrl+N, UX-05).
     fn workspace_shortcuts_blocked(&self) -> bool {
         self.show_update
+            || self.show_onboarding
             || self.show_unsaved_prompt
             || self.confirm_dialog.is_some()
             || self.show_collection_scripts
@@ -14645,7 +14655,50 @@ impl ApilogueApp {
         self.docs_feedback = None;
         self.show_examples = false;
         self.selected_example = None;
+        self.show_onboarding = false;
         cx.notify();
+    }
+
+    /* ----------------------------- onboarding (UX-22) ----------------------------- */
+
+    /// Close the first-run guide and remember that it was completed/skipped.
+    pub fn finish_onboarding(&mut self, cx: &mut Context<Self>) {
+        self.show_onboarding = false;
+        if !self.onboarding_completed {
+            self.onboarding_completed = true;
+            self.persist(cx);
+        }
+        cx.notify();
+    }
+
+    /// Re-open the welcome guide from the About page without resetting state.
+    pub fn open_onboarding(&mut self, cx: &mut Context<Self>) {
+        self.show_onboarding = true;
+        self.show_update = false;
+        self.show_search = false;
+        self.show_find_replace = false;
+        self.show_tab_menu = false;
+        self.show_env_menu = false;
+        self.show_request_preview = false;
+        self.context_menu = None;
+        self.response_field_menu = None;
+        cx.notify();
+    }
+
+    pub fn onboarding_open_workspace(&mut self, cx: &mut Context<Self>) {
+        self.finish_onboarding(cx);
+        self.go(View::Main(MainScreen::Workspace), cx);
+    }
+
+    pub fn onboarding_open_import(&mut self, cx: &mut Context<Self>) {
+        self.finish_onboarding(cx);
+        self.go(View::Main(MainScreen::Import), cx);
+    }
+
+    pub fn onboarding_open_curl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_onboarding(cx);
+        self.go(View::Main(MainScreen::Workspace), cx);
+        self.open_curl_import(window, cx);
     }
 
     pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
@@ -15176,6 +15229,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let onboarding_modal = if self.show_onboarding {
+            Some(screens::onboarding::onboarding_modal(self, &t, cx))
+        } else {
+            None
+        };
         let toast_layer = if self.toasts.is_empty() {
             None
         } else {
@@ -15251,7 +15309,10 @@ impl Render for ApilogueApp {
                         cx.stop_propagation();
                         this.move_search_selection(1, cx);
                     } else if key == "escape" || key == "esc" {
-                        if this.show_unsaved_prompt {
+                        if this.show_onboarding {
+                            cx.stop_propagation();
+                            this.finish_onboarding(cx);
+                        } else if this.show_unsaved_prompt {
                             cx.stop_propagation();
                             this.cancel_unsaved(cx);
                         } else if this.confirm_dialog.is_some() {
@@ -15422,6 +15483,9 @@ impl Render for ApilogueApp {
             root = root.child(modal);
         }
         if let Some(modal) = confirm_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = onboarding_modal {
             root = root.child(modal);
         }
         if let Some(layer) = toast_layer {
@@ -24229,6 +24293,26 @@ mod tests {
         assert_eq!(prepared.ca_cert_path.as_deref(), Some("C:\\certs\\ca.pem"));
         assert_eq!(prepared.client_cert_path, None);
         assert_eq!(prepared.client_cert_password, None);
+    }
+
+    #[test]
+    fn onboarding_shortcuts_cover_core_workspace_actions() {
+        use crate::screens::onboarding::onboarding_shortcuts;
+        let shortcuts = onboarding_shortcuts();
+        assert_eq!(shortcuts.len(), 6);
+        for expected in [
+            ("Ctrl+K", "全局搜索与命令面板"),
+            ("Ctrl+Enter", "发送当前请求"),
+            ("Ctrl+S", "保存当前请求"),
+            ("Ctrl+N", "新建请求"),
+            ("Ctrl+Shift+F", "跨集合查找与替换"),
+            ("Esc", "关闭弹窗 / 浮层"),
+        ] {
+            assert!(
+                shortcuts.iter().any(|(key, desc)| *key == expected.0 && *desc == expected.1),
+                "missing onboarding shortcut {expected:?}"
+            );
+        }
     }
 
     #[test]

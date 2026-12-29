@@ -469,7 +469,14 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
             "关于 Apilogue",
             "版本号、构建号、commit、更新通道、检查更新入口与第三方开源许可",
             Some(
-                pill(&t, Tone::Ok, Some(Ic::Shield), "本地优先 · 离线可用")
+                row()
+                    .gap(px(8.))
+                    .child(
+                        button(&t, BtnKind::Secondary, Some(Ic::Info), "欢迎引导", 26., true)
+                            .id("about-onboarding-open")
+                            .on_click(cx.listener(|this, _, _, cx| this.open_onboarding(cx))),
+                    )
+                    .child(pill(&t, Tone::Ok, Some(Ic::Shield), "本地优先 · 离线可用"))
                     .into_any_element(),
             ),
         ))

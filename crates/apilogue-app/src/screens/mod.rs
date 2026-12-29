@@ -12,6 +12,7 @@ pub mod find_replace;
 pub mod import;
 pub mod mock;
 pub mod network;
+pub mod onboarding;
 pub mod runner;
 pub mod search;
 pub mod settings_common;
