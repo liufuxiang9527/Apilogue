@@ -1534,6 +1534,10 @@ pub struct ApilogueApp {
     /// `layout.json` with a short debounce after moves / resizes).
     pub window_placement: crate::window_state::WindowPlacement,
     window_save_gen: u64,
+    /// UX-18: current monitor DPI scale factor (1.0 = 100%, 1.5 = 150%, 2.0 = 200%)
+    /// and its logical visible size, refreshed on display / bounds changes.
+    pub display_scale_factor: f32,
+    pub display_logical_size: (f32, f32),
     /// Editable request URL (defaults to `{{base_url}}/{{api_version}}/users`).
     pub url_input: Entity<InputState>,
     /// Editable raw request headers (`Name: value` per line).
@@ -3191,6 +3195,15 @@ impl ApilogueApp {
         subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
             this.on_window_bounds_changed(window, cx);
         }));
+        // UX-18: refresh display metrics and redraw when crossing monitors or
+        // when DPI scale changes.
+        subscriptions.push(cx.observe_window_display(window, |this, window, cx| {
+            this.update_display_metrics(window, cx);
+            this.window_placement =
+                crate::window_state::placement_from_window_bounds(&window.window_bounds());
+            this.persist_layout();
+            cx.notify();
+        }));
 
         let mut environments = saved.environments;
         if environments.is_empty() {
@@ -3221,6 +3234,8 @@ impl ApilogueApp {
             mono_font,
             window_placement,
             window_save_gen: 0,
+            display_scale_factor: window.scale_factor(),
+            display_logical_size: (0.0, 0.0),
             url_input,
             headers_input,
             body_input,
@@ -3534,6 +3549,7 @@ impl ApilogueApp {
         app.rebuild_env_rows(window, cx);
         app.rebuild_param_rows_from_url(window, cx);
         app.rebuild_path_rows(&saved_path_vars, window, cx);
+        app.update_display_metrics(window, cx);
         if let Some(notice) = pending_crash_notice {
             app.push_toast(ToastTone::Error, notice, cx);
         }
@@ -12732,6 +12748,7 @@ impl ApilogueApp {
     /// cached placement immediately and debounce the `layout.json` write so
     /// drag-resizing doesn't hammer the disk.
     fn on_window_bounds_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_display_metrics(window, cx);
         let placement = crate::window_state::placement_from_window_bounds(&window.window_bounds());
         if placement == self.window_placement {
             return;
@@ -12751,6 +12768,16 @@ impl ApilogueApp {
             });
         })
         .detach();
+    }
+
+    /// UX-18: refresh the cached monitor DPI / visible logical size.
+    fn update_display_metrics(&mut self, window: &Window, cx: &App) {
+        self.display_scale_factor = window.scale_factor();
+        if let Some(display) = window.display(cx) {
+            let b = display.visible_bounds();
+            self.display_logical_size =
+                (f32::from(b.size.width), f32::from(b.size.height));
+        }
     }
 
     /// Persist layout-only state without touching unsaved request edits (COL-11).

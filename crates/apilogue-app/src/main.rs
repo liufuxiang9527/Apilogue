@@ -96,7 +96,7 @@ fn main() {
                         appears_transparent: true,
                         ..Default::default()
                     }),
-                    window_min_size: Some(size(px(1360.), px(860.))),
+                    window_min_size: Some(window_state::window_min_size()),
                     ..Default::default()
                 },
                 cx,

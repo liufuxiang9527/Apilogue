@@ -211,6 +211,11 @@
 
 > 非界面产物（AUTO-01 / AUTO-02 / AUTO-03）：CLI Runner `crates/apilogue-cli` 与 CI 模板 `docs/ci-examples/`（GitHub Actions / GitLab CI）无独立 UI 页面，仅命令行与报告文件；详见 README。
 
+### 03k 高 DPI 与多显示器（UX-18）
+
+- 全部界面使用 GPUI 逻辑像素，系统 150% / 200% DPI 缩放由平台换算；应用内缩放（UX-10）独立叠加。窗口最小逻辑尺寸 1360×860。
+- 外观页「显示与语言」卡底部新增全宽 10.5px `text_faint` 状态行（`Ic::Max` 12px）：`当前显示器：W×H 逻辑像素 · 系统缩放 N% · 窗口最小 1360×860 · 跨显示器 / DPI 变化自动重绘`，随 `observe_window_display` / 窗口移动实时更新。
+
 ### 03j 中文输入法与字体（UX-17）
 
 - 字体系统：UI 与等宽文本分别声明 CJK 回退链（界面 Microsoft YaHei UI / PingFang SC / Noto Sans CJK SC / SimSun；等宽 Sarasa Mono SC / NSimSun / SimSun），代码区中文按 2 列宽度换行与对齐；输入控件在 IME 组合态（`prefer_character_input`）下不触发全局快捷键。

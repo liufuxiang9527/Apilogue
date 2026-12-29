@@ -86,6 +86,25 @@ pub fn placement_from_window_bounds(bounds: &WindowBounds) -> WindowPlacement {
     }
 }
 
+/// Logical minimum window size shared by `WindowOptions::window_min_size` and
+/// restore clamping (UX-18). GPUI converts logical pixels to physical pixels
+/// using the current monitor DPI scale (150% / 200% etc.).
+pub fn window_min_size() -> Size<Pixels> {
+    size(
+        px(WindowStateData::MIN_WIDTH as f32),
+        px(WindowStateData::MIN_HEIGHT as f32),
+    )
+}
+
+/// Human-readable system DPI / display scale percentage (100 / 125 / 150 / 200).
+pub fn display_scale_percent(scale_factor: f32) -> u32 {
+    if scale_factor.is_finite() && scale_factor > 0.0 {
+        (scale_factor * 100.0).round() as u32
+    } else {
+        100
+    }
+}
+
 /// Build GPUI window bounds for `WindowOptions` / restore.
 pub fn window_bounds_for_restore(placement: &WindowPlacement) -> WindowBounds {
     let b = Bounds::new(
@@ -176,10 +195,11 @@ pub fn resolve_window_placement(
 #[cfg(test)]
 mod tests {
     use super::{
-        placement_from_window_bounds, resolve_window_placement, window_bounds_for_restore,
-        WindowPlacement,
+        display_scale_percent, placement_from_window_bounds, resolve_window_placement,
+        window_bounds_for_restore, window_min_size, WindowPlacement,
     };
     use apilogue_storage::WindowStateData;
+    use gpui_kit::px;
 
     fn display(x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
         (x, y, w, h)
@@ -329,5 +349,47 @@ mod tests {
             ),
             (50.0, 40.0, 1360.0, 860.0)
         );
+
+        // UX-18: mixed-DPI multi-monitor layout. GPUI reports display bounds in
+        // logical pixels: a 2560×1440 monitor at 150% appears as 1707×960.
+        let mixed = [
+            display(0.0, 0.0, 1920.0, 1040.0),
+            display(1920.0, 0.0, 1707.0, 960.0),
+        ];
+        let on_hi_dpi = WindowStateData {
+            x: 2200,
+            y: 80,
+            width: 1500,
+            height: 900,
+            maximized: false,
+        };
+        let placed = resolve_window_placement(Some(&on_hi_dpi), &mixed);
+        assert_eq!(
+            (placed.x, placed.y, placed.width, placed.height),
+            (2200.0, 80.0, 1500.0, 900.0)
+        );
+        // An oversized window on the 150% monitor shrinks to its logical size.
+        let huge_hi = WindowStateData {
+            x: 2000,
+            y: 0,
+            width: 4000,
+            height: 3000,
+            maximized: false,
+        };
+        let fitted_hi = resolve_window_placement(Some(&huge_hi), &mixed);
+        assert_eq!((fitted_hi.width, fitted_hi.height), (1707.0, 960.0));
+        // Unplugging the secondary monitor recenters a window that was there.
+        let recovered = resolve_window_placement(Some(&on_hi_dpi), &mixed[..1]);
+        assert_eq!(recovered.width, 1500.0);
+        assert!(recovered.x >= 0.0 && recovered.x + recovered.width <= 1920.0);
+        assert_eq!(recovered.y, 70.0);
+
+        assert_eq!(display_scale_percent(1.0), 100);
+        assert_eq!(display_scale_percent(1.25), 125);
+        assert_eq!(display_scale_percent(1.5), 150);
+        assert_eq!(display_scale_percent(2.0), 200);
+        assert_eq!(display_scale_percent(0.0), 100);
+        assert_eq!(window_min_size().width, px(1360.0));
+        assert_eq!(window_min_size().height, px(860.0));
     }
 }

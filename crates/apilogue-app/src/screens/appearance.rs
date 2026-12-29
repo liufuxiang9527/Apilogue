@@ -623,7 +623,27 @@ fn display_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
                                 .child(select("简体中文（默认）"))
                                 .child(normal("English 随安装包内置 · 详细设置见多语言", 10.5, t.text_faint)),
                         ),
-                ),
+                )
+                .child({
+                    let dpi =
+                        crate::window_state::display_scale_percent(app.display_scale_factor);
+                    let (dw, dh) = app.display_logical_size;
+                    let min_w = apilogue_storage::WindowStateData::MIN_WIDTH;
+                    let min_h = apilogue_storage::WindowStateData::MIN_HEIGHT;
+                    let text = if dw > 0.0 && dh > 0.0 {
+                        format!(
+                            "当前显示器：{dw:.0}×{dh:.0} 逻辑像素 · 系统缩放 {dpi}% · 窗口最小 {min_w}×{min_h} · 跨显示器 / DPI 变化自动重绘"
+                        )
+                    } else {
+                        format!(
+                            "系统缩放 {dpi}% · 窗口最小 {min_w}×{min_h} · 跨显示器 / DPI 变化自动重绘"
+                        )
+                    };
+                    row()
+                        .gap(px(6.))
+                        .child(icon(Ic::Max, t.text_faint, 12.))
+                        .child(normal(text, 10.5, t.text_faint))
+                }),
         )
         .into_any_element()
 }
