@@ -211,6 +211,11 @@
 
 > 非界面产物（AUTO-01 / AUTO-02 / AUTO-03）：CLI Runner `crates/apilogue-cli` 与 CI 模板 `docs/ci-examples/`（GitHub Actions / GitLab CI）无独立 UI 页面，仅命令行与报告文件；详见 README。
 
+### 03g 窗口状态持久化（UX-09）
+
+- 应用窗口默认 1568×968、位于 `(24, 24)`，最小 1360×860；窗口的位置、大小与最大化状态随工作区布局写入 `layout.json`，不改变视觉样式与 token。
+- 启动时恢复上次窗口位置 / 尺寸 / 最大化；越界（完全离屏、标题栏不可达或横向可见不足 160px）时自动居中到主显示器，超大尺寸收缩适配显示器可见区域。最后打开的标签由 `state.json` 的 `open_tabs` / `active_request` 恢复。
+
 ### 03f 字体与界面缩放（UX-10，深色 / 亮色 token）
 
 - 外观页「显示与语言」卡：**界面缩放** 4 档分段控件（90% / 100% / 110% / 125%，默认 100%，激活段 `panel_3` 底 + 11.5px 半粗 `text`，未激活 `text_muted` 并 hover `panel_2`）；**代码字号** 步进器（`Min` / 数值 `13 px` 等宽半粗 / `Plus`，10–18 px，到达边界时图标变 `text_faint`），下方 10.5px `text_faint` 提示「作用于请求 / 响应编辑器与 Console · 10–18 px」。交互即改即生效并写入 `state.json`。

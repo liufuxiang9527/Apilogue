@@ -1484,6 +1484,8 @@ pub struct WorkspaceLayoutData {
     pub sidebar_width: u32,
     /// Selected sidebar tab id (`collections` / `history`).
     pub sidebar_tab: String,
+    /// UX-09 desktop window size / position / maximized state.
+    pub window: Option<WindowStateData>,
 }
 
 impl Default for WorkspaceLayoutData {
@@ -1493,6 +1495,48 @@ impl Default for WorkspaceLayoutData {
             collapsed_folders: Vec::new(),
             sidebar_width: 286,
             sidebar_tab: "collections".into(),
+            window: None,
+        }
+    }
+}
+
+/// UX-09 window placement persisted in `layout.json`: outer window size,
+/// top-left position in logical pixels and whether it was maximized when last
+/// observed. Display-bounds validation happens on restore in the app.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct WindowStateData {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
+impl WindowStateData {
+    /// Minimum restored window width (matches `window_min_size`).
+    pub const MIN_WIDTH: u32 = 1360;
+    /// Minimum restored window height (matches `window_min_size`).
+    pub const MIN_HEIGHT: u32 = 860;
+    /// Upper bound protecting against corrupted / absurd saved sizes.
+    pub const MAX_SIZE: u32 = 10_000;
+
+    /// Clamp width / height into sane bounds while preserving position / flag.
+    pub fn normalized(mut self) -> Self {
+        self.width = self.width.clamp(Self::MIN_WIDTH, Self::MAX_SIZE);
+        self.height = self.height.clamp(Self::MIN_HEIGHT, Self::MAX_SIZE);
+        self
+    }
+}
+
+impl Default for WindowStateData {
+    fn default() -> Self {
+        Self {
+            x: 24,
+            y: 24,
+            width: 1568,
+            height: 968,
+            maximized: false,
         }
     }
 }
@@ -2788,12 +2832,35 @@ mod tests {
         assert_eq!(defaults.sidebar_tab, "collections");
         assert!(defaults.collapsed_collections.is_empty());
         assert!(defaults.collapsed_folders.is_empty());
+        assert!(defaults.window.is_none());
+        let window = WindowStateData {
+            x: 120,
+            y: 90,
+            width: 1600,
+            height: 1000,
+            maximized: true,
+        };
+        assert_eq!(window.clone().normalized(), window);
+        assert_eq!(
+            WindowStateData {
+                width: 200,
+                height: 99_999,
+                ..WindowStateData::default()
+            }
+            .normalized(),
+            WindowStateData {
+                width: WindowStateData::MIN_WIDTH,
+                height: WindowStateData::MAX_SIZE,
+                ..WindowStateData::default()
+            }
+        );
 
         let layout = WorkspaceLayoutData {
             collapsed_collections: vec!["col-users".into()],
             collapsed_folders: vec!["fld-1".into(), "fld-2".into()],
             sidebar_width: 360,
             sidebar_tab: "history".into(),
+            window: Some(window),
         };
         save_layout(&dir, &layout).unwrap();
         assert!(dir.join(LAYOUT_FILE).exists());

@@ -1510,6 +1510,10 @@ pub struct ApilogueApp {
     /// UX-10: global code font size in pixels (10–18), shared by editors,
     /// response code viewer and consoles.
     pub code_font_size: u32,
+    /// UX-09: latest observed desktop window placement (persisted to
+    /// `layout.json` with a short debounce after moves / resizes).
+    pub window_placement: crate::window_state::WindowPlacement,
+    window_save_gen: u64,
     /// Editable request URL (defaults to `{{base_url}}/{{api_version}}/users`).
     pub url_input: Entity<InputState>,
     /// Editable raw request headers (`Name: value` per line).
@@ -3153,6 +3157,10 @@ impl ApilogueApp {
         subscriptions.extend(script_subs);
         subscriptions.extend(form_subs);
         subscriptions.extend(collection_field_subs);
+        // UX-09: remember window size / position / maximized state.
+        subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
+            this.on_window_bounds_changed(window, cx);
+        }));
 
         let mut environments = saved.environments;
         if environments.is_empty() {
@@ -3167,6 +3175,8 @@ impl ApilogueApp {
         } else {
             environments[0].id.clone()
         };
+        let window_placement =
+            crate::window_state::placement_from_window_bounds(&window.window_bounds());
 
         let mut app = Self {
             view,
@@ -3176,6 +3186,8 @@ impl ApilogueApp {
             onboarding_completed,
             ui_scale,
             code_font_size,
+            window_placement,
+            window_save_gen: 0,
             url_input,
             headers_input,
             body_input,
@@ -12461,7 +12473,33 @@ impl ApilogueApp {
             collapsed_folders: self.collapsed_folders.clone(),
             sidebar_width: self.sidebar_width,
             sidebar_tab: self.sidebar_tab.id().to_string(),
+            window: Some(self.window_placement.to_state()),
         }
+    }
+
+    /// UX-09: window bounds changed (move / resize / maximize). Update the
+    /// cached placement immediately and debounce the `layout.json` write so
+    /// drag-resizing doesn't hammer the disk.
+    fn on_window_bounds_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let placement = crate::window_state::placement_from_window_bounds(&window.window_bounds());
+        if placement == self.window_placement {
+            return;
+        }
+        self.window_placement = placement;
+        self.window_save_gen = self.window_save_gen.wrapping_add(1);
+        let generation = self.window_save_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(300))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.window_save_gen == generation {
+                    this.persist_layout();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Persist layout-only state without touching unsaved request edits (COL-11).

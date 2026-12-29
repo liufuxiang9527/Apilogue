@@ -6,6 +6,7 @@ mod screens;
 mod script_snippets;
 mod theme;
 mod ui;
+mod window_state;
 
 use app::ApilogueApp;
 use gpui_kit::*;
@@ -42,14 +43,33 @@ fn install_crash_hook() {
 
 fn main() {
     install_crash_hook();
+    // UX-09: read the saved window placement before opening the window. The
+    // data directory resolution matches `ApilogueApp::new`.
+    let (startup_data_dir, _) = apilogue_storage::default_data_dir_with_mode();
+    let saved_window = apilogue_storage::load_layout(&startup_data_dir).and_then(|l| l.window);
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
-            let bounds = Bounds::new(point(px(24.), px(24.)), size(px(1568.), px(968.)));
+            let displays: Vec<(f32, f32, f32, f32)> = cx
+                .displays()
+                .iter()
+                .map(|display| {
+                    let b = display.visible_bounds();
+                    (
+                        f32::from(b.origin.x),
+                        f32::from(b.origin.y),
+                        f32::from(b.size.width),
+                        f32::from(b.size.height),
+                    )
+                })
+                .collect();
+            let placement =
+                window_state::resolve_window_placement(saved_window.as_ref(), &displays);
+            let window_bounds = window_state::window_bounds_for_restore(&placement);
             gpui_kit::open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_bounds: Some(window_bounds),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Apilogue".into()),
                         appears_transparent: true,
