@@ -373,7 +373,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 ),
         )
         .child(paragraph(
-            "支持 http:// 与 https://；复用全局代理 / PAC / TLS 校验与自定义 CA 设置（SEC-02 / SEC-04 / SEC-10）。单条事件超过上限会中断当前连接。",
+            "支持 http:// 与 https://；复用全局代理 / PAC / TLS 校验、自定义 CA 与客户端证书（mTLS，SEC-02 / SEC-04 / SEC-10）。单条事件超过上限会中断当前连接。",
             10.5,
             t.text_faint,
         ));

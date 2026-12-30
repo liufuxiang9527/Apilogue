@@ -24180,6 +24180,14 @@ impl ApilogueApp {
         }
         let subprotocols = self.ws_subprotocol_input.read(cx).value().trim().to_string();
         let net = self.update_net_config(cx, &url);
+        let network = self.network_config(cx);
+        let client_cert_path = Some(network.client_cert_path.trim().to_string())
+            .filter(|path| !path.is_empty());
+        let client_cert_password = if client_cert_path.is_some() {
+            Some(network.client_cert_password.clone()).filter(|p| !p.is_empty())
+        } else {
+            None
+        };
         let options = WsConnectOptions {
             url: url.clone(),
             headers,
@@ -24188,6 +24196,8 @@ impl ApilogueApp {
             max_message_bytes: max_bytes,
             verify_tls: net.verify_tls,
             ca_cert_path: net.ca_cert_path,
+            client_cert_path,
+            client_cert_password,
             proxy: net.proxy,
             direct: net.direct,
             ping_interval_ms: ping_ms,
@@ -24630,6 +24640,14 @@ impl ApilogueApp {
             warnings.push(warning);
         }
         let net = self.update_net_config(cx, &url);
+        let network = self.network_config(cx);
+        let client_cert_path = Some(network.client_cert_path.trim().to_string())
+            .filter(|path| !path.is_empty());
+        let client_cert_password = if client_cert_path.is_some() {
+            Some(network.client_cert_password.clone()).filter(|p| !p.is_empty())
+        } else {
+            None
+        };
         let options = SseConnectOptions {
             url: url.clone(),
             headers,
@@ -24638,6 +24656,8 @@ impl ApilogueApp {
             max_event_bytes: max_bytes,
             verify_tls: net.verify_tls,
             ca_cert_path: net.ca_cert_path,
+            client_cert_path,
+            client_cert_password,
             proxy: net.proxy,
             direct: net.direct,
             ..Default::default()

@@ -119,6 +119,11 @@ pub struct WsConnectOptions {
     pub verify_tls: bool,
     /// Optional PEM root CA bundle for wss://.
     pub ca_cert_path: Option<String>,
+    /// Optional client certificate for mTLS (PKCS#12 `.p12`/`.pfx` or combined
+    /// PEM with CERTIFICATE + PKCS#8 PRIVATE KEY blocks).
+    pub client_cert_path: Option<String>,
+    /// Password for the PKCS#12 client certificate (ignored for PEM).
+    pub client_cert_password: Option<String>,
     /// Optional HTTP proxy URL (`http://host:port`, optional Basic auth).
     pub proxy: Option<String>,
     /// Force direct connections (bypass proxy / environment proxies).
@@ -139,6 +144,8 @@ impl Default for WsConnectOptions {
             max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
             verify_tls: true,
             ca_cert_path: None,
+            client_cert_path: None,
+            client_cert_password: None,
             proxy: None,
             direct: false,
             ping_interval_ms: 0,
@@ -276,6 +283,76 @@ fn strip_pem_certs(text: &str) -> Vec<&str> {
         rest = &after[end..];
     }
     blocks
+}
+
+/// Split a combined PEM client bundle into certificate blocks (concatenated)
+/// and one PKCS#8 private key block. Legacy RSA/EC key formats are rejected
+/// with a readable Chinese error because native-tls requires PKCS#8.
+fn split_client_pem(text: &str) -> Result<(String, String), String> {
+    let cert_start = "-----BEGIN CERTIFICATE-----";
+    let cert_end = "-----END CERTIFICATE-----";
+    let mut certs = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(cert_start) {
+        let after = &rest[start..];
+        let Some(end_rel) = after.find(cert_end) else {
+            return Err("客户端 PEM 中 CERTIFICATE 块未闭合".into());
+        };
+        certs.push_str(&after[..end_rel + cert_end.len()]);
+        certs.push('\n');
+        rest = &after[end_rel + cert_end.len()..];
+    }
+    if certs.is_empty() {
+        return Err("客户端 PEM 中未找到 CERTIFICATE 块".into());
+    }
+    let key_start = "-----BEGIN PRIVATE KEY-----";
+    let key_end = "-----END PRIVATE KEY-----";
+    let Some(start) = text.find(key_start) else {
+        if text.contains("-----BEGIN RSA PRIVATE KEY-----")
+            || text.contains("-----BEGIN EC PRIVATE KEY-----")
+        {
+            return Err(
+                "客户端 PEM 私钥需为 PKCS#8 格式（-----BEGIN PRIVATE KEY-----），请先转换密钥格式"
+                    .into(),
+            );
+        }
+        return Err("客户端 PEM 中未找到 PKCS#8 私钥块（-----BEGIN PRIVATE KEY-----）".into());
+    };
+    let after = &text[start..];
+    let Some(end_rel) = after.find(key_end) else {
+        return Err("客户端 PEM 中 PRIVATE KEY 块未闭合".into());
+    };
+    Ok((
+        certs,
+        format!("{}\n", &after[..end_rel + key_end.len()]),
+    ))
+}
+
+/// Load a client identity from PKCS#12 (`.p12` / `.pfx`) or a combined PEM file.
+fn load_client_identity(path: &str, password: &str) -> Result<native_tls::Identity, WsError> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| WsError::Tls(format!("无法读取客户端证书 `{path}`：{e}")))?;
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "p12" || ext == "pfx" {
+        return native_tls::Identity::from_pkcs12(&bytes, password).map_err(|e| {
+            WsError::Tls(format!(
+                "客户端 PKCS#12 证书加载失败（`{path}`）：{e}（请检查文件与密码）"
+            ))
+        });
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| WsError::Tls(format!("客户端 PEM 证书 `{path}` 不是有效 UTF-8 文本")))?;
+    let (cert_pem, key_pem) = split_client_pem(&text)
+        .map_err(|e| WsError::Tls(format!("客户端证书 `{path}` 无效：{e}")))?;
+    native_tls::Identity::from_pkcs8(cert_pem.as_bytes(), key_pem.as_bytes()).map_err(|e| {
+        WsError::Tls(format!(
+            "客户端证书 `{path}` 解析失败（需 PKCS#8 私钥）：{e}"
+        ))
+    })
 }
 
 fn open_proxy_tunnel(
@@ -456,6 +533,15 @@ pub fn connect(options: &WsConnectOptions) -> Result<ConnectedWs, WsError> {
                 })?;
                 builder.add_root_certificate(cert);
             }
+        }
+        if let Some(path) = options
+            .client_cert_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            let password = options.client_cert_password.as_deref().unwrap_or("");
+            builder.identity(load_client_identity(path, password)?);
         }
         let connector = builder
             .build()
@@ -1126,5 +1212,47 @@ mod tests {
             }
         ));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn client_certificate_loader_validates_pkcs12_and_pem_inputs() {
+        let dir = std::env::temp_dir().join(format!(
+            "apilogue-ws-cert-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.p12");
+        let err = load_client_identity(&missing.to_string_lossy(), "pw").err().expect("expected error");
+        assert!(matches!(&err, WsError::Tls(m) if m.contains("无法读取客户端证书")));
+        let bad_p12 = dir.join("bad.p12");
+        std::fs::write(&bad_p12, b"not a pkcs12 bundle").unwrap();
+        let err = load_client_identity(&bad_p12.to_string_lossy(), "pw").err().expect("expected error");
+        assert!(
+            matches!(&err, WsError::Tls(m) if m.contains("PKCS#12")),
+            "unexpected: {err}"
+        );
+        let legacy_pem = dir.join("legacy.pem");
+        std::fs::write(
+            &legacy_pem,
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n-----BEGIN RSA PRIVATE KEY-----\nBBBB\n-----END RSA PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        let err = load_client_identity(&legacy_pem.to_string_lossy(), "").err().expect("expected error");
+        assert!(
+            matches!(&err, WsError::Tls(m) if m.contains("PKCS#8")),
+            "unexpected: {err}"
+        );
+        let no_cert = dir.join("nocert.pem");
+        std::fs::write(
+            &no_cert,
+            "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        let err = load_client_identity(&no_cert.to_string_lossy(), "").err().expect("expected error");
+        assert!(
+            matches!(&err, WsError::Tls(m) if m.contains("CERTIFICATE")),
+            "unexpected: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
