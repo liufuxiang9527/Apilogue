@@ -340,7 +340,7 @@
 
 - 入口：标题栏插头图标 `tb-websocket`（新增自绘 `i-plug`）、命令面板「打开 WebSocket 调试」、原生菜单「视图 → WebSocket 调试」、`APILOGUE_START=websocket`；页面沿用主内容区（无设置侧栏），标题「WebSocket 调试」+ 11.5px 说明 + 右侧状态胶囊（未连接 / 连接中… / 已连接 · 子协议 chat / 重连中（第 N 次，X ms））与「清空记录」Secondary 按钮。
 - 左列（flex_1，`h_full`）：**连接卡**（Plug 图标 +「连接」标题 + 右侧提示；等宽 URL 输入 + Primary「连接」（连接中为 `DangerSoft`「断开连接」`ws-connect`）；反馈条 `ok_soft` / `danger_soft`）；**消息记录卡**（`flex_1` 自适应高度：标题 + `filtered / total` 计数、170px 筛选输入 `ws_filter_input`、`清空`；列表 `ws-log-scroll` 最新在前，每条为 `panel_2` 圆角卡：时间 mono + 方向标签（发送 accent / 接收 ok / 系统 neutral）+ 类型标签（TEXT / JSON 发送 / BINARY / PING / PONG / CLOSE / CONNECTED / RECONNECTING / WARN / ERROR）+ 字节数 + 等宽消息文本；空态插头图标与引导）；**发送消息卡**（标题 + 文本 / JSON / 二进制（Hex）chips + Ping（Secondary）+ 发送（Primary）；86px 多行等宽 Textarea；格式提示与未连接提示）。
-- 右列（328px，`h_full`）：**连接设置卡**（Headers 92px 多行 Textarea、子协议输入、Ping 间隔 118px + 单条消息上限并排、自动重连开关「自动重连（已开启 / 已关闭）」+ 退避说明、代理 / TLS / 超时说明）；**已保存的请求卡**（`flex_1`：计数 `N / 50`、Primary「保存当前」`ws-save-request`；保存列表每行名称 + URL / 子协议截断、载入箭头 `ws-load-{id}`、删除 `ws-del-{id}`；空态「暂无保存的请求」）。
+- 右列（328px，`h_full`）：**连接设置卡**（Headers 92px 多行 Textarea、子协议输入、Ping 间隔 118px + 单条消息上限并排、自动重连开关「自动重连（已开启 / 已关闭）」+ 退避说明、permessage-deflate 压缩开关「permessage-deflate 压缩（已开启 / 已关闭）」+ RFC 7692 协商 / 自动回退说明、代理 / TLS / 超时说明）；**已保存的请求卡**（`flex_1`：计数 `N / 50`、Primary「保存当前」`ws-save-request`；保存列表每行名称 + URL / 子协议截断、载入箭头 `ws-load-{id}`、删除 `ws-del-{id}`；空态「暂无保存的请求」）。
 - 状态栏 WebSocket 分支：左侧插头图标 +「WebSocket · 已连接/重连中…/未连接」，右侧「WebSocket · RFC 6455」+ WebDAV 同步状态；主题、缩放与代码字号沿用现有 Token 体系。
 
 ### 01d 请求体边界处理（REQ-25）
@@ -433,6 +433,7 @@ docs/design/
 - 运行完成通知（AUTO-05）：Runner 页「停止与延迟」行下方新增「完成通知」行（`normal` 标签 + `panel` 底圆角 26px 块：`Webhook` 标签 + 420px 输入框 `runner_webhook_input` + `http/https · 运行结束 POST JSON 汇总` 提示）；运行结束弹完成 Toast，Console 记录 Webhook 发送结果。
 - Runner 并行执行（RUN-11）：运行器页头「重试」输入右侧新增「并发 `输入框` 迭代」小块（`runner_concurrency_input`，宽 36，placeholder `1`；Blur 持久化）；开始运行日志追加「· 并发 N」与「并行执行已启用：最多同时运行 N 个迭代」；结果 / Console / 状态标签沿用既有样式。
 - WebSocket / SSE 客户端证书（mTLS）：无新增控件；连接设置卡的「代理 / TLS」说明补充「客户端证书（mTLS）」。SOCKS5 代理（`socks5://` / `socks5h://`）经环境变量或显式选项启用，不新增 UI 控件。
+- WebSocket permessage-deflate（RFC 7692）：连接设置卡自动重连下方新增 `ws-permessage-deflate-toggle` 开关行（`panel_2` / 开启 `accent_soft`，主文案「permessage-deflate 压缩（已开启 / 已关闭）」，副文案说明 `Sec-WebSocket-Extensions` 协商与服务器不支持时自动回退）；连接成功反馈与日志显示「已连接 WebSocket（permessage-deflate 压缩）」。
 
 - 无障碍语义（UX-14）：不新增视觉元素；自绘可交互元素补充 AccessKit `role` / `aria_label` / `aria_selected` / `aria_expanded` / `aria_keyshortcuts` / 稳定 AutomationId（标题栏、侧栏分段与集合树、请求 / 响应标签、工具栏按钮、模态 Dialog / AlertDialog、设置导航、环境侧栏、搜索命中行），UIAutomation 可见角色与中文名称。
 - 加密配置数据包（IO-10/11）：导出弹窗在「包含凭据」行后新增 `panel_2` 卡片（Lock 图标 +「加密密码（可选）」+ 说明 + 32px 高掩码输入框）；加密 `.apilogue` 导入先显示 520px 密码弹窗（Lock 图标头 + 文件名 + 说明卡 + 错误红条 + `bundle-encrypted-cancel` / `bundle-encrypted-submit`），解密通过后进入原导入预览弹窗。

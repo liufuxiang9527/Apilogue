@@ -564,6 +564,8 @@ pub struct WebSocketSettingsData {
     pub ping_interval_ms: u64,
     pub max_message_bytes: usize,
     pub auto_reconnect: bool,
+    /// Offer `permessage-deflate` compression when connecting (RFC 7692).
+    pub permessage_deflate: bool,
     pub saved: Vec<WebSocketSavedRequestData>,
 }
 
@@ -576,6 +578,7 @@ impl Default for WebSocketSettingsData {
             ping_interval_ms: 30_000,
             max_message_bytes: 1024 * 1024,
             auto_reconnect: false,
+            permessage_deflate: true,
             saved: Vec::new(),
         }
     }
@@ -592,6 +595,7 @@ impl WebSocketSettingsData {
                 .max_message_bytes
                 .clamp(1024, 64 * 1024 * 1024),
             auto_reconnect: self.auto_reconnect,
+            permessage_deflate: self.permessage_deflate,
             saved: self.saved.into_iter().take(50).collect(),
         }
     }
@@ -2621,6 +2625,7 @@ mod tests {
         assert_eq!(ws_default.ping_interval_ms, 30_000);
         assert_eq!(ws_default.max_message_bytes, 1024 * 1024);
         assert!(!ws_default.auto_reconnect);
+        assert!(ws_default.permessage_deflate);
         assert!(ws_default.saved.is_empty());
         let sse_default = SseSettingsData::default();
         assert!(sse_default.auto_reconnect);
@@ -2647,6 +2652,7 @@ mod tests {
             ping_interval_ms: 15_000,
             max_message_bytes: 4096,
             auto_reconnect: true,
+            permessage_deflate: false,
             saved: vec![WebSocketSavedRequestData {
                 id: "ws-1".into(),
                 name: "回显服务".into(),

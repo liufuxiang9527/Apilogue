@@ -424,6 +424,7 @@ name = "apilogue-websocket"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "native-tls",
  "ring",
  "sha1",

@@ -3515,6 +3515,7 @@ pub struct ApilogueApp {
     pub ws_ping_input: Entity<InputState>,
     pub ws_max_message_input: Entity<InputState>,
     pub ws_auto_reconnect: bool,
+    pub ws_permessage_deflate: bool,
     pub ws_message_input: Entity<TextareaState>,
     pub ws_filter_input: Entity<InputState>,
     pub ws_send_format: WsSendFormat,
@@ -5788,6 +5789,7 @@ impl ApilogueApp {
             ws_ping_input,
             ws_max_message_input,
             ws_auto_reconnect: saved_ws.auto_reconnect,
+            ws_permessage_deflate: saved_ws.permessage_deflate,
             ws_message_input,
             ws_filter_input,
             ws_send_format: WsSendFormat::Text,
@@ -24028,6 +24030,7 @@ impl ApilogueApp {
             ping_interval_ms: ping_ms,
             max_message_bytes: max_bytes,
             auto_reconnect: self.ws_auto_reconnect,
+            permessage_deflate: self.ws_permessage_deflate,
             saved: self.ws_saved.clone(),
         }
         .normalized()
@@ -24056,6 +24059,21 @@ impl ApilogueApp {
                 "已开启 WebSocket 自动重连（1s → 2s → 4s → 8s 退避）"
             } else {
                 "已关闭 WebSocket 自动重连"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_ws_permessage_deflate(&mut self, cx: &mut Context<Self>) {
+        self.ws_permessage_deflate = !self.ws_permessage_deflate;
+        self.persist_websocket_fields(cx);
+        self.push_toast(
+            ToastTone::Info,
+            if self.ws_permessage_deflate {
+                "已开启 WebSocket permessage-deflate 压缩协商"
+            } else {
+                "已关闭 WebSocket permessage-deflate 压缩协商"
             },
             cx,
         );
@@ -24206,6 +24224,7 @@ impl ApilogueApp {
             direct: net.direct,
             ping_interval_ms: ping_ms,
             auto_reconnect: self.ws_auto_reconnect,
+            permessage_deflate: self.ws_permessage_deflate,
         };
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::channel();
@@ -24281,10 +24300,21 @@ impl ApilogueApp {
 
     fn ws_handle_event(&mut self, event: WsEvent) {
         match event {
-            WsEvent::Connected { protocol } => {
-                let label = match &protocol {
-                    Some(p) => format!("已连接 WebSocket（子协议 {p}）"),
-                    None => "已连接 WebSocket".to_string(),
+            WsEvent::Connected {
+                protocol,
+                compression,
+            } => {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(p) = &protocol {
+                    parts.push(format!("子协议 {p}"));
+                }
+                if compression {
+                    parts.push("permessage-deflate 压缩".into());
+                }
+                let label = if parts.is_empty() {
+                    "已连接 WebSocket".to_string()
+                } else {
+                    format!("已连接 WebSocket（{}）", parts.join(" · "))
                 };
                 self.ws_status = WsStatus::Connected { protocol: protocol.clone() };
                 self.ws_feedback = Some((true, label.clone()));

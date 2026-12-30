@@ -410,6 +410,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
     /* ----------------------------- right column ----------------------------- */
 
     let auto_reconnect = app.ws_auto_reconnect;
+    let permessage_deflate = app.ws_permessage_deflate;
     let settings_card = card(&t)
         .flex_none()
         .px(px(14.))
@@ -486,6 +487,41 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                         ))
                         .child(paragraph(
                             "异常断开或服务器关闭后按 1s → 2s → 4s → 8s 退避重试；连接成功重置次数。",
+                            10.,
+                            t.text_muted,
+                        )),
+                ),
+        )
+        .child(
+            row()
+                .id("ws-permessage-deflate-toggle")
+                .items_start()
+                .gap(px(9.))
+                .p(px(8.))
+                .rounded(px(8.))
+                .bg(if permessage_deflate { t.accent_soft } else { t.panel_2 })
+                .border_1()
+                .border_color(if permessage_deflate { t.accent_line } else { t.line })
+                .cursor_pointer()
+                .hover(move |s| s.border_color(t.accent_line))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_ws_permessage_deflate(cx)))
+                .child(checkbox_box(permessage_deflate, &t))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(2.))
+                        .child(semibold(
+                            if permessage_deflate {
+                                "permessage-deflate 压缩（已开启）"
+                            } else {
+                                "permessage-deflate 压缩（已关闭）"
+                            },
+                            11.5,
+                            if permessage_deflate { t.accent_text } else { t.text },
+                        ))
+                        .child(paragraph(
+                            "连接时通过 Sec-WebSocket-Extensions 协商压缩数据帧（RFC 7692）；服务器不支持时自动回退为未压缩。",
                             10.,
                             t.text_muted,
                         )),

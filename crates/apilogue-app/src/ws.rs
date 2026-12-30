@@ -128,6 +128,7 @@ pub enum WsCommand {
 pub enum WsEvent {
     Connected {
         protocol: Option<String>,
+        compression: bool,
     },
     Reconnecting {
         attempt: u32,
@@ -332,6 +333,7 @@ pub fn ws_worker_main(
                 attempt = 0;
                 let _ = tx.send(WsEvent::Connected {
                     protocol: ws.selected_protocol.clone(),
+                    compression: ws.permessage_deflate_enabled(),
                 });
                 ws
             }
