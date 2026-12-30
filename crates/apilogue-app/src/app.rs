@@ -1785,6 +1785,14 @@ pub struct BundlePending {
     pub selection: BundleSelection,
 }
 
+/// Encrypted `.apilogue` envelope waiting for the user's passphrase.
+#[derive(Clone, Debug)]
+pub struct PendingEncryptedBundle {
+    pub file_name: String,
+    pub envelope: String,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum RunnerReportFormat {
     Json,
@@ -3226,6 +3234,11 @@ pub struct ApilogueApp {
     pub bundle_export_include_credentials: bool,
     pub bundle_feedback: Option<(bool, String)>,
     pub pending_bundle: Option<BundlePending>,
+    /// Optional passphrase for encrypting an exported `.apilogue` bundle.
+    pub bundle_export_password_input: Entity<InputState>,
+    /// Passphrase input for opening an encrypted `.apilogue` bundle.
+    pub bundle_import_password_input: Entity<InputState>,
+    pub pending_encrypted_bundle: Option<PendingEncryptedBundle>,
     /// IO-09: conflict policy for import name conflicts (rename / overwrite / skip).
     pub import_conflict_policy: ConflictHandling,
     /// IO-09: batch export modal state (selected collections, conflict policy).
@@ -5392,7 +5405,44 @@ impl ApilogueApp {
             },
         );
         form_subs.push(env_batch_sub);
+        let bundle_export_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("可选：输入密码加密导出（AES-256-GCM）")
+        });
+        let bundle_export_password_sub = cx.subscribe_in(
+            &bundle_export_password_input,
+            window,
+            |_this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
+        let bundle_import_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("输入加密数据包密码")
+        });
+        let bundle_import_password_sub = cx.subscribe_in(
+            &bundle_import_password_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { secondary, shift } if !*secondary && !*shift => {
+                    this.submit_encrypted_bundle(window, cx);
+                }
+                InputEvent::Change => {
+                    if let Some(pending) = &mut this.pending_encrypted_bundle {
+                        pending.error = None;
+                    }
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
         let mut subscriptions = vec![
+            bundle_export_password_sub,
+            bundle_import_password_sub,
             url_sub,
             headers_sub,
             body_sub,
@@ -5546,6 +5596,9 @@ impl ApilogueApp {
             bundle_export_include_credentials: false,
             bundle_feedback: None,
             pending_bundle: None,
+            bundle_export_password_input,
+            bundle_import_password_input,
+            pending_encrypted_bundle: None,
             import_conflict_policy: ConflictHandling::Rename,
             show_batch_export: false,
             batch_export_selected: BTreeSet::new(),
@@ -6132,6 +6185,23 @@ impl ApilogueApp {
                         let message = format!("读取配置数据包失败：{err}");
                         self.bundle_feedback = Some((false, message.clone()));
                         self.push_toast(ToastTone::Error, message, cx);
+                    }
+                    Ok(text) if apilogue_storage::is_encrypted_bundle_json(&text) => {
+                        self.bundle_feedback = None;
+                        self.pending_bundle = None;
+                        self.pending_encrypted_bundle = Some(PendingEncryptedBundle {
+                            file_name: file_name.clone(),
+                            envelope: text,
+                            error: None,
+                        });
+                        self.bundle_import_password_input.update(cx, |state, cx| {
+                            state.set_value(String::new(), window, cx)
+                        });
+                        self.push_toast(
+                            ToastTone::Info,
+                            format!("已打开加密配置数据包：{file_name}（请输入密码）"),
+                            cx,
+                        );
                     }
                     Ok(text) => match parse_bundle_json(&text) {
                         Err(err) => {
@@ -8627,6 +8697,7 @@ impl ApilogueApp {
         self.show_curl_import = false;
         self.show_bundle_export = false;
         self.pending_bundle = None;
+        self.pending_encrypted_bundle = None;
         self.show_batch_export = false;
         self.show_batch_report = false;
         self.batch_feedback = None;
@@ -12005,14 +12076,36 @@ impl ApilogueApp {
                 return;
             }
         };
+        // Optional passphrase encryption (AES-256-GCM + PBKDF2-HMAC-SHA256).
+        let password = self.bundle_export_password_input.read(cx).value().to_string();
+        let encrypted = !password.trim().is_empty();
+        let payload = if encrypted {
+            match apilogue_storage::encrypt_bundle_json(&json, &password) {
+                Ok(payload) => payload,
+                Err(err) => {
+                    self.show_bundle_export = false;
+                    self.bundle_feedback = Some((false, format!("加密配置数据包失败：{err}")));
+                    self.push_toast(ToastTone::Error, "加密配置数据包失败", cx);
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            json
+        };
         let directory = std::env::current_dir().unwrap_or_else(|_| self.data_dir.clone());
         let rx = cx.prompt_for_new_path(&directory, Some("apilogue-backup.apilogue"));
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(path))) = rx.await {
-                let _ = this.update_in(cx, |this, _window, cx| {
-                    match std::fs::write(&path, json.as_bytes()) {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    match std::fs::write(&path, payload.as_bytes()) {
                         Ok(_) => {
                             this.show_bundle_export = false;
+                            if encrypted {
+                                this.bundle_export_password_input.update(cx, |state, cx| {
+                                    state.set_value(String::new(), window, cx)
+                                });
+                            }
                             let mut msg = format!(
                                 "已导出配置数据包到 {}（集合 {collections}，请求 {requests}，环境 {environments}，全局变量 {globals}",
                                 path.display()
@@ -12026,6 +12119,9 @@ impl ApilogueApp {
                                 msg.push_str("；已剔除凭据");
                             }
                             msg.push_str("；schema v2 · SHA-256 校验和已写入");
+                            if encrypted {
+                                msg.push_str("；已使用 AES-256-GCM 加密（PBKDF2-HMAC-SHA256 100,000 次）");
+                            }
                             msg.push('）');
                             this.bundle_feedback = Some((true, msg));
                             this.push_toast(ToastTone::Success, "配置数据包已导出", cx);
@@ -12062,11 +12158,23 @@ impl ApilogueApp {
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| path.to_string_lossy().to_string());
                 let content = std::fs::read_to_string(&path);
-                let _ = this.update_in(cx, |this, _window, cx| {
+                let _ = this.update_in(cx, |this, window, cx| {
                     match content {
                         Err(err) => {
                             this.bundle_feedback =
                                 Some((false, format!("读取配置数据包失败：{err}")));
+                        }
+                        Ok(text) if apilogue_storage::is_encrypted_bundle_json(&text) => {
+                            this.bundle_feedback = None;
+                            this.pending_bundle = None;
+                            this.pending_encrypted_bundle = Some(PendingEncryptedBundle {
+                                file_name,
+                                envelope: text,
+                                error: None,
+                            });
+                            this.bundle_import_password_input.update(cx, |state, cx| {
+                                state.set_value(String::new(), window, cx)
+                            });
                         }
                         Ok(text) => match parse_bundle_json(&text) {
                             Err(err) => {
@@ -12074,6 +12182,7 @@ impl ApilogueApp {
                             }
                             Ok(bundle) => {
                                 this.bundle_feedback = None;
+                                this.pending_encrypted_bundle = None;
                                 let selection = BundleSelection::all(&bundle);
                                 this.pending_bundle = Some(BundlePending {
                                     file_name,
@@ -12092,6 +12201,63 @@ impl ApilogueApp {
 
     pub fn close_pending_bundle(&mut self, cx: &mut Context<Self>) {
         self.pending_bundle = None;
+        cx.notify();
+    }
+
+    /// Cancel the encrypted bundle password prompt.
+    pub fn close_encrypted_bundle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_encrypted_bundle = None;
+        self.bundle_import_password_input
+            .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        cx.notify();
+    }
+
+    /// Decrypt the pending `.apilogue` envelope with the entered passphrase and
+    /// continue into the normal bundle import preview (schema + checksum checks
+    /// still run through `parse_bundle_json`).
+    pub fn submit_encrypted_bundle(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_encrypted_bundle.clone() else {
+            return;
+        };
+        let password = self.bundle_import_password_input.read(cx).value().to_string();
+        match apilogue_storage::decrypt_bundle_json(&pending.envelope, &password) {
+            Err(err) => {
+                if let Some(state) = &mut self.pending_encrypted_bundle {
+                    state.error = Some(err.clone());
+                }
+                self.push_toast(ToastTone::Error, format!("无法解密数据包：{err}"), cx);
+            }
+            Ok(plain) => match parse_bundle_json(&plain) {
+                Err(err) => {
+                    if let Some(state) = &mut self.pending_encrypted_bundle {
+                        state.error = Some(err.clone());
+                    }
+                    self.push_toast(ToastTone::Error, format!("数据包校验失败：{err}"), cx);
+                }
+                Ok(bundle) => {
+                    let selection = BundleSelection::all(&bundle);
+                    self.pending_encrypted_bundle = None;
+                    self.bundle_feedback = None;
+                    self.bundle_import_password_input.update(cx, |state, cx| {
+                        state.set_value(String::new(), window, cx)
+                    });
+                    self.pending_bundle = Some(BundlePending {
+                        file_name: pending.file_name,
+                        bundle,
+                        selection,
+                    });
+                    self.push_toast(
+                        ToastTone::Success,
+                        "数据包已解密并通过 SHA-256 校验",
+                        cx,
+                    );
+                }
+            },
+        }
         cx.notify();
     }
 
@@ -21085,6 +21251,7 @@ impl ApilogueApp {
             || self.show_snippets
             || self.show_bundle_export
             || self.pending_bundle.is_some()
+        || self.pending_encrypted_bundle.is_some()
             || self.show_batch_export
             || self.show_batch_report
             || self.show_tab_menu
@@ -25134,7 +25301,9 @@ impl Render for ApilogueApp {
         } else {
             None
         };
-        let bundle_import = if self.pending_bundle.is_some() {
+        let bundle_import = if self.pending_bundle.is_some()
+            || self.pending_encrypted_bundle.is_some()
+        {
             Some(screens::import::bundle_import_modal(self, &t, cx))
         } else {
             None

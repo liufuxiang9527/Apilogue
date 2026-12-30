@@ -1726,6 +1726,44 @@ pub fn bundle_export_modal(
                 )),
         );
 
+    let password_input = Input::new(&app.bundle_export_password_input)
+        .appearance(false)
+        .bordered(false)
+        .focus_bordered(false)
+        .h(px(30.))
+        .w_full()
+        .text_size(px(12.))
+        .text_color(t.text);
+    let password_row = col()
+        .gap(px(5.))
+        .p(px(10.))
+        .rounded(px(9.))
+        .bg(t.panel_2)
+        .border_1()
+        .border_color(t.line)
+        .child(
+            row()
+                .gap(px(6.))
+                .items_center()
+                .child(icon(Ic::Lock, t.text_muted, 12.))
+                .child(semibold("加密密码（可选）", 12., t.text))
+                .child(normal(
+                    "留空 = 明文 JSON；设置后 AES-256-GCM + PBKDF2 加密",
+                    10.,
+                    t.text_faint,
+                )),
+        )
+        .child(
+            row()
+                .h(px(32.))
+                .px(px(9.))
+                .rounded(px(8.))
+                .bg(t.input)
+                .border_1()
+                .border_color(t.line)
+                .child(password_input),
+        );
+
     let credential_note: AnyElement = if app.bundle_export_include_credentials {
         row()
             .items_start()
@@ -1825,8 +1863,154 @@ pub fn bundle_export_modal(
                         .child(summary)
                         .child(history_row)
                         .child(credentials_row)
+                        .child(password_row)
                         .child(credential_note),
                 )
+                .child(footer),
+        )
+        .into_any_element()
+}
+
+/// Passphrase prompt for an encrypted `.apilogue` bundle (AES-256-GCM).
+fn encrypted_bundle_modal(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let Some(pending) = &app.pending_encrypted_bundle else {
+        return div().into_any_element();
+    };
+    let password_input = Input::new(&app.bundle_import_password_input)
+        .appearance(false)
+        .bordered(false)
+        .focus_bordered(false)
+        .h(px(30.))
+        .w_full()
+        .text_size(px(12.))
+        .text_color(t.text);
+    let mut body = col()
+        .px(px(16.))
+        .pt(px(4.))
+        .pb(px(4.))
+        .gap(px(10.))
+        .child(
+            row()
+                .items_start()
+                .gap(px(7.))
+                .p(px(10.))
+                .rounded(px(9.))
+                .bg(t.panel_2)
+                .border_1()
+                .border_color(t.line)
+                .child(icon(Ic::Lock, t.accent_text, 13.))
+                .child(
+                    div().flex_1().min_w(px(0.)).child(paragraph(
+                        "此 .apilogue 文件已使用密码加密（AES-256-GCM · PBKDF2-HMAC-SHA256 100,000 次迭代）。请输入导出时设置的密码，解密后仍需通过 schema 与 SHA-256 校验。",
+                        11.,
+                        t.text_muted,
+                    )),
+                ),
+        )
+        .child(
+            row()
+                .h(px(36.))
+                .px(px(10.))
+                .rounded(px(8.))
+                .bg(t.input)
+                .border_1()
+                .border_color(if pending.error.is_some() {
+                    t.danger_text
+                } else {
+                    t.line
+                })
+                .child(password_input),
+        );
+    if let Some(error) = &pending.error {
+        body = body.child(
+            row()
+                .items_start()
+                .gap(px(6.))
+                .p(px(8.))
+                .rounded(px(8.))
+                .bg(t.danger_soft)
+                .border_1()
+                .border_color(alpha_hex(0xf87171, 0.28))
+                .child(icon(Ic::Alert, t.danger_text, 12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(paragraph(error.clone(), 10.5, t.danger_text)),
+                ),
+        );
+    }
+    let header = row()
+        .justify_between()
+        .px(px(16.))
+        .pt(px(14.))
+        .pb(px(10.))
+        .child(
+            row()
+                .gap(px(10.))
+                .child(icon_box(Ic::Lock, t.accent_text, 16., 32., 9., t.accent_soft))
+                .child(
+                    col()
+                        .gap(px(2.))
+                        .child(bold("打开加密配置数据包", 14., t.text))
+                        .child(normal(
+                            format!("{} · 需要密码解密", pending.file_name),
+                            11.,
+                            t.text_muted,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .id("bundle-encrypted-close-x")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_encrypted_bundle(window, cx)
+                }))
+                .child(icon_btn(Ic::Close, t.text_muted, 12., 24., t.panel_2)),
+        );
+    let footer = row()
+        .justify_end()
+        .gap(px(8.))
+        .px(px(16.))
+        .pt(px(12.))
+        .pb(px(14.))
+        .child(
+            button(&t, BtnKind::Secondary, None, "取消", 32., false)
+                .id("bundle-encrypted-cancel")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_encrypted_bundle(window, cx)
+                })),
+        )
+        .child(
+            button(&t, BtnKind::Primary, Some(Ic::Lock), "解密并预览", 32., false)
+                .id("bundle-encrypted-submit")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.submit_encrypted_bundle(window, cx)
+                })),
+        );
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x040912a6))
+        .child(
+            col()
+                .w(px(520.))
+                .rounded(px(14.))
+                .bg(t.panel)
+                .border_1()
+                .border_color(t.line)
+                .overflow_hidden()
+                .child(header)
+                .child(body)
                 .child(footer),
         )
         .into_any_element()
@@ -1839,6 +2023,12 @@ pub fn bundle_import_modal(
     cx: &mut Context<ApilogueApp>,
 ) -> AnyElement {
     let t = *t;
+    if app.pending_bundle.is_none() {
+        if app.pending_encrypted_bundle.is_some() {
+            return encrypted_bundle_modal(app, &t, cx);
+        }
+        return div().into_any_element();
+    }
     let Some(pending) = &app.pending_bundle else {
         return div().into_any_element();
     };
