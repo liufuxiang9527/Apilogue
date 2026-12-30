@@ -20433,6 +20433,47 @@ impl ApilogueApp {
         self.export_theme_file(&id, window, cx);
     }
 
+    /// THM-14: export the editable theme development template
+    /// (`my_theme`, valid SHA-256 checksum) ready to customize and re-import.
+    pub fn export_theme_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let file = crate::theme::theme_template_file();
+        let text = crate::theme::serialize_theme_file(&file);
+        let directory = std::env::current_dir().unwrap_or_else(|_| self.data_dir.clone());
+        let rx = cx.prompt_for_new_path(
+            &directory,
+            Some("apilogue-theme-template.apilogue-theme.json"),
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    match std::fs::write(&path, text.as_bytes()) {
+                        Ok(_) => {
+                            let msg = format!(
+                                "已导出主题开发模板到 {}（id: my_theme · schema v{} · SHA-256 校验和已写入；修改后请参考 docs/THEMES.md 重新计算校验和再导入）",
+                                path.display(),
+                                crate::theme::THEME_SCHEMA_VERSION
+                            );
+                            log_diag(DiagLevel::Info, "theme", &msg);
+                            this.theme_feedback = Some((true, msg));
+                            this.push_toast(
+                                ToastTone::Success,
+                                "已导出主题开发模板",
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            let msg = format!("导出主题模板失败：{err}");
+                            this.theme_feedback = Some((false, msg.clone()));
+                            this.push_toast(ToastTone::Error, msg, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Export the plain-text diagnostics report via a save dialog (DATA-08).
     pub fn export_diagnostics_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let report = build_diagnostics_report(&self.data_dir);

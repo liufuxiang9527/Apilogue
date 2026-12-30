@@ -379,7 +379,7 @@
 - 下方说明「主题由语义 Token 驱动，新增主题只需添加 `themes/<id>.json`，跟随系统会监听系统深浅色变化并实时切换」。
 - **显示与语言**：界面缩放（90/100/110/125%）、代码字号步进器（13 px）、等宽字体下拉（Cascadia Code）、界面语言（简体中文·默认）。
 - **实时预览**：主按钮/次按钮、成功/冲突状态胶囊、五种方法徽章、聚焦态输入框与 JSON 语法高亮，验证当前主题 token 覆盖完整。
-- 主题卡工具栏（THM-12）：标题行下新增 Secondary 按钮 `theme-import-open`「导入主题」（Upload 图标）与 `theme-export-current`「导出当前主题」（Download 图标），右侧 10.5px `text_faint` 说明「主题文件 .apilogue-theme.json · schema v1 · SHA-256 校验；同名自定义主题覆盖前会先提示」。主题卡下方新增「自定义主题（N）· 仅保存在本机 · 不随数据包 / WebDAV 同步」区块：空态提示或每套自定义主题一张 204px 预览卡 `theme-custom-{id}`（点击应用），卡片下方兄弟行放置 `theme-custom-export-{id}`「导出」与 DangerSoft `theme-custom-delete-{id}`「删除」按钮；导入 / 导出 / 删除结果显示在卡片底部绿 / 红色反馈条。
+- 主题卡工具栏（THM-12）：标题行下新增 Secondary 按钮 `theme-import-open`「导入主题」（Upload 图标）、`theme-export-current`「导出当前主题」（Download 图标）与 `theme-export-template`「主题模板」（THM-14，Code 图标，导出可编辑模板 `apilogue-theme-template.apilogue-theme.json`），右侧 10.5px `text_faint` 说明「主题文件 .apilogue-theme.json · schema v1 · SHA-256 校验；同名自定义主题覆盖前会先提示」。主题卡下方新增「自定义主题（N）· 仅保存在本机 · 不随数据包 / WebDAV 同步」区块：空态提示或每套自定义主题一张 204px 预览卡 `theme-custom-{id}`（点击应用），卡片下方兄弟行放置 `theme-custom-export-{id}`「导出」与 DangerSoft `theme-custom-delete-{id}`「删除」按钮；导入 / 导出 / 删除结果显示在卡片底部绿 / 红色反馈条。主题开发指南与模板文件见 `docs/THEMES.md` 与 `docs/themes/theme-template.apilogue-theme.json`。
 - 右列：当前主题 Token 色板（8 个语义色 + 动态计算的 hex + 语法高亮示例，标题右侧显示当前主题名称）、主题架构三步（资源 → 注册表 → 组件只读 token）、内置主题与扩展（5 套内置主题标记「已内置」；「自定义主题导入 / 导出」标记「已支持」）、对比度基线提示。
 
 ---

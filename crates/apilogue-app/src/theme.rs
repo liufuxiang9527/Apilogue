@@ -546,6 +546,19 @@ pub fn theme_file_from_def(def: &ThemeDef) -> ThemeFile {
     file
 }
 
+/// THM-14: editable developer template based on the default Midnight palette
+/// with a custom id / name and a valid SHA-256 checksum. The exported file
+/// passes `parse_theme_file` and can be modified then imported.
+pub fn theme_template_file() -> ThemeFile {
+    let base = builtin_theme_by_id("midnight").expect("midnight theme must exist");
+    let mut file = theme_file_from_def(base);
+    file.id = "my_theme".to_string();
+    file.name_zh = "我的主题".to_string();
+    file.name_en = "My Theme".to_string();
+    file.checksum = theme_file_checksum(&file);
+    file
+}
+
 /// Serialize a theme file as pretty JSON with a trailing newline.
 pub fn serialize_theme_file(file: &ThemeFile) -> String {
     let mut text = serde_json::to_string_pretty(file).unwrap_or_default();
@@ -747,5 +760,34 @@ mod tests {
         assert!(parse_theme_file(&serialize_theme_file(&no_name))
             .unwrap_err()
             .contains("name_zh"));
+    }
+
+    #[test]
+    fn theme_template_file_is_valid_and_editable() {
+        let template = super::theme_template_file();
+        assert_eq!(template.format, THEME_FILE_FORMAT);
+        assert_eq!(template.schema_version, THEME_SCHEMA_VERSION);
+        assert_eq!(template.id, "my_theme");
+        assert_eq!(template.name_zh, "我的主题");
+        assert_eq!(template.mode, "dark");
+        assert_eq!(template.tokens.len(), super::THEME_TOKEN_KEYS.len());
+        assert_eq!(template.syntax.len(), super::THEME_SYNTAX_KEYS.len());
+        let text = serialize_theme_file(&template);
+        let parsed = parse_theme_file(&text).expect("exported template must validate");
+        assert_eq!(parsed, template);
+        // Editing a copied template and re-signing it also validates.
+        let mut edited = template.clone();
+        edited.id = "my_theme_v2".into();
+        edited.tokens.insert("accent".into(), "#22D3EE".into());
+        edited.checksum = super::theme_file_checksum(&edited);
+        let parsed = parse_theme_file(&serialize_theme_file(&edited)).unwrap();
+        assert_eq!(parsed.id, "my_theme_v2");
+        assert_eq!(parsed.tokens["accent"], "#22D3EE");
+        assert_eq!(
+            super::tokens_from_custom(&super::custom_theme_data_from_file(&parsed))
+                .unwrap()
+                .accent,
+            gpui_kit::rgb(0x22D3EE)
+        );
     }
 }

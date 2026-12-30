@@ -461,6 +461,13 @@ fn theme_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.export_current_theme(window, cx)
                     })),
+                )
+                .child(
+                    button(&t, BtnKind::Secondary, Some(Ic::Code), "主题模板", 28., false)
+                        .id("theme-export-template")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.export_theme_template(window, cx)
+                        })),
                 ),
         )
         .child(
