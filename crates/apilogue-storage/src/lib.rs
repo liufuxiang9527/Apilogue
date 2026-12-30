@@ -811,6 +811,14 @@ pub struct ResponseViewData {
     pub font_size: u32,
     /// Pretty JSON indentation width in spaces (2 or 4).
     pub indent_width: u32,
+    /// Line height as a percentage of the code font size (120–260, default 190).
+    pub line_height_percent: u32,
+    /// Response code font override (`"default"` follows the global mono font,
+    /// otherwise a `fonts::MonoFont` id such as `consolas` / `jetbrains_mono`).
+    pub font_family: String,
+    /// Automatically pick the response Body view mode from the Content-Type
+    /// (HTML / image → Preview, binary → Hex, JSON / XML → Pretty, text → Raw).
+    pub auto_view_mode: bool,
     /// Request / response split direction.
     pub layout: ResponseLayout,
     /// Request pane height in vertical layout (pixels, 220–640).
@@ -825,6 +833,9 @@ impl Default for ResponseViewData {
             wrap_lines: false,
             font_size: 12,
             indent_width: 2,
+            line_height_percent: 190,
+            font_family: "default".to_string(),
+            auto_view_mode: false,
             layout: ResponseLayout::Vertical,
             vertical_split: 384,
             horizontal_split: 560,
@@ -3565,6 +3576,9 @@ mod tests {
         assert!(!defaults.wrap_lines);
         assert_eq!(defaults.font_size, 12);
         assert_eq!(defaults.indent_width, 2);
+        assert_eq!(defaults.line_height_percent, 190);
+        assert_eq!(defaults.font_family, "default");
+        assert!(!defaults.auto_view_mode);
         assert_eq!(defaults.layout, ResponseLayout::Vertical);
         assert_eq!(defaults.vertical_split, 384);
         assert_eq!(defaults.horizontal_split, 560);
@@ -3575,6 +3589,9 @@ mod tests {
             wrap_lines: true,
             font_size: 14,
             indent_width: 4,
+            line_height_percent: 220,
+            font_family: "jetbrains_mono".to_string(),
+            auto_view_mode: true,
             layout: ResponseLayout::Horizontal,
             vertical_split: 420,
             horizontal_split: 640,

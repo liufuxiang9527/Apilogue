@@ -8024,10 +8024,22 @@ fn code_scroll(
     cx: &mut Context<ApilogueApp>,
 ) -> AnyElement {
     let t = *t;
+    // Response-specific mono font override (RES-17): elements capture their
+    // font when built, so temporarily switch the thread-local mono font.
+    let previous_font = crate::fonts::active_mono_font();
+    let response_font = if view.font_family == "default" {
+        previous_font
+    } else {
+        crate::fonts::MonoFont::from_id(&view.font_family)
+    };
+    if response_font != previous_font {
+        crate::fonts::set_mono_font(response_font);
+    }
     let font_size = view.font_size.clamp(10, 18) as f32;
     let indent_width = if view.indent_width >= 4 { 4 } else { 2 };
     let indent_px = indent_width as f32 * 7.5;
-    let line_h = (font_size * 1.9).max(22.0);
+    let line_height_percent = view.line_height_percent.clamp(120, 260) as f32;
+    let line_h = (font_size * line_height_percent / 100.0).max(font_size + 4.0);
     let gutter_font = (font_size - 1.0).max(10.0);
     let mut list = col()
         .id("response-body-scroll")
@@ -8283,6 +8295,9 @@ fn code_scroll(
                 .pl(px(16.))
                 .child(txt(note.to_string(), 11., t.warn_text, FontWeight::MEDIUM)),
         );
+    }
+    if response_font != previous_font {
+        crate::fonts::set_mono_font(previous_font);
     }
 
     div()
@@ -10873,6 +10888,74 @@ pub fn response_view_overlay(
         };
         el.into_any_element()
     };
+    let line_height_chip = |percent: u32| -> AnyElement {
+        let active = view.line_height_percent == percent;
+        let base = row()
+            .id(SharedString::from(format!("resp-lineheight-{percent}")))
+            .h(px(26.))
+            .px(px(8.))
+            .rounded(px(6.))
+            .border_1()
+            .cursor_pointer()
+            .on_click(
+                cx.listener(move |this, _, _, cx| this.set_response_line_height(percent, cx)),
+            );
+        let el = if active {
+            base.bg(t.accent_soft)
+                .border_color(t.accent_line)
+                .child(semibold(format!("{percent}%"), 10.5, t.accent_text))
+        } else {
+            base.bg(t.input)
+                .border_color(t.line)
+                .child(normal(format!("{percent}%"), 10.5, t.text_muted))
+        };
+        el.into_any_element()
+    };
+    let family_chip = |id: &'static str, label: &'static str| -> AnyElement {
+        let active = view.font_family == id;
+        let base = row()
+            .id(SharedString::from(format!("resp-font-family-{id}")))
+            .h(px(26.))
+            .px(px(8.))
+            .rounded(px(6.))
+            .border_1()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_response_font_family(id, cx)
+            }));
+        let el = if active {
+            base.bg(t.accent_soft)
+                .border_color(t.accent_line)
+                .child(semibold(label, 10.5, t.accent_text))
+        } else {
+            base.bg(t.input)
+                .border_color(t.line)
+                .child(normal(label, 10.5, t.text_muted))
+        };
+        el.into_any_element()
+    };
+    let auto_el = if view.auto_view_mode {
+        row()
+            .h(px(24.))
+            .px(px(9.))
+            .gap(px(4.))
+            .rounded(px(12.))
+            .bg(t.accent_soft)
+            .border_1()
+            .border_color(t.accent_line)
+            .child(icon(Ic::Check, t.accent_text, 10.))
+            .child(semibold("开启", 10.5, t.accent_text))
+    } else {
+        row()
+            .h(px(24.))
+            .px(px(9.))
+            .gap(px(4.))
+            .rounded(px(12.))
+            .bg(t.input)
+            .border_1()
+            .border_color(t.line)
+            .child(normal("关闭", 10.5, t.text_muted))
+    };
     let wrap_el = if view.wrap_lines {
         row()
             .h(px(24.))
@@ -10895,11 +10978,19 @@ pub fn response_view_overlay(
             .border_color(t.line)
             .child(normal("关闭", 10.5, t.text_muted))
     };
+    let mut line_height_row = row().gap(px(5.));
+    for percent in crate::app::RESPONSE_LINE_HEIGHT_OPTIONS {
+        line_height_row = line_height_row.child(line_height_chip(percent));
+    }
+    let mut family_row = row().flex_wrap().gap(px(5.));
+    for (id, label) in crate::app::RESPONSE_FONT_FAMILIES {
+        family_row = family_row.child(family_chip(id, label));
+    }
     let panel = col()
         .absolute()
-        .top(px(552.))
+        .top(px(420.))
         .right(px(36.))
-        .w(px(276.))
+        .w(px(318.))
         .p(px(12.))
         .gap(px(10.))
         .rounded(px(10.))
@@ -10967,10 +11058,36 @@ pub fn response_view_overlay(
                 ),
         )
         .child(
+            col()
+                .gap(px(5.))
+                .child(normal("代码行高", 11.5, t.text_2))
+                .child(line_height_row),
+        )
+        .child(
+            col()
+                .gap(px(5.))
+                .child(normal("等宽字体", 11.5, t.text_2))
+                .child(family_row),
+        )
+        .child(
             row()
                 .justify_between()
                 .items_center()
-                .child(normal("作用于 Pretty / Raw / Hex / 预览", 10., t.text_faint))
+                .child(normal("按内容类型自动切换视图", 11.5, t.text_2))
+                .child(
+                    div()
+                        .id("resp-auto-view-toggle")
+                        .rounded(px(12.))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_response_auto_view(cx)))
+                        .child(auto_el),
+                ),
+        )
+        .child(
+            row()
+                .justify_between()
+                .items_center()
+                .child(normal("作用于响应代码区", 10., t.text_faint))
                 .child(
                     div()
                         .id("resp-view-reset")

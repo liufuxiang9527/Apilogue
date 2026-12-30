@@ -20212,6 +20212,27 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    /// Set response code line height percentage (120–260).
+    pub fn set_response_line_height(&mut self, percent: u32, cx: &mut Context<Self>) {
+        self.response_view.line_height_percent = percent.clamp(120, 260);
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Set response code font family override (`"default"` = global mono font).
+    pub fn set_response_font_family(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.response_view.font_family = normalize_response_font_family(id);
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Toggle automatic Body view mode selection from the Content-Type.
+    pub fn toggle_response_auto_view(&mut self, cx: &mut Context<Self>) {
+        self.response_view.auto_view_mode = !self.response_view.auto_view_mode;
+        self.persist(cx);
+        cx.notify();
+    }
+
     /// Set the global code font size (10–18 px; UX-10). Applies to request
     /// editors, script / description editors, response body and consoles.
     pub fn set_code_font_size(&mut self, size: u32, cx: &mut Context<Self>) {
@@ -22203,6 +22224,23 @@ impl ApilogueApp {
                             Ok(data) => this.prepare_image_preview(data),
                             Err(_) => None,
                         };
+                        // RES-17: optionally pick the Body view mode from the
+                        // response Content-Type / body shape.
+                        if this.response_view.auto_view_mode {
+                            if let Ok(data) = &result {
+                                let content_type = data
+                                    .headers
+                                    .iter()
+                                    .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                                    .map(|(_, value)| value.clone())
+                                    .unwrap_or_default();
+                                this.body_mode = auto_body_mode_for_response(
+                                    &content_type,
+                                    data.is_binary,
+                                    &data.body_text,
+                                );
+                            }
+                        }
                         let response_state = match result {
                             Ok(data) => ResponseState::Success(data),
                             Err(err) => ResponseState::Error(err.to_string()),
@@ -27782,11 +27820,67 @@ pub fn normalized_sidebar_width(width: u32) -> u32 {
 }
 
 /// Clamp persisted response viewer settings to supported values (RES-17 / UX-02).
+/// Response code line-height choices (percentage of code font size).
+pub const RESPONSE_LINE_HEIGHT_OPTIONS: [u32; 5] = [150, 170, 190, 210, 230];
+
+/// Response code font family choices: `"default"` follows the global mono font.
+pub const RESPONSE_FONT_FAMILIES: [(&str, &str); 5] = [
+    ("default", "默认（全局等宽）"),
+    ("consolas", "Consolas"),
+    ("cascadia_code", "Cascadia Code"),
+    ("jetbrains_mono", "JetBrains Mono"),
+    ("courier_new", "Courier New"),
+];
+
+/// Validate a response code font family id; unknown values fall back to `"default"`.
+pub fn normalize_response_font_family(id: &str) -> String {
+    let id = id.trim();
+    if RESPONSE_FONT_FAMILIES.iter().any(|(key, _)| *key == id) {
+        id.to_string()
+    } else {
+        "default".to_string()
+    }
+}
+
+/// Choose the response Body view mode automatically from the response
+/// Content-Type / binary heuristic / body prefix (RES-17 auto view mode).
+pub fn auto_body_mode_for_response(
+    content_type: &str,
+    is_binary: bool,
+    body_text: &str,
+) -> BodyMode {
+    let ct = content_type.trim().to_ascii_lowercase();
+    if ct.starts_with("image/")
+        || ct.starts_with("text/html")
+        || ct.starts_with("application/xhtml")
+    {
+        return BodyMode::Preview;
+    }
+    if is_binary {
+        return BodyMode::Hex;
+    }
+    let trimmed = body_text.trim_start();
+    if ct.contains("json")
+        || ct.contains("xml")
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || trimmed.starts_with('<')
+    {
+        BodyMode::Pretty
+    } else {
+        BodyMode::Raw
+    }
+}
+
 fn normalized_response_view(mut view: ResponseViewData) -> ResponseViewData {
     if !(10..=18).contains(&view.font_size) {
         view.font_size = 12;
     }
     view.indent_width = if view.indent_width >= 4 { 4 } else { 2 };
+    if !(120..=260).contains(&view.line_height_percent) {
+        view.line_height_percent = 190;
+    }
+    view.font_family = normalize_response_font_family(&view.font_family);
     view.vertical_split = view.vertical_split.clamp(220, 640);
     view.horizontal_split = view.horizontal_split.clamp(360, 600);
     view
@@ -30349,6 +30443,7 @@ mod tests {
         normalized_sidebar_width, parse_headers_text, parse_runner_delay, parse_runner_retries,
         parse_runner_max_duration_ms, parse_runner_max_failures, parse_runner_concurrency,
         parse_runner_webhook_url, build_runner_completion_payload,
+        auto_body_mode_for_response, normalize_response_font_family, BodyMode,
         RUNNER_MAX_CONCURRENCY, runner_job_delay_ms,
         runner_stop_limit_reason, runner_should_retry,
         postman_auth_to_auth_data, postman_collection_file_name, postman_environment_file_name,
@@ -32755,6 +32850,9 @@ mod tests {
             wrap_lines: true,
             font_size: 14,
             indent_width: 4,
+            line_height_percent: 230,
+            font_family: "cascadia_code".into(),
+            auto_view_mode: true,
             layout: ResponseLayout::Horizontal,
             vertical_split: 420,
             horizontal_split: 580,
@@ -32764,25 +32862,77 @@ mod tests {
             wrap_lines: false,
             font_size: 99,
             indent_width: 3,
+            line_height_percent: 999,
+            font_family: "weird_font".into(),
+            auto_view_mode: false,
             layout: ResponseLayout::Vertical,
             vertical_split: 10,
             horizontal_split: 9999,
         });
         assert_eq!(fixed.font_size, 12);
         assert_eq!(fixed.indent_width, 2);
+        assert_eq!(fixed.line_height_percent, 190);
+        assert_eq!(fixed.font_family, "default");
         assert_eq!(fixed.vertical_split, 220);
         assert_eq!(fixed.horizontal_split, 600);
         let low = normalized_response_view(ResponseViewData {
             wrap_lines: false,
             font_size: 4,
             indent_width: 0,
+            line_height_percent: 10,
+            font_family: String::new(),
+            auto_view_mode: false,
             layout: ResponseLayout::Vertical,
             vertical_split: 640,
             horizontal_split: 560,
         });
         assert_eq!(low.font_size, 12);
         assert_eq!(low.indent_width, 2);
+        assert_eq!(low.line_height_percent, 190);
+        assert_eq!(low.font_family, "default");
         assert!(!low.wrap_lines);
+        assert_eq!(normalize_response_font_family("jetbrains_mono"), "jetbrains_mono");
+        assert_eq!(normalize_response_font_family("default"), "default");
+    }
+
+    #[test]
+    fn response_auto_view_mode_picks_view_from_content_type_and_body() {
+        assert_eq!(
+            auto_body_mode_for_response("text/html; charset=utf-8", false, "<html></html>"),
+            BodyMode::Preview
+        );
+        assert_eq!(
+            auto_body_mode_for_response("image/png", true, ""),
+            BodyMode::Preview
+        );
+        assert_eq!(
+            auto_body_mode_for_response("application/octet-stream", true, "binary"),
+            BodyMode::Hex
+        );
+        assert_eq!(
+            auto_body_mode_for_response("application/json", false, "{\"a\":1}"),
+            BodyMode::Pretty
+        );
+        assert_eq!(
+            auto_body_mode_for_response("text/plain", false, "  {\"a\":1}"),
+            BodyMode::Pretty
+        );
+        assert_eq!(
+            auto_body_mode_for_response("application/xml", false, "<root/>"),
+            BodyMode::Pretty
+        );
+        assert_eq!(
+            auto_body_mode_for_response("text/plain", false, "hello world"),
+            BodyMode::Raw
+        );
+        assert_eq!(
+            auto_body_mode_for_response("", false, "plain"),
+            BodyMode::Raw
+        );
+        assert_eq!(
+            auto_body_mode_for_response("application/xhtml+xml", false, "<html/>"),
+            BodyMode::Preview
+        );
     }
 
     #[test]
