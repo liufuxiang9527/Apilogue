@@ -21,7 +21,7 @@ use crate::icons::{icon, Ic};
 use crate::script_snippets::{ScriptSnippetTarget, SCRIPT_SNIPPETS};
 use crate::theme::Tokens;
 use crate::ui::*;
-use apilogue_core::{human_size, InlineSpan, MarkdownBlock, Method as CoreMethod};
+use apilogue_core::{human_size, InlineSpan, MarkdownBlock, Method as CoreMethod, TableAlign};
 use apilogue_http::HttpResponseData;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::*;
@@ -3714,6 +3714,60 @@ fn markdown_inline_text(
                     ));
                 }
             }
+            InlineSpan::BoldItalic(text) => {
+                plain.push_str(text);
+                if plain.len() > start {
+                    highlights.push((
+                        start..plain.len(),
+                        HighlightStyle {
+                            font_weight: Some(FontWeight::BOLD),
+                            font_style: Some(FontStyle::Italic),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+            InlineSpan::Strike(text) => {
+                plain.push_str(text);
+                if plain.len() > start {
+                    highlights.push((
+                        start..plain.len(),
+                        HighlightStyle {
+                            color: Some(t.text_faint.into()),
+                            strikethrough: Some(StrikethroughStyle {
+                                thickness: px(1.),
+                                color: Some(t.text_faint.into()),
+                            }),
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
+            InlineSpan::Styled {
+                text,
+                bold,
+                italic,
+                strike,
+            } => {
+                plain.push_str(text);
+                if plain.len() > start {
+                    let mut style = HighlightStyle::default();
+                    if *bold {
+                        style.font_weight = Some(FontWeight::BOLD);
+                    }
+                    if *italic {
+                        style.font_style = Some(FontStyle::Italic);
+                    }
+                    if *strike {
+                        style.color = Some(t.text_faint.into());
+                        style.strikethrough = Some(StrikethroughStyle {
+                            thickness: px(1.),
+                            color: Some(t.text_faint.into()),
+                        });
+                    }
+                    highlights.push((start..plain.len(), style));
+                }
+            }
             InlineSpan::Code(text) => {
                 plain.push_str(text);
                 if plain.len() > start {
@@ -3756,6 +3810,22 @@ fn markdown_inline_text(
         .font_weight(weight)
         .text_color(color)
         .child(styled)
+        .into_any_element()
+}
+
+fn markdown_table_cell(align: TableAlign, content: AnyElement) -> AnyElement {
+    let inner = match align {
+        TableAlign::Center => row().w_full().justify_center(),
+        TableAlign::Right => row().w_full().justify_end(),
+        TableAlign::Left => row().w_full().justify_start(),
+    }
+    .child(div().min_w(px(0.)).child(content));
+    div()
+        .flex_1()
+        .min_w(px(0.))
+        .px(px(9.))
+        .py(px(6.))
+        .child(inner)
         .into_any_element()
 }
 
@@ -3873,6 +3943,88 @@ pub(crate) fn markdown_preview(t: &Tokens, blocks: &[MarkdownBlock]) -> AnyEleme
                     )))
                     .into_any_element()
             }
+            MarkdownBlock::TaskItem {
+                checked,
+                indent,
+                spans,
+            } => {
+                let mut box_el = div()
+                    .w(px(14.))
+                    .h(px(14.))
+                    .rounded(px(3.))
+                    .border_1()
+                    .flex()
+                    .items_center()
+                    .justify_center();
+                box_el = if *checked {
+                    box_el.bg(t.accent).border_color(t.accent).child(icon(
+                        Ic::Check,
+                        t.bg,
+                        9.,
+                    ))
+                } else {
+                    box_el.bg(t.input).border_color(t.line_2)
+                };
+                row()
+                    .w_full()
+                    .pl(px((*indent as f32) * 16.0))
+                    .gap(px(8.))
+                    .items_start()
+                    .child(div().pt(px(2.)).child(box_el))
+                    .child(div().flex_1().min_w(px(0.)).child(markdown_inline_text(
+                        t,
+                        spans,
+                        12.5,
+                        if *checked {
+                            FontWeight::NORMAL
+                        } else {
+                            FontWeight::MEDIUM
+                        },
+                        if *checked { t.text_muted } else { t.text_2 },
+                    )))
+                    .into_any_element()
+            }
+            MarkdownBlock::Table {
+                headers,
+                aligns,
+                rows,
+            } => {
+                let mut table = col()
+                    .w_full()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(t.line)
+                    .overflow_hidden();
+                let mut head = row().w_full().bg(t.panel_2);
+                for (idx, cell) in headers.iter().enumerate() {
+                    let align = aligns.get(idx).copied().unwrap_or(TableAlign::Left);
+                    let content = markdown_inline_text(
+                        t,
+                        &apilogue_core::parse_inline(cell),
+                        11.5,
+                        FontWeight::SEMIBOLD,
+                        t.text,
+                    );
+                    head = head.child(markdown_table_cell(align, content));
+                }
+                table = table.child(head);
+                for row_cells in rows {
+                    let mut body_row = row().w_full().border_t_1().border_color(t.line);
+                    for (idx, cell) in row_cells.iter().enumerate() {
+                        let align = aligns.get(idx).copied().unwrap_or(TableAlign::Left);
+                        let content = markdown_inline_text(
+                            t,
+                            &apilogue_core::parse_inline(cell),
+                            12.,
+                            FontWeight::NORMAL,
+                            t.text_2,
+                        );
+                        body_row = body_row.child(markdown_table_cell(align, content));
+                    }
+                    table = table.child(body_row);
+                }
+                table.into_any_element()
+            }
             MarkdownBlock::Rule => div().w_full().my(px(2.)).h(px(1.)).bg(t.line).into_any_element(),
         };
         body = body.child(el);
@@ -3905,7 +4057,7 @@ fn description_editor(
                 .child(semibold("请求描述（Markdown）", 11.5, t.text_2))
                 .child(div().flex_1())
                 .child(normal(
-                    "标题 / 列表 / 代码块 / 引用 / 粗体 / 斜体 / 行内代码 / 链接",
+                    "标题 / 列表 / 任务列表 / 表格 / 代码块 / 引用 / 粗体 / 斜体 / 删除线 / 行内代码 / 链接",
                     10.,
                     t.text_faint,
                 )),

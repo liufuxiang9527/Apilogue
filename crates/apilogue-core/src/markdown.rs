@@ -1,7 +1,16 @@
 //! Lightweight Markdown parser (REQ-17) used by the request description
 //! editor/preview. Supports headings, paragraphs, blockquotes, ordered and
-//! unordered lists, fenced code blocks, horizontal rules and inline bold /
-//! italic / code / links.
+//! unordered lists, task lists, GFM tables, fenced code blocks, horizontal
+//! rules and inline bold / italic / bold-italic / strikethrough / nested
+//! emphasis / code / links.
+
+/// Table column alignment (`:---`, `:---:`, `---:`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableAlign {
+    Left,
+    Center,
+    Right,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MarkdownBlock {
@@ -25,6 +34,18 @@ pub enum MarkdownBlock {
         indent: usize,
         spans: Vec<InlineSpan>,
     },
+    /// GFM task list item (`- [ ]` / `- [x]`).
+    TaskItem {
+        checked: bool,
+        indent: usize,
+        spans: Vec<InlineSpan>,
+    },
+    /// GFM pipe table; cell contents are inline Markdown source.
+    Table {
+        headers: Vec<String>,
+        aligns: Vec<TableAlign>,
+        rows: Vec<Vec<String>>,
+    },
     Rule,
 }
 
@@ -33,6 +54,18 @@ pub enum InlineSpan {
     Text(String),
     Bold(String),
     Italic(String),
+    /// `***text***` (bold + italic).
+    BoldItalic(String),
+    /// `~~text~~` (strikethrough).
+    Strike(String),
+    /// Combined emphasis produced by nested markers, e.g. `**a *b* c**` or
+    /// `~~**x**~~`.
+    Styled {
+        text: String,
+        bold: bool,
+        italic: bool,
+        strike: bool,
+    },
     Code(String),
     Link { text: String, url: String },
 }
@@ -59,8 +92,75 @@ fn find_pair(chars: &[char], start: usize, first: char, second: char) -> Option<
     None
 }
 
+const MAX_EMPHASIS_DEPTH: usize = 6;
+
+fn find_triple(chars: &[char], start: usize, delim: char) -> Option<usize> {
+    let mut i = start;
+    while i + 2 < chars.len() {
+        if chars[i] == delim && chars[i + 1] == delim && chars[i + 2] == delim {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Find a single emphasis delimiter, skipping `**` / `__` pairs so
+/// `*italic **bold** end*` closes at the trailing single marker.
+fn find_single_delim(chars: &[char], start: usize, delim: char) -> Option<usize> {
+    let mut i = start;
+    while i < chars.len() {
+        if chars[i] == delim {
+            let prev_same = i > start && chars[i - 1] == delim;
+            let next_same = chars.get(i + 1) == Some(&delim);
+            if !prev_same && !next_same {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn styled_span(text: String, bold: bool, italic: bool, strike: bool) -> InlineSpan {
+    match (bold, italic, strike) {
+        (true, false, false) => InlineSpan::Bold(text),
+        (false, true, false) => InlineSpan::Italic(text),
+        (true, true, false) => InlineSpan::BoldItalic(text),
+        (false, false, true) => InlineSpan::Strike(text),
+        _ => InlineSpan::Styled {
+            text,
+            bold,
+            italic,
+            strike,
+        },
+    }
+}
+
+/// Add emphasis flags to every text-bearing span from an inner parse.
+fn merge_style(span: InlineSpan, bold: bool, italic: bool, strike: bool) -> InlineSpan {
+    match span {
+        InlineSpan::Text(text) => styled_span(text, bold, italic, strike),
+        InlineSpan::Bold(text) => styled_span(text, true, italic, strike),
+        InlineSpan::Italic(text) => styled_span(text, bold, true, strike),
+        InlineSpan::BoldItalic(text) => styled_span(text, true, true, strike),
+        InlineSpan::Strike(text) => styled_span(text, bold, italic, true),
+        InlineSpan::Styled {
+            text,
+            bold: b,
+            italic: i,
+            strike: s,
+        } => styled_span(text, b || bold, i || italic, s || strike),
+        other => other,
+    }
+}
+
 /// Parse inline Markdown spans; unmatched markers remain literal text.
 pub fn parse_inline(text: &str) -> Vec<InlineSpan> {
+    parse_inline_depth(text, 0)
+}
+
+fn parse_inline_depth(text: &str, depth: usize) -> Vec<InlineSpan> {
     let chars: Vec<char> = text.chars().collect();
     let mut spans: Vec<InlineSpan> = Vec::new();
     let mut plain = String::new();
@@ -103,27 +203,66 @@ pub fn parse_inline(text: &str) -> Vec<InlineSpan> {
                 }
             }
         }
-        if (chars[i] == '*' || chars[i] == '_') && chars.get(i + 1) == Some(&chars[i]) {
-            let delim = chars[i];
-            if let Some(end) = find_pair(&chars, i + 2, delim, delim) {
-                if end > i + 2 {
-                    flush(&mut plain, &mut spans);
-                    let inner: String = chars[i + 2..end].iter().collect();
-                    spans.push(InlineSpan::Bold(inner));
-                    i = end + 2;
-                    continue;
+        if depth < MAX_EMPHASIS_DEPTH {
+            // ~~strikethrough~~
+            if chars[i] == '~' && chars.get(i + 1) == Some(&'~') {
+                if let Some(end) = find_pair(&chars, i + 2, '~', '~') {
+                    if end > i + 2 {
+                        let inner: String = chars[i + 2..end].iter().collect();
+                        let inner_spans = parse_inline_depth(&inner, depth + 1);
+                        flush(&mut plain, &mut spans);
+                        for span in inner_spans {
+                            spans.push(merge_style(span, false, false, true));
+                        }
+                        i = end + 2;
+                        continue;
+                    }
                 }
             }
-        }
-        if chars[i] == '*' || chars[i] == '_' {
-            let delim = chars[i];
-            if let Some(end) = find_char(&chars, i + 1, delim) {
-                if end > i + 1 {
-                    flush(&mut plain, &mut spans);
-                    let inner: String = chars[i + 1..end].iter().collect();
-                    spans.push(InlineSpan::Italic(inner));
-                    i = end + 1;
-                    continue;
+            if chars[i] == '*' || chars[i] == '_' {
+                let delim = chars[i];
+                // ***bold italic*** / ___bold italic___
+                if chars.get(i + 1) == Some(&delim) && chars.get(i + 2) == Some(&delim) {
+                    if let Some(end) = find_triple(&chars, i + 3, delim) {
+                        if end > i + 3 {
+                            let inner: String = chars[i + 3..end].iter().collect();
+                            let inner_spans = parse_inline_depth(&inner, depth + 1);
+                            flush(&mut plain, &mut spans);
+                            for span in inner_spans {
+                                spans.push(merge_style(span, true, true, false));
+                            }
+                            i = end + 3;
+                            continue;
+                        }
+                    }
+                }
+                // **bold** / __bold__
+                if chars.get(i + 1) == Some(&delim) {
+                    if let Some(end) = find_pair(&chars, i + 2, delim, delim) {
+                        if end > i + 2 {
+                            let inner: String = chars[i + 2..end].iter().collect();
+                            let inner_spans = parse_inline_depth(&inner, depth + 1);
+                            flush(&mut plain, &mut spans);
+                            for span in inner_spans {
+                                spans.push(merge_style(span, true, false, false));
+                            }
+                            i = end + 2;
+                            continue;
+                        }
+                    }
+                }
+                // *italic* / _italic_ (skip ** pairs inside)
+                if let Some(end) = find_single_delim(&chars, i + 1, delim) {
+                    if end > i + 1 {
+                        let inner: String = chars[i + 1..end].iter().collect();
+                        let inner_spans = parse_inline_depth(&inner, depth + 1);
+                        flush(&mut plain, &mut spans);
+                        for span in inner_spans {
+                            spans.push(merge_style(span, false, true, false));
+                        }
+                        i = end + 1;
+                        continue;
+                    }
                 }
             }
         }
@@ -156,6 +295,30 @@ fn is_rule(line: &str) -> bool {
     matches!(first, '-' | '*' | '_') && compact.chars().all(|c| c == first)
 }
 
+fn parse_task_marker(text: &str) -> Option<(bool, &str)> {
+    let rest = text.trim_start();
+    let mut chars = rest.chars();
+    if chars.next()? != '[' {
+        return None;
+    }
+    let mark = chars.next()?;
+    if chars.next()? != ']' {
+        return None;
+    }
+    let checked = match mark {
+        ' ' => false,
+        'x' | 'X' => true,
+        _ => return None,
+    };
+    let after = &rest[3..];
+    if after.is_empty() {
+        return Some((checked, ""));
+    }
+    after
+        .strip_prefix(' ')
+        .map(|rest| (checked, rest.trim()))
+}
+
 fn parse_list_item(line: &str) -> Option<MarkdownBlock> {
     let leading: usize = line
         .chars()
@@ -165,11 +328,19 @@ fn parse_list_item(line: &str) -> Option<MarkdownBlock> {
     let rest = line.trim_start_matches([' ', '\t']);
     for marker in ['-', '*', '+'] {
         if let Some(text) = rest.strip_prefix(&format!("{marker} ")) {
+            let text = text.trim();
+            if let Some((checked, task_text)) = parse_task_marker(text) {
+                return Some(MarkdownBlock::TaskItem {
+                    checked,
+                    indent: leading / 2,
+                    spans: parse_inline(task_text),
+                });
+            }
             return Some(MarkdownBlock::ListItem {
                 ordered: false,
                 index: None,
                 indent: leading / 2,
-                spans: parse_inline(text.trim()),
+                spans: parse_inline(text),
             });
         }
         if rest == marker.to_string() {
@@ -209,6 +380,95 @@ fn flush_paragraph(blocks: &mut Vec<MarkdownBlock>, paragraph: &mut Vec<String>)
             spans: parse_inline(trimmed),
         });
     }
+}
+
+/// Split one GFM table row on unescaped `|`; optional outer pipes are ignored.
+fn split_table_row(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let trimmed = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let trimmed = trimmed.strip_suffix('|').unwrap_or(trimmed);
+    let mut cells: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if chars.peek() == Some(&'|') {
+                cur.push('|');
+                chars.next();
+                continue;
+            }
+            cur.push(ch);
+        } else if ch == '|' {
+            cells.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    cells.push(cur.trim().to_string());
+    cells
+}
+
+fn parse_table_align(cell: &str) -> Option<TableAlign> {
+    let trimmed = cell.trim();
+    let left = trimmed.starts_with(':');
+    let right = trimmed.ends_with(':');
+    let core = trimmed.trim_matches(':');
+    if core.is_empty() || !core.chars().all(|c| c == '-') {
+        return None;
+    }
+    Some(match (left, right) {
+        (true, true) => TableAlign::Center,
+        (false, true) => TableAlign::Right,
+        _ => TableAlign::Left,
+    })
+}
+
+/// Parse a GFM pipe table starting at `start` (header + delimiter + body).
+fn parse_table(lines: &[&str], start: usize) -> Option<(MarkdownBlock, usize)> {
+    if start + 1 >= lines.len() {
+        return None;
+    }
+    let header_line = lines[start].trim();
+    if !header_line.contains('|') {
+        return None;
+    }
+    if header_line.starts_with('#')
+        || header_line.starts_with('>')
+        || header_line.starts_with("```")
+        || header_line.starts_with("~~~")
+    {
+        return None;
+    }
+    let delim_line = lines[start + 1].trim();
+    if !delim_line.contains('|') || !delim_line.contains('-') {
+        return None;
+    }
+    let headers = split_table_row(header_line);
+    let delim_cells = split_table_row(delim_line);
+    if headers.is_empty() || delim_cells.len() != headers.len() {
+        return None;
+    }
+    let mut aligns = Vec::with_capacity(delim_cells.len());
+    for cell in &delim_cells {
+        aligns.push(parse_table_align(cell)?);
+    }
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut i = start + 2;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        if line.is_empty() || !line.contains('|') {
+            break;
+        }
+        if line.starts_with("```") || line.starts_with("~~~") {
+            break;
+        }
+        let mut cells = split_table_row(line);
+        cells.resize(headers.len(), String::new());
+        rows.push(cells);
+        i += 1;
+    }
+    Some((MarkdownBlock::Table { headers, aligns, rows }, i))
 }
 
 /// Parse Markdown source into preview blocks.
@@ -264,6 +524,12 @@ pub fn parse_markdown(source: &str) -> Vec<MarkdownBlock> {
             flush_paragraph(&mut blocks, &mut paragraph);
             blocks.push(MarkdownBlock::Rule);
             i += 1;
+            continue;
+        }
+        if let Some((table, next_i)) = parse_table(&lines, i) {
+            flush_paragraph(&mut blocks, &mut paragraph);
+            blocks.push(table);
+            i = next_i;
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix('>') {
@@ -361,6 +627,94 @@ mod tests {
             language: Some("json".into()),
             code: "{\"a\":1}".into(),
         });
+    }
+
+    #[test]
+    fn markdown_parses_tables_task_lists_and_nested_emphasis() {
+        let source = "| 名称 | 数量 | 备注 |\n| :--- | ---: | :---: |\n| 苹果 | 3 | **新鲜** |\n| 梨 \\| 进口 | 5 | `甜` |\n\n- [ ] 待办事项\n- [x] 已完成 *重点*\n  - [X] 子任务\n\nafter";
+        let blocks = parse_markdown(source);
+        assert_eq!(
+            blocks[0],
+            MarkdownBlock::Table {
+                headers: vec!["名称".into(), "数量".into(), "备注".into()],
+                aligns: vec![TableAlign::Left, TableAlign::Right, TableAlign::Center],
+                rows: vec![
+                    vec!["苹果".into(), "3".into(), "**新鲜**".into()],
+                    vec!["梨 | 进口".into(), "5".into(), "`甜`".into()],
+                ],
+            }
+        );
+        assert_eq!(
+            blocks[1],
+            MarkdownBlock::TaskItem {
+                checked: false,
+                indent: 0,
+                spans: vec![InlineSpan::Text("待办事项".into())],
+            }
+        );
+        assert_eq!(
+            blocks[2],
+            MarkdownBlock::TaskItem {
+                checked: true,
+                indent: 0,
+                spans: vec![
+                    InlineSpan::Text("已完成 ".into()),
+                    InlineSpan::Italic("重点".into()),
+                ],
+            }
+        );
+        assert_eq!(
+            blocks[3],
+            MarkdownBlock::TaskItem {
+                checked: true,
+                indent: 1,
+                spans: vec![InlineSpan::Text("子任务".into())],
+            }
+        );
+        assert_eq!(
+            blocks[4],
+            MarkdownBlock::Paragraph {
+                spans: vec![InlineSpan::Text("after".into())],
+            }
+        );
+
+        // Nested emphasis and strikethrough.
+        assert_eq!(
+            parse_inline("**粗体 *斜体* 尾** ~~删除~~ ***双粗斜***"),
+            vec![
+                InlineSpan::Bold("粗体 ".into()),
+                InlineSpan::BoldItalic("斜体".into()),
+                InlineSpan::Bold(" 尾".into()),
+                InlineSpan::Text(" ".into()),
+                InlineSpan::Strike("删除".into()),
+                InlineSpan::Text(" ".into()),
+                InlineSpan::BoldItalic("双粗斜".into()),
+            ]
+        );
+        assert_eq!(
+            parse_inline("*斜体 **粗体** 尾* 与 ~~**删除粗体**~~"),
+            vec![
+                InlineSpan::Italic("斜体 ".into()),
+                InlineSpan::BoldItalic("粗体".into()),
+                InlineSpan::Italic(" 尾".into()),
+                InlineSpan::Text(" 与 ".into()),
+                InlineSpan::Styled {
+                    text: "删除粗体".into(),
+                    bold: true,
+                    italic: false,
+                    strike: true,
+                },
+            ]
+        );
+        // Simple markers keep their flat variants and unmatched markers stay literal.
+        assert_eq!(parse_inline("**粗** *斜*"), vec![
+            InlineSpan::Bold("粗".into()),
+            InlineSpan::Text(" ".into()),
+            InlineSpan::Italic("斜".into()),
+        ]);
+        assert_eq!(parse_inline("~~未闭合 和 **未闭合"), vec![InlineSpan::Text("~~未闭合 和 **未闭合".into())]);
+        // A delimiter row alone is not a table.
+        assert_eq!(parse_markdown("---"), vec![MarkdownBlock::Rule]);
     }
 
     #[test]

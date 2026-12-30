@@ -3,7 +3,7 @@
 //! summaries into Markdown and standalone HTML documents. Credentials are never
 //! included (auth is rendered as a type label only).
 
-use apilogue_core::{parse_markdown, InlineSpan, MarkdownBlock};
+use apilogue_core::{parse_inline, parse_markdown, InlineSpan, MarkdownBlock, TableAlign};
 use apilogue_storage::{AuthData, CollectionData, FolderData, RequestData};
 use std::collections::BTreeSet;
 
@@ -230,6 +230,33 @@ fn inline_html(spans: &[InlineSpan]) -> String {
             InlineSpan::Italic(text) => {
                 out.push_str(&format!("<em>{}</em>", escape_html(text)));
             }
+            InlineSpan::BoldItalic(text) => {
+                out.push_str(&format!(
+                    "<strong><em>{}</em></strong>",
+                    escape_html(text)
+                ));
+            }
+            InlineSpan::Strike(text) => {
+                out.push_str(&format!("<del>{}</del>", escape_html(text)));
+            }
+            InlineSpan::Styled {
+                text,
+                bold,
+                italic,
+                strike,
+            } => {
+                let mut inner = escape_html(text);
+                if *strike {
+                    inner = format!("<del>{inner}</del>");
+                }
+                if *italic {
+                    inner = format!("<em>{inner}</em>");
+                }
+                if *bold {
+                    inner = format!("<strong>{inner}</strong>");
+                }
+                out.push_str(&inner);
+            }
             InlineSpan::Code(code) => {
                 out.push_str(&format!("<code>{}</code>", escape_html(code)));
             }
@@ -332,6 +359,67 @@ pub fn markdown_to_html(markdown: &str) -> String {
                         inline_html(spans)
                     ));
                 }
+            }
+            MarkdownBlock::TaskItem {
+                checked,
+                indent,
+                spans,
+            } => {
+                if list_kind != Some(false) {
+                    close_list(&mut out, &mut list_kind);
+                    out.push_str("<ul class=\"task-list\">");
+                    list_kind = Some(false);
+                }
+                let indent_class = if *indent > 0 {
+                    format!(" indent-{}", (*indent).min(4))
+                } else {
+                    String::new()
+                };
+                let checkbox = if *checked {
+                    "<input type=\"checkbox\" disabled checked>"
+                } else {
+                    "<input type=\"checkbox\" disabled>"
+                };
+                out.push_str(&format!(
+                    "<li class=\"task-item{indent_class}\">{checkbox} {}</li>",
+                    inline_html(spans)
+                ));
+            }
+            MarkdownBlock::Table {
+                headers,
+                aligns,
+                rows,
+            } => {
+                close_list(&mut out, &mut list_kind);
+                let align_attr = |idx: usize| -> String {
+                    match aligns.get(idx).copied().unwrap_or(TableAlign::Left) {
+                        TableAlign::Left => String::new(),
+                        TableAlign::Center => " style=\"text-align:center\"".to_string(),
+                        TableAlign::Right => " style=\"text-align:right\"".to_string(),
+                    }
+                };
+                out.push_str("<table><thead><tr>");
+                for (idx, cell) in headers.iter().enumerate() {
+                    out.push_str(&format!(
+                        "<th{}>{}</th>",
+                        align_attr(idx),
+                        inline_html(&parse_inline(cell))
+                    ));
+                }
+                out.push_str("</tr></thead><tbody>");
+                for row in rows {
+                    out.push_str("<tr>");
+                    for idx in 0..headers.len() {
+                        let cell = row.get(idx).map(String::as_str).unwrap_or("");
+                        out.push_str(&format!(
+                            "<td{}>{}</td>",
+                            align_attr(idx),
+                            inline_html(&parse_inline(cell))
+                        ));
+                    }
+                    out.push_str("</tr>");
+                }
+                out.push_str("</tbody></table>\n");
             }
             MarkdownBlock::Rule => {
                 close_list(&mut out, &mut list_kind);
@@ -455,6 +543,8 @@ h1{margin:0 0 10px;font-size:30px;line-height:1.25}h2{margin:0 0 10px;font-size:
 .markdown code{background:var(--code);border-radius:4px;padding:1px 5px;font-family:Consolas,monospace;font-size:.92em}
 .markdown pre{background:#0f172a;color:#e2e8f0;border-radius:9px;padding:12px 14px;overflow:auto}.markdown pre code{background:transparent;padding:0;color:inherit}
 .markdown blockquote{margin:8px 0;padding:4px 12px;border-left:3px solid var(--accent);color:var(--muted)}.markdown a{color:var(--accent)}
+.markdown table{border-collapse:collapse;width:100%;margin:10px 0;font-size:12.5px}.markdown th,.markdown td{border:1px solid #cbd5e1;padding:6px 10px;text-align:left;vertical-align:top}.markdown th{background:#f1f5f9;font-weight:600}
+.markdown ul.task-list{padding-left:4px}.markdown li.task-item{list-style:none;display:flex;align-items:flex-start;gap:6px}.markdown li.task-item input{margin-top:3px}
 .empty{margin:8px 0 0;color:var(--muted);font-size:12px;font-style:italic}
 footer{margin-top:24px;text-align:center;color:var(--muted);font-size:12px}
 @media print{body{background:#fff}.doc{max-width:none;padding:0}.folder,.hero,.request{break-inside:avoid;box-shadow:none}}
@@ -660,5 +750,29 @@ mod tests {
         assert!(md.contains("<ol><li value=\"1\">第一</li><li value=\"2\">第二</li></ol>"));
         assert!(md.contains("<hr>"));
         assert!(md.contains("<ul><li>子项</li></ul>"));
+    }
+
+    #[test]
+    fn markdown_to_html_renders_tables_task_lists_and_nested_emphasis() {
+        let html = markdown_to_html(
+            "| 名称 | 价格 |\n| :--- | ---: |\n| **苹果** | *12* |\n\n- [ ] 待办\n- [x] 完成 ~~旧~~\n\n**粗 *斜* 尾** ***粗斜*** <script>x</script>",
+        );
+        assert!(html.contains(
+            "<table><thead><tr><th>名称</th><th style=\"text-align:right\">价格</th></tr></thead>"
+        ));
+        assert!(html.contains("<td><strong>苹果</strong></td>"));
+        assert!(html.contains("<td style=\"text-align:right\"><em>12</em></td>"));
+        assert!(html.contains(
+            "<ul class=\"task-list\"><li class=\"task-item\"><input type=\"checkbox\" disabled> 待办</li>"
+        ));
+        assert!(html.contains(
+            "<input type=\"checkbox\" disabled checked> 完成 <del>旧</del>"
+        ));
+        assert!(html.contains(
+            "<strong>粗 </strong><strong><em>斜</em></strong><strong> 尾</strong>"
+        ));
+        assert!(html.contains("<strong><em>粗斜</em></strong>"));
+        assert!(!html.contains("<script>x</script>"));
+        assert!(html.contains("&lt;script&gt;x&lt;/script&gt;"));
     }
 }

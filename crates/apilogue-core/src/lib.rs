@@ -43,7 +43,7 @@ pub use graphql::{
     GRAPHQL_INTROSPECTION_QUERY,
 };
 pub use har::{looks_like_har, parse_har_document};
-pub use markdown::{parse_inline, parse_markdown, InlineSpan, MarkdownBlock};
+pub use markdown::{parse_inline, parse_markdown, InlineSpan, MarkdownBlock, TableAlign};
 pub use model::{
     guess_content_type, human_size, Body, FormField, KeyValue, Method, RequestSpec, StreamBody,
     StreamPart,
