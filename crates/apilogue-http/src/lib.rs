@@ -3,13 +3,15 @@
 //! Uses `reqwest` blocking client internally so it can run on GPUI's background
 //! executor without needing a Tokio reactor on the UI thread.
 
-use apilogue_core::PreparedRequest;
+use apilogue_core::{PreparedRequest, StreamBody, StreamPart};
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
 use std::fmt;
-use std::io::{Cursor, Read};
-use std::sync::OnceLock;
+use std::fs::File;
+use std::io::{self, Cursor, Read};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 /// Upper bound for the decompressed response body kept in memory (RES-11 /
@@ -99,6 +101,8 @@ pub enum HttpError {
     Redirect(String),
     Body(String),
     Request(String),
+    /// REQ-26: the caller cancelled an in-flight streaming upload.
+    Cancelled,
     Other(String),
 }
 
@@ -115,7 +119,168 @@ impl fmt::Display for HttpError {
             HttpError::Redirect(d) => write!(f, "重定向次数过多或重定向失败：{d}"),
             HttpError::Body(d) => write!(f, "读取响应内容失败：{d}"),
             HttpError::Request(d) => write!(f, "请求发送失败：{d}"),
+            HttpError::Cancelled => write!(f, "上传已取消"),
             HttpError::Other(d) => write!(f, "请求失败：{d}"),
+        }
+    }
+}
+
+/// REQ-26: shared upload progress / cancellation handle for a streamed request
+/// body. The HTTP transport bumps `uploaded` as it reads chunks; the UI can
+/// poll progress and call [`cancel`](Self::cancel) to abort the upload.
+#[derive(Clone, Debug)]
+pub struct UploadControl {
+    total: Arc<AtomicU64>,
+    uploaded: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+}
+
+impl UploadControl {
+    pub fn new(total: u64) -> Self {
+        Self {
+            total: Arc::new(AtomicU64::new(total)),
+            uploaded: Arc::new(AtomicU64::new(0)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            finished: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn total(&self) -> u64 {
+        self.total.load(Ordering::Relaxed)
+    }
+
+    pub fn uploaded(&self) -> u64 {
+        self.uploaded.load(Ordering::Relaxed).min(self.total())
+    }
+
+    pub fn percent(&self) -> u8 {
+        let total = self.total();
+        if total == 0 {
+            100
+        } else {
+            ((self.uploaded() as u128 * 100 / total as u128).min(100)) as u8
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::SeqCst)
+    }
+
+    pub fn finish(&self) {
+        self.finished.store(true, Ordering::SeqCst);
+    }
+
+    fn reset(&self) {
+        self.uploaded.store(0, Ordering::Relaxed);
+    }
+
+    fn add(&self, n: usize) {
+        self.uploaded.fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+
+/// REQ-26: lazily reads a [`StreamBody`] from memory / disk in chunks so large
+/// uploads never load the whole file into RAM. Reports bytes to the optional
+/// [`UploadControl`] and aborts promptly when cancelled.
+struct UploadReader {
+    body: StreamBody,
+    part_index: usize,
+    offset: usize,
+    current_file: Option<File>,
+    control: Option<UploadControl>,
+}
+
+impl UploadReader {
+    fn new(body: StreamBody, control: Option<UploadControl>) -> Self {
+        Self {
+            body,
+            part_index: 0,
+            offset: 0,
+            current_file: None,
+            control,
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.control
+            .as_ref()
+            .map(|control| control.is_cancelled())
+            .unwrap_or(false)
+    }
+}
+
+impl Read for UploadReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.cancelled() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "upload cancelled"));
+            }
+            if self.part_index >= self.body.parts.len() {
+                return Ok(0);
+            }
+            let is_bytes = matches!(&self.body.parts[self.part_index], StreamPart::Bytes(_));
+            if is_bytes {
+                let bytes = match &self.body.parts[self.part_index] {
+                    StreamPart::Bytes(bytes) => bytes,
+                    StreamPart::File { .. } => unreachable!(),
+                };
+                if self.offset >= bytes.len() {
+                    self.part_index += 1;
+                    self.offset = 0;
+                    continue;
+                }
+                let n = (bytes.len() - self.offset).min(buf.len());
+                buf[..n].copy_from_slice(&bytes[self.offset..self.offset + n]);
+                self.offset += n;
+                if let Some(control) = &self.control {
+                    control.add(n);
+                }
+                return Ok(n);
+            }
+            let path = match &self.body.parts[self.part_index] {
+                StreamPart::File { path, .. } => path.clone(),
+                StreamPart::Bytes(_) => unreachable!(),
+            };
+            if self.current_file.is_none() {
+                match File::open(&path) {
+                    Ok(file) => self.current_file = Some(file),
+                    Err(err) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Other,
+                            format!("无法打开文件 `{path}`：{err}"),
+                        ));
+                    }
+                }
+            }
+            let mut file = self
+                .current_file
+                .take()
+                .expect("current_file was just opened");
+            let result = file.read(buf);
+            self.current_file = Some(file);
+            let n = result?;
+            if n == 0 {
+                self.part_index += 1;
+                self.offset = 0;
+                self.current_file = None;
+                continue;
+            }
+            if let Some(control) = &self.control {
+                control.add(n);
+            }
+            return Ok(n);
         }
     }
 }
@@ -735,7 +900,16 @@ fn header_size(
 /// `Content-Type` (falling back to UTF-8 / BOM sniffing). Redirects are
 /// followed manually up to [`MAX_REDIRECTS`] so every hop is captured.
 pub fn send(req: &PreparedRequest) -> Result<HttpResponseData, HttpError> {
-    send_with_limit(req, MAX_RESPONSE_BYTES)
+    send_internal(req, MAX_RESPONSE_BYTES, None)
+}
+
+/// REQ-26: like [`send`], but streams a file / multipart body while reporting
+/// upload progress and honoring cancellation through `control`.
+pub fn send_with_upload_control(
+    req: &PreparedRequest,
+    control: UploadControl,
+) -> Result<HttpResponseData, HttpError> {
+    send_internal(req, MAX_RESPONSE_BYTES, Some(control))
 }
 
 /// Like [`send`], but truncates the decompressed body after `max_body_bytes`
@@ -743,6 +917,14 @@ pub fn send(req: &PreparedRequest) -> Result<HttpResponseData, HttpError> {
 pub fn send_with_limit(
     req: &PreparedRequest,
     max_body_bytes: usize,
+) -> Result<HttpResponseData, HttpError> {
+    send_internal(req, max_body_bytes, None)
+}
+
+fn send_internal(
+    req: &PreparedRequest,
+    max_body_bytes: usize,
+    control: Option<UploadControl>,
 ) -> Result<HttpResponseData, HttpError> {
     // SEC-09: the HTTP transport only speaks http / https. This is the final
     // guard after the explicit "allow dangerous protocols" opt-in in prepare.
@@ -764,6 +946,7 @@ pub fn send_with_limit(
     }
     let mut current_url = req.url.clone();
     let mut body = req.body.clone();
+    let mut stream_body = req.stream_body.clone();
     let mut redirects: Vec<RedirectHop> = Vec::new();
     let mut redirect_security_note: Option<String> = None;
     let mut set_cookies: Vec<SetCookieRecord> = Vec::new();
@@ -786,10 +969,29 @@ pub fn send_with_limit(
             .timeout(remaining);
         if let Some(bytes) = &body {
             builder = builder.body(bytes.clone());
+        } else if let Some(stream) = &stream_body {
+            if let Some(control) = &control {
+                if control.is_cancelled() {
+                    return Err(HttpError::Cancelled);
+                }
+                control.reset();
+            }
+            let reader = UploadReader::new(stream.clone(), control.clone());
+            builder = builder.body(reqwest::blocking::Body::sized(reader, stream.total_len));
         }
 
         let hop_start = Instant::now();
-        let response = builder.send().map_err(map_reqwest_error)?;
+        let response = builder.send().map_err(|e| {
+            if control
+                .as_ref()
+                .map(|control| control.is_cancelled())
+                .unwrap_or(false)
+            {
+                HttpError::Cancelled
+            } else {
+                map_reqwest_error(e)
+            }
+        })?;
         let status = response.status();
         let status_code = status.as_u16();
         let status_text = status.canonical_reason().unwrap_or("").to_string();
@@ -865,6 +1067,7 @@ pub fn send_with_limit(
                 if switched_to_bodyless || next_method == reqwest::Method::GET && status_code == 303
                 {
                     body = None;
+                    stream_body = None;
                     for name in ["content-length", "content-type", "content-encoding"] {
                         headers.remove(name);
                     }
@@ -1161,7 +1364,7 @@ fn decompress_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use apilogue_core::Method;
+    use apilogue_core::{Body, FormField, Method, RequestSpec};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::mpsc;
@@ -1320,6 +1523,7 @@ mod tests {
             url,
             headers: vec![("Accept".into(), "application/json".into())],
             body: None,
+            stream_body: None,
             timeout: Duration::from_secs(5),
             follow_redirects: true,
             max_redirects: 10,
@@ -2266,6 +2470,137 @@ mod tests {
         assert!(has_custom_tls(&req));
         let err = client_for(&req).unwrap_err();
         assert!(err.to_string().contains("PKCS#12"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_upload_streams_files_reports_progress_and_cancels() {
+        let dir = std::env::temp_dir().join(format!(
+            "apilogue-http-req26-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("payload.bin");
+        let payload: Vec<u8> = (0..180_000usize).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file_path, &payload).unwrap();
+        let path_text = file_path.to_string_lossy().to_string();
+
+        fn spawn_capture() -> (
+            std::net::SocketAddr,
+            std::sync::mpsc::Receiver<Vec<u8>>,
+            std::thread::JoinHandle<()>,
+        ) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((s, _)) => break s,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if std::time::Instant::now() > deadline {
+                                panic!("accept timed out: {e}");
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(e) => panic!("accept failed: {e}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(8)))
+                    .unwrap();
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let header_end = loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    assert!(n > 0, "connection closed before headers");
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+                let content_length: usize = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .map(|v| v.trim().parse().unwrap())
+                    .unwrap_or(0);
+                let mut body = buf[header_end..].to_vec();
+                while body.len() < content_length {
+                    let n = stream.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&chunk[..n]);
+                }
+                body.truncate(content_length);
+                let _ = tx.send(body);
+                let response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                let _ = stream.write_all(response);
+                let _ = stream.flush();
+            });
+            (addr, rx, handle)
+        }
+
+        // Streaming binary upload: no in-memory body, live progress reaches 100%.
+        let (addr, rx, handle) = spawn_capture();
+        let mut spec = RequestSpec::new(Method::Post, format!("http://{addr}/upload"));
+        spec.stream_files = true;
+        spec.body = Some(Body::Binary {
+            path: path_text.clone(),
+            content_type: "application/octet-stream".into(),
+        });
+        let (prepared, warnings) =
+            apilogue_core::prepare(&spec, &std::collections::BTreeMap::new()).unwrap();
+        assert!(warnings.is_empty(), "warnings={warnings:?}");
+        assert!(prepared.body.is_none(), "binary file must not be loaded into body");
+        let stream = prepared.stream_body.as_ref().expect("stream body");
+        assert_eq!(stream.total_len, payload.len() as u64);
+        let control = UploadControl::new(stream.total_len);
+        let resp = send_with_upload_control(&prepared, control.clone()).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(control.uploaded(), payload.len() as u64);
+        assert_eq!(control.percent(), 100);
+        let received = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        assert_eq!(received, payload, "server must receive the exact streamed bytes");
+        handle.join().unwrap();
+
+        // Streaming multipart: text + lazy file part with correct total size.
+        let (addr, rx, handle) = spawn_capture();
+        let mut form = RequestSpec::new(Method::Post, format!("http://{addr}/form"));
+        form.stream_files = true;
+        form.body = Some(Body::FormData {
+            fields: vec![
+                FormField::text("title", "报告"),
+                FormField::file("attachments", &path_text),
+            ],
+        });
+        let (prepared, _) =
+            apilogue_core::prepare(&form, &std::collections::BTreeMap::new()).unwrap();
+        assert!(prepared.body.is_none());
+        let stream = prepared.stream_body.as_ref().expect("stream multipart");
+        let control = UploadControl::new(stream.total_len);
+        let resp = send_with_upload_control(&prepared, control.clone()).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(control.uploaded(), stream.total_len);
+        let received = rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        assert_eq!(received.len() as u64, stream.total_len);
+        let text = String::from_utf8_lossy(&received);
+        assert!(text.contains("name=\"title\""), "body missing text part");
+        assert!(text.contains("name=\"attachments\"; filename=\"payload.bin\""), "body missing file part");
+        assert!(received.windows(payload.len()).any(|w| w == payload.as_slice()), "file bytes missing");
+        handle.join().unwrap();
+
+        // Pre-cancelled upload aborts before opening a connection.
+        let control = UploadControl::new(payload.len() as u64);
+        control.cancel();
+        let err = send_with_upload_control(&prepared, control).unwrap_err();
+        assert_eq!(err, HttpError::Cancelled);
+        assert_eq!(err.to_string(), "上传已取消");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

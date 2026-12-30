@@ -128,6 +128,25 @@ pub enum Body {
     },
 }
 
+/// One piece of a streamed request body (REQ-26): either in-memory bytes or a
+/// file path that is read lazily by the HTTP transport in chunks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StreamPart {
+    Bytes(Vec<u8>),
+    File { path: String, len: u64 },
+}
+
+/// REQ-26: a request body made of streamed parts (single binary file or a
+/// multipart/form-data envelope with file parts) without loading files into
+/// memory during [`prepare`](crate::prepare).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StreamBody {
+    pub parts: Vec<StreamPart>,
+    /// Total number of bytes across all parts (used for Content-Length and
+    /// upload progress).
+    pub total_len: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestSpec {
     pub method: Method,
@@ -154,6 +173,10 @@ pub struct RequestSpec {
     /// rejected (default `false`). The HTTP transport still only supports
     /// http / https.
     pub allow_dangerous_protocols: bool,
+    /// REQ-26: stream binary / multipart file bodies from disk instead of
+    /// loading the whole file into `PreparedRequest.body` (default `false`,
+    /// keeping in-memory behavior for preview / snippet callers).
+    pub stream_files: bool,
 }
 
 impl RequestSpec {
@@ -171,6 +194,7 @@ impl RequestSpec {
             proxy_bypass: None,
             http_version: "auto".to_string(),
             allow_dangerous_protocols: false,
+            stream_files: false,
         }
     }
 

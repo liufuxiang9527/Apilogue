@@ -44,7 +44,10 @@ pub use graphql::{
 };
 pub use har::{looks_like_har, parse_har_document};
 pub use markdown::{parse_inline, parse_markdown, InlineSpan, MarkdownBlock};
-pub use model::{guess_content_type, human_size, Body, FormField, KeyValue, Method, RequestSpec};
+pub use model::{
+    guess_content_type, human_size, Body, FormField, KeyValue, Method, RequestSpec, StreamBody,
+    StreamPart,
+};
 pub use oauth::{
     build_oauth_authorization_code_token_request, build_oauth_authorization_url,
     build_oauth_device_authorization_request, build_oauth_device_token_request,
@@ -82,7 +85,12 @@ pub struct PreparedRequest {
     pub method: Method,
     pub url: String,
     pub headers: Vec<(String, String)>,
+    /// In-memory request body bytes. `None` when [`stream_body`] is set or the
+    /// request has no body.
     pub body: Option<Vec<u8>>,
+    /// REQ-26: lazily-streamed file / multipart body (populated when
+    /// `RequestSpec.stream_files` is true).
+    pub stream_body: Option<StreamBody>,
     pub timeout: Duration,
     pub follow_redirects: bool,
     pub max_redirects: usize,
@@ -266,8 +274,8 @@ pub fn prepare(
             .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
     };
 
-    let body = match &request.body {
-        None => None,
+    let (body, stream_body) = match &request.body {
+        None => (None, None),
         Some(Body::Raw {
             content_type,
             content,
@@ -276,17 +284,28 @@ pub fn prepare(
             if !has_content_type(&headers) {
                 headers.push(("Content-Type".to_string(), content_type.clone()));
             }
-            Some(resolved_body.text.into_bytes())
+            (Some(resolved_body.text.into_bytes()), None)
         }
         Some(Body::FormData { fields }) => {
-            let (bytes, boundary) = build_multipart(fields, vars, &mut warnings)?;
-            if !has_content_type(&headers) {
-                headers.push((
-                    "Content-Type".to_string(),
-                    format!("multipart/form-data; boundary={boundary}"),
-                ));
+            if request.stream_files {
+                let (stream, boundary) = build_stream_multipart(fields, vars, &mut warnings)?;
+                if !has_content_type(&headers) {
+                    headers.push((
+                        "Content-Type".to_string(),
+                        format!("multipart/form-data; boundary={boundary}"),
+                    ));
+                }
+                (None, Some(stream))
+            } else {
+                let (bytes, boundary) = build_multipart(fields, vars, &mut warnings)?;
+                if !has_content_type(&headers) {
+                    headers.push((
+                        "Content-Type".to_string(),
+                        format!("multipart/form-data; boundary={boundary}"),
+                    ));
+                }
+                (Some(bytes), None)
             }
-            Some(bytes)
         }
         Some(Body::UrlEncoded { fields }) => {
             let mut serializer = url::form_urlencoded::Serializer::new(String::new());
@@ -314,7 +333,7 @@ pub fn prepare(
                     "application/x-www-form-urlencoded".to_string(),
                 ));
             }
-            Some(serializer.finish().into_bytes())
+            (Some(serializer.finish().into_bytes()), None)
         }
         Some(Body::Binary { path, content_type }) => {
             let resolved_path = resolve_and_warn(
@@ -329,17 +348,6 @@ pub fn prepare(
                     field: "binary".to_string(),
                 });
             }
-            if let Ok(meta) = std::fs::metadata(&path_text) {
-                if let Some(warning) =
-                    large_file_warning("二进制请求体", &path_text, meta.len())
-                {
-                    warnings.push(warning);
-                }
-            }
-            let bytes = std::fs::read(&path_text).map_err(|e| PrepareError::FileRead {
-                path: path_text.clone(),
-                reason: e.to_string(),
-            })?;
             if !has_content_type(&headers) {
                 let ctype = if content_type.trim().is_empty() {
                     guess_content_type(&path_text).to_string()
@@ -348,7 +356,48 @@ pub fn prepare(
                 };
                 headers.push(("Content-Type".to_string(), ctype));
             }
-            Some(bytes)
+            if request.stream_files {
+                let meta = std::fs::metadata(&path_text).map_err(|e| {
+                    PrepareError::FileRead {
+                        path: path_text.clone(),
+                        reason: e.to_string(),
+                    }
+                })?;
+                if !meta.is_file() {
+                    return Err(PrepareError::FileRead {
+                        path: path_text.clone(),
+                        reason: "不是有效的文件路径".to_string(),
+                    });
+                }
+                if let Some(warning) = streaming_large_file_warning(
+                    "二进制请求体",
+                    &path_text,
+                    meta.len(),
+                ) {
+                    warnings.push(warning);
+                }
+                let stream = StreamBody {
+                    parts: vec![StreamPart::File {
+                        path: path_text.clone(),
+                        len: meta.len(),
+                    }],
+                    total_len: meta.len(),
+                };
+                (None, Some(stream))
+            } else {
+                if let Ok(meta) = std::fs::metadata(&path_text) {
+                    if let Some(warning) =
+                        large_file_warning("二进制请求体", &path_text, meta.len())
+                    {
+                        warnings.push(warning);
+                    }
+                }
+                let bytes = std::fs::read(&path_text).map_err(|e| PrepareError::FileRead {
+                    path: path_text.clone(),
+                    reason: e.to_string(),
+                })?;
+                (Some(bytes), None)
+            }
         }
         Some(Body::GraphQL { query, variables }) => {
             let resolved_query =
@@ -364,7 +413,7 @@ pub fn prepare(
             if !has_content_type(&headers) {
                 headers.push(("Content-Type".to_string(), "application/json".to_string()));
             }
-            Some(payload.into_bytes())
+            (Some(payload.into_bytes()), None)
         }
     };
 
@@ -379,6 +428,7 @@ pub fn prepare(
             url: parsed.to_string(),
             headers,
             body,
+            stream_body,
             timeout: Duration::from_millis(timeout_ms),
             follow_redirects: request.follow_redirects,
             max_redirects: request.max_redirects.clamp(1, 50),
@@ -528,6 +578,183 @@ fn build_multipart(
     }
     out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
     Ok((out, boundary))
+}
+
+/// REQ-26: warning used when a large file is streamed from disk rather than
+/// loaded into memory.
+fn streaming_large_file_warning(subject: &str, path: &str, size: u64) -> Option<String> {
+    if size <= LARGE_BODY_FILE_WARN_BYTES {
+        return None;
+    }
+    Some(format!(
+        "{subject}：文件 `{path}` 较大（{}），将使用流式上传（不整文件读入内存，可查看进度并取消）",
+        human_size(usize::try_from(size).unwrap_or(usize::MAX))
+    ))
+}
+
+/// REQ-26: build a streaming `multipart/form-data` envelope. Text parts are
+/// kept as bytes; file parts are referenced by path + length so the transport
+/// can read them lazily in chunks without loading the whole file.
+fn build_stream_multipart(
+    fields: &[FormField],
+    vars: &BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
+) -> Result<(StreamBody, String), PrepareError> {
+    enum Source {
+        Bytes(Vec<u8>),
+        File { path: String, len: u64 },
+    }
+    struct PendingPart {
+        name: String,
+        filename: Option<String>,
+        content_type: Option<String>,
+        source: Source,
+    }
+
+    let mut pending: Vec<PendingPart> = Vec::new();
+    for field in fields {
+        if !field.enabled {
+            continue;
+        }
+        let name_res = resolve_and_warn(
+            field.name.trim(),
+            vars,
+            "表单字段名中的变量",
+            warnings,
+        );
+        let name = name_res.text.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let label = if field.is_file {
+            "文件字段"
+        } else {
+            "表单字段"
+        };
+        let value_label = format!("{label} `{name}` 中的变量");
+        let value_res = resolve_and_warn(&field.value, vars, &value_label, warnings);
+        if field.is_file {
+            let path = value_res.text.trim();
+            if path.is_empty() {
+                warnings.push(format!("文件字段 `{name}` 未选择文件，已忽略"));
+                continue;
+            }
+            let meta = std::fs::metadata(path).map_err(|e| PrepareError::FileRead {
+                path: path.to_string(),
+                reason: e.to_string(),
+            })?;
+            if !meta.is_file() {
+                return Err(PrepareError::FileRead {
+                    path: path.to_string(),
+                    reason: "不是有效的文件路径".to_string(),
+                });
+            }
+            if let Some(warning) = streaming_large_file_warning(
+                &format!("文件字段 `{name}`"),
+                path,
+                meta.len(),
+            ) {
+                warnings.push(warning);
+            }
+            let filename = std::path::Path::new(path)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "file".to_string());
+            pending.push(PendingPart {
+                name,
+                filename: Some(filename),
+                content_type: Some(guess_content_type(path).to_string()),
+                source: Source::File {
+                    path: path.to_string(),
+                    len: meta.len(),
+                },
+            });
+        } else {
+            pending.push(PendingPart {
+                name,
+                filename: None,
+                content_type: None,
+                source: Source::Bytes(value_res.text.into_bytes()),
+            });
+        }
+    }
+
+    fn fnv_feed(hash: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *hash ^= b as u64;
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in &pending {
+        fnv_feed(&mut hash, part.name.as_bytes());
+        if let Some(filename) = &part.filename {
+            fnv_feed(&mut hash, filename.as_bytes());
+        }
+        match &part.source {
+            Source::Bytes(bytes) => fnv_feed(&mut hash, bytes),
+            Source::File { path, len } => {
+                fnv_feed(&mut hash, path.as_bytes());
+                fnv_feed(&mut hash, &len.to_le_bytes());
+            }
+        }
+    }
+    let boundary = format!("----ApilogueFormBoundary{hash:016x}");
+    let safe = |s: &str| s.replace('"', "\\\"").replace(['\r', '\n'], " ");
+    let mut parts: Vec<StreamPart> = Vec::new();
+    let mut total_len: u64 = 0;
+    for part in pending {
+        let mut header: Vec<u8> = Vec::new();
+        header.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        let name = safe(&part.name);
+        match &part.filename {
+            Some(filename) => {
+                header.extend_from_slice(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{name}\"; filename=\"{}\"\r\n",
+                        safe(filename)
+                    )
+                    .as_bytes(),
+                );
+                let ctype = part
+                    .content_type
+                    .as_deref()
+                    .unwrap_or("application/octet-stream");
+                header.extend_from_slice(format!("Content-Type: {ctype}\r\n\r\n").as_bytes());
+            }
+            None => {
+                header.extend_from_slice(
+                    format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+                );
+            }
+        }
+        total_len += header.len() as u64;
+        parts.push(StreamPart::Bytes(header));
+        match part.source {
+            Source::Bytes(bytes) => {
+                total_len += bytes.len() as u64;
+                parts.push(StreamPart::Bytes(bytes));
+            }
+            Source::File { path, len } => {
+                total_len += len;
+                parts.push(StreamPart::File { path, len });
+            }
+        }
+        total_len += 2;
+        parts.push(StreamPart::Bytes(b"\r\n".to_vec()));
+    }
+    let closing = format!("--{boundary}--\r\n").into_bytes();
+    total_len += closing.len() as u64;
+    parts.push(StreamPart::Bytes(closing));
+    Ok((
+        StreamBody {
+            parts,
+            total_len,
+        },
+        boundary,
+    ))
 }
 
 fn is_valid_header_name(name: &str) -> bool {
@@ -1168,5 +1395,102 @@ mod tests {
         assert_eq!(guess_content_type("C:\\tmp\\photo.JPG"), "image/jpeg");
         assert_eq!(guess_content_type("notes.txt"), "text/plain; charset=utf-8");
         assert_eq!(guess_content_type("noext"), "application/octet-stream");
+    }
+
+    #[test]
+    fn streaming_prepare_builds_lazy_binary_and_multipart_bodies() {
+        let path = std::env::temp_dir().join(format!(
+            "apilogue-req26-stream-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"streamed-file-content-0123456789").unwrap();
+        let path_text = path.to_string_lossy().to_string();
+
+        // Streaming binary: body stays in memory-free lazy form.
+        let mut binary = RequestSpec::new(Method::Post, "https://api.example.com/blob");
+        binary.stream_files = true;
+        binary.body = Some(Body::Binary {
+            path: path_text.clone(),
+            content_type: String::new(),
+        });
+        let (prepared, warnings) = prepare(&binary, &BTreeMap::new()).unwrap();
+        assert!(warnings.is_empty(), "warnings={warnings:?}");
+        assert!(prepared.body.is_none(), "streamed body must not be loaded");
+        let stream = prepared.stream_body.clone().expect("stream body populated");
+        assert_eq!(stream.total_len, 32);
+        assert_eq!(
+            stream.parts,
+            vec![StreamPart::File {
+                path: path_text.clone(),
+                len: 32
+            }]
+        );
+        let content_type = prepared
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        assert_eq!(content_type, guess_content_type(&path_text));
+
+        // Streaming multipart: text part bytes + lazy file part.
+        let mut form = RequestSpec::new(Method::Post, "https://api.example.com/upload");
+        form.stream_files = true;
+        form.body = Some(Body::FormData {
+            fields: vec![
+                FormField::text("title", "报告"),
+                FormField::file("attachments", &path_text),
+                FormField::file("attachments", &path_text),
+            ],
+        });
+        let (prepared, _) = prepare(&form, &BTreeMap::new()).unwrap();
+        assert!(prepared.body.is_none());
+        let stream = prepared.stream_body.expect("stream multipart");
+        let content_type = prepared
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        assert!(content_type.starts_with("multipart/form-data; boundary=----ApilogueFormBoundary"));
+        let boundary = content_type
+            .split("boundary=")
+            .nth(1)
+            .expect("boundary");
+        let file_refs = stream
+            .parts
+            .iter()
+            .filter(|p| matches!(p, StreamPart::File { .. }))
+            .count();
+        assert_eq!(file_refs, 2);
+        // Reconstruct the streamed bytes and make sure it is valid multipart.
+        let mut rendered = Vec::new();
+        for part in &stream.parts {
+            match part {
+                StreamPart::Bytes(bytes) => rendered.extend_from_slice(bytes),
+                StreamPart::File { path, .. } => {
+                    rendered.extend_from_slice(&std::fs::read(path).unwrap())
+                }
+            }
+        }
+        assert_eq!(rendered.len() as u64, stream.total_len);
+        let text = String::from_utf8(rendered).unwrap();
+        assert!(text.starts_with(&format!("--{boundary}\r\n")), "text={text}");
+        assert!(text.contains("name=\"title\""), "text={text}");
+        assert_eq!(text.matches("name=\"attachments\"; filename=").count(), 2);
+        assert_eq!(text.matches("streamed-file-content-0123456789").count(), 2);
+        assert!(text.ends_with(&format!("--{boundary}--\r\n")));
+
+        // Missing file is still reported as FileRead in streaming mode.
+        let mut missing = RequestSpec::new(Method::Post, "https://api.example.com/upload");
+        missing.stream_files = true;
+        missing.body = Some(Body::Binary {
+            path: "Z:\\definitely-missing\\req26.bin".into(),
+            content_type: String::new(),
+        });
+        let err = prepare(&missing, &BTreeMap::new()).unwrap_err();
+        assert!(matches!(err, PrepareError::FileRead { .. }), "err={err:?}");
+
+        let _ = std::fs::remove_file(&path);
     }
 }

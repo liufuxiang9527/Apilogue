@@ -2174,6 +2174,10 @@ pub struct ApilogueApp {
     request_run_seq: u64,
     active_request_runs: BTreeMap<String, u64>,
     cancelled_request_runs: BTreeSet<u64>,
+    /// REQ-26: progress / cancel handle of the active streamed upload.
+    pub upload_control: Option<apilogue_http::UploadControl>,
+    /// REQ-26: request run id that owns `upload_control`.
+    pub upload_run_id: u64,
     /// Per-tab response / test states keyed by request id (REQ-28).
     tab_responses: BTreeMap<String, TabResponseState>,
     /// Test results / console output from the latest Pre-request + Tests run.
@@ -4337,6 +4341,8 @@ impl ApilogueApp {
             request_run_seq: 0,
             active_request_runs: BTreeMap::new(),
             cancelled_request_runs: BTreeSet::new(),
+            upload_control: None,
+            upload_run_id: 0,
             tab_responses: BTreeMap::new(),
             test_results: Vec::new(),
             script_logs: Vec::new(),
@@ -6376,6 +6382,11 @@ impl ApilogueApp {
         if !matches!(self.response, ResponseState::Loading) {
             return;
         }
+        if let Some(control) = &self.upload_control {
+            control.cancel();
+        }
+        self.upload_control = None;
+        self.upload_run_id = 0;
         let key = self.tab_response_key();
         if let Some(run_id) = self.active_request_runs.remove(&key) {
             self.cancelled_request_runs.insert(run_id);
@@ -18507,11 +18518,16 @@ impl ApilogueApp {
         if matches!(self.response, ResponseState::Loading)
             && self.duplicate_send_policy == DuplicateSendPolicy::CancelPrevious
         {
+            if let Some(control) = &self.upload_control {
+                control.cancel();
+            }
             if let Some(prev_run) = self.active_request_runs.remove(&send_tab_key) {
                 self.cancelled_request_runs.insert(prev_run);
             }
             self.push_toast(ToastTone::Info, "已取消前一次请求并重新发送", cx);
         }
+        self.upload_control = None;
+        self.upload_run_id = 0;
         self.request_run_seq = self.request_run_seq.wrapping_add(1);
         let run_id = self.request_run_seq;
         if let Some(prev_run) = self.active_request_runs.insert(send_tab_key.clone(), run_id) {
@@ -18628,6 +18644,7 @@ impl ApilogueApp {
         let mut spec = RequestSpec::new(self.method, raw_url.clone());
         spec.headers = headers;
         spec.allow_dangerous_protocols = self.network_allow_dangerous_protocols;
+        spec.stream_files = true;
         let form_fields = self.form_spec_fields(cx);
         let binary_path = self.binary_path_input.read(cx).value().trim().to_string();
         spec.body = match self.request_body_kind {
@@ -18796,6 +18813,16 @@ impl ApilogueApp {
                         now_unix(),
                     );
                 }
+                let upload_control = prepared.stream_body.as_ref().map(|stream| {
+                    apilogue_http::UploadControl::new(stream.total_len)
+                });
+                if let Some(control) = &upload_control {
+                    self.upload_control = Some(control.clone());
+                    self.upload_run_id = run_id;
+                } else {
+                    self.upload_control = None;
+                    self.upload_run_id = 0;
+                }
                 self.persist(cx);
                 cx.notify();
 
@@ -18816,7 +18843,50 @@ impl ApilogueApp {
                 let script_cid = active_cid.clone();
                 let script_send_timeout_ms = timeout_ms;
                 let send_tab_key_bg = send_tab_key.clone();
-                let background = cx.background_spawn(async move { apilogue_http::send(&prepared) });
+                let send_control = upload_control.clone();
+                let background = cx.background_spawn(async move {
+                    match send_control {
+                        Some(control) => {
+                            let result = apilogue_http::send_with_upload_control(
+                                &prepared,
+                                control.clone(),
+                            );
+                            control.finish();
+                            result
+                        }
+                        None => apilogue_http::send(&prepared),
+                    }
+                });
+                if let Some(control) = upload_control {
+                    // REQ-26: poll transport progress so the loading panel can
+                    // render live bytes / percent while the blocking upload runs.
+                    let poll_tab_key = send_tab_key.clone();
+                    cx.spawn(async move |this, cx| {
+                        loop {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(80))
+                                .await;
+                            let keep = this
+                                .update(cx, |this, cx| {
+                                    if control.is_finished()
+                                        || this.upload_run_id != run_id
+                                        || !matches!(this.response, ResponseState::Loading)
+                                        || this.active_request_runs.get(&poll_tab_key)
+                                            != Some(&run_id)
+                                    {
+                                        return false;
+                                    }
+                                    cx.notify();
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !keep {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                }
                 cx.spawn_in(window, async move |this, cx| {
                     let result = background.await;
                     let _ = this.update_in(cx, |this, window, cx| {
@@ -18824,6 +18894,13 @@ impl ApilogueApp {
                         let is_latest =
                             this.active_request_runs.get(&send_tab_key_bg) == Some(&run_id);
                         let disposition = send_result_disposition(cancelled, is_latest);
+                        if this.upload_run_id == run_id {
+                            if let Some(control) = &this.upload_control {
+                                control.finish();
+                            }
+                            this.upload_control = None;
+                            this.upload_run_id = 0;
+                        }
                         if disposition == SendResultDisposition::Ignore {
                             return;
                         }
@@ -25359,6 +25436,7 @@ fn execute_runner_request(
     let method = Method::from_name(&request.method).unwrap_or(Method::Get);
     let mut spec = RequestSpec::new(method, request.url.clone());
     spec.allow_dangerous_protocols = allow_dangerous_protocols;
+    spec.stream_files = true;
     spec.headers = headers;
     spec.body = runner_body_from_request(&request);
     spec.timeout_ms = Some(request.timeout_ms.max(1));

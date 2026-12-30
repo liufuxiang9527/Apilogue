@@ -5173,6 +5173,13 @@ fn loading_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
         )
         .child(div().flex_1())
         .child(response_actions(app, &t, cx));
+    let upload = app
+        .upload_control
+        .as_ref()
+        .filter(|control| control.total() > 0);
+    let uploading = upload
+        .map(|control| control.uploaded() < control.total())
+        .unwrap_or(false);
     let body = div()
         .flex_1()
         .min_h(px(0.))
@@ -5184,7 +5191,56 @@ fn loading_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
         .border_1()
         .border_color(t.line)
         .rounded(px(10.))
-        .child(
+        .child(if let Some(control) = upload {
+            let total = control.total();
+            let uploaded = control.uploaded();
+            let pct = control.percent();
+            let segments = 36usize;
+            let filled = ((pct as usize * segments) + 50) / 100;
+            let mut bar = row().w(px(360.)).gap(px(3.));
+            for idx in 0..segments {
+                bar = bar.child(
+                    div()
+                        .flex_1()
+                        .h(px(5.))
+                        .rounded(px(2.))
+                        .bg(if idx < filled { t.accent } else { t.line }),
+                );
+            }
+            col()
+                .items_center()
+                .gap(px(9.))
+                .child(icon(Ic::Upload, t.accent_text, 20.))
+                .child(semibold(
+                    if uploading {
+                        "正在流式上传文件…"
+                    } else {
+                        "上传完成，等待服务器响应…"
+                    },
+                    12.5,
+                    t.text_2,
+                ))
+                .child(bar)
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .child(mono(format!("{pct}%"), 12., t.accent_text, FontWeight::SEMIBOLD))
+                        .child(normal(
+                            format!(
+                                "已上传 {} / {} · 分块读取，不占用整文件内存",
+                                apilogue_core::human_size(uploaded as usize),
+                                apilogue_core::human_size(total as usize)
+                            ),
+                            11.,
+                            t.text_muted,
+                        )),
+                )
+                .child(normal(
+                    "可按 Esc 或点击「取消请求」中止上传",
+                    11.,
+                    t.text_faint,
+                ))
+        } else {
             col()
                 .items_center()
                 .gap(px(8.))
@@ -5194,8 +5250,8 @@ fn loading_panel(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
                     "等待服务器响应 · 可按 Esc 或点击「取消请求」停止等待",
                     11.,
                     t.text_faint,
-                )),
-        );
+                ))
+        });
     col()
         .flex_1()
         .min_h(px(0.))

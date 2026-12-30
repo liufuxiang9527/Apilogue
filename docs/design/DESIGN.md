@@ -343,6 +343,11 @@
 - **超大文件警告**：文件字段或 binary 文件超过 25 MB 时，发送后的顶部警告条（`警告：…`，多条以 `；` 连接）与「最终请求」预览的黄色警告区显示琥珀色提示「文件字段 `attachments`：文件 `…\big.bin` 较大（27.00 MB），已完整读入内存，上传可能较慢或失败」。
 - **重复 Header 与自定义 Content-Type**：最终请求预览的 Headers 列表与原顺序展示同名多行 Header（如 `X-Tag: alpha` / `X-Tag: beta`）以及用户自定义 `Content-Type`（如自定义 multipart boundary），发送时均由 `HeaderMap::append` / `prepare` 原样保留。
 
+### 01e 流式上传进度与取消（REQ-26）
+
+- 发送 binary 或 form-data 文件时，Loading 响应区主体从单行「正在发送请求…」切换为上传播报：Upload 图标（`accent_text`）、标题「正在流式上传文件…」（全部读取完成后为「上传完成，等待服务器响应…」）、36 段 5px 高进度条（已填 `accent` / 未填 `line`）、等宽百分比 `NN%` 与 `已上传 X / Y · 分块读取，不占用整文件内存`，下方提示「可按 Esc 或点击「取消请求」中止上传」。
+- 头部 `res-cancel`「取消请求」与「重新发送」策略保持不变；点击取消会中止底层读取并进入现有琥珀色「已取消」面板（不写历史）；上传进度每 80 ms 自动刷新。
+
 ### 01c 重复发送策略与取消请求（REQ-28 / RES-09）
 
 - **请求设置新增区块**：「重复发送（同一请求仍在等待响应时）」位于 HTTP 版本下方：两个 26px chip `setting-duplicate-cancel`「取消前一次」（默认）/ `setting-duplicate-parallel`「并行发送」，选中为 `accent_soft` 底 + `accent_line` 边框 + Check，未选中为 `input` 底 + `line` 边框，下方提示说明两种策略及「每个标签页独立保存响应与测试结果」。
