@@ -2088,6 +2088,176 @@ pub fn workspace_shortcut(
     }
 }
 
+/// REQ-27: number of spaces inserted per Tab press in multi-line editors.
+pub const EDITOR_TAB_WIDTH: usize = 2;
+
+/// REQ-27: request-editor field tracked for Tab indentation and the toolbar
+/// undo / redo buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditorField {
+    Url,
+    Headers,
+    Body,
+    PreScript,
+    TestScript,
+    Description,
+    GraphqlQuery,
+    GraphqlVariables,
+}
+
+impl EditorField {
+    pub fn is_multiline(self) -> bool {
+        !matches!(self, EditorField::Url)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EditorField::Url => "URL",
+            EditorField::Headers => "Headers",
+            EditorField::Body => "Body",
+            EditorField::PreScript => "Pre-request Script",
+            EditorField::TestScript => "Tests Script",
+            EditorField::Description => "描述",
+            EditorField::GraphqlQuery => "GraphQL Query",
+            EditorField::GraphqlVariables => "GraphQL Variables",
+        }
+    }
+}
+
+fn tab_char_boundary(text: &str, index: usize) -> usize {
+    let mut idx = index.min(text.len());
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// REQ-27: pure Tab / Shift+Tab indentation for a text editor.
+///
+/// * With an empty selection and `outdent == false`, inserts `width` spaces at
+///   the cursor.
+/// * With a non-empty selection, adds `width` spaces at the start of every
+///   touched line and keeps the selection covering the same text (shifted by
+///   the inserted spaces).
+/// * `outdent == true` removes up to `width` leading spaces (or one leading
+///   tab) from every touched line / the cursor's current line; the selection
+///   and caret are adjusted, and a no-op returns the original text.
+pub fn apply_tab_indent(
+    text: &str,
+    range: std::ops::Range<usize>,
+    outdent: bool,
+    width: usize,
+) -> (String, std::ops::Range<usize>) {
+    let width = width.max(1);
+    let start = tab_char_boundary(text, range.start);
+    let end = tab_char_boundary(text, range.end).max(start);
+
+    if !outdent && start == end {
+        let spaces = " ".repeat(width);
+        let mut next = String::with_capacity(text.len() + width);
+        next.push_str(&text[..start]);
+        next.push_str(&spaces);
+        next.push_str(&text[start..]);
+        let cursor = start + width;
+        return (next, cursor..cursor);
+    }
+
+    let first_line_start = text[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let last_pos = if end > start {
+        let probe = end - 1;
+        let mut p = probe;
+        while p > start && !text.is_char_boundary(p) {
+            p -= 1;
+        }
+        p
+    } else {
+        start
+    };
+    let last_line_start = text[..last_pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+
+    let mut line_starts: Vec<usize> = Vec::new();
+    let mut cursor = first_line_start;
+    loop {
+        line_starts.push(cursor);
+        if cursor >= last_line_start {
+            break;
+        }
+        match text[cursor..].find('\n') {
+            Some(rel) => {
+                let next = cursor + rel + 1;
+                if next > last_line_start {
+                    break;
+                }
+                cursor = next;
+            }
+            None => break,
+        }
+    }
+
+    if outdent {
+        let mut removals: Vec<(usize, usize)> = Vec::new();
+        for &line_start in &line_starts {
+            let line_end = text[line_start..]
+                .find('\n')
+                .map(|rel| line_start + rel)
+                .unwrap_or(text.len());
+            let line = &text[line_start..line_end];
+            let remove = if line.starts_with('\t') {
+                1
+            } else {
+                line.bytes().take_while(|b| *b == b' ').count().min(width)
+            };
+            if remove > 0 {
+                removals.push((line_start, remove));
+            }
+        }
+        if removals.is_empty() {
+            return (text.to_string(), start..end);
+        }
+        let mut next = String::with_capacity(text.len());
+        let mut copied = 0;
+        for &(offset, len) in &removals {
+            next.push_str(&text[copied..offset]);
+            copied = offset + len;
+        }
+        next.push_str(&text[copied..]);
+        let map_pos = |pos: usize| -> usize {
+            let mut removed_before = 0usize;
+            for &(offset, len) in &removals {
+                if pos <= offset {
+                    break;
+                }
+                if pos < offset + len {
+                    return offset - removed_before;
+                }
+                removed_before += len;
+            }
+            pos - removed_before
+        };
+        let new_start = map_pos(start);
+        let new_end = map_pos(end).max(new_start);
+        return (next, new_start..new_end);
+    }
+
+    // Indent: insert `width` spaces at each touched line start.
+    let mut next = String::with_capacity(text.len() + line_starts.len() * width);
+    let spaces = " ".repeat(width);
+    let mut copied = 0;
+    for &offset in &line_starts {
+        next.push_str(&text[copied..offset]);
+        next.push_str(&spaces);
+        copied = offset;
+    }
+    next.push_str(&text[copied..]);
+    let map_pos = |pos: usize| -> usize {
+        let inserted = line_starts.iter().filter(|&&offset| offset <= pos).count();
+        pos + inserted * width
+    };
+    let new_start = map_pos(start);
+    let new_end = map_pos(end).max(new_start);
+    (next, new_start..new_end)
+}
+
 /// Destructive action waiting for confirmation in the shared confirm dialog
 /// (UX-11).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2975,6 +3145,11 @@ pub struct ApilogueApp {
     /// Inline success / error feedback for raw request body formatting (REQ-27,
     /// session only; cleared when the body text changes or the request switches).
     pub body_format_feedback: Option<(bool, String)>,
+    /// REQ-27: editor field that currently holds keyboard focus (session only).
+    pub focused_editor: Option<EditorField>,
+    /// REQ-27: last focused editor field, used by the toolbar undo / redo
+    /// buttons when focus has moved to a non-editor control (session only).
+    pub last_editor: Option<EditorField>,
     /// Markdown documentation of the current request (REQ-17).
     pub description_input: Entity<TextareaState>,
     /// Pre-request / Tests scripts of the current request.
@@ -4035,10 +4210,18 @@ impl ApilogueApp {
         }
         let mut script_subs = Vec::new();
         let script_targets = [
-            (pre_script_input.clone(), CompletionTarget::PreScript),
-            (test_script_input.clone(), CompletionTarget::TestScript),
+            (
+                pre_script_input.clone(),
+                CompletionTarget::PreScript,
+                EditorField::PreScript,
+            ),
+            (
+                test_script_input.clone(),
+                CompletionTarget::TestScript,
+                EditorField::TestScript,
+            ),
         ];
-        for (input, target) in script_targets {
+        for (input, target, editor_field) in script_targets {
             let comp_input = input.clone();
             script_subs.push(cx.subscribe_in(
                 &input,
@@ -4054,6 +4237,8 @@ impl ApilogueApp {
                     {
                         this.accept_variable_completion(window, cx);
                     }
+                    InputEvent::Focus => this.set_editor_focused(editor_field),
+                    InputEvent::Blur => this.set_editor_blurred(editor_field),
                     _ => {}
                 },
             ));
@@ -4066,6 +4251,8 @@ impl ApilogueApp {
                     this.mark_dirty(cx);
                     cx.notify();
                 }
+                InputEvent::Focus => this.set_editor_focused(EditorField::Description),
+                InputEvent::Blur => this.set_editor_blurred(EditorField::Description),
                 _ => {}
             },
         ));
@@ -4319,6 +4506,8 @@ impl ApilogueApp {
                     this.on_url_changed(window, cx);
                     this.refresh_completion_input(&url_comp, CompletionTarget::Url, cx);
                 }
+                InputEvent::Focus => this.set_editor_focused(EditorField::Url),
+                InputEvent::Blur => this.set_editor_blurred(EditorField::Url),
                 _ => {}
             },
         );
@@ -4341,6 +4530,8 @@ impl ApilogueApp {
                 {
                     this.accept_variable_completion(window, cx);
                 }
+                InputEvent::Focus => this.set_editor_focused(EditorField::Headers),
+                InputEvent::Blur => this.set_editor_blurred(EditorField::Headers),
                 _ => {}
             },
         );
@@ -4349,8 +4540,8 @@ impl ApilogueApp {
         let graphql_query_sub = cx.subscribe_in(
             &graphql_query_input,
             window,
-            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::Change) {
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
                     let text = this.graphql_query_input.read(cx).value().to_string();
                     this.graphql_query_error = if text.trim().is_empty() {
                         None
@@ -4362,20 +4553,26 @@ impl ApilogueApp {
                     this.mark_dirty(cx);
                     cx.notify();
                 }
+                InputEvent::Focus => this.set_editor_focused(EditorField::GraphqlQuery),
+                InputEvent::Blur => this.set_editor_blurred(EditorField::GraphqlQuery),
+                _ => {}
             },
         );
         graphql_subs.push(graphql_query_sub);
         let graphql_variables_sub = cx.subscribe_in(
             &graphql_variables_input,
             window,
-            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::Change) {
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
                     let text = this.graphql_variables_input.read(cx).value().to_string();
                     this.graphql_variables_error =
                         apilogue_core::validate_graphql_variables(&text).err();
                     this.mark_dirty(cx);
                     cx.notify();
                 }
+                InputEvent::Focus => this.set_editor_focused(EditorField::GraphqlVariables),
+                InputEvent::Blur => this.set_editor_blurred(EditorField::GraphqlVariables),
+                _ => {}
             },
         );
         graphql_subs.push(graphql_variables_sub);
@@ -4405,6 +4602,8 @@ impl ApilogueApp {
                 {
                     this.accept_variable_completion(window, cx);
                 }
+                InputEvent::Focus => this.set_editor_focused(EditorField::Body),
+                InputEvent::Blur => this.set_editor_blurred(EditorField::Body),
                 _ => {}
             },
         );
@@ -5244,6 +5443,8 @@ impl ApilogueApp {
             form_rows: Vec::new(),
             binary_path_input,
             body_format_feedback: None,
+        focused_editor: None,
+        last_editor: None,
             description_input,
             pre_script_input,
             test_script_input,
@@ -7020,6 +7221,124 @@ impl ApilogueApp {
         self.curl_copied = false;
         self.sync_active_request_from_editor(cx);
         self.save_active_draft();
+    }
+
+    /// REQ-27: remember the focused request-editor field.
+    pub fn set_editor_focused(&mut self, field: EditorField) {
+        self.focused_editor = Some(field);
+        self.last_editor = Some(field);
+    }
+
+    /// REQ-27: clear active focus only when the blurring field is still active.
+    pub fn set_editor_blurred(&mut self, field: EditorField) {
+        if self.focused_editor == Some(field) {
+            self.focused_editor = None;
+        }
+    }
+
+    fn focus_editor_field(
+        &self,
+        field: EditorField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match field {
+            EditorField::Url => self
+                .url_input
+                .update(cx, |state, cx| state.focus(window, cx)),
+            EditorField::Headers => self
+                .headers_input
+                .update(cx, |state, cx| state.focus(window, cx)),
+            EditorField::Body => self
+                .body_input
+                .update(cx, |state, cx| state.focus(window, cx)),
+            EditorField::PreScript => self
+                .pre_script_input
+                .update(cx, |state, cx| state.focus(window, cx)),
+            EditorField::TestScript => self
+                .test_script_input
+                .update(cx, |state, cx| state.focus(window, cx)),
+            EditorField::Description => self
+                .description_input
+                .update(cx, |state, cx| state.focus(window, cx)),
+            EditorField::GraphqlQuery => self
+                .graphql_query_input
+                .update(cx, |state, cx| state.focus(window, cx)),
+            EditorField::GraphqlVariables => self
+                .graphql_variables_input
+                .update(cx, |state, cx| state.focus(window, cx)),
+        }
+    }
+
+    /// REQ-27: toolbar / shortcut undo for the focused request-editor field.
+    pub fn undo_request_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch_editor_history(true, window, cx);
+    }
+
+    /// REQ-27: toolbar / shortcut redo for the focused request-editor field.
+    pub fn redo_request_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch_editor_history(false, window, cx);
+    }
+
+    fn dispatch_editor_history(
+        &mut self,
+        undo: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(field) = self.focused_editor.or(self.last_editor) else {
+            self.push_toast(
+                ToastTone::Info,
+                "请先在请求编辑器中输入内容，再使用撤销 / 重做".to_string(),
+                cx,
+            );
+            return;
+        };
+        // Re-focus the last editor so the native undo / redo action reaches it
+        // even after clicking a non-focusable toolbar button.
+        self.focus_editor_field(field, window, cx);
+        if undo {
+            window.dispatch_action(Box::new(gpui_kit::component::input::Undo), cx);
+        } else {
+            window.dispatch_action(Box::new(gpui_kit::component::input::Redo), cx);
+        }
+        cx.notify();
+    }
+
+    /// REQ-27: Tab / Shift+Tab indent in the focused multi-line editor.
+    pub fn indent_focused_editor(
+        &mut self,
+        outdent: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(field) = self.focused_editor.filter(|field| field.is_multiline()) else {
+            return;
+        };
+        let entity: Entity<TextareaState> = match field {
+            EditorField::Headers => self.headers_input.clone(),
+            EditorField::Body => self.body_input.clone(),
+            EditorField::PreScript => self.pre_script_input.clone(),
+            EditorField::TestScript => self.test_script_input.clone(),
+            EditorField::Description => self.description_input.clone(),
+            EditorField::GraphqlQuery => self.graphql_query_input.clone(),
+            EditorField::GraphqlVariables => self.graphql_variables_input.clone(),
+            EditorField::Url => return,
+        };
+        let (text, range) = {
+            let state = entity.read(cx);
+            (state.value().to_string(), state.selected_range())
+        };
+        let (new_text, new_range) =
+            apply_tab_indent(&text, range, outdent, EDITOR_TAB_WIDTH);
+        if new_text == text {
+            return;
+        }
+        entity.update(cx, |state, cx| {
+            state.replace_all(new_text, window, cx);
+            state.set_selected_range(new_range, cx);
+        });
+        cx.notify();
     }
 
     fn save_active_draft(&self) {
@@ -24023,6 +24342,25 @@ impl Render for ApilogueApp {
                     if event.prefer_character_input {
                         return;
                     }
+                    // REQ-27: Tab / Shift+Tab indent the focused multi-line
+                    // request editor instead of moving focus away.
+                    if event.keystroke.key.eq_ignore_ascii_case("tab")
+                        && !event.keystroke.modifiers.control
+                        && !event.keystroke.modifiers.alt
+                        && !event.keystroke.modifiers.platform
+                        && this
+                            .focused_editor
+                            .map(EditorField::is_multiline)
+                            .unwrap_or(false)
+                    {
+                        cx.stop_propagation();
+                        this.indent_focused_editor(
+                            event.keystroke.modifiers.shift,
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
                     let key = event.keystroke.key.to_ascii_lowercase();
                     let modifiers = event.keystroke.modifiers;
                     let primary = modifiers.secondary(cx);
@@ -28985,6 +29323,7 @@ mod tests {
         format_env_batch_text, parse_env_batch_text, script_options_for_jar,
         script_options_for_core_jar, ENV_BATCH_SECRET_MASK,
         normalize_cookie_domain_input, normalize_cookie_path_input,
+        apply_tab_indent, EditorField, EDITOR_TAB_WIDTH,
         toast_lifetime_ms, workspace_shortcut, ToastTone,
         WorkspaceShortcut, AuthKind, AuthLocation,
         DiffKind, HistoryEntry, RunResult, SNAPSHOT_MAX_BODY_CHARS, SearchAction, SearchKind,
@@ -34952,6 +35291,53 @@ function FindProxyForURL(url, host) {
             text.contains("[失败] Broken → broken.postman_collection.json · 写入失败：磁盘已满"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn editor_tab_indent_inserts_indents_selection_and_outdents_lines() {
+        assert_eq!(EDITOR_TAB_WIDTH, 2);
+        assert!(!EditorField::Url.is_multiline());
+        assert!(EditorField::Body.is_multiline());
+        assert!(EditorField::GraphqlVariables.is_multiline());
+
+        // Empty selection: insert two spaces at the cursor.
+        let (next, range) = apply_tab_indent("abc", 1..1, false, EDITOR_TAB_WIDTH);
+        assert_eq!(next, "a  bc");
+        assert_eq!(range, 3..3);
+
+        // Multi-line selection indents every touched line and keeps the
+        // selection around the same text.
+        let text = "a\nb\nc";
+        let (next, range) = apply_tab_indent(text, 0..3, false, EDITOR_TAB_WIDTH);
+        assert_eq!(next, "  a\n  b\nc");
+        assert_eq!(&next[range.start..range.end], "a\n  b");
+        // A selection ending exactly at a line start does not indent the next line.
+        let (next, _) = apply_tab_indent("a\nb\nc", 0..2, false, EDITOR_TAB_WIDTH);
+        assert_eq!(next, "  a\nb\nc");
+        // Trailing newline selection includes the line before it only.
+        let (next, _) = apply_tab_indent("a\nb\n", 0..4, false, EDITOR_TAB_WIDTH);
+        assert_eq!(next, "  a\n  b\n");
+
+        // Outdent removes up to two leading spaces or one tab.
+        let (next, range) = apply_tab_indent("  a\n    b\n\tc", 0..13, true, EDITOR_TAB_WIDTH);
+        assert_eq!(next, "a\n  b\nc");
+        assert_eq!(&next[range.start..range.end], "a\n  b\nc");
+        // Outdent with no leading whitespace is a no-op.
+        let (next, range) = apply_tab_indent("abc", 1..1, true, EDITOR_TAB_WIDTH);
+        assert_eq!(next, "abc");
+        assert_eq!(range, 1..1);
+        // Collapsed cursor inside leading spaces moves back to the line start.
+        let (next, range) = apply_tab_indent("  abc", 2..2, true, EDITOR_TAB_WIDTH);
+        assert_eq!(next, "abc");
+        assert_eq!(range, 0..0);
+        let (next, range) = apply_tab_indent("    abc", 3..3, true, EDITOR_TAB_WIDTH);
+        assert_eq!(next, "  abc");
+        assert_eq!(range, 1..1);
+        // UTF-8 boundaries are never split.
+        let (next, range) =
+            apply_tab_indent("中文\nabc", 0.."中文\nabc".len(), false, EDITOR_TAB_WIDTH);
+        assert_eq!(next, "  中文\n  abc");
+        assert_eq!(&next[range.start..range.end], "中文\n  abc");
     }
 }
 

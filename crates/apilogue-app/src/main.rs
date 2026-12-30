@@ -78,6 +78,14 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            // REQ-27: add Ctrl+Shift+Z as an alternate redo binding for text
+            // editors (Ctrl+Y is already bound; macOS uses Cmd+Shift+Z).
+            #[cfg(not(target_os = "macos"))]
+            cx.bind_keys([gpui_kit::KeyBinding::new(
+                "ctrl-shift-z",
+                gpui_kit::component::input::Redo,
+                Some("Input"),
+            )]);
             // UX-21: native application menu bar (macOS) / menu definitions.
             shortcuts::register_global_menu_handlers(cx);
             cx.set_menus(shortcuts::menus());

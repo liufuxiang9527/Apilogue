@@ -430,6 +430,7 @@ docs/design/
 - WebDAV 并发安全（DAV-21）：不新增控件，复用现有组件——同步后若有未保存编辑或其他已打开标签被远端更新 / 删除，右上角显示 Info Toast 并在右侧同步日志追加 Info 条目；被保留的活动请求继续显示标签栏未保存圆点与草稿状态。
 - WebDAV 限流与路径（DAV-22）：「同步客户端能力」卡能力胶囊新增第 6 个「429 重试」（`flex_wrap` 自动换行到第二行）；「上传 / 下载 / 双向同步」提示卡文案补充 429/503 退避与中文目录编码说明。
 - WebDAV 数据完整性（DAV-23）：不新增卡片与控件；远端恢复成功时同步日志新增琥珀色 `!` 警告行（`SyncLogLevel::Warn` → `warn_text`）「完整性恢复：…本地数据未受影响」；同步审计文件操作列表新增 `RECOVER` 行（`manifest.backup.json` / `collections/…json` 等分片 / legacy `snapshots/…json`），审计报告日志级别增加 `WARN`；不可恢复时沿用错误状态条与红色日志显示「数据完整性保护：…本地数据保持不变」。
+- 请求编辑器撤销 / 重做与 Tab 缩进（REQ-27）：请求工具栏「格式化」左侧新增两个 26×24、`panel` 底 + `line` 描边的图标按钮 `req-undo`（`Ic::Undo`）与 `req-redo`（`Ic::Redo`），悬停 tooltip 标明快捷键；多行编辑器接受 `Tab` / `Shift+Tab`（2 空格），撤销 / 重做沿用输入引擎内置历史与 `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`。
 - 网络时间线（RES-13）：`Headers` 标签大小/耗时信息条下方新增「网络时间线」卡（`Clock` 图标 + 标题 + 右侧汇总 `总 N ms · 首字节 N ms · 下载 N ms`）；420px 高 8px 分段条按 DNS（`syn_key`）/ TCP（`accent`）/ TLS（`syn_str`）/ 等待（`warn`）/ 下载（`syn_num`）着色，下方 `flex_wrap` 图例 `timeline-phase-{id}` 为色点 + `名称 N ms` + 百分比，未探测阶段显示 `— 未探测`；有 `note` 时追加 `Alert` + `warn_text` 提示行。
 - Runner 数据文件流式读取（RUN-13）：数据文件行解析成功提示在超过 200 行时显示 `文件名 · 200 行（仅加载前 200 行，流式读取） · 列：…`（绿色 Check + `ok`）；未截断时保持 `文件名 · N 行 · 列：…`；启动运行日志在 `truncated` 时显示「数据文件超过 200 行，仅运行前 200 行」。
 - WebDAV 多设备并发（DAV-14 / DAV-15）：不新增控件；412 / 423 同步失败沿用错误状态条、红色日志与审计摘要显示中文原因（「远端已被其他设备更新（HTTP 412 前置条件失败）…本地数据未变」/「远端资源已被其他客户端锁定（HTTP 423）…」），`SyncLogLevel::Error`；服务器支持 LOCK 时由上传流程自动持有短锁，不支持时透明降级为 ETag 条件请求，界面无额外提示。

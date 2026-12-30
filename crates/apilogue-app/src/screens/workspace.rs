@@ -2279,6 +2279,56 @@ fn request_panel(
                 .gap(px(6.))
                 .child(
                     row()
+                        .id("req-undo")
+                        .h(px(24.))
+                        .w(px(26.))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .bg(t.panel)
+                        .border_1()
+                        .border_color(t.line)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.panel_2))
+                        .tooltip(move |_, cx| {
+                            let view = cx.new(|_| TextTip {
+                                text: "撤销（Ctrl+Z）".into(),
+                                t,
+                            });
+                            view.into()
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.undo_request_editor(window, cx)
+                        }))
+                        .child(icon(Ic::Undo, t.text_muted, 12.)),
+                )
+                .child(
+                    row()
+                        .id("req-redo")
+                        .h(px(24.))
+                        .w(px(26.))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .bg(t.panel)
+                        .border_1()
+                        .border_color(t.line)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.panel_2))
+                        .tooltip(move |_, cx| {
+                            let view = cx.new(|_| TextTip {
+                                text: "重做（Ctrl+Y / Ctrl+Shift+Z）".into(),
+                                t,
+                            });
+                            view.into()
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.redo_request_editor(window, cx)
+                        }))
+                        .child(icon(Ic::Redo, t.text_muted, 12.)),
+                )
+                .child(
+                    row()
                         .id("req-format-body")
                         .h(px(24.))
                         .px(px(8.))
