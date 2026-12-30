@@ -854,6 +854,8 @@ pub struct RunnerConfigData {
     /// Number of iterations executed concurrently (1–20, RUN-11; 1 =
     /// sequential legacy scheduler).
     pub concurrency: u32,
+    /// AUTO-05: optional http(s) Webhook URL notified when a run completes.
+    pub webhook_url: String,
     /// Continue running after a failed request (RUN-04, default true).
     pub continue_on_error: bool,
     /// Save response headers / body in runner results and reports (RUN-04).
@@ -876,6 +878,7 @@ impl Default for RunnerConfigData {
             max_duration_ms: 0,
             retries: 0,
             concurrency: 1,
+            webhook_url: String::new(),
             continue_on_error: true,
             save_responses: false,
             reset_variables_each_iteration: false,
@@ -2491,6 +2494,7 @@ mod tests {
                 max_duration_ms: 120_000,
                 retries: 2,
                 concurrency: 4,
+                webhook_url: "https://hooks.example.com/apilogue-runner".into(),
                 continue_on_error: false,
                 save_responses: true,
                 reset_variables_each_iteration: true,

@@ -271,6 +271,16 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
         .font_family(mono_family())
         .text_color(t.text);
 
+    let webhook_input = Input::new(&app.runner_webhook_input)
+        .appearance(false)
+        .bordered(false)
+        .focus_bordered(false)
+        .h(px(26.))
+        .w_full()
+        .text_size(px(11.5))
+        .font_family(mono_family())
+        .text_color(t.text);
+
     let top = row()
         .flex_none()
         .items_start()
@@ -628,6 +638,27 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
                 .child(normal("0 = 不限", 10., t.text_faint)),
         );
 
+    // AUTO-05: optional completion Webhook (POST JSON summary when a run ends).
+    let notify_row = row()
+        .flex_none()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.))
+        .child(normal("完成通知", 11., t.text_faint))
+        .child(
+            row()
+                .h(px(26.))
+                .px(px(9.))
+                .gap(px(5.))
+                .rounded(px(7.))
+                .bg(t.panel)
+                .border_1()
+                .border_color(t.line)
+                .child(normal("Webhook", 11.5, t.text_muted))
+                .child(div().w(px(420.)).child(webhook_input))
+                .child(normal("http/https · 运行结束 POST JSON 汇总", 10., t.text_faint)),
+        );
+
     col()
         .flex_none()
         .gap(px(8.))
@@ -635,6 +666,7 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
         .child(chips)
         .child(options_row)
         .child(limits_row)
+        .child(notify_row)
         .child(data_row)
         .into_any_element()
 }

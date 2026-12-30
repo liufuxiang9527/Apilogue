@@ -430,6 +430,7 @@ docs/design/
 - WebDAV 并发安全（DAV-21）：不新增控件，复用现有组件——同步后若有未保存编辑或其他已打开标签被远端更新 / 删除，右上角显示 Info Toast 并在右侧同步日志追加 Info 条目；被保留的活动请求继续显示标签栏未保存圆点与草稿状态。
 - WebDAV 限流与路径（DAV-22）：「同步客户端能力」卡能力胶囊新增第 6 个「429 重试」（`flex_wrap` 自动换行到第二行）；「上传 / 下载 / 双向同步」提示卡文案补充 429/503 退避与中文目录编码说明。
 - WebDAV 数据完整性（DAV-23）：不新增卡片与控件；远端恢复成功时同步日志新增琥珀色 `!` 警告行（`SyncLogLevel::Warn` → `warn_text`）「完整性恢复：…本地数据未受影响」；同步审计文件操作列表新增 `RECOVER` 行（`manifest.backup.json` / `collections/…json` 等分片 / legacy `snapshots/…json`），审计报告日志级别增加 `WARN`；不可恢复时沿用错误状态条与红色日志显示「数据完整性保护：…本地数据保持不变」。
+- 运行完成通知（AUTO-05）：Runner 页「停止与延迟」行下方新增「完成通知」行（`normal` 标签 + `panel` 底圆角 26px 块：`Webhook` 标签 + 420px 输入框 `runner_webhook_input` + `http/https · 运行结束 POST JSON 汇总` 提示）；运行结束弹完成 Toast，Console 记录 Webhook 发送结果。
 - Runner 并行执行（RUN-11）：运行器页头「重试」输入右侧新增「并发 `输入框` 迭代」小块（`runner_concurrency_input`，宽 36，placeholder `1`；Blur 持久化）；开始运行日志追加「· 并发 N」与「并行执行已启用：最多同时运行 N 个迭代」；结果 / Console / 状态标签沿用既有样式。
 - 日志与历史脱敏（SEC-07）：不新增控件；响应「测试」Console、集合运行器 Console 与脚本错误 / 断言失败详情中的敏感头、Bearer / Basic / Token 凭据、敏感 Query 与 Secret 变量字面值统一以 `***` 显示；历史记录存储的敏感请求头字面值与 Secret 变量值同样替换为 `***`（`{{模板}}` 保留）。
 - 请求编辑器撤销 / 重做与 Tab 缩进（REQ-27）：请求工具栏「格式化」左侧新增两个 26×24、`panel` 底 + `line` 描边的图标按钮 `req-undo`（`Ic::Undo`）与 `req-redo`（`Ic::Redo`），悬停 tooltip 标明快捷键；多行编辑器接受 `Tab` / `Shift+Tab`（2 空格），撤销 / 重做沿用输入引擎内置历史与 `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`。

@@ -3265,6 +3265,9 @@ pub struct ApilogueApp {
     pub runner_lanes: Vec<RunnerLane>,
     runner_next_lane_id: u64,
     runner_next_iteration: usize,
+    /// AUTO-05: optional completion Webhook URL (persisted in `runner.webhook_url`).
+    pub runner_webhook_input: Entity<InputState>,
+    runner_completion_notified_run_id: u64,
     pub runner_data_path_input: Entity<InputState>,
     pub runner_data: Option<apilogue_core::RunnerData>,
     pub runner_data_info: Option<RunnerDataInfo>,
@@ -4406,6 +4409,20 @@ impl ApilogueApp {
                 _ => {}
             },
         );
+        let runner_webhook_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_runner.webhook_url.clone())
+                .placeholder("可选：http(s)://… 运行结束后 POST JSON 汇总")
+        });
+        let runner_webhook_sub = cx.subscribe_in(
+            &runner_webhook_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::Blur => this.persist(cx),
+                _ => {}
+            },
+        );
         let runner_data_path_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_runner.data_path.clone())
@@ -5388,6 +5405,7 @@ impl ApilogueApp {
             runner_max_duration_sub,
             runner_retries_sub,
             runner_concurrency_sub,
+            runner_webhook_sub,
             runner_data_sub,
             history_search_sub,
             response_search_sub,
@@ -5555,6 +5573,8 @@ impl ApilogueApp {
             runner_lanes: Vec::new(),
             runner_next_lane_id: 1,
             runner_next_iteration: 1,
+            runner_webhook_input,
+            runner_completion_notified_run_id: 0,
             runner_data_path_input,
             runner_data: None,
             runner_data_info: None,
@@ -12918,10 +12938,11 @@ impl ApilogueApp {
         self.runner_running_request = None;
         self.runner_lanes.clear();
         self.runner_current_attempt = 1;
-        self.runner_started_at = None;
         self.runner_run_id = self.runner_run_id.wrapping_add(1);
         self.push_runner_log(kind, message);
         self.push_runner_summary_log();
+        self.notify_runner_completion("stopped", window, cx);
+        self.runner_started_at = None;
         self.restore_runner_vars_if_needed(window, cx);
         cx.notify();
     }
@@ -13420,8 +13441,9 @@ impl ApilogueApp {
                     }
                     RunnerAdvance::Finished => {
                         this.runner_status = RunnerStatus::Finished;
-                        this.runner_started_at = None;
                         this.push_runner_summary_log();
+                        this.notify_runner_completion("finished", window, cx);
+                        this.runner_started_at = None;
                         this.restore_runner_vars_if_needed(window, cx);
                         cx.notify();
                     }
@@ -13625,11 +13647,109 @@ impl ApilogueApp {
         {
             self.runner_status = RunnerStatus::Finished;
             self.runner_running_request = None;
-            self.runner_started_at = None;
             self.push_runner_summary_log();
+            self.notify_runner_completion("finished", window, cx);
+            self.runner_started_at = None;
             self.restore_runner_vars_if_needed(window, cx);
             cx.notify();
         }
+    }
+
+    /// AUTO-05: show a completion Toast and optionally POST a JSON summary to
+    /// the configured Webhook URL (at most once per run).
+    fn notify_runner_completion(
+        &mut self,
+        status: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runner_completion_notified_run_id == self.runner_run_id {
+            return;
+        }
+        self.runner_completion_notified_run_id = self.runner_run_id;
+        let passed = self.runner_results.iter().filter(|r| r.passed()).count();
+        let skipped = self.runner_results.iter().filter(|r| r.skipped).count();
+        let failed = self.runner_results.len().saturating_sub(passed + skipped);
+        self.push_toast(
+            if failed == 0 {
+                ToastTone::Success
+            } else {
+                ToastTone::Error
+            },
+            format!("集合运行完成：通过 {passed} / 失败 {failed} / 跳过 {skipped}"),
+            cx,
+        );
+        let url_text = self.runner_webhook_input.read(cx).value().to_string();
+        let url = match parse_runner_webhook_url(&url_text) {
+            Ok(Some(url)) => url,
+            Ok(None) => return,
+            Err(err) => {
+                self.push_runner_log(RunnerLogKind::Fail, format!("完成通知配置错误：{err}"));
+                cx.notify();
+                return;
+            }
+        };
+        let collection_name = self
+            .runner_active_collection_id()
+            .and_then(|id| self.collections.iter().find(|c| c.id == id))
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        let env_name = self.active_env_name();
+        let duration_ms = self.runner_elapsed_ms();
+        let timestamp_ms = now_unix_ms() as u64;
+        let payload = build_runner_completion_payload(
+            &collection_name,
+            &env_name,
+            status,
+            self.runner_iterations,
+            duration_ms,
+            timestamp_ms,
+            &self.runner_results,
+        );
+        let body = serde_json::to_string(&payload).unwrap_or_default();
+        let task = cx.background_spawn(async move {
+            let spec = RequestSpec::new(Method::Post, url)
+                .with_json_body(body)
+                .with_timeout_ms(5_000);
+            match apilogue_core::prepare(&spec, &BTreeMap::new()) {
+                Ok((prepared, _)) => apilogue_http::send(&prepared)
+                    .map(|response| response.status)
+                    .map_err(|err| err.to_string()),
+                Err(err) => Err(format!("Webhook 请求无效：{err}")),
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                match &result {
+                    Ok(status) if (200..300).contains(status) => {
+                        this.push_runner_log(
+                            RunnerLogKind::Ok,
+                            format!("完成通知 Webhook 已发送（HTTP {status}）"),
+                        );
+                        this.push_toast(
+                            ToastTone::Info,
+                            format!("完成通知已发送（HTTP {status}）"),
+                            cx,
+                        );
+                    }
+                    Ok(status) => {
+                        this.push_runner_log(
+                            RunnerLogKind::Fail,
+                            format!("完成通知 Webhook 返回 HTTP {status}"),
+                        );
+                    }
+                    Err(err) => {
+                        this.push_runner_log(
+                            RunnerLogKind::Fail,
+                            format!("完成通知 Webhook 发送失败：{err}"),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn resume_parallel_runner_lanes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -19588,6 +19708,12 @@ impl ApilogueApp {
                 concurrency: parse_runner_concurrency(
                     &self.runner_concurrency_input.read(cx).value(),
                 ),
+                webhook_url: self
+                    .runner_webhook_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string(),
                 continue_on_error: self.runner_continue_on_error,
                 save_responses: self.runner_save_responses,
                 reset_variables_each_iteration: self.runner_reset_variables,
@@ -30222,6 +30348,7 @@ mod tests {
         move_selection_index, next_response_match, next_tab_index, normalized_response_view,
         normalized_sidebar_width, parse_headers_text, parse_runner_delay, parse_runner_retries,
         parse_runner_max_duration_ms, parse_runner_max_failures, parse_runner_concurrency,
+        parse_runner_webhook_url, build_runner_completion_payload,
         RUNNER_MAX_CONCURRENCY, runner_job_delay_ms,
         runner_stop_limit_reason, runner_should_retry,
         postman_auth_to_auth_data, postman_collection_file_name, postman_environment_file_name,
@@ -30844,6 +30971,86 @@ mod tests {
         assert_eq!(parse_runner_concurrency("3"), 3);
         assert_eq!(parse_runner_concurrency(" 20 "), 20);
         assert_eq!(parse_runner_concurrency("99"), 20);
+    }
+
+    #[test]
+    fn auto05_webhook_url_validation_and_completion_payload() {
+        assert_eq!(parse_runner_webhook_url("").unwrap(), None);
+        assert_eq!(parse_runner_webhook_url("   ").unwrap(), None);
+        assert_eq!(
+            parse_runner_webhook_url(" https://hooks.example.com/run ").unwrap(),
+            Some("https://hooks.example.com/run".to_string())
+        );
+        assert!(parse_runner_webhook_url("ftp://example.com")
+            .unwrap_err()
+            .contains("http"));
+        assert!(parse_runner_webhook_url("https://x y/run")
+            .unwrap_err()
+            .contains("空白"));
+        let mk = |iteration: usize,
+                  status: u16,
+                  ok: bool,
+                  tests_passed: bool,
+                  error: Option<&str>| RunResult {
+            iteration,
+            attempt: 1,
+            request_id: "r".into(),
+            request_name: "获取用户".into(),
+            method: "GET".into(),
+            url: "https://api.example.com/users?token=secret-xyz".into(),
+            status: Some(status),
+            status_text: "x".into(),
+            elapsed_ms: Some(10),
+            ok,
+            skipped: false,
+            error: error.map(str::to_string),
+            tests: vec![apilogue_script::TestResult {
+                name: "ok".into(),
+                passed: tests_passed,
+                error: if tests_passed {
+                    None
+                } else {
+                    Some("500".into())
+                },
+                skipped: false,
+                line: None,
+            }],
+            logs: Vec::new(),
+            response: None,
+        };
+        // Newest-first result list becomes chronological in the payload.
+        let results = vec![
+            mk(2, 500, false, false, Some("assertion failed")),
+            mk(1, 200, true, true, None),
+        ];
+        let payload = build_runner_completion_payload(
+            "用户服务",
+            "开发环境",
+            "finished",
+            2,
+            123,
+            456,
+            &results,
+        );
+        assert_eq!(payload["event"], "runner.completed");
+        assert_eq!(payload["collection"], "用户服务");
+        assert_eq!(payload["environment"], "开发环境");
+        assert_eq!(payload["status"], "finished");
+        assert_eq!(payload["duration_ms"], 123);
+        assert_eq!(payload["summary"]["total"], 2);
+        assert_eq!(payload["summary"]["passed"], 1);
+        assert_eq!(payload["summary"]["failed"], 1);
+        assert_eq!(payload["summary"]["skipped"], 0);
+        assert_eq!(payload["summary"]["assertions_passed"], 1);
+        assert_eq!(payload["summary"]["assertions_total"], 2);
+        assert_eq!(payload["results"][0]["iteration"], 1);
+        assert_eq!(payload["results"][1]["iteration"], 2);
+        assert_eq!(payload["results"][1]["ok"], false);
+        let text = payload.to_string();
+        // Never leak URLs, tokens or raw error text to the Webhook payload.
+        assert!(!text.contains("secret-xyz"));
+        assert!(!text.contains("https://api.example.com"));
+        assert!(!text.contains("assertion failed"));
     }
 
     #[test]
@@ -36668,6 +36875,81 @@ pub fn parse_runner_concurrency(text: &str) -> u32 {
         .filter(|n| *n >= 1)
         .map(|n| n.min(RUNNER_MAX_CONCURRENCY as i64) as u32)
         .unwrap_or(1)
+}
+
+/// AUTO-05: validate the optional runner completion Webhook URL. Empty input
+/// disables notifications; non-http(s) or whitespace URLs are rejected.
+pub fn parse_runner_webhook_url(text: &str) -> Result<Option<String>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err("完成通知 Webhook 仅支持 http:// 或 https:// 地址".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace()) {
+        return Err("完成通知 Webhook 地址不能包含空白字符".to_string());
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// AUTO-05: JSON payload POSTed to the completion Webhook. Contains only
+/// aggregate counts plus per-result metadata (no URLs, headers, bodies or
+/// script logs, so credentials cannot leak).
+pub fn build_runner_completion_payload(
+    collection: &str,
+    environment: &str,
+    status: &str,
+    iterations: usize,
+    duration_ms: u64,
+    timestamp_ms: u64,
+    results: &[RunResult],
+) -> serde_json::Value {
+    let passed = results.iter().filter(|r| r.passed()).count();
+    let skipped = results.iter().filter(|r| r.skipped).count();
+    let failed = results.len().saturating_sub(passed + skipped);
+    let assertions_total: usize = results.iter().map(|r| r.tests.len()).sum();
+    let assertions_passed: usize = results
+        .iter()
+        .map(|r| r.tests.iter().filter(|t| t.passed && !t.skipped).count())
+        .sum();
+    let items: Vec<serde_json::Value> = results
+        .iter()
+        .rev()
+        .map(|r| {
+            serde_json::json!({
+                "iteration": r.iteration,
+                "attempt": r.attempt.max(1),
+                "request": r.request_name,
+                "method": r.method,
+                "status": r.status,
+                "ok": r.passed(),
+                "skipped": r.skipped,
+                "elapsed_ms": r.elapsed_ms,
+                "assertions_passed": r.tests.iter().filter(|t| t.passed && !t.skipped).count(),
+                "assertions_total": r.tests.len(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "event": "runner.completed",
+        "collection": collection,
+        "environment": environment,
+        "status": status,
+        "iterations": iterations,
+        "duration_ms": duration_ms,
+        "timestamp_ms": timestamp_ms,
+        "summary": {
+            "total": results.len(),
+            "passed": passed,
+            "failed": failed,
+            "skipped": skipped,
+            "assertions_passed": assertions_passed,
+            "assertions_total": assertions_total,
+        },
+        "results": items,
+    })
 }
 
 /// Parse the runner max failure count input (0 = unlimited, clamped to
