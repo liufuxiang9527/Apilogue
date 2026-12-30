@@ -1,6 +1,9 @@
 //! 05 · 导入与迁移（Postman Collection v2.0 / v2.1 真实解析、预览与导入）
 
-use crate::app::{postman_script_compat, ApilogueApp, ImportDone, ImportJobStage, ImportSource};
+use crate::app::{
+    postman_script_compat, ApilogueApp, BatchReportStatus, ConflictHandling, ImportDone,
+    ImportJobStage, ImportSource,
+};
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
 use crate::ui::*;
@@ -874,17 +877,33 @@ fn preview_box(collection: &PostmanCollection, t: &Tokens) -> AnyElement {
         .into_any_element()
 }
 
-fn options(t: &Tokens) -> AnyElement {
-    let rd = div()
-        .flex_none()
-        .size(px(12.))
-        .rounded(px(6.))
-        .border_1()
-        .border_color(t.accent)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(dot(6., t.accent));
+fn options(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let mut chips = row().gap(px(6.));
+    for policy in ConflictHandling::ALL {
+        let active = app.import_conflict_policy == policy;
+        let base = row()
+            .id(SharedString::from(format!("import-conflict-{}", policy.id())))
+            .h(px(30.))
+            .px(px(9.))
+            .gap(px(5.))
+            .rounded(px(7.))
+            .border_1()
+            .cursor_pointer()
+            .on_click(
+                cx.listener(move |this, _, _, cx| this.set_import_conflict_policy(policy, cx)),
+            );
+        let chip = if active {
+            base.bg(t.accent_soft)
+                .border_color(t.accent_line)
+                .child(icon(Ic::Check, t.accent_text, 10.))
+                .child(semibold(format!("同名{}", policy.label()), 11.5, t.text))
+        } else {
+            base.bg(t.input)
+                .border_color(t.line)
+                .child(normal(format!("同名{}", policy.label()), 11.5, t.text_muted))
+        };
+        chips = chips.child(chip);
+    }
     row()
         .flex_none()
         .items_start()
@@ -893,21 +912,12 @@ fn options(t: &Tokens) -> AnyElement {
         .pt(px(12.))
         .child(
             col()
-                .flex_none()
+                .flex_1()
+                .min_w(px(0.))
                 .gap(px(6.))
-                .child(normal("导入方式", 11., t.text_muted))
-                .child(
-                    row()
-                        .h(px(30.))
-                        .px(px(9.))
-                        .gap(px(6.))
-                        .rounded(px(7.))
-                        .bg(t.accent_soft)
-                        .border_1()
-                        .border_color(t.accent_line)
-                        .child(rd)
-                        .child(normal("作为新集合导入（同名自动追加序号）", 11.5, t.text)),
-                ),
+                .child(normal("同名集合 / 环境冲突处理（IO-09）", 11., t.text_muted))
+                .child(chips)
+                .child(paragraph(app.import_conflict_policy.description(), 10.5, t.text_faint)),
         )
         .child(
             col()
@@ -1155,7 +1165,7 @@ fn dialog_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
             middle = middle
                 .child(compat_card(collection, t))
                 .child(preview_box(collection, t))
-                .child(options(t));
+                .child(options(app, &t, cx));
         }
     }
 
@@ -1528,6 +1538,59 @@ fn aside(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEle
         .child(bundle_body)
         .child(div().h(px(10.)));
 
+    let mut batch_body = col()
+        .px(px(12.))
+        .pt(px(8.))
+        .gap(px(8.))
+        .child(paragraph(
+            "按所选集合批量导出为 Postman v2.1 JSON，并在目标文件同名时按策略处理（重命名 / 覆盖 / 跳过）；导入与批量导出都会生成可复制、可保存的结果报告。",
+            10.5,
+            t.text_muted,
+        ))
+        .child(
+            row()
+                .gap(px(8.))
+                .child(
+                    button(
+                        &t,
+                        BtnKind::Secondary,
+                        Some(Ic::Download),
+                        "批量导出…",
+                        28.,
+                        true,
+                    )
+                    .id("batch-export-open")
+                    .on_click(cx.listener(|this, _, _, cx| this.open_batch_export(cx))),
+                )
+                .child(
+                    button(&t, BtnKind::Secondary, Some(Ic::File), "查看报告", 28., true)
+                        .id("batch-report-open")
+                        .on_click(cx.listener(|this, _, _, cx| this.open_batch_report(cx))),
+                ),
+        );
+    if let Some(report) = &app.batch_report {
+        let summary = report.summary_label();
+        let stamp = crate::app::format_backup_stamp(report.timestamp_ms);
+        batch_body = batch_body.child(
+            col()
+                .gap(px(2.))
+                .p(px(8.))
+                .rounded(px(8.))
+                .bg(t.panel_2)
+                .border_1()
+                .border_color(t.line)
+                .child(semibold(report.title.clone(), 11., t.text_2))
+                .child(paragraph(summary, 10., t.text_muted))
+                .child(mono(format!("{stamp} UTC"), 9.5, t.text_faint, FontWeight::NORMAL)),
+        );
+    } else {
+        batch_body = batch_body.child(normal("暂无导入 / 导出报告", 10.5, t.text_faint));
+    }
+    let batch_card = card(t)
+        .child(side_head(t, Ic::Layers, "批量导出与报告", Some("IO-09")))
+        .child(batch_body)
+        .child(div().h(px(10.)));
+
     let content = col()
         .w(px(292.))
         .min_w(px(292.))
@@ -1535,6 +1598,7 @@ fn aside(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEle
         .gap(px(12.))
         .child(pkg_card.into_any_element())
         .child(bundle_card.into_any_element())
+        .child(batch_card.into_any_element())
         .child(export_card.into_any_element())
         .child(rule_card.into_any_element())
         .child(tip);
@@ -2244,6 +2308,542 @@ pub fn bundle_import_modal(
                 .border_1()
                 .border_color(t.line)
                 .overflow_hidden()
+                .child(header)
+                .child(body)
+                .child(footer),
+        )
+        .into_any_element()
+}
+
+/// IO-09: batch collection export modal (choose collections + conflict policy).
+pub fn batch_export_modal(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let selected_count = app
+        .collections
+        .iter()
+        .filter(|c| app.batch_export_selected.contains(&c.id))
+        .count();
+    let header = row()
+        .justify_between()
+        .px(px(16.))
+        .pt(px(14.))
+        .pb(px(10.))
+        .child(
+            row()
+                .gap(px(10.))
+                .child(icon_box(Ic::Layers, t.accent_text, 16., 32., 9., t.accent_soft))
+                .child(
+                    col()
+                        .gap(px(2.))
+                        .child(bold("批量导出集合", 14., t.text))
+                        .child(normal(
+                            "IO-09 · 按所选集合导出为 Postman v2.1 JSON，冲突按策略处理并生成报告",
+                            11.,
+                            t.text_muted,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .id("batch-export-close-x")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.close_batch_export(cx)))
+                .child(icon_btn(Ic::Close, t.text_muted, 12., 24., t.panel_2)),
+        );
+
+    let mut list = col().w_full().gap(px(5.));
+    if app.collections.is_empty() {
+        list = list.child(
+            row()
+                .h(px(64.))
+                .justify_center()
+                .child(normal("还没有集合可导出", 11.5, t.text_faint)),
+        );
+    } else {
+        for (idx, collection) in app.collections.iter().enumerate() {
+            let cid = collection.id.clone();
+            let selected = app.batch_export_selected.contains(&cid);
+            let meta = format!(
+                "{} 请求 · {} 文件夹",
+                collection.requests.len(),
+                collection.folders.len()
+            );
+            list = list.child(
+                row()
+                    .id(SharedString::from(format!("batch-export-pick-{idx}")))
+                    .h(px(40.))
+                    .px(px(10.))
+                    .gap(px(9.))
+                    .rounded(px(8.))
+                    .bg(if selected {
+                        t.accent_soft
+                    } else {
+                        t.panel_2
+                    })
+                    .border_1()
+                    .border_color(if selected { t.accent_line } else { t.line })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_batch_export_collection(&cid, cx)
+                    }))
+                    .child(checkbox_box(selected, &t))
+                    .child(icon(
+                        Ic::Folder,
+                        if selected {
+                            t.accent_text
+                        } else {
+                            t.text_muted
+                        },
+                        14.,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .child(normal(collection.name.clone(), 12., t.text_2).truncate()),
+                    )
+                    .child(mono(meta, 10., t.text_faint, FontWeight::NORMAL)),
+            );
+        }
+    }
+
+    let mut conflict_chips = row().gap(px(8.));
+    for policy in ConflictHandling::ALL {
+        let active = app.batch_export_conflict == policy;
+        let base = row()
+            .id(SharedString::from(format!("batch-conflict-{}", policy.id())))
+            .h(px(30.))
+            .px(px(10.))
+            .gap(px(5.))
+            .rounded(px(8.))
+            .border_1()
+            .cursor_pointer()
+            .on_click(
+                cx.listener(move |this, _, _, cx| this.set_batch_export_conflict(policy, cx)),
+            );
+        let chip = if active {
+            base.bg(t.accent_soft)
+                .border_color(t.accent_line)
+                .child(icon(Ic::Check, t.accent_text, 10.))
+                .child(semibold(policy.label(), 11.5, t.text))
+        } else {
+            base.bg(t.input)
+                .border_color(t.line)
+                .child(normal(policy.label(), 11.5, t.text_muted))
+        };
+        conflict_chips = conflict_chips.child(chip);
+    }
+
+    let sensitive_note: AnyElement = if app.export_include_secrets {
+        row()
+            .items_start()
+            .gap(px(7.))
+            .p(px(9.))
+            .rounded(px(8.))
+            .bg(t.danger_soft)
+            .border_1()
+            .border_color(alpha_hex(0xf87171, 0.28))
+            .child(icon(Ic::Alert, t.danger_text, 12.))
+            .child(
+                div().flex_1().min_w(px(0.)).child(paragraph(
+                    "当前导出设置为「包含敏感值」：Auth / 敏感 Headers / 敏感变量与 Query 将明文写入文件，请妥善保管。",
+                    10.5,
+                    t.danger_text,
+                )),
+            )
+            .into_any_element()
+    } else {
+        row()
+            .items_start()
+            .gap(px(7.))
+            .p(px(9.))
+            .rounded(px(8.))
+            .bg(t.panel_2)
+            .border_1()
+            .border_color(t.line)
+            .child(icon(Ic::Info, t.text_faint, 12.))
+            .child(
+                div().flex_1().min_w(px(0.)).child(paragraph(
+                    "当前导出设置已脱敏：字面量敏感值写为 ***，{{变量}} 模板保留（可在右侧导出卡切换「包含敏感值」）。",
+                    10.5,
+                    t.text_muted,
+                )),
+            )
+            .into_any_element()
+    };
+
+    let feedback: Option<AnyElement> = app.batch_feedback.as_ref().map(|(ok, msg)| {
+        let fg = if *ok { t.ok_text } else { t.danger_text };
+        row()
+            .items_start()
+            .gap(px(7.))
+            .p(px(9.))
+            .rounded(px(8.))
+            .bg(if *ok { t.ok_soft } else { t.danger_soft })
+            .child(icon(if *ok { Ic::Check } else { Ic::Alert }, fg, 12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(paragraph(msg.clone(), 10.5, fg)),
+            )
+            .into_any_element()
+    });
+
+    let toolbar = row()
+        .gap(px(8.))
+        .child(
+            mono(
+                format!("已选 {selected_count} / {} 个集合", app.collections.len()),
+                11.,
+                t.text_muted,
+                FontWeight::MEDIUM,
+            ),
+        )
+        .child(div().flex_1())
+        .child(
+            button(&t, BtnKind::Ghost, None, "全选", 26., true)
+                .id("batch-export-all")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_all_batch_export_collections(true, cx)
+                })),
+        )
+        .child(
+            button(&t, BtnKind::Ghost, None, "清空", 26., true)
+                .id("batch-export-none")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_all_batch_export_collections(false, cx)
+                })),
+        );
+
+    let mut body = col()
+        .px(px(16.))
+        .pt(px(6.))
+        .gap(px(10.))
+        .child(toolbar)
+        .child(
+            div()
+                .id("batch-export-scroll")
+                .w_full()
+                .max_h(px(230.))
+                .overflow_y_scroll()
+                .child(list),
+        )
+        .child(
+            col()
+                .gap(px(6.))
+                .child(semibold("目标文件已存在时", 11.5, t.text_2))
+                .child(conflict_chips)
+                .child(paragraph(
+                    app.batch_export_conflict.description(),
+                    10.5,
+                    t.text_faint,
+                )),
+        )
+        .child(sensitive_note);
+    if let Some(fb) = feedback {
+        body = body.child(fb);
+    }
+
+    let footer = row()
+        .justify_end()
+        .gap(px(8.))
+        .px(px(16.))
+        .pt(px(12.))
+        .pb(px(14.))
+        .child(
+            button(&t, BtnKind::Secondary, None, "取消", 32., false)
+                .id("batch-export-cancel")
+                .on_click(cx.listener(|this, _, _, cx| this.close_batch_export(cx))),
+        )
+        .child(
+            button(
+                &t,
+                BtnKind::Primary,
+                Some(Ic::Download),
+                "选择目录并导出…",
+                32.,
+                false,
+            )
+            .id("batch-export-run")
+            .on_click(cx.listener(|this, _, window, cx| this.run_batch_export(window, cx))),
+        );
+
+    div()
+        .id("batch-export-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x040912a6))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.close_batch_export(cx)),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| this.close_batch_export(cx)),
+        )
+        .child(
+            col()
+                .id("batch-export-panel")
+                .w(px(640.))
+                .rounded(px(14.))
+                .bg(t.panel)
+                .border_1()
+                .border_color(t.line)
+                .overflow_hidden()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                )
+                .child(header)
+                .child(body)
+                .child(footer),
+        )
+        .into_any_element()
+}
+
+/// IO-09: report modal for the latest batch import / export operation.
+pub fn batch_report_modal(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let Some(report) = app.batch_report.as_ref() else {
+        return div().id("batch-report-empty").into_any_element();
+    };
+    let stamp = crate::app::format_backup_stamp(report.timestamp_ms);
+    let header = row()
+        .justify_between()
+        .px(px(16.))
+        .pt(px(14.))
+        .pb(px(10.))
+        .child(
+            row()
+                .gap(px(10.))
+                .child(icon_box(Ic::File, t.accent_text, 16., 32., 9., t.accent_soft))
+                .child(
+                    col()
+                        .gap(px(2.))
+                        .child(bold("导入 / 导出报告", 14., t.text))
+                        .child(normal(
+                            format!("IO-09 · {} · {} UTC", report.title, stamp),
+                            11.,
+                            t.text_muted,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .id("batch-report-close-x")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.close_batch_report(cx)))
+                .child(icon_btn(Ic::Close, t.text_muted, 12., 24., t.panel_2)),
+        );
+
+    let (ok, renamed, overwritten, skipped, failed) = report.status_counts();
+    let summary = row().flex_wrap().gap(px(8.));
+    let chip = |label: &'static str,
+                count: usize,
+                bg: gpui_kit::Rgba,
+                fg: gpui_kit::Rgba|
+     -> AnyElement {
+        row()
+            .h(px(30.))
+            .px(px(10.))
+            .gap(px(6.))
+            .rounded(px(8.))
+            .bg(bg)
+            .border_1()
+            .border_color(t.line)
+            .child(mono(count.to_string(), 13., fg, FontWeight::SEMIBOLD))
+            .child(normal(label, 11., fg))
+            .into_any_element()
+    };
+    let summary = summary
+        .child(chip("成功", ok, t.ok_soft, t.ok_text))
+        .child(chip("重命名", renamed, t.accent_soft, t.accent_text))
+        .child(chip("覆盖", overwritten, t.warn_soft, t.warn_text))
+        .child(chip("跳过", skipped, t.panel_2, t.text_muted))
+        .child(chip("失败", failed, t.danger_soft, t.danger_text));
+
+    let mut rows = col().w_full().gap(px(6.));
+    if report.entries.is_empty() {
+        rows = rows.child(
+            row()
+                .h(px(64.))
+                .justify_center()
+                .child(normal("报告中没有条目", 11.5, t.text_faint)),
+        );
+    } else {
+        for (idx, entry) in report.entries.iter().enumerate() {
+            let (bg, fg) = match entry.status {
+                BatchReportStatus::Ok => (t.ok_soft, t.ok_text),
+                BatchReportStatus::Renamed => (t.accent_soft, t.accent_text),
+                BatchReportStatus::Overwritten => (t.warn_soft, t.warn_text),
+                BatchReportStatus::Skipped => (t.panel_2, t.text_muted),
+                BatchReportStatus::Failed => (t.danger_soft, t.danger_text),
+            };
+            rows = rows.child(
+                row()
+                    .id(SharedString::from(format!("batch-report-row-{idx}")))
+                    .items_start()
+                    .gap(px(10.))
+                    .px(px(11.))
+                    .py(px(9.))
+                    .rounded(px(9.))
+                    .bg(t.panel_2)
+                    .border_1()
+                    .border_color(t.line)
+                    .child(
+                        row()
+                            .h(px(20.))
+                            .px(px(8.))
+                            .rounded(px(6.))
+                            .bg(bg)
+                            .child(semibold(entry.status.label(), 10., fg)),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(2.))
+                            .child(semibold(entry.name.clone(), 12., t.text))
+                            .child(mono(
+                                entry.target.clone(),
+                                10.5,
+                                t.text_muted,
+                                FontWeight::NORMAL,
+                            ))
+                            .child(paragraph(entry.detail.clone(), 10.5, t.text_faint)),
+                    ),
+            );
+        }
+    }
+
+    let feedback: Option<AnyElement> = app.batch_feedback.as_ref().map(|(ok, msg)| {
+        let fg = if *ok { t.ok_text } else { t.danger_text };
+        row()
+            .items_start()
+            .gap(px(7.))
+            .p(px(9.))
+            .rounded(px(8.))
+            .bg(if *ok { t.ok_soft } else { t.danger_soft })
+            .child(icon(if *ok { Ic::Check } else { Ic::Alert }, fg, 12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(paragraph(msg.clone(), 10.5, fg)),
+            )
+            .into_any_element()
+    });
+
+    let mut body = col()
+        .px(px(16.))
+        .pt(px(6.))
+        .gap(px(10.))
+        .child(summary)
+        .child(
+            div()
+                .id("batch-report-scroll")
+                .w_full()
+                .max_h(px(360.))
+                .overflow_y_scroll()
+                .child(rows),
+        );
+    if let Some(fb) = feedback {
+        body = body.child(fb);
+    }
+
+    let footer = row()
+        .justify_between()
+        .items_center()
+        .gap(px(8.))
+        .px(px(16.))
+        .pt(px(12.))
+        .pb(px(14.))
+        .child(
+            div().flex_1().min_w(px(0.)).child(paragraph(
+                format!("共 {} 项 · 报告包含集合 / 环境 / 文件目标与冲突处理结果", report.entries.len()),
+                10.5,
+                t.text_faint,
+            )),
+        )
+        .child(
+            row()
+                .gap(px(8.))
+                .child(
+                    button(&t, BtnKind::Secondary, Some(Ic::Copy), "复制报告", 32., false)
+                        .id("batch-report-copy")
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_batch_report(cx))),
+                )
+                .child(
+                    button(
+                        &t,
+                        BtnKind::Secondary,
+                        Some(Ic::Download),
+                        "保存报告",
+                        32.,
+                        false,
+                    )
+                    .id("batch-report-save")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.save_batch_report(window, cx)
+                    })),
+                )
+                .child(
+                    button(&t, BtnKind::Primary, None, "关闭", 32., false)
+                        .id("batch-report-close")
+                        .on_click(cx.listener(|this, _, _, cx| this.close_batch_report(cx))),
+                ),
+        );
+
+    div()
+        .id("batch-report-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x040912a6))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.close_batch_report(cx)),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| this.close_batch_report(cx)),
+        )
+        .child(
+            col()
+                .id("batch-report-panel")
+                .w(px(760.))
+                .rounded(px(14.))
+                .bg(t.panel)
+                .border_1()
+                .border_color(t.line)
+                .overflow_hidden()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                )
                 .child(header)
                 .child(body)
                 .child(footer),

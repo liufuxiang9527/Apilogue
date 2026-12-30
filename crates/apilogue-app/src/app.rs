@@ -1445,6 +1445,217 @@ pub struct ImportDone {
     pub backup: bool,
 }
 
+/// IO-09: how batch export / import handles a name or file conflict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictHandling {
+    /// Append ` (n)` to the collection name / `-n` to the export file name.
+    Rename,
+    /// Replace the existing collection or overwrite the existing export file.
+    Overwrite,
+    /// Skip conflicting items and report them.
+    Skip,
+}
+
+impl ConflictHandling {
+    pub const ALL: [ConflictHandling; 3] = [
+        ConflictHandling::Rename,
+        ConflictHandling::Overwrite,
+        ConflictHandling::Skip,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            ConflictHandling::Rename => "rename",
+            ConflictHandling::Overwrite => "overwrite",
+            ConflictHandling::Skip => "skip",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ConflictHandling::Rename => "重命名",
+            ConflictHandling::Overwrite => "覆盖",
+            ConflictHandling::Skip => "跳过",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            ConflictHandling::Rename => "冲突时自动追加序号 / 后缀，保留双方数据",
+            ConflictHandling::Overwrite => "冲突时原地替换已有集合或覆盖目标文件",
+            ConflictHandling::Skip => "冲突时跳过该项并在报告中标记",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "overwrite" | "replace" => ConflictHandling::Overwrite,
+            "skip" => ConflictHandling::Skip,
+            _ => ConflictHandling::Rename,
+        }
+    }
+}
+
+/// IO-09: result status of one batch report row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchReportStatus {
+    Ok,
+    Renamed,
+    Overwritten,
+    Skipped,
+    Failed,
+}
+
+impl BatchReportStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            BatchReportStatus::Ok => "成功",
+            BatchReportStatus::Renamed => "重命名",
+            BatchReportStatus::Overwritten => "覆盖",
+            BatchReportStatus::Skipped => "跳过",
+            BatchReportStatus::Failed => "失败",
+        }
+    }
+}
+
+/// IO-09: one row of a batch import / export report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchReportEntry {
+    pub name: String,
+    /// Target collection / environment / file.
+    pub target: String,
+    pub status: BatchReportStatus,
+    pub detail: String,
+}
+
+/// IO-09: result summary for a batch export or an import operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchReport {
+    pub title: String,
+    pub timestamp_ms: u64,
+    pub entries: Vec<BatchReportEntry>,
+}
+
+impl BatchReport {
+    pub fn count(&self, status: BatchReportStatus) -> usize {
+        self.entries.iter().filter(|e| e.status == status).count()
+    }
+
+    /// `(ok, renamed, overwritten, skipped, failed)`.
+    pub fn status_counts(&self) -> (usize, usize, usize, usize, usize) {
+        (
+            self.count(BatchReportStatus::Ok),
+            self.count(BatchReportStatus::Renamed),
+            self.count(BatchReportStatus::Overwritten),
+            self.count(BatchReportStatus::Skipped),
+            self.count(BatchReportStatus::Failed),
+        )
+    }
+
+    pub fn summary_label(&self) -> String {
+        let (ok, renamed, overwritten, skipped, failed) = self.status_counts();
+        format!(
+            "成功 {ok} · 重命名 {renamed} · 覆盖 {overwritten} · 跳过 {skipped} · 失败 {failed}"
+        )
+    }
+
+    pub fn has_failures(&self) -> bool {
+        self.count(BatchReportStatus::Failed) > 0
+    }
+}
+
+/// IO-09: plain-text report used by "复制报告" and "保存报告".
+pub fn format_batch_report_text(report: &BatchReport) -> String {
+    let mut out = String::new();
+    out.push_str("Apilogue 批量操作报告（IO-09）\n");
+    out.push_str(&format!("操作：{}\n", report.title));
+    out.push_str(&format!("时间（UTC）：{}\n", format_backup_stamp(report.timestamp_ms)));
+    out.push_str(&format!("汇总：{}\n", report.summary_label()));
+    out.push_str(&format!("明细（{} 项）：\n", report.entries.len()));
+    if report.entries.is_empty() {
+        out.push_str("  （无条目）\n");
+    }
+    for (idx, entry) in report.entries.iter().enumerate() {
+        out.push_str(&format!(
+            "  {}. [{}] {} → {}{}\n",
+            idx + 1,
+            entry.status.label(),
+            entry.name,
+            entry.target,
+            if entry.detail.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", entry.detail.trim())
+            }
+        ));
+    }
+    out
+}
+
+/// IO-09: resolve a collection / environment name conflict according to
+/// `policy`. Returns `(resolved_name, status)`; `None` means skip.
+pub fn resolve_import_name(
+    base_name: &str,
+    existing_names: &[String],
+    policy: ConflictHandling,
+) -> (Option<String>, BatchReportStatus) {
+    let base = base_name.trim();
+    if !existing_names.iter().any(|name| name == base) {
+        return (Some(base.to_string()), BatchReportStatus::Ok);
+    }
+    match policy {
+        ConflictHandling::Overwrite => (Some(base.to_string()), BatchReportStatus::Overwritten),
+        ConflictHandling::Skip => (None, BatchReportStatus::Skipped),
+        ConflictHandling::Rename => {
+            let mut suffix = 2usize;
+            loop {
+                let candidate = format!("{base} ({suffix})");
+                if !existing_names.iter().any(|name| name == &candidate) {
+                    return (Some(candidate), BatchReportStatus::Renamed);
+                }
+                suffix += 1;
+            }
+        }
+    }
+}
+
+/// IO-09: choose the output file name for one collection in a batch export.
+/// Returns `(file_name, status)`; `Skipped` means the existing file is kept.
+pub fn plan_batch_export_file(
+    base_file: &str,
+    existing_files: &BTreeSet<String>,
+    policy: ConflictHandling,
+) -> (String, BatchReportStatus) {
+    // Compare case-insensitively so Windows / macOS filesystems report a
+    // conflict even when the existing file casing differs.
+    let taken = |name: &str| {
+        existing_files
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(name))
+    };
+    if !taken(base_file) {
+        return (base_file.to_string(), BatchReportStatus::Ok);
+    }
+    match policy {
+        ConflictHandling::Overwrite => (base_file.to_string(), BatchReportStatus::Overwritten),
+        ConflictHandling::Skip => (base_file.to_string(), BatchReportStatus::Skipped),
+        ConflictHandling::Rename => {
+            let (stem, ext) = match base_file.rsplit_once('.') {
+                Some((stem, ext)) => (stem, format!(".{ext}")),
+                None => (base_file, String::new()),
+            };
+            let mut suffix = 2usize;
+            loop {
+                let candidate = format!("{stem}-{suffix}{ext}");
+                if !taken(&candidate) {
+                    return (candidate, BatchReportStatus::Renamed);
+                }
+                suffix += 1;
+            }
+        }
+    }
+}
+
 /// Stages of a background import parse (IO-16). Progress is displayed in the
 /// import source card while the file is read and parsed off the UI thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2826,6 +3037,16 @@ pub struct ApilogueApp {
     pub bundle_export_include_credentials: bool,
     pub bundle_feedback: Option<(bool, String)>,
     pub pending_bundle: Option<BundlePending>,
+    /// IO-09: conflict policy for import name conflicts (rename / overwrite / skip).
+    pub import_conflict_policy: ConflictHandling,
+    /// IO-09: batch export modal state (selected collections, conflict policy).
+    pub show_batch_export: bool,
+    pub batch_export_selected: BTreeSet<String>,
+    pub batch_export_conflict: ConflictHandling,
+    /// IO-09: latest batch import / export report + report modal state.
+    pub batch_report: Option<BatchReport>,
+    pub show_batch_report: bool,
+    pub batch_feedback: Option<(bool, String)>,
     /// Collection runner state (session only).
     pub runner_collection_id: Option<String>,
     pub runner_iterations_input: Entity<InputState>,
@@ -5053,6 +5274,13 @@ impl ApilogueApp {
             bundle_export_include_credentials: false,
             bundle_feedback: None,
             pending_bundle: None,
+            import_conflict_policy: ConflictHandling::Rename,
+            show_batch_export: false,
+            batch_export_selected: BTreeSet::new(),
+            batch_export_conflict: ConflictHandling::Rename,
+            batch_report: None,
+            show_batch_report: false,
+            batch_feedback: None,
             runner_collection_id: saved_runner_collection_id,
             runner_iterations_input,
             runner_delay_input,
@@ -7980,6 +8208,9 @@ impl ApilogueApp {
         self.show_curl_import = false;
         self.show_bundle_export = false;
         self.pending_bundle = None;
+        self.show_batch_export = false;
+        self.show_batch_report = false;
+        self.batch_feedback = None;
         self.show_tab_menu = false;
         self.show_env_menu = false;
         self.show_env_batch = false;
@@ -10415,6 +10646,265 @@ impl ApilogueApp {
         .detach();
     }
 
+    /// IO-09: open the batch collection export modal (all collections selected).
+    pub fn open_batch_export(&mut self, cx: &mut Context<Self>) {
+        self.sync_active_request_from_editor(cx);
+        self.batch_export_selected = self
+            .collections
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        self.batch_feedback = None;
+        self.show_batch_export = true;
+        self.show_batch_report = false;
+        self.show_bundle_export = false;
+        cx.notify();
+    }
+
+    pub fn close_batch_export(&mut self, cx: &mut Context<Self>) {
+        self.show_batch_export = false;
+        self.batch_feedback = None;
+        cx.notify();
+    }
+
+    pub fn toggle_batch_export_collection(&mut self, collection_id: &str, cx: &mut Context<Self>) {
+        if !self.batch_export_selected.remove(collection_id) {
+            self.batch_export_selected.insert(collection_id.to_string());
+        }
+        self.batch_feedback = None;
+        cx.notify();
+    }
+
+    pub fn set_all_batch_export_collections(&mut self, selected: bool, cx: &mut Context<Self>) {
+        self.batch_export_selected = if selected {
+            self.collections.iter().map(|c| c.id.clone()).collect()
+        } else {
+            BTreeSet::new()
+        };
+        self.batch_feedback = None;
+        cx.notify();
+    }
+
+    pub fn set_batch_export_conflict(
+        &mut self,
+        policy: ConflictHandling,
+        cx: &mut Context<Self>,
+    ) {
+        self.batch_export_conflict = policy;
+        self.batch_feedback = None;
+        cx.notify();
+    }
+
+    /// IO-09: change how imported collections with an existing name are handled.
+    pub fn set_import_conflict_policy(
+        &mut self,
+        policy: ConflictHandling,
+        cx: &mut Context<Self>,
+    ) {
+        self.import_conflict_policy = policy;
+        self.import_notice = None;
+        cx.notify();
+    }
+
+    /// IO-09: choose a target directory and export the selected collections as
+    /// Postman v2.1 JSON files, producing a result report.
+    pub fn run_batch_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected: Vec<CollectionData> = self
+            .collections
+            .iter()
+            .filter(|c| self.batch_export_selected.contains(&c.id))
+            .cloned()
+            .collect();
+        if selected.is_empty() {
+            self.batch_feedback = Some((false, "请至少选择一个集合再导出".into()));
+            cx.notify();
+            return;
+        }
+        let include_secrets = self.export_include_secrets;
+        let policy = self.batch_export_conflict;
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择批量导出目标目录".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let Some(dir) = paths.into_iter().next() else {
+                    return;
+                };
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    this.export_batch_to_directory(&dir, &selected, include_secrets, policy, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// IO-09: write selected collections into `dir` using the chosen conflict
+    /// policy and show the resulting report modal.
+    fn export_batch_to_directory(
+        &mut self,
+        dir: &std::path::Path,
+        selected: &[CollectionData],
+        include_secrets: bool,
+        policy: ConflictHandling,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = std::fs::create_dir_all(dir) {
+            let msg = format!("无法创建或写入目标目录 {}：{err}", dir.display());
+            self.batch_feedback = Some((false, msg.clone()));
+            self.push_toast(ToastTone::Error, "批量导出失败", cx);
+            cx.notify();
+            return;
+        }
+        let mut existing: BTreeSet<String> = std::fs::read_dir(dir)
+            .map(|iter| {
+                iter.filter_map(|entry| entry.ok())
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut entries: Vec<BatchReportEntry> = Vec::new();
+        for collection in selected {
+            let base_file = postman_collection_file_name(&collection.name);
+            let (file, status) = plan_batch_export_file(&base_file, &existing, policy);
+            if status == BatchReportStatus::Skipped {
+                entries.push(BatchReportEntry {
+                    name: collection.name.clone(),
+                    target: file,
+                    status,
+                    detail: "目标文件已存在，已保留原文件".into(),
+                });
+                continue;
+            }
+            let (export_collection, redacted) = if include_secrets {
+                (collection.clone(), false)
+            } else {
+                redact_collection_for_export(collection)
+            };
+            let text = export_postman_collection(&collection_to_postman(&export_collection));
+            match std::fs::write(dir.join(&file), text.as_bytes()) {
+                Ok(_) => {
+                    existing.insert(file.clone());
+                    let sensitivity = if include_secrets {
+                        "包含敏感值"
+                    } else if redacted {
+                        "敏感值已掩码为 ***"
+                    } else {
+                        "无敏感值"
+                    };
+                    entries.push(BatchReportEntry {
+                        name: collection.name.clone(),
+                        target: file,
+                        status,
+                        detail: format!(
+                            "{} 个请求 · {} 个变量 · {sensitivity}",
+                            collection.requests.len(),
+                            collection.variables.len()
+                        ),
+                    });
+                }
+                Err(err) => entries.push(BatchReportEntry {
+                    name: collection.name.clone(),
+                    target: file,
+                    status: BatchReportStatus::Failed,
+                    detail: format!("写入失败：{err}"),
+                }),
+            }
+        }
+        let report = BatchReport {
+            title: format!("批量导出集合 → {}", dir.display()),
+            timestamp_ms: now_unix_ms() as u64,
+            entries,
+        };
+        let summary = report.summary_label();
+        let ok = !report.has_failures();
+        log_diag(
+            if ok { DiagLevel::Info } else { DiagLevel::Warn },
+            "import",
+            format!("批量导出 {} 个集合到 {}：{summary}", selected.len(), dir.display()),
+        );
+        self.batch_report = Some(report);
+        self.show_batch_export = false;
+        self.show_batch_report = true;
+        self.batch_feedback = Some((
+            ok,
+            format!("批量导出完成：{summary} · 目标目录 {}", dir.display()),
+        ));
+        self.push_toast(
+            if ok {
+                ToastTone::Success
+            } else {
+                ToastTone::Error
+            },
+            if ok {
+                "批量导出完成"
+            } else {
+                "批量导出部分失败"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// IO-09: open the last import / export report modal.
+    pub fn open_batch_report(&mut self, cx: &mut Context<Self>) {
+        if self.batch_report.is_none() {
+            self.push_toast(ToastTone::Info, "暂无可查看的导入 / 导出报告", cx);
+            return;
+        }
+        self.batch_feedback = None;
+        self.show_batch_export = false;
+        self.show_batch_report = true;
+        cx.notify();
+    }
+
+    pub fn close_batch_report(&mut self, cx: &mut Context<Self>) {
+        self.show_batch_report = false;
+        self.batch_feedback = None;
+        cx.notify();
+    }
+
+    pub fn copy_batch_report(&mut self, cx: &mut Context<Self>) {
+        let Some(report) = &self.batch_report else {
+            return;
+        };
+        let text = format_batch_report_text(report);
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.push_toast(ToastTone::Success, "已复制操作报告", cx);
+        cx.notify();
+    }
+
+    pub fn save_batch_report(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(report) = self.batch_report.clone() else {
+            return;
+        };
+        let text = format_batch_report_text(&report);
+        let directory = std::env::current_dir().unwrap_or_else(|_| self.data_dir.clone());
+        let rx = cx.prompt_for_new_path(&directory, Some("apilogue-batch-report.txt"));
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    match std::fs::write(&path, text.as_bytes()) {
+                        Ok(_) => {
+                            this.batch_feedback =
+                                Some((true, format!("报告已保存到 {}", path.display())));
+                            this.push_toast(ToastTone::Success, "操作报告已保存", cx);
+                        }
+                        Err(err) => {
+                            this.batch_feedback =
+                                Some((false, format!("保存报告失败：{err}")));
+                            this.push_toast(ToastTone::Error, "保存操作报告失败", cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Confirm the previewed Postman collection: create a new collection with
     /// its variables / auth / scripts and keep request scripts verbatim.
     pub fn submit_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -10436,16 +10926,43 @@ impl ApilogueApp {
         } else {
             col_data.name.trim().to_string()
         };
-        let mut collection_name = base_name.clone();
-        let mut suffix = 2;
-        while self
+        // IO-09: apply the chosen conflict policy to the collection name.
+        let existing_names: Vec<String> = self
             .collections
             .iter()
-            .any(|c| c.name == collection_name)
-        {
-            collection_name = format!("{base_name} ({suffix})");
-            suffix += 1;
-        }
+            .map(|c| c.name.clone())
+            .collect();
+        let (resolved_name, import_status) =
+            resolve_import_name(&base_name, &existing_names, self.import_conflict_policy);
+        let Some(collection_name) = resolved_name else {
+            let entry = BatchReportEntry {
+                name: base_name.clone(),
+                target: format!("{}（已存在）", base_name),
+                status: BatchReportStatus::Skipped,
+                detail: format!(
+                    "{} · 已按「跳过」策略跳过导入",
+                    ConflictHandling::Skip.description()
+                ),
+            };
+            let report = BatchReport {
+                title: "导入集合".into(),
+                timestamp_ms: now_unix_ms() as u64,
+                entries: vec![entry],
+            };
+            self.import_notice = Some(format!(
+                "同名集合「{base_name}」已存在，已按「跳过同名」策略跳过导入（可切换为「重命名」或「覆盖」后重试）"
+            ));
+            self.batch_report = Some(report);
+            self.batch_feedback = None;
+            log_diag(
+                DiagLevel::Info,
+                "import",
+                format!("导入集合「{base_name}」：同名冲突，已跳过"),
+            );
+            self.push_toast(ToastTone::Info, "已跳过同名集合导入", cx);
+            cx.notify();
+            return;
+        };
 
         let mut warnings = col_data.warnings.clone();
         warnings.extend(postman_script_compat(col_data).warnings);
@@ -10629,9 +11146,8 @@ impl ApilogueApp {
             .collect();
         let variable_count = variables.len();
         let collection_auth = postman_auth_to_auth_data(col_data.auth.as_ref());
-        let collection_id = new_id("col");
-        self.collections.push(CollectionData {
-            id: collection_id.clone(),
+        let new_collection = CollectionData {
+            id: String::new(),
             name: collection_name.clone(),
             description: col_data.description.clone(),
             auth: collection_auth,
@@ -10641,9 +11157,81 @@ impl ApilogueApp {
             folders,
             requests,
             favorite: false,
-        });
-        self.collapsed_collections.clear();
+        };
+        let overwrite_index = if import_status == BatchReportStatus::Overwritten {
+            self.collections
+                .iter()
+                .position(|c| c.name == collection_name)
+        } else {
+            None
+        };
+        let collection_id = if let Some(index) = overwrite_index {
+            // IO-09 overwrite: keep the existing collection id (so sync and
+            // references stay stable) but replace its full contents.
+            let id = self.collections[index].id.clone();
+            let mut replaced = new_collection;
+            replaced.id = id.clone();
+            self.collections[index] = replaced;
+            let valid: BTreeSet<String> = self
+                .collections
+                .iter()
+                .flat_map(|c| c.requests.iter().map(|r| r.id.clone()))
+                .collect();
+            self.open_tabs.retain(|tab| valid.contains(tab));
+            if let Some(active) = self.active_request.clone() {
+                if !valid.contains(&active) {
+                    let next = self.open_tabs.first().cloned();
+                    self.active_request = next.clone();
+                    if let Some(next_id) = next {
+                        if let Some(req) = request_in(&self.collections, &next_id).cloned() {
+                            self.load_request_into_editor(&req, window, cx);
+                        }
+                    } else {
+                        self.clean_request_snapshot = None;
+                    }
+                }
+            }
+            id
+        } else {
+            let id = new_id("col");
+            let mut created = new_collection;
+            created.id = id.clone();
+            self.collections.push(created);
+            self.collapsed_collections.clear();
+            id
+        };
+        let _ = collection_id;
 
+        let report_entry = BatchReportEntry {
+            name: collection_name.clone(),
+            target: format!(
+                "集合 · {request_count} 个请求 / {variable_count} 个变量 / {scripts} 个脚本"
+            ),
+            status: import_status,
+            detail: if warnings.is_empty() {
+                "无警告".to_string()
+            } else {
+                format!(
+                    "{} 条警告：{}",
+                    warnings.len(),
+                    warnings.first().cloned().unwrap_or_default()
+                )
+            },
+        };
+        self.batch_report = Some(BatchReport {
+            title: format!("导入集合「{collection_name}」"),
+            timestamp_ms: now_unix_ms() as u64,
+            entries: vec![report_entry],
+        });
+        self.batch_feedback = None;
+        log_diag(
+            DiagLevel::Info,
+            "import",
+            format!(
+                "导入集合「{collection_name}」：{}（{request_count} 个请求）",
+                import_status.label()
+            ),
+        );
         self.import_preview = None;
         self.import_error = None;
         self.import_notice = None;
@@ -10679,11 +11267,38 @@ impl ApilogueApp {
         let mut warnings: Vec<String> = Vec::new();
         let mut first_request_id: Option<String> = None;
         let mut names: Vec<String> = Vec::new();
+        let mut report_entries: Vec<BatchReportEntry> = Vec::new();
+        let conflict_policy = self.import_conflict_policy;
         for col in &dump.collections {
             if col.requests.is_empty() {
                 warnings.push(format!("集合「{}」没有请求，已跳过", col.name));
+                report_entries.push(BatchReportEntry {
+                    name: col.name.clone(),
+                    target: "集合".into(),
+                    status: BatchReportStatus::Skipped,
+                    detail: "集合中没有可导入的请求，已跳过".into(),
+                });
                 continue;
             }
+            let base_name = if col.name.trim().is_empty() {
+                "Postman 导入".to_string()
+            } else {
+                col.name.trim().to_string()
+            };
+            let existing_names: Vec<String> =
+                self.collections.iter().map(|c| c.name.clone()).collect();
+            let (resolved, status) =
+                resolve_import_name(&base_name, &existing_names, conflict_policy);
+            let Some(_) = resolved else {
+                warnings.push(format!("集合「{base_name}」已存在，已跳过"));
+                report_entries.push(BatchReportEntry {
+                    name: base_name,
+                    target: "集合（已存在）".into(),
+                    status: BatchReportStatus::Skipped,
+                    detail: "同名集合已存在，按「跳过」策略跳过".into(),
+                });
+                continue;
+            };
             self.import_preview = Some(ImportPreview {
                 source_name: col.name.clone(),
                 source_path: String::new(),
@@ -10695,11 +11310,31 @@ impl ApilogueApp {
                 total_requests += done.requests;
                 total_variables += done.variables;
                 total_scripts += done.scripts;
-                warnings.extend(done.warnings);
+                warnings.extend(done.warnings.iter().cloned());
                 if first_request_id.is_none() {
                     first_request_id = done.first_request_id;
                 }
+                report_entries.push(BatchReportEntry {
+                    name: done.collection_name.clone(),
+                    target: format!(
+                        "集合 · {} 个请求 / {} 个变量 / {} 个脚本",
+                        done.requests, done.variables, done.scripts
+                    ),
+                    status,
+                    detail: if done.warnings.is_empty() {
+                        "无警告".to_string()
+                    } else {
+                        format!("{} 条警告", done.warnings.len())
+                    },
+                });
                 names.push(done.collection_name);
+            } else {
+                report_entries.push(BatchReportEntry {
+                    name: base_name,
+                    target: "集合".into(),
+                    status: BatchReportStatus::Failed,
+                    detail: "导入失败（未能生成集合）".into(),
+                });
             }
         }
         warnings.extend(dump.warnings.iter().cloned());
@@ -10712,14 +11347,6 @@ impl ApilogueApp {
             } else {
                 env.name.trim().to_string()
             };
-            let mut name = base_name.clone();
-            let mut suffix = 2;
-            while self.environments.iter().any(|e| e.name == name)
-                || added_envs.iter().any(|e| e.name == name)
-            {
-                name = format!("{base_name} ({suffix})");
-                suffix += 1;
-            }
             let variables: Vec<VariableData> = env
                 .values
                 .iter()
@@ -10733,10 +11360,66 @@ impl ApilogueApp {
                     initial_value: None,
                 })
                 .collect();
-            total_variables += variables.len();
+            let var_count = variables.len();
+            let existing_names: Vec<String> = self
+                .environments
+                .iter()
+                .map(|e| e.name.clone())
+                .chain(added_envs.iter().map(|e| e.name.clone()))
+                .collect();
+            let (resolved, status) =
+                resolve_import_name(&base_name, &existing_names, conflict_policy);
+            let Some(name) = resolved else {
+                report_entries.push(BatchReportEntry {
+                    name: base_name,
+                    target: "环境（已存在）".into(),
+                    status,
+                    detail: "同名环境已存在，按「跳过」策略跳过".into(),
+                });
+                continue;
+            };
+            total_variables += var_count;
+            if status == BatchReportStatus::Overwritten {
+                if let Some(existing) = self.environments.iter_mut().find(|e| e.name == name) {
+                    existing.variables = variables;
+                    report_entries.push(BatchReportEntry {
+                        name: name.clone(),
+                        target: format!("环境 · {var_count} 个变量"),
+                        status,
+                        detail: "已原地覆盖原环境变量".into(),
+                    });
+                    if first_env_name.is_none() {
+                        first_env_name = Some(name);
+                    }
+                    continue;
+                }
+                if let Some(existing) = added_envs.iter_mut().find(|e| e.name == name) {
+                    existing.variables = variables;
+                    report_entries.push(BatchReportEntry {
+                        name: name.clone(),
+                        target: format!("环境 · {var_count} 个变量"),
+                        status,
+                        detail: "已覆盖同一备份中的同名环境".into(),
+                    });
+                    if first_env_name.is_none() {
+                        first_env_name = Some(name);
+                    }
+                    continue;
+                }
+            }
             if first_env_name.is_none() {
                 first_env_name = Some(name.clone());
             }
+            report_entries.push(BatchReportEntry {
+                name: name.clone(),
+                target: format!("环境 · {var_count} 个变量"),
+                status,
+                detail: if status == BatchReportStatus::Renamed {
+                    "同名环境已重命名".to_string()
+                } else {
+                    "新增环境".to_string()
+                },
+            });
             added_envs.push(EnvironmentData {
                 id: new_id("env"),
                 name,
@@ -10778,6 +11461,14 @@ impl ApilogueApp {
             }
         }
         total_variables += global_merged;
+        if global_merged > 0 {
+            report_entries.push(BatchReportEntry {
+                name: "全局变量".into(),
+                target: format!("{global_merged} 个变量"),
+                status: BatchReportStatus::Ok,
+                detail: "合并到全局作用域（同名覆盖）".into(),
+            });
+        }
         self.viewing_global = false;
         self.rebuild_env_rows(window, cx);
         let collection_name = if names.is_empty() {
@@ -10787,6 +11478,23 @@ impl ApilogueApp {
         } else {
             format!("{source_name}（{} 个集合）", names.len())
         };
+        let report = BatchReport {
+            title: format!("导入备份「{source_name}」"),
+            timestamp_ms: now_unix_ms() as u64,
+            entries: report_entries,
+        };
+        log_diag(
+            DiagLevel::Info,
+            "import",
+            format!(
+                "导入备份「{source_name}」：{} 个集合 / {} 个环境 / {} 个全局变量",
+                names.len(),
+                dump.environments.len(),
+                global_merged
+            ),
+        );
+        self.batch_report = Some(report);
+        self.batch_feedback = None;
         self.import_preview = None;
         self.import_error = None;
         self.import_notice = None;
@@ -19042,6 +19750,8 @@ impl ApilogueApp {
             || self.show_snippets
             || self.show_bundle_export
             || self.pending_bundle.is_some()
+            || self.show_batch_export
+            || self.show_batch_report
             || self.show_tab_menu
             || self.show_env_menu
             || self.show_env_batch
@@ -23057,6 +23767,16 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let batch_export = if self.show_batch_export {
+            Some(screens::import::batch_export_modal(self, &t, cx))
+        } else {
+            None
+        };
+        let batch_report = if self.show_batch_report {
+            Some(screens::import::batch_report_modal(self, &t, cx))
+        } else {
+            None
+        };
         let response_view_overlay = if self.show_response_view {
             Some(screens::workspace::response_view_overlay(self, &t, cx))
         } else {
@@ -23285,6 +24005,12 @@ impl Render for ApilogueApp {
                         } else if this.show_examples {
                             cx.stop_propagation();
                             this.close_examples(cx);
+                        } else if this.show_batch_export {
+                            cx.stop_propagation();
+                            this.close_batch_export(cx);
+                        } else if this.show_batch_report {
+                            cx.stop_propagation();
+                            this.close_batch_report(cx);
                         } else if this.show_merge_wizard {
                             cx.stop_propagation();
                             this.cancel_merge_wizard(cx);
@@ -23395,6 +24121,12 @@ impl Render for ApilogueApp {
             root = root.child(modal);
         }
         if let Some(modal) = bundle_import {
+            root = root.child(modal);
+        }
+        if let Some(modal) = batch_export {
+            root = root.child(modal);
+        }
+        if let Some(modal) = batch_report {
             root = root.child(modal);
         }
         if let Some(panel) = response_view_overlay {
@@ -33935,6 +34667,176 @@ function FindProxyForURL(url, host) {
         assert!(report.contains("RECOVER manifest.backup.json"), "{report}");
         assert!(report.contains("本地数据未受影响"), "{report}");
         assert!(!recovered.is_intact() && !intact.was_recovered());
+    }
+
+    #[test]
+    fn batch_conflict_handling_resolves_names_files_and_formats_reports() {
+        use super::{
+            format_batch_report_text, plan_batch_export_file, resolve_import_name, BatchReport,
+            BatchReportEntry, BatchReportStatus, ConflictHandling,
+        };
+        let names = vec!["Users".to_string(), "Users (2)".to_string()];
+        assert_eq!(
+            resolve_import_name("Orders", &names, ConflictHandling::Rename),
+            (Some("Orders".to_string()), BatchReportStatus::Ok)
+        );
+        assert_eq!(
+            resolve_import_name("Users", &names, ConflictHandling::Rename),
+            (Some("Users (3)".to_string()), BatchReportStatus::Renamed)
+        );
+        assert_eq!(
+            resolve_import_name("Users", &names, ConflictHandling::Overwrite),
+            (Some("Users".to_string()), BatchReportStatus::Overwritten)
+        );
+        assert_eq!(
+            resolve_import_name("Users", &names, ConflictHandling::Skip),
+            (None, BatchReportStatus::Skipped)
+        );
+        assert_eq!(ConflictHandling::from_id("skip"), ConflictHandling::Skip);
+        assert_eq!(
+            ConflictHandling::from_id("overwrite"),
+            ConflictHandling::Overwrite
+        );
+        assert_eq!(
+            ConflictHandling::from_id("unexpected"),
+            ConflictHandling::Rename
+        );
+        assert!(!ConflictHandling::ALL.iter().any(|p| p.description().is_empty()));
+
+        let existing: BTreeSet<String> = [
+            "users.postman_collection.json".to_string(),
+            "users.postman_collection-2.json".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            plan_batch_export_file(
+                "orders.postman_collection.json",
+                &existing,
+                ConflictHandling::Rename
+            ),
+            (
+                "orders.postman_collection.json".to_string(),
+                BatchReportStatus::Ok
+            )
+        );
+        assert_eq!(
+            plan_batch_export_file(
+                "users.postman_collection.json",
+                &existing,
+                ConflictHandling::Rename
+            ),
+            (
+                "users.postman_collection-3.json".to_string(),
+                BatchReportStatus::Renamed
+            )
+        );
+        assert_eq!(
+            plan_batch_export_file(
+                "users.postman_collection.json",
+                &existing,
+                ConflictHandling::Overwrite
+            ),
+            (
+                "users.postman_collection.json".to_string(),
+                BatchReportStatus::Overwritten
+            )
+        );
+        assert_eq!(
+            plan_batch_export_file(
+                "users.postman_collection.json",
+                &existing,
+                ConflictHandling::Skip
+            ),
+            (
+                "users.postman_collection.json".to_string(),
+                BatchReportStatus::Skipped
+            )
+        );
+        // Windows / macOS case-insensitive file systems: casing differences
+        // still count as a conflict.
+        let lower_existing: BTreeSet<String> =
+            ["orders.postman_collection.json".to_string()].into_iter().collect();
+        assert_eq!(
+            plan_batch_export_file(
+                "Orders.postman_collection.json",
+                &lower_existing,
+                ConflictHandling::Skip
+            ),
+            (
+                "Orders.postman_collection.json".to_string(),
+                BatchReportStatus::Skipped
+            )
+        );
+        assert_eq!(
+            plan_batch_export_file(
+                "Orders.postman_collection.json",
+                &lower_existing,
+                ConflictHandling::Rename
+            ),
+            (
+                "Orders.postman_collection-2.json".to_string(),
+                BatchReportStatus::Renamed
+            )
+        );
+
+        let report = BatchReport {
+            title: "批量导出集合".into(),
+            timestamp_ms: 0,
+            entries: vec![
+                BatchReportEntry {
+                    name: "Orders".into(),
+                    target: "orders.postman_collection.json".into(),
+                    status: BatchReportStatus::Ok,
+                    detail: "1 个请求".into(),
+                },
+                BatchReportEntry {
+                    name: "Users".into(),
+                    target: "users.postman_collection-3.json".into(),
+                    status: BatchReportStatus::Renamed,
+                    detail: "敏感值已掩码为 ***".into(),
+                },
+                BatchReportEntry {
+                    name: "Auth".into(),
+                    target: "auth.postman_collection.json".into(),
+                    status: BatchReportStatus::Overwritten,
+                    detail: "覆盖已有文件".into(),
+                },
+                BatchReportEntry {
+                    name: "Legacy".into(),
+                    target: "legacy.postman_collection.json".into(),
+                    status: BatchReportStatus::Skipped,
+                    detail: "目标文件已存在".into(),
+                },
+                BatchReportEntry {
+                    name: "Broken".into(),
+                    target: "broken.postman_collection.json".into(),
+                    status: BatchReportStatus::Failed,
+                    detail: "写入失败：磁盘已满".into(),
+                },
+            ],
+        };
+        assert_eq!(report.status_counts(), (1, 1, 1, 1, 1));
+        assert!(report.has_failures());
+        assert_eq!(
+            report.summary_label(),
+            "成功 1 · 重命名 1 · 覆盖 1 · 跳过 1 · 失败 1"
+        );
+        let text = format_batch_report_text(&report);
+        assert!(text.contains("Apilogue 批量操作报告（IO-09）"), "{text}");
+        assert!(text.contains("操作：批量导出集合"), "{text}");
+        assert!(
+            text.contains("汇总：成功 1 · 重命名 1 · 覆盖 1 · 跳过 1 · 失败 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[重命名] Users → users.postman_collection-3.json · 敏感值已掩码为 ***"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[失败] Broken → broken.postman_collection.json · 写入失败：磁盘已满"),
+            "{text}"
+        );
     }
 }
 
