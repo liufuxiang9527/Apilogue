@@ -13123,6 +13123,14 @@ impl ApilogueApp {
                 let attempt = this.runner_current_attempt;
                 let mut result = output.result;
                 result.attempt = attempt;
+                // SEC-07: scrub credentials / Secret values from runner results
+                // and Console lines (reports reuse `result.logs`).
+                let log_secrets = this.secret_values_for_redaction(cx);
+                redact_test_results(&mut result.tests, &log_secrets);
+                redact_console_entries(&mut result.logs, &log_secrets);
+                if let Some(err) = &mut result.error {
+                    *err = redact_log_text(err, &log_secrets);
+                }
                 let next_request = output.next_request;
                 let time = now_hms();
                 if result.skipped {
@@ -13131,9 +13139,12 @@ impl ApilogueApp {
                         RunnerLog {
                             time: time.clone(),
                             kind: RunnerLogKind::Info,
-                            message: format!(
-                                "↷ {} · 迭代 {} · 已跳过（pm.execution.skipRequest）",
-                                result.request_name, result.iteration
+                            message: redact_log_text(
+                                &format!(
+                                    "↷ {} · 迭代 {} · 已跳过（pm.execution.skipRequest）",
+                                    result.request_name, result.iteration
+                                ),
+                                &log_secrets,
                             ),
                         },
                     );
@@ -13143,10 +13154,13 @@ impl ApilogueApp {
                         RunnerLog {
                             time: time.clone(),
                             kind: RunnerLogKind::Request,
-                            message: format!(
-                                "{} {}",
-                                result.method,
-                                redact_sensitive_url(&result.url)
+                            message: redact_log_text(
+                                &format!(
+                                    "{} {}",
+                                    result.method,
+                                    redact_sensitive_url(&result.url)
+                                ),
+                                &log_secrets,
                             ),
                         },
                     );
@@ -13157,7 +13171,10 @@ impl ApilogueApp {
                         RunnerLog {
                             time: time.clone(),
                             kind: RunnerLogKind::Script,
-                            message: format!("[{}] {}", entry.level, entry.message),
+                            message: redact_log_text(
+                                &format!("[{}] {}", entry.level, entry.message),
+                                &log_secrets,
+                            ),
                         },
                     );
                 }
@@ -13176,37 +13193,46 @@ impl ApilogueApp {
                     if let Some(err) = &result.error {
                         this.push_runner_log(
                             RunnerLogKind::Fail,
-                            format!(
-                                "✗ {} · 迭代 {} · {}",
-                                result.request_name,
-                                result.iteration,
-                                err.lines().next().unwrap_or(err)
+                            redact_log_text(
+                                &format!(
+                                    "✗ {} · 迭代 {} · {}",
+                                    result.request_name,
+                                    result.iteration,
+                                    err.lines().next().unwrap_or(err)
+                                ),
+                                &log_secrets,
                             ),
                         );
                     }
                     if result.passed() {
                         this.push_runner_log(
                             RunnerLogKind::Ok,
-                            format!(
-                                "✓ {} · 迭代 {} · HTTP {} · {} · 断言 {}/{}",
-                                result.request_name,
-                                result.iteration,
-                                status_text,
-                                elapsed_text,
-                                passed_tests,
-                                total_tests
+                            redact_log_text(
+                                &format!(
+                                    "✓ {} · 迭代 {} · HTTP {} · {} · 断言 {}/{}",
+                                    result.request_name,
+                                    result.iteration,
+                                    status_text,
+                                    elapsed_text,
+                                    passed_tests,
+                                    total_tests
+                                ),
+                                &log_secrets,
                             ),
                         );
                     } else {
                         this.push_runner_log(
                             RunnerLogKind::Fail,
-                            format!(
-                                "✗ {} · 迭代 {} · HTTP {} · 断言 {}/{}",
-                                result.request_name,
-                                result.iteration,
-                                status_text,
-                                passed_tests,
-                                total_tests
+                            redact_log_text(
+                                &format!(
+                                    "✗ {} · 迭代 {} · HTTP {} · 断言 {}/{}",
+                                    result.request_name,
+                                    result.iteration,
+                                    status_text,
+                                    passed_tests,
+                                    total_tests
+                                ),
+                                &log_secrets,
                             ),
                         );
                     }
@@ -13244,8 +13270,11 @@ impl ApilogueApp {
                     this.runner_iteration = job_iteration;
                     this.push_runner_log(
                         RunnerLogKind::Info,
-                        format!(
-                            "请求「{retry_name}」第 {attempt}/{max_attempts} 次尝试失败（{reason}），开始重试"
+                        redact_log_text(
+                            &format!(
+                                "请求「{retry_name}」第 {attempt}/{max_attempts} 次尝试失败（{reason}），开始重试"
+                            ),
+                            &log_secrets,
                         ),
                     );
                     if this.runner_status == RunnerStatus::Running {
@@ -17567,6 +17596,45 @@ impl ApilogueApp {
 
     /// Effective enabled variables of the current request scope: global <
     /// collection < environment, values `(raw_value, secret, source)`.
+    /// SEC-07: literal values of every enabled Secret variable across globals,
+    /// saved environments, the live edited scope rows and every collection.
+    /// Used to scrub console / runner / history output.
+    pub(crate) fn secret_values_for_redaction(&self, cx: &App) -> Vec<String> {
+        let mut values: Vec<String> = Vec::new();
+        let mut push = |value: &str| {
+            let trimmed = value.trim();
+            if trimmed.len() >= 3 {
+                values.push(trimmed.to_string());
+            }
+        };
+        for var in &self.globals {
+            if var.secret && var.enabled {
+                push(&var.value);
+            }
+        }
+        for env in &self.environments {
+            for var in &env.variables {
+                if var.secret && var.enabled {
+                    push(&var.value);
+                }
+            }
+        }
+        for row in &self.env_rows {
+            if row.secret && row.enabled {
+                let value = row.value.read(cx).value();
+                push(&value);
+            }
+        }
+        for col in &self.collections {
+            for var in &col.variables {
+                if var.secret && var.enabled {
+                    push(&var.value);
+                }
+            }
+        }
+        finalize_secret_literals(values)
+    }
+
     fn effective_variable_definitions(
         &self,
         cx: &App,
@@ -19108,13 +19176,20 @@ impl ApilogueApp {
         elapsed_ms: Option<u64>,
         ok: bool,
         request: Option<RequestData>,
+        cx: &App,
     ) {
-        // SEC-08: when enabled, requests with sensitive headers keep their
-        // history snapshot without request body content.
+        // SEC-07 / SEC-08: history snapshots always redact literal credentials
+        // in sensitive headers / auth and literal Secret variable values, and
+        // (when history redaction is enabled) drop request bodies of requests
+        // carrying sensitive headers.
+        let secrets = self.secret_values_for_redaction(cx);
         let request = request.map(|mut request| {
             redact_history_request(&mut request, self.history_redact_sensitive);
+            redact_history_headers(&mut request);
+            redact_history_secret_values(&mut request, &secrets);
             request
         });
+        let url = replace_secret_literals(&url, &secrets);
         self.history.insert(
             0,
             HistoryEntry {
@@ -20838,7 +20913,7 @@ impl ApilogueApp {
                 self.timeout_setting(cx).0,
             );
             script_options.memory_limit_bytes = script_memory_bytes;
-            let outcome = apilogue_script::run_script_with_options(
+            let mut outcome = apilogue_script::run_script_with_options(
                 &pre_script,
                 apilogue_script::ScriptPhase::PreRequest,
                 &script_req,
@@ -20847,6 +20922,14 @@ impl ApilogueApp {
                 script_run_timeout_ms,
                 &script_options,
             );
+            // SEC-07: scrub secrets / credentials from script Console output,
+            // assertions and errors before showing or persisting them.
+            let log_secrets = self.secret_values_for_redaction(cx);
+            redact_console_entries(&mut outcome.logs, &log_secrets);
+            redact_test_results(&mut outcome.tests, &log_secrets);
+            if let Some(err) = &mut outcome.error {
+                *err = redact_log_text(err, &log_secrets);
+            }
             if let Some(jar) = &outcome.cookie_jar {
                 self.apply_script_cookie_jar(jar);
             }
@@ -20893,6 +20976,7 @@ impl ApilogueApp {
                     None,
                     false,
                     Some(history_request.clone()),
+                    cx,
                 );
                 self.finish_sync_request_error(&send_tab_key, run_id, message);
                 self.persist(cx);
@@ -21039,6 +21123,7 @@ impl ApilogueApp {
                             None,
                             false,
                             Some(history_request.clone()),
+                            cx,
                         );
                         self.finish_sync_request_error(&send_tab_key, run_id, message);
                         self.persist(cx);
@@ -21222,6 +21307,7 @@ impl ApilogueApp {
                             elapsed,
                             ok,
                             Some(history_snapshot),
+                            cx,
                         );
                         if disposition == SendResultDisposition::HistoryOnly {
                             // REQ-28 parallel policy: newer run is still latest —
@@ -21252,7 +21338,7 @@ impl ApilogueApp {
                                     script_send_timeout_ms,
                                 );
                                 script_options.memory_limit_bytes = script_memory_bytes;
-                                let outcome = apilogue_script::run_script_with_options(
+                                let mut outcome = apilogue_script::run_script_with_options(
                                     &test_script,
                                     apilogue_script::ScriptPhase::Tests,
                                     &test_request,
@@ -21261,6 +21347,12 @@ impl ApilogueApp {
                                     script_run_timeout_ms,
                                     &script_options,
                                 );
+                                let log_secrets = this.secret_values_for_redaction(cx);
+                                redact_console_entries(&mut outcome.logs, &log_secrets);
+                                redact_test_results(&mut outcome.tests, &log_secrets);
+                                if let Some(err) = &mut outcome.error {
+                                    *err = redact_log_text(err, &log_secrets);
+                                }
                                 if let Some(jar) = &outcome.cookie_jar {
                                     this.apply_script_cookie_jar(jar);
                                 }
@@ -21342,6 +21434,7 @@ impl ApilogueApp {
                     None,
                     false,
                     Some(history_request.clone()),
+                    cx,
                 );
                 self.finish_sync_request_error(&send_tab_key, run_id, err.to_string());
                 self.persist(cx);
@@ -28620,6 +28713,126 @@ pub fn redact_history_request(request: &mut RequestData, enabled: bool) -> bool 
     had_body
 }
 
+/// SEC-07: mask literal secret variable values dropped into log output.
+pub const LOG_SECRET_MASK: &str = "***";
+
+/// SEC-07: redact one log / message line: sensitive `Header: value` lines,
+/// URL userinfo passwords, sensitive query parameters and `Bearer` / `Basic`
+/// / `Token` credentials (via DATA-07 `redact_diag_text`), plus every known
+/// literal Secret variable value (longest first, minimum 3 chars).
+pub fn redact_log_text(input: &str, secrets: &[String]) -> String {
+    let mut out = crate::diag_log::redact_diag_text(input);
+    for secret in secrets {
+        if secret.len() >= 3 && out.contains(secret.as_str()) {
+            out = out.replace(secret.as_str(), LOG_SECRET_MASK);
+        }
+    }
+    out
+}
+
+/// SEC-07: collect unique, longest-first literal values of enabled Secret
+/// variables from the current scope definitions.
+pub fn collect_secret_literals(
+    defs: &BTreeMap<String, (String, bool, &'static str)>,
+) -> Vec<String> {
+    let mut values: Vec<String> = defs
+        .values()
+        .filter(|(_, secret, _)| *secret)
+        .filter_map(|(value, _, _)| {
+            let trimmed = value.trim();
+            if trimmed.len() >= 3 {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    values.dedup();
+    values
+}
+
+fn finalize_secret_literals(mut values: Vec<String>) -> Vec<String> {
+    values.retain(|value| value.trim().len() >= 3);
+    values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    values.dedup();
+    values
+}
+
+/// SEC-07: redact script Console entries in place.
+pub fn redact_console_entries(
+    logs: &mut [apilogue_script::ConsoleEntry],
+    secrets: &[String],
+) {
+    for entry in logs {
+        entry.message = redact_log_text(&entry.message, secrets);
+    }
+}
+
+/// SEC-07: redact assertion names / error texts in place.
+pub fn redact_test_results(tests: &mut [apilogue_script::TestResult], secrets: &[String]) {
+    for test in tests {
+        test.name = redact_log_text(&test.name, secrets);
+        if let Some(error) = &test.error {
+            test.error = Some(redact_log_text(error, secrets));
+        }
+    }
+}
+
+/// SEC-07: always redact literal credentials in the history snapshot's
+/// sensitive header lines and auth fields (templates such as `Bearer {{token}}`
+/// are preserved). Returns true when anything changed.
+pub fn redact_history_headers(request: &mut RequestData) -> bool {
+    let next = redact_headers_text_for_export(&request.headers_text);
+    let mut changed = next != request.headers_text;
+    request.headers_text = next;
+    changed |= redact_auth_for_export(&mut request.auth);
+    changed
+}
+
+fn replace_secret_literals(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_string();
+    for secret in secrets {
+        if secret.len() >= 3 && out.contains(secret.as_str()) {
+            out = out.replace(secret.as_str(), LOG_SECRET_MASK);
+        }
+    }
+    out
+}
+
+/// SEC-07: mask literal Secret variable values in every text field of a
+/// history request snapshot (URL, headers, body, form fields, path variables,
+/// GraphQL editors, binary path, scripts, description).
+pub fn redact_history_secret_values(request: &mut RequestData, secrets: &[String]) -> bool {
+    if secrets.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    fn apply(text: &mut String, secrets: &[String], changed: &mut bool) {
+        let next = replace_secret_literals(text, secrets);
+        if next != *text {
+            *text = next;
+            *changed = true;
+        }
+    }
+    apply(&mut request.url, secrets, &mut changed);
+    apply(&mut request.headers_text, secrets, &mut changed);
+    apply(&mut request.body_text, secrets, &mut changed);
+    apply(&mut request.binary_path, secrets, &mut changed);
+    apply(&mut request.description, secrets, &mut changed);
+    apply(&mut request.pre_request_script, secrets, &mut changed);
+    apply(&mut request.test_script, secrets, &mut changed);
+    apply(&mut request.graphql_query, secrets, &mut changed);
+    apply(&mut request.graphql_variables, secrets, &mut changed);
+    for field in &mut request.form_fields {
+        apply(&mut field.value, secrets, &mut changed);
+    }
+    for path_var in &mut request.path_vars {
+        apply(&mut path_var.value, secrets, &mut changed);
+    }
+    changed
+}
+
 /// Redact credentials in a URL for logs / history display (SEC-11): masks the
 /// password part of `scheme://user:pass@host` and the values of well-known
 /// sensitive query parameters (`token`, `api_key`, `password`, ...). The
@@ -34616,6 +34829,110 @@ function FindProxyForURL(url, host) {
         let mut empty = RequestData::default();
         empty.headers_text = "Authorization: Bearer x".into();
         assert!(!redact_history_request(&mut empty, true));
+    }
+
+    #[test]
+    fn sec07_log_redaction_scrubs_credentials_and_secret_literals() {
+        use super::{
+            collect_secret_literals, redact_console_entries, redact_log_text,
+            redact_test_results, LOG_SECRET_MASK,
+        };
+        let mut defs: std::collections::BTreeMap<String, (String, bool, &'static str)> =
+            std::collections::BTreeMap::new();
+        defs.insert(
+            "api_secret".to_string(),
+            ("super-secret-value".to_string(), true, "环境"),
+        );
+        defs.insert(
+            "plain".to_string(),
+            ("plain-value".to_string(), false, "环境"),
+        );
+        defs.insert("short".to_string(), ("ab".to_string(), true, "环境"));
+        let secrets = collect_secret_literals(&defs);
+        assert_eq!(secrets, vec!["super-secret-value".to_string()]);
+        assert_eq!(LOG_SECRET_MASK, "***");
+
+        let raw = "GET https://alice:pass123@api.example.com/x?token=abc123&ok=1\nAuthorization: Bearer tok-xyz-987\nCookie: sid=cookie-secret\nvalue=super-secret-value";
+        let redacted = redact_log_text(raw, &secrets);
+        for leaked in [
+            "pass123",
+            "abc123",
+            "tok-xyz-987",
+            "cookie-secret",
+            "super-secret-value",
+        ] {
+            assert!(!redacted.contains(leaked), "leaked {leaked}: {redacted}");
+        }
+        assert!(redacted.contains("token=***"), "{redacted}");
+        assert!(redacted.contains("Authorization: ***"), "{redacted}");
+        assert!(redacted.contains("value=***"), "{redacted}");
+        // Template references in query strings stay readable.
+        let templated = redact_log_text(
+            "GET https://api.example.com?token={{token}}",
+            &secrets,
+        );
+        assert!(templated.contains("token={{token}}"), "{templated}");
+
+        let mut logs = vec![apilogue_script::ConsoleEntry {
+            level: "log".into(),
+            message: "secret=super-secret-value".into(),
+        }];
+        redact_console_entries(&mut logs, &secrets);
+        assert_eq!(logs[0].message, "secret=***");
+        let mut tests = vec![apilogue_script::TestResult {
+            name: "check super-secret-value".into(),
+            passed: false,
+            error: Some("Bearer tok-xyz-987".into()),
+            skipped: false,
+            line: None,
+        }];
+        redact_test_results(&mut tests, &secrets);
+        assert!(!tests[0].name.contains("super-secret-value"));
+        assert_eq!(tests[0].error.as_deref(), Some("Bearer ***"));
+    }
+
+    #[test]
+    fn sec07_history_redacts_sensitive_headers_auth_and_secret_values() {
+        use super::{redact_history_headers, redact_history_secret_values};
+        let mut req = RequestData::default();
+        req.headers_text = "# Authorization: comment\nAccept: application/json\nAuthorization: Bearer literal-token\nCookie: sid=abc\nX-Api-Key: {{api_key}}".into();
+        req.auth.token = "auth-literal".into();
+        req.auth.kind = "bearer".into();
+        req.url = "https://api.example.com/users?token=super-secret-value&page=1".into();
+        req.body_text = "{\"key\":\"super-secret-value\"}".into();
+        req.pre_request_script = "pm.environment.set('copy', 'super-secret-value')".into();
+        req.form_fields = vec![apilogue_storage::FormFieldData {
+            key: "k".into(),
+            value: "pre super-secret-value".into(),
+            is_file: false,
+            enabled: true,
+        }];
+        req.path_vars = vec![apilogue_storage::PathVarData {
+            name: "id".into(),
+            value: "super-secret-value".into(),
+        }];
+        assert!(redact_history_headers(&mut req));
+        assert!(
+            req.headers_text.contains("Authorization: ***"),
+            "{}",
+            req.headers_text
+        );
+        assert!(req.headers_text.contains("Cookie: ***"));
+        // Template-only sensitive header kept intact; comments / plain headers untouched.
+        assert!(req.headers_text.contains("X-Api-Key: {{api_key}}"));
+        assert!(req.headers_text.contains("# Authorization: comment"));
+        assert!(req.headers_text.contains("Accept: application/json"));
+        assert_eq!(req.auth.token, "***");
+
+        let secrets = vec!["super-secret-value".to_string()];
+        assert!(redact_history_secret_values(&mut req, &secrets));
+        assert!(!req.url.contains("super-secret-value"));
+        assert!(req.url.contains("token=***"));
+        assert!(req.body_text.contains("***"));
+        assert!(req.pre_request_script.contains("***"));
+        assert_eq!(req.form_fields[0].value, "pre ***");
+        assert_eq!(req.path_vars[0].value, "***");
+        assert!(!redact_history_secret_values(&mut req, &[]));
     }
 
     #[test]
