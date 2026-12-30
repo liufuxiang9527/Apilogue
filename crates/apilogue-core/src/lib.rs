@@ -76,7 +76,9 @@ pub use postman_dump::{looks_like_postman_dump, parse_postman_dump, PostmanDump}
 pub use postman_env::{
     export_postman_environment, parse_postman_environment, PostmanEnvValue, PostmanEnvironment,
 };
-pub use runner_data::{parse_runner_data, RunnerData};
+pub use runner_data::{
+    parse_runner_data, parse_runner_data_file, RunnerData, RUNNER_DATA_MAX_ROWS,
+};
 pub use query::{build_url_with_query, parse_query, split_url};
 pub use snippets::{generate_snippet, SnippetBody, SnippetLanguage, SnippetRequest};
 pub use template::{dynamic_value, resolve_template, TemplateResult};

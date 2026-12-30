@@ -7,11 +7,258 @@
 //! column headers.
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
+
+/// Maximum rows kept for collection-runner data files when streaming from disk
+/// (`parse_runner_data_file`); the runner only schedules up to 200 iterations.
+pub const RUNNER_DATA_MAX_ROWS: usize = 200;
+const STREAM_CHUNK_BYTES: usize = 8192;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunnerData {
     pub columns: Vec<String>,
     pub rows: Vec<BTreeMap<String, String>>,
+    /// True when a streamed file had more rows than `RUNNER_DATA_MAX_ROWS`.
+    pub truncated: bool,
+}
+
+/// Stream a CSV/JSON data file from disk without loading the whole file into
+/// memory. CSV files are decoded character-set incrementally (UTF-8 / BOM /
+/// GB18030, detected from a 64 KiB sample) and parsed with the RFC 4180 state
+/// machine, stopping after `RUNNER_DATA_MAX_ROWS` data rows (peeking one extra
+/// record to set `truncated`). JSON files are parsed with the in-memory parser
+/// and then capped to 200 rows.
+pub fn parse_runner_data_file(file_name: &str, path: &Path) -> Result<RunnerData, String> {
+    let mut file = File::open(path)
+        .map_err(|e| format!("无法读取数据文件 `{}`：{e}", path.display()))?;
+    let mut sample = vec![0u8; 65536];
+    let n = file
+        .read(&mut sample)
+        .map_err(|e| format!("无法读取数据文件 `{}`：{e}", path.display()))?;
+    sample.truncate(n);
+    let lower = file_name.to_ascii_lowercase();
+    let is_json = if lower.ends_with(".json") {
+        true
+    } else if lower.ends_with(".csv") || lower.ends_with(".txt") {
+        false
+    } else {
+        let trimmed = sample.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&sample);
+        let start = trimmed
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(trimmed.len());
+        matches!(trimmed.get(start), Some(b'[') | Some(b'{'))
+    };
+    if is_json {
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("无法读取数据文件 `{}`：{e}", path.display()))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|e| format!("无法读取数据文件 `{}`：{e}", path.display()))?;
+        let mut data = parse_runner_data(file_name, &bytes)?;
+        if data.rows.len() > RUNNER_DATA_MAX_ROWS {
+            data.rows.truncate(RUNNER_DATA_MAX_ROWS);
+            data.truncated = true;
+        }
+        return Ok(data);
+    }
+
+    // Sample-based encoding detection: valid UTF-8 (tolerating a split
+    // multi-byte character at the sample boundary) → UTF-8; otherwise GB18030.
+    let has_utf8_bom = sample.starts_with(&[0xEF, 0xBB, 0xBF]);
+    let looks_utf8 = has_utf8_bom || match std::str::from_utf8(&sample) {
+        Ok(_) => true,
+        Err(err) => err.error_len().is_none(),
+    };
+    let encoding = if looks_utf8 {
+        encoding_rs::UTF_8
+    } else {
+        encoding_rs::GB18030
+    };
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("无法读取数据文件 `{}`：{e}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut decoder = encoding.new_decoder();
+    let mut parser = CsvStreamParser::new();
+    let mut chunk = [0u8; STREAM_CHUNK_BYTES];
+    loop {
+        let read = reader
+            .read(&mut chunk)
+            .map_err(|e| format!("无法读取数据文件 `{}`：{e}", path.display()))?;
+        let last = read == 0;
+        // `decode_to_string` writes into the string's spare capacity, so
+        // reserve the maximum UTF-8 expansion for this chunk first.
+        let mut text = String::with_capacity(read.saturating_mul(3) + 16);
+        let (_, _, had_errors) = decoder.decode_to_string(&chunk[..read], &mut text, last);
+        if had_errors {
+            return Err(
+                "数据文件编码无法识别：仅支持 UTF-8（含 BOM）与 GBK / GB18030".to_string(),
+            );
+        }
+        if !parser.feed(&text)? {
+            break;
+        }
+        if last {
+            break;
+        }
+    }
+    if !parser.truncated {
+        parser.finish()?;
+    }
+    parser.into_data()
+}
+
+struct CsvStreamParser {
+    columns: Option<Vec<String>>,
+    rows: Vec<BTreeMap<String, String>>,
+    truncated: bool,
+    record: Vec<String>,
+    field: String,
+    in_quotes: bool,
+    field_started: bool,
+    pending_quote: bool,
+    skip_lf: bool,
+}
+
+impl CsvStreamParser {
+    fn new() -> Self {
+        Self {
+            columns: None,
+            rows: Vec::new(),
+            truncated: false,
+            record: Vec::new(),
+            field: String::new(),
+            in_quotes: false,
+            field_started: false,
+            pending_quote: false,
+            skip_lf: false,
+        }
+    }
+
+    /// Feed decoded text; returns `false` once the row limit has been reached
+    /// (caller stops reading the file).
+    fn feed(&mut self, text: &str) -> Result<bool, String> {
+        for c in text.chars() {
+            let mut current = Some(c);
+            while let Some(ch) = current.take() {
+                if self.in_quotes {
+                    if self.pending_quote {
+                        if ch == '"' {
+                            self.field.push('"');
+                            self.pending_quote = false;
+                        } else {
+                            self.in_quotes = false;
+                            self.pending_quote = false;
+                            current = Some(ch);
+                        }
+                    } else if ch == '"' {
+                        self.pending_quote = true;
+                    } else {
+                        self.field.push(ch);
+                    }
+                    continue;
+                }
+                if self.skip_lf {
+                    self.skip_lf = false;
+                    if ch == '\n' {
+                        continue;
+                    }
+                }
+                match ch {
+                    '"' if self.field.is_empty() && !self.field_started => {
+                        self.in_quotes = true;
+                        self.field_started = true;
+                    }
+                    ',' => {
+                        self.record.push(std::mem::take(&mut self.field));
+                        self.field_started = false;
+                    }
+                    '\r' => {
+                        if !self.finish_record()? {
+                            return Ok(false);
+                        }
+                        self.skip_lf = true;
+                    }
+                    '\n' => {
+                        if !self.finish_record()? {
+                            return Ok(false);
+                        }
+                    }
+                    other => {
+                        self.field.push(other);
+                        self.field_started = true;
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
+        if self.pending_quote {
+            // A closing quote at EOF is valid.
+            self.pending_quote = false;
+            self.in_quotes = false;
+        }
+        if self.in_quotes {
+            return Err("CSV 引号未闭合（存在未结束的 quoted field）".to_string());
+        }
+        if !self.field.is_empty() || !self.record.is_empty() || self.field_started {
+            let record = self.take_record();
+            self.push_record(record);
+        }
+        Ok(())
+    }
+
+    fn finish_record(&mut self) -> Result<bool, String> {
+        let record = self.take_record();
+        Ok(self.push_record(record))
+    }
+
+    fn take_record(&mut self) -> Vec<String> {
+        self.record.push(std::mem::take(&mut self.field));
+        self.field_started = false;
+        std::mem::take(&mut self.record)
+    }
+
+    /// Returns `false` when the row limit is exceeded (truncated).
+    fn push_record(&mut self, record: Vec<String>) -> bool {
+        if self.columns.is_none() {
+            self.columns = Some(build_columns(&record));
+            return true;
+        }
+        if record.iter().all(|value| value.trim().is_empty()) {
+            return true;
+        }
+        if self.rows.len() >= RUNNER_DATA_MAX_ROWS {
+            self.truncated = true;
+            return false;
+        }
+        let columns = self.columns.as_ref().expect("columns set");
+        let mut row = BTreeMap::new();
+        for (idx, column) in columns.iter().enumerate() {
+            let value = record.get(idx).cloned().unwrap_or_default();
+            row.insert(column.clone(), value);
+        }
+        self.rows.push(row);
+        true
+    }
+
+    fn into_data(self) -> Result<RunnerData, String> {
+        let Some(columns) = self.columns else {
+            return Err("CSV 数据文件为空，缺少表头行".to_string());
+        };
+        if self.rows.is_empty() {
+            return Err("数据文件没有数据行（CSV 仅有表头）".to_string());
+        }
+        Ok(RunnerData {
+            columns,
+            rows: self.rows,
+            truncated: self.truncated,
+        })
+    }
 }
 
 /// Parse a CSV / JSON data file. `file_name` decides JSON vs CSV primarily by
@@ -91,7 +338,11 @@ fn parse_json_data(text: &str) -> Result<RunnerData, String> {
     if columns.is_empty() {
         return Err("JSON 数据文件没有可用字段".to_string());
     }
-    Ok(RunnerData { columns, rows })
+    Ok(RunnerData {
+        columns,
+        rows,
+        truncated: false,
+    })
 }
 
 fn json_value_to_string(value: &serde_json::Value) -> String {
@@ -104,13 +355,7 @@ fn json_value_to_string(value: &serde_json::Value) -> String {
     }
 }
 
-fn parse_csv_data(text: &str) -> Result<RunnerData, String> {
-    let records = parse_csv_records(text)?;
-    let mut iter = records.into_iter();
-    let header_record = match iter.next() {
-        Some(record) => record,
-        None => return Err("CSV 数据文件为空，缺少表头行".to_string()),
-    };
+fn build_columns(header_record: &[String]) -> Vec<String> {
     let mut columns: Vec<String> = Vec::with_capacity(header_record.len());
     for (idx, raw) in header_record.iter().enumerate() {
         let base = raw.trim();
@@ -127,9 +372,17 @@ fn parse_csv_data(text: &str) -> Result<RunnerData, String> {
         }
         columns.push(name);
     }
-    if columns.iter().all(|c| c.starts_with("column_")) && columns.is_empty() {
-        return Err("CSV 缺少表头行".to_string());
-    }
+    columns
+}
+
+fn parse_csv_data(text: &str) -> Result<RunnerData, String> {
+    let records = parse_csv_records(text)?;
+    let mut iter = records.into_iter();
+    let header_record = match iter.next() {
+        Some(record) => record,
+        None => return Err("CSV 数据文件为空，缺少表头行".to_string()),
+    };
+    let columns = build_columns(&header_record);
     let mut rows: Vec<BTreeMap<String, String>> = Vec::new();
     for record in iter {
         if record.iter().all(|v| v.trim().is_empty()) {
@@ -145,7 +398,11 @@ fn parse_csv_data(text: &str) -> Result<RunnerData, String> {
     if rows.is_empty() {
         return Err("数据文件没有数据行（CSV 仅有表头）".to_string());
     }
-    Ok(RunnerData { columns, rows })
+    Ok(RunnerData {
+        columns,
+        rows,
+        truncated: false,
+    })
 }
 
 /// RFC 4180 style CSV tokenizer returning raw records.
@@ -322,5 +579,89 @@ mod tests {
     fn json_fields_with_empty_header_objects_are_rejected() {
         let json = r#"[{"": "x"}]"#;
         assert!(parse_runner_data("a.json", json.as_bytes()).unwrap_err().contains("没有可用字段"));
+    }
+
+    fn temp_data_file(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "apilogue-runner-stream-{}-{}",
+            std::process::id(),
+            name
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(name)
+    }
+
+    #[test]
+    fn streams_large_csv_files_and_marks_truncated() {
+        let path = temp_data_file("large.csv");
+        let mut text = String::from("name,note\n");
+        for i in 0..450 {
+            text.push_str(&format!("user{i},note-{i}\n"));
+        }
+        std::fs::write(&path, text.as_bytes()).unwrap();
+        let data = parse_runner_data_file("large.csv", &path).unwrap();
+        assert!(data.truncated);
+        assert_eq!(data.columns, vec!["name", "note"]);
+        assert_eq!(data.rows.len(), RUNNER_DATA_MAX_ROWS);
+        assert_eq!(data.rows[0].get("name").unwrap(), "user0");
+        assert_eq!(data.rows[199].get("name").unwrap(), "user199");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        // Exactly 200 rows is not truncated.
+        let exact = temp_data_file("exact.csv");
+        let mut text = String::from("name\n");
+        for i in 0..RUNNER_DATA_MAX_ROWS {
+            text.push_str(&format!("u{i}\n"));
+        }
+        std::fs::write(&exact, text.as_bytes()).unwrap();
+        let data = parse_runner_data_file("exact.csv", &exact).unwrap();
+        assert_eq!(data.rows.len(), RUNNER_DATA_MAX_ROWS);
+        assert!(!data.truncated);
+        let _ = std::fs::remove_dir_all(exact.parent().unwrap());
+    }
+
+    #[test]
+    fn streams_gbk_csv_across_chunks_with_quotes_and_newlines() {
+        let path = temp_data_file("gbk.csv");
+        let mut text = String::from("姓名,备注\r\n");
+        for i in 0..150 {
+            text.push_str(&format!(
+                "\"用户{i}\",\"第一行 {i}\n第二行 \"\"引用\"\" 填充文字填充文字填充文字填充文字\"\r\n"
+            ));
+        }
+        let (encoded, _, had_errors) = encoding_rs::GB18030.encode(&text);
+        assert!(!had_errors);
+        assert!(encoded.len() > STREAM_CHUNK_BYTES);
+        std::fs::write(&path, encoded.as_ref()).unwrap();
+        let data = parse_runner_data_file("gbk.csv", &path).unwrap();
+        assert_eq!(data.columns, vec!["姓名", "备注"]);
+        assert_eq!(data.rows.len(), 150);
+        assert!(!data.truncated);
+        assert_eq!(data.rows[0].get("姓名").unwrap(), "用户0");
+        assert_eq!(
+            data.rows[0].get("备注").unwrap(),
+            "第一行 0\n第二行 \"引用\" 填充文字填充文字填充文字填充文字"
+        );
+        assert_eq!(data.rows[149].get("姓名").unwrap(), "用户149");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn streaming_json_caps_rows_and_unclosed_quotes_error() {
+        let json_path = temp_data_file("rows.json");
+        let items: Vec<String> = (0..250)
+            .map(|i| format!("{{\"name\":\"u{i}\"}}"))
+            .collect();
+        std::fs::write(&json_path, format!("[{}]", items.join(","))).unwrap();
+        let data = parse_runner_data_file("rows.json", &json_path).unwrap();
+        assert_eq!(data.rows.len(), RUNNER_DATA_MAX_ROWS);
+        assert!(data.truncated);
+        let _ = std::fs::remove_dir_all(json_path.parent().unwrap());
+
+        let bad_path = temp_data_file("bad.csv");
+        std::fs::write(&bad_path, b"a,b\n\"unterminated,1\n").unwrap();
+        let err = parse_runner_data_file("bad.csv", &bad_path).unwrap_err();
+        assert!(err.contains("引号未闭合"), "{err}");
+        let _ = std::fs::remove_dir_all(bad_path.parent().unwrap());
     }
 }

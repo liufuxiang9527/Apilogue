@@ -1970,6 +1970,7 @@ pub struct RunnerDataInfo {
     pub file_name: String,
     pub rows: usize,
     pub columns: Vec<String>,
+    pub truncated: bool,
     pub error: Option<String>,
 }
 
@@ -12095,15 +12096,19 @@ impl ApilogueApp {
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| path.to_string());
-        let parsed = std::fs::read(path)
-            .map_err(|e| format!("无法读取数据文件 `{path}`：{e}"))
-            .and_then(|bytes| apilogue_core::parse_runner_data(&file_name, &bytes));
+        // RUN-13: stream CSV files from disk (constant memory; capped at 200
+        // rows with a truncation flag) instead of reading the whole file.
+        let parsed = apilogue_core::parse_runner_data_file(
+            &file_name,
+            std::path::Path::new(path),
+        );
         match parsed {
             Ok(data) => {
                 self.runner_data_info = Some(RunnerDataInfo {
                     file_name,
                     rows: data.rows.len(),
                     columns: data.columns.clone(),
+                    truncated: data.truncated,
                     error: None,
                 });
                 self.runner_data = Some(data);
@@ -12113,6 +12118,7 @@ impl ApilogueApp {
                     file_name,
                     rows: 0,
                     columns: Vec::new(),
+                    truncated: false,
                     error: Some(err),
                 });
                 self.runner_data = None;
@@ -12298,14 +12304,21 @@ impl ApilogueApp {
             cx.notify();
             return;
         }
-        let data_rows = self.runner_data.as_ref().map(|d| d.rows.len()).unwrap_or(0);
+        let (data_rows, data_truncated) = self
+            .runner_data
+            .as_ref()
+            .map(|d| (d.rows.len(), d.truncated))
+            .unwrap_or((0, false));
         let data_info = self
             .runner_data_info
             .as_ref()
             .filter(|info| info.error.is_none())
             .cloned();
         let (iterations, truncated) = if data_rows > 0 {
-            (data_rows.min(200), data_rows > 200)
+            (
+                data_rows.min(200),
+                data_truncated || data_rows > 200,
+            )
         } else {
             (
                 self.runner_iterations_input

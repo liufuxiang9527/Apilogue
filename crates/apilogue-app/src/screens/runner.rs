@@ -444,9 +444,14 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
                 div().flex_1().min_w(px(0.)).overflow_hidden().child(
                     normal(
                         format!(
-                            "{} · {} 行 · 列：{}",
+                            "{} · {} 行{} · 列：{}",
                             info.file_name,
                             info.rows,
+                            if info.truncated {
+                                "（仅加载前 200 行，流式读取）"
+                            } else {
+                                ""
+                            },
                             info.columns.join(", ")
                         ),
                         10.5,
