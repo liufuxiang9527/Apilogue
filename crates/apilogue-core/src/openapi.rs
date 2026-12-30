@@ -812,6 +812,7 @@ fn build_request(
 
     PostmanRequest {
         name,
+        description: String::new(),
         folder,
         method: method_upper,
         url,

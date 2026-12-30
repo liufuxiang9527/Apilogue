@@ -74,6 +74,8 @@ pub enum PostmanBody {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PostmanRequest {
     pub name: String,
+    /// Item-level description (Markdown, REQ-17 mapping).
+    pub description: String,
     /// Enclosing folder names from outermost to innermost.
     pub folder: Vec<String>,
     pub method: String,
@@ -92,6 +94,7 @@ impl Default for PostmanRequest {
     fn default() -> Self {
         Self {
             name: String::new(),
+            description: String::new(),
             folder: Vec::new(),
             method: "GET".into(),
             url: String::new(),
@@ -147,14 +150,7 @@ pub fn parse_postman_collection(json: &str) -> Result<PostmanCollection, String>
         .filter(|s| !s.is_empty())
         .unwrap_or("Postman 导入")
         .to_string();
-    let description = info
-        .get("description")
-        .and_then(|d| {
-            d.as_str()
-                .or_else(|| d.get("content").and_then(Value::as_str))
-        })
-        .unwrap_or("")
-        .to_string();
+    let description = parse_description_text(info.get("description"));
 
     let mut warnings: Vec<String> = Vec::new();
     if !schema.is_empty()
@@ -225,8 +221,10 @@ fn collect_items(
                 .get("protocolProfileBehavior")
                 .and_then(|p| p.get("followRedirects"))
                 .and_then(Value::as_bool);
+            let item_description = parse_description_text(obj.get("description"));
             match parse_request(
                 &name,
+                &item_description,
                 request_val,
                 folders,
                 inherited,
@@ -267,8 +265,20 @@ fn display_name(name: &str, folders: &[String]) -> String {
     }
 }
 
+/// Postman v2.1 descriptions may be a plain string or `{ "content": "…" }`.
+fn parse_description_text(value: Option<&Value>) -> String {
+    value
+        .and_then(|d| {
+            d.as_str()
+                .or_else(|| d.get("content").and_then(Value::as_str))
+        })
+        .unwrap_or("")
+        .to_string()
+}
+
 fn parse_request(
     name: &str,
+    item_description: &str,
     request: &Value,
     folders: &[String],
     inherited: Option<&PostmanAuth>,
@@ -362,8 +372,15 @@ fn parse_request(
         method
     };
 
+    let description = if item_description.trim().is_empty() {
+        parse_description_text(request.get("description"))
+    } else {
+        item_description.to_string()
+    };
+
     Some(PostmanRequest {
         name,
+        description,
         folder: folders.to_vec(),
         method,
         url,
@@ -872,6 +889,9 @@ fn export_request_item(request: &PostmanRequest) -> Value {
 
     let mut item = serde_json::Map::new();
     item.insert("name".into(), json!(name));
+    if !request.description.trim().is_empty() {
+        item.insert("description".into(), json!(request.description));
+    }
     item.insert("request".into(), Value::Object(req_obj));
     let events = export_events(&request.pre_request_script, &request.test_script);
     if !events.is_empty() {
@@ -1419,6 +1439,7 @@ mod tests {
             requests: vec![
                 PostmanRequest {
                     name: "raw json".into(),
+                    description: "创建用户请求（JSON）".into(),
                     folder: Vec::new(),
                     method: "POST".into(),
                     url: "{{base_url}}/users?x=1".into(),
@@ -1437,6 +1458,7 @@ mod tests {
                 },
                 PostmanRequest {
                     name: "form".into(),
+                    description: String::new(),
                     folder: vec!["folder".into()],
                     method: "POST".into(),
                     url: "https://example.com/form".into(),
@@ -1469,6 +1491,7 @@ mod tests {
                 },
                 PostmanRequest {
                     name: "urlencoded".into(),
+                    description: String::new(),
                     folder: Vec::new(),
                     method: "PUT".into(),
                     url: "https://example.com/encoded".into(),
@@ -1492,6 +1515,7 @@ mod tests {
                 },
                 PostmanRequest {
                     name: "binary".into(),
+                    description: String::new(),
                     folder: Vec::new(),
                     method: "POST".into(),
                     url: "https://example.com/upload".into(),
@@ -1507,6 +1531,7 @@ mod tests {
                 },
                 PostmanRequest {
                     name: "graphql".into(),
+                    description: String::new(),
                     folder: Vec::new(),
                     method: "POST".into(),
                     url: "https://example.com/graphql".into(),
@@ -1532,6 +1557,7 @@ mod tests {
         );
         assert_eq!(root["item"].as_array().unwrap().len(), 5);
         assert_eq!(root["variable"][0]["key"], "base_url");
+        assert_eq!(root["item"][0]["description"], "创建用户请求（JSON）");
 
         let parsed = parse_postman_collection(&text).unwrap();
         assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
@@ -1544,6 +1570,8 @@ mod tests {
 
         let raw = &parsed.requests[0];
         assert_eq!(raw.name, "raw json");
+        assert_eq!(raw.description, "创建用户请求（JSON）");
+        assert_eq!(parsed.requests[1].description, "");
         assert_eq!(raw.url, "{{base_url}}/users?x=1");
         assert_eq!(raw.headers, vec![("Accept".to_string(), "application/json".to_string())]);
         assert_eq!(
@@ -1625,6 +1653,43 @@ mod tests {
         // Explicit `noauth` parses back as "no auth" (inherited-less).
         assert_eq!(parsed.requests[3].auth, None);
         assert_eq!(parsed.requests[4].body, collection.requests[4].body);
+    }
+
+    #[test]
+    fn postman_request_description_accepts_string_and_object_forms() {
+        let source = r#"{
+            "info": { "name": "描述导入", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json" },
+            "item": [
+                {
+                    "name": "字符串描述",
+                    "description": "普通描述文本",
+                    "request": { "method": "GET", "url": "https://example.com/a" }
+                },
+                {
+                    "name": "对象描述",
+                    "description": { "content": "**Markdown** 描述", "type": "text/markdown" },
+                    "request": { "method": "POST", "url": "https://example.com/b" }
+                },
+                {
+                    "name": "请求内描述",
+                    "request": {
+                        "method": "GET",
+                        "url": "https://example.com/c",
+                        "description": "兼容请求对象上的 description"
+                    }
+                }
+            ]
+        }"#;
+        let parsed = parse_postman_collection(source).unwrap();
+        assert_eq!(parsed.requests.len(), 3);
+        assert_eq!(parsed.requests[0].description, "普通描述文本");
+        assert_eq!(parsed.requests[1].description, "**Markdown** 描述");
+        assert_eq!(parsed.requests[2].description, "兼容请求对象上的 description");
+        let exported = export_postman_collection(&parsed);
+        let root: Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(root["item"][1]["description"], "**Markdown** 描述");
+        let reparsed = parse_postman_collection(&exported).unwrap();
+        assert_eq!(reparsed.requests[1].description, "**Markdown** 描述");
     }
 
     #[test]

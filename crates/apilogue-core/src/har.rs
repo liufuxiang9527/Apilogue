@@ -346,6 +346,7 @@ pub fn parse_har_document(text: &str) -> Result<PostmanCollection, String> {
             .collect::<Vec<_>>();
         requests.push(PostmanRequest {
             name,
+            description: String::new(),
             folder,
             method,
             url,

@@ -11516,7 +11516,7 @@ impl ApilogueApp {
                 id,
                 name: display_name,
                 folder_id,
-                description: String::new(),
+                description: r.description.clone(),
                 method,
                 url: r.url.clone(),
                 path_vars: Vec::new(),
@@ -31054,6 +31054,46 @@ mod tests {
     }
 
     #[test]
+    fn postman_request_description_roundtrips_through_collection_export() {
+        use apilogue_storage::{CollectionData, RequestData};
+        let collection = CollectionData {
+            id: "col-desc".into(),
+            name: "描述集合".into(),
+            requests: vec![RequestData {
+                id: "req-desc".into(),
+                name: "带描述请求".into(),
+                description: "## 说明\n- 第一项\n- 第二项".into(),
+                method: "POST".into(),
+                url: "https://api.example.com/users".into(),
+                ..RequestData::default()
+            }],
+            ..CollectionData::default()
+        };
+        let postman = collection_to_postman(&collection);
+        assert_eq!(postman.requests[0].description, "## 说明\n- 第一项\n- 第二项");
+        let json = apilogue_core::export_postman_collection(&postman);
+        let parsed = apilogue_core::parse_postman_collection(&json).unwrap();
+        assert_eq!(parsed.requests[0].description, "## 说明\n- 第一项\n- 第二项");
+        // Requests without a description export no description field.
+        assert!(parsed.requests[0].description.contains("第一项"));
+        let plain = apilogue_storage::CollectionData {
+            id: "col-plain".into(),
+            name: "无描述".into(),
+            requests: vec![RequestData {
+                id: "req-plain".into(),
+                name: "普通".into(),
+                method: "GET".into(),
+                url: "https://api.example.com/plain".into(),
+                ..RequestData::default()
+            }],
+            ..CollectionData::default()
+        };
+        let exported = apilogue_core::export_postman_collection(&collection_to_postman(&plain));
+        let root: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        assert!(root["item"][0].get("description").is_none());
+    }
+
+    #[test]
     fn runner_retries_parse_clamp_and_should_retry_failed_attempts() {
         assert_eq!(parse_runner_retries("0"), 0);
         assert_eq!(parse_runner_retries(" 3 "), 3);
@@ -36752,6 +36792,7 @@ fn request_to_postman(req: &RequestData, folders: &[FolderData]) -> PostmanReque
     };
     PostmanRequest {
         name: req.name.clone(),
+        description: req.description.clone(),
         folder: folder_path_names(folders, req.folder_id.as_deref()),
         method: req.method.clone(),
         url: req.url.clone(),
