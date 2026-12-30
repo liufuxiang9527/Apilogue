@@ -89,6 +89,8 @@ pub fn confirm_modal(
 
     let panel = col()
         .id("confirm-panel")
+        .role(Role::AlertDialog)
+        .aria_label("确认操作")
         .w(px(460.))
         .rounded(px(14.))
         .bg(t.panel)

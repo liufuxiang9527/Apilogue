@@ -75,6 +75,10 @@ pub fn settings_page(
         .child(
             nav_item(&t, Ic::Sun, "外观与语言", active == SettingsTab::Appearance, false)
                 .id("nav-appearance")
+                .role(Role::Tab)
+                .aria_selected(active == SettingsTab::Appearance)
+                .aria_label("外观与语言")
+                .accessibility_id("settings-nav-appearance")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.go(View::Settings(SettingsTab::Appearance), cx)
                 })),
@@ -82,6 +86,10 @@ pub fn settings_page(
         .child(
             nav_item(&t, Ic::Wifi, "代理与网络", active == SettingsTab::Network, false)
                 .id("nav-network")
+                .role(Role::Tab)
+                .aria_selected(active == SettingsTab::Network)
+                .aria_label("代理与网络")
+                .accessibility_id("settings-nav-network")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.go(View::Settings(SettingsTab::Network), cx)
                 })),
@@ -89,6 +97,10 @@ pub fn settings_page(
         .child(
             nav_item(&t, Ic::Command, "快捷键", active == SettingsTab::Shortcuts, false)
                 .id("nav-shortcuts")
+                .role(Role::Tab)
+                .aria_selected(active == SettingsTab::Shortcuts)
+                .aria_label("快捷键")
+                .accessibility_id("settings-nav-shortcuts")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.go(View::Settings(SettingsTab::Shortcuts), cx)
                 })),
@@ -96,6 +108,10 @@ pub fn settings_page(
         .child(
             nav_item(&t, Ic::Terminal, "本地 Mock 服务", active == SettingsTab::Mock, false)
                 .id("nav-mock")
+                .role(Role::Tab)
+                .aria_selected(active == SettingsTab::Mock)
+                .aria_label("本地 Mock 服务")
+                .accessibility_id("settings-nav-mock")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.go(View::Settings(SettingsTab::Mock), cx)
                 })),
@@ -105,6 +121,10 @@ pub fn settings_page(
         .child(
             nav_item(&t, Ic::Cloud, "WebDAV 同步", active == SettingsTab::WebDav, true)
                 .id("nav-webdav")
+                .role(Role::Tab)
+                .aria_selected(active == SettingsTab::WebDav)
+                .aria_label("WebDAV 同步")
+                .accessibility_id("settings-nav-webdav")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.go(View::Settings(SettingsTab::WebDav), cx)
                 })),
@@ -113,6 +133,10 @@ pub fn settings_page(
         .child(
             nav_item(&t, Ic::Database, "数据与备份", active == SettingsTab::Data, false)
                 .id("nav-data")
+                .role(Role::Tab)
+                .aria_selected(active == SettingsTab::Data)
+                .aria_label("数据与备份")
+                .accessibility_id("settings-nav-data")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.go(View::Settings(SettingsTab::Data), cx)
                 })),
@@ -122,6 +146,10 @@ pub fn settings_page(
         .child(
             nav_item(&t, Ic::Info, "关于 Apilogue", active == SettingsTab::About, false)
                 .id("nav-about")
+                .role(Role::Tab)
+                .aria_selected(active == SettingsTab::About)
+                .aria_label("关于 Apilogue")
+                .accessibility_id("settings-nav-about")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.go(View::Settings(SettingsTab::About), cx)
                 })),

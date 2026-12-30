@@ -113,6 +113,9 @@ pub fn search_modal(
             list = list.child(
                 row()
                     .id(SharedString::from(format!("search-hit-{idx}")))
+                    .role(Role::ListItem)
+                    .aria_selected(is_selected)
+                    .aria_label(format!("{} — {}", hit.title, hit.subtitle))
                     .h(px(46.))
                     .px(px(12.))
                     .gap(px(10.))

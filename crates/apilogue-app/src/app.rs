@@ -2279,6 +2279,44 @@ pub fn apply_tab_indent(
     (next, new_start..new_end)
 }
 
+/// UX-14: accessible label for inline collection-tree icon buttons derived
+/// from their stable element id prefix.
+pub fn tree_button_a11y_label(id: &str) -> &'static str {
+    if id.starts_with("col-scripts-") {
+        "集合配置"
+    } else if id.starts_with("col-add-folder-") {
+        "在集合中新建文件夹"
+    } else if id.starts_with("col-add-") {
+        "在集合中新建请求"
+    } else if id.starts_with("col-rename-") {
+        "重命名集合"
+    } else if id.starts_with("col-del-") {
+        "删除集合"
+    } else if id.starts_with("folder-scripts-") {
+        "文件夹配置"
+    } else if id.starts_with("folder-add-sub-") {
+        "新建子文件夹"
+    } else if id.starts_with("folder-add-") {
+        "在文件夹中新建请求"
+    } else if id.starts_with("folder-rename-") {
+        "重命名文件夹"
+    } else if id.starts_with("folder-del-") {
+        "删除文件夹"
+    } else if id.starts_with("req-copy-") {
+        "复制请求"
+    } else if id.starts_with("req-rename-") {
+        "重命名请求"
+    } else if id.starts_with("req-del-") {
+        "删除请求"
+    } else if id.starts_with("hist-save-") {
+        "将历史另存为请求"
+    } else if id.starts_with("hist-del-") {
+        "删除历史记录"
+    } else {
+        "操作"
+    }
+}
+
 /// Destructive action waiting for confirmation in the shared confirm dialog
 /// (UX-11).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24833,6 +24871,9 @@ impl ApilogueApp {
             .fold(row().gap(px(4.)), |row_el, part| row_el.child(kbd(&t, part)));
         let search = row()
             .id("tb-search")
+            .role(Role::Button)
+            .aria_label("全局搜索与命令面板")
+            .aria_keyshortcuts(crate::shortcuts::shortcut_label("K"))
             .cursor_pointer()
             .hover(move |s| s.border_color(t.accent_line))
             .on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx)))
@@ -24881,6 +24922,8 @@ impl ApilogueApp {
             .child(
                 div()
                     .id("tb-websocket")
+                    .role(Role::Button)
+                    .aria_label("WebSocket 调试")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.go(View::Main(MainScreen::WebSocket), cx)
                     }))
@@ -24895,6 +24938,8 @@ impl ApilogueApp {
             .child(
                 div()
                     .id("tb-sse")
+                    .role(Role::Button)
+                    .aria_label("SSE 事件流调试")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.go(View::Main(MainScreen::Sse), cx)
                     }))
@@ -25171,6 +25216,8 @@ impl ApilogueApp {
 
         let version = div()
             .id("status-version")
+            .role(Role::Button)
+            .aria_label("检查更新")
             .cursor_pointer()
             .rounded(px(4.))
             .px(px(4.))
@@ -30613,7 +30660,7 @@ mod tests {
         parse_runner_max_duration_ms, parse_runner_max_failures, parse_runner_concurrency,
         parse_runner_webhook_url, build_runner_completion_payload,
         auto_body_mode_for_response, normalize_response_font_family, BodyMode,
-        RUNNER_MAX_CONCURRENCY, runner_job_delay_ms,
+        tree_button_a11y_label, RUNNER_MAX_CONCURRENCY, runner_job_delay_ms,
         runner_stop_limit_reason, runner_should_retry,
         postman_auth_to_auth_data, postman_collection_file_name, postman_environment_file_name,
         request_in, request_matches_filter, response_match_ranges, response_search_analysis,
@@ -31235,6 +31282,26 @@ mod tests {
         assert_eq!(parse_runner_concurrency("3"), 3);
         assert_eq!(parse_runner_concurrency(" 20 "), 20);
         assert_eq!(parse_runner_concurrency("99"), 20);
+    }
+
+    #[test]
+    fn ux14_tree_button_labels_cover_collection_folder_and_request_actions() {
+        assert_eq!(tree_button_a11y_label("col-scripts-c1"), "集合配置");
+        assert_eq!(tree_button_a11y_label("col-add-c1"), "在集合中新建请求");
+        assert_eq!(tree_button_a11y_label("col-add-folder-c1"), "在集合中新建文件夹");
+        assert_eq!(tree_button_a11y_label("col-rename-c1"), "重命名集合");
+        assert_eq!(tree_button_a11y_label("col-del-c1"), "删除集合");
+        assert_eq!(tree_button_a11y_label("folder-scripts-f1"), "文件夹配置");
+        assert_eq!(tree_button_a11y_label("folder-add-sub-f1"), "新建子文件夹");
+        assert_eq!(tree_button_a11y_label("folder-add-f1"), "在文件夹中新建请求");
+        assert_eq!(tree_button_a11y_label("folder-rename-f1"), "重命名文件夹");
+        assert_eq!(tree_button_a11y_label("folder-del-f1"), "删除文件夹");
+        assert_eq!(tree_button_a11y_label("req-copy-r1"), "复制请求");
+        assert_eq!(tree_button_a11y_label("req-rename-r1"), "重命名请求");
+        assert_eq!(tree_button_a11y_label("req-del-r1"), "删除请求");
+        assert_eq!(tree_button_a11y_label("hist-save-0"), "将历史另存为请求");
+        assert_eq!(tree_button_a11y_label("hist-del-0"), "删除历史记录");
+        assert_eq!(tree_button_a11y_label("unknown-id"), "操作");
     }
 
     #[test]

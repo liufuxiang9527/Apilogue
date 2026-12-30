@@ -707,6 +707,9 @@ fn tab(
     };
     let mut main = row()
         .id(open_key)
+        .role(Role::Tab)
+        .aria_selected(active)
+        .aria_label(format!("请求标签 {}，{}", entry.method, entry.name))
         .h_full()
         .pl(px(14.))
         .pr(px(7.))
@@ -747,6 +750,8 @@ fn tab(
         .child(
             div()
                 .id(close_key)
+                .role(Role::Button)
+                .aria_label(format!("关闭标签 {}", entry.name))
                 .h_full()
                 .pl(px(2.))
                 .pr(px(10.))
@@ -815,6 +820,10 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
         .child(
             seg_btn(Ic::Layers, "集合", collections_active)
                 .id("seg-collections")
+                .role(Role::Tab)
+                .aria_selected(collections_active)
+                .aria_label("集合")
+                .accessibility_id("sidebar-tab-collections")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.set_sidebar_tab(SidebarTab::Collections, cx);
                 })),
@@ -822,6 +831,10 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
         .child(
             seg_btn(Ic::Globe, "环境", false)
                 .id("seg-env")
+                .role(Role::Tab)
+                .aria_selected(false)
+                .aria_label("环境")
+                .accessibility_id("sidebar-tab-environment")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.go(View::Main(MainScreen::Environment), cx)
                 })),
@@ -829,6 +842,10 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
         .child(
             seg_btn(Ic::History, "历史", history_active)
                 .id("seg-history")
+                .role(Role::Tab)
+                .aria_selected(history_active)
+                .aria_label("历史")
+                .accessibility_id("sidebar-tab-history")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.set_sidebar_tab(SidebarTab::History, cx);
                 })),
@@ -1355,8 +1372,11 @@ fn tree_btn(
     color: Rgba,
     handler: impl Fn(&mut ApilogueApp, &mut Window, &mut Context<ApilogueApp>) + 'static,
 ) -> AnyElement {
+    let a11y_label = crate::app::tree_button_a11y_label(id.as_ref());
     div()
         .id(id)
+        .role(Role::Button)
+        .aria_label(a11y_label)
         .flex_none()
         .size(px(22.))
         .rounded(px(5.))
@@ -1422,6 +1442,13 @@ fn collection_group(
         let toggle_cid = cid.clone();
         base_main
             .id(SharedString::from(format!("col-toggle-{}", cid)))
+            .role(Role::TreeItem)
+            .aria_expanded(!collapsed)
+            .aria_label(format!(
+                "集合 {}，{} 个请求",
+                collection.name,
+                collection.requests.len()
+            ))
             .on_click(
                 cx.listener(move |this, _, _, cx| this.toggle_collection(&toggle_cid, cx)),
             )
@@ -1581,6 +1608,9 @@ fn folder_node(
         let drag_t = *t;
         base_main
             .id(SharedString::from(format!("folder-toggle-{}", fid)))
+            .role(Role::TreeItem)
+            .aria_expanded(!collapsed)
+            .aria_label(format!("文件夹 {}", folder.name))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_folder(&toggle_fid, cx)))
             .on_drag(
@@ -1854,6 +1884,9 @@ fn request_leaf(
         let drag_t = *t;
         let mut open_el = base_main
             .id(SharedString::from(format!("req-open-{}-{}-{}", req.id, ci, ri)))
+            .role(Role::TreeItem)
+            .aria_selected(active)
+            .aria_label(format!("请求 {} {}", req.method, req.name))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_request(open_id.clone(), window, cx)
@@ -2280,6 +2313,8 @@ fn request_panel(
                 .child(
                     row()
                         .id("req-undo")
+                        .role(Role::Button)
+                        .aria_label("撤销")
                         .h(px(24.))
                         .w(px(26.))
                         .items_center()
@@ -2305,6 +2340,8 @@ fn request_panel(
                 .child(
                     row()
                         .id("req-redo")
+                        .role(Role::Button)
+                        .aria_label("重做")
                         .h(px(24.))
                         .w(px(26.))
                         .items_center()
@@ -2330,6 +2367,8 @@ fn request_panel(
                 .child(
                     row()
                         .id("req-format-body")
+                        .role(Role::Button)
+                        .aria_label("格式化请求体")
                         .h(px(24.))
                         .px(px(8.))
                         .gap(px(5.))
@@ -2348,6 +2387,8 @@ fn request_panel(
                 .child(
                     row()
                         .id("req-minify-body")
+                        .role(Role::Button)
+                        .aria_label("压缩 JSON 请求体")
                         .h(px(24.))
                         .px(px(8.))
                         .gap(px(5.))
@@ -2366,6 +2407,8 @@ fn request_panel(
                 .child(
                     row()
                         .id("req-preview-final")
+                        .role(Role::Button)
+                        .aria_label("查看最终请求预览")
                         .h(px(24.))
                         .px(px(8.))
                         .gap(px(5.))
@@ -2382,6 +2425,8 @@ fn request_panel(
                 .child(
                     row()
                         .id("req-copy-curl")
+                        .role(Role::Button)
+                        .aria_label("复制为 cURL")
                         .h(px(24.))
                         .px(px(8.))
                         .gap(px(5.))
@@ -2406,6 +2451,8 @@ fn request_panel(
                 .child(
                     row()
                         .id("req-code-snippets")
+                        .role(Role::Button)
+                        .aria_label("生成代码片段")
                         .h(px(24.))
                         .px(px(8.))
                         .gap(px(5.))
@@ -2422,6 +2469,8 @@ fn request_panel(
                 .child(
                     div()
                         .id("req-save")
+                        .role(Role::Button)
+                        .aria_label("保存当前请求")
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| this.save_active_request(cx)))
                         .child(icon_btn(Ic::Save, t.text_muted, 13., 24., t.panel_2)),
@@ -2517,6 +2566,9 @@ fn req_tab_btn(
         );
     }
     el.id(request_tab_id(tab))
+        .role(Role::Tab)
+        .aria_selected(active)
+        .aria_label(label)
         .on_click(cx.listener(move |this, _, _, cx| {
             this.request_tab = tab;
             cx.notify();
@@ -5243,6 +5295,8 @@ fn drag_out_response_text(app: &ApilogueApp, t: &Tokens) -> AnyElement {
     let tip_t = t;
     div()
         .id("res-drag-text")
+        .role(Role::Button)
+        .aria_label("拖出响应文本")
         .rounded(px(7.))
         .cursor_pointer()
         .tooltip(move |_, cx| {
@@ -5276,6 +5330,8 @@ fn response_actions(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
         .child(
             div()
                 .id("response-layout-toggle")
+                .role(Role::Button)
+                .aria_label(if vertical { "切换为左右分栏" } else { "切换为上下分栏" })
                 .rounded(px(7.))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_response_layout(cx)))
@@ -5290,6 +5346,8 @@ fn response_actions(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
         .child(
             div()
                 .id("res-copy")
+                .role(Role::Button)
+                .aria_label("复制响应体")
                 .rounded(px(7.))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| this.copy_response(cx)))
@@ -5298,6 +5356,8 @@ fn response_actions(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
         .child(
             div()
                 .id("res-save")
+                .role(Role::Button)
+                .aria_label("保存响应体到文件")
                 .rounded(px(7.))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, window, cx| this.save_response_file(window, cx)))
@@ -5307,6 +5367,8 @@ fn response_actions(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
         .child(
             div()
                 .id("res-snapshot")
+                .role(Role::Button)
+                .aria_label("保存请求与响应快照")
                 .rounded(px(7.))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| this.save_response_snapshot(cx)))
@@ -5325,6 +5387,8 @@ fn response_actions(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
         .child(
             div()
                 .id("res-snapshots")
+                .role(Role::Button)
+                .aria_label("打开快照列表")
                 .rounded(px(7.))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| this.open_snapshots(cx)))
@@ -5343,6 +5407,8 @@ fn response_actions(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
         .child(
             div()
                 .id("res-example-save")
+                .role(Role::Button)
+                .aria_label("保存为响应示例")
                 .rounded(px(7.))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| this.save_response_example(cx)))
@@ -5361,6 +5427,8 @@ fn response_actions(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
         .child(
             div()
                 .id("res-examples-open")
+                .role(Role::Button)
+                .aria_label("打开响应示例列表")
                 .rounded(px(7.))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, window, cx| this.open_examples(window, cx)))
@@ -5379,6 +5447,8 @@ fn response_actions(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
         .child(
             div()
                 .id("res-compare")
+                .role(Role::Button)
+                .aria_label("响应对比")
                 .rounded(px(7.))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| this.open_compare(cx)))
@@ -5834,6 +5904,9 @@ fn res_tab_btn(
     let active = app.response_tab == tab;
     res_tab_dyn(t, label, badge, active)
         .id(res_tab_id(tab))
+        .role(Role::Tab)
+        .aria_selected(active)
+        .aria_label(label)
         .on_click(cx.listener(move |this, _, _, cx| {
             this.response_tab = tab;
             cx.notify();
@@ -5856,6 +5929,9 @@ fn body_mode_btn(
     };
     let el = row()
         .id(id)
+        .role(Role::Button)
+        .aria_label(format!("响应视图 {label}"))
+        .aria_selected(active)
         .h(px(22.))
         .px(px(9.))
         .rounded(px(5.))
@@ -6046,6 +6122,8 @@ fn response_tools(
         .child(
             div()
                 .id("response-view-settings")
+                .role(Role::Button)
+                .aria_label("响应视图设置")
                 .rounded(px(7.))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_response_view_panel(cx)))
@@ -6170,6 +6248,9 @@ fn headers_view_btn(
     };
     let el = row()
         .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .aria_selected(active)
         .h(px(22.))
         .px(px(9.))
         .rounded(px(5.))
@@ -9313,6 +9394,8 @@ pub fn request_preview_modal(
 
     let panel = col()
         .id("req-preview-panel")
+        .role(Role::Dialog)
+        .aria_label("最终请求预览")
         .w(px(760.))
         .max_h(px(720.))
         .rounded(px(14.))

@@ -62,14 +62,26 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
         .child(
             seg_btn(Ic::Layers, "集合", false)
                 .id("env-seg-collections")
+                .role(Role::Tab)
+                .aria_selected(false)
+                .aria_label("集合")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.go(View::Main(MainScreen::Workspace), cx)
                 })),
         )
-        .child(seg_btn(Ic::Globe, "环境", true))
+        .child(
+            seg_btn(Ic::Globe, "环境", true)
+                .id("env-seg-current")
+                .role(Role::Tab)
+                .aria_selected(true)
+                .aria_label("环境"),
+        )
         .child(
             seg_btn(Ic::History, "历史", false)
                 .id("env-seg-history")
+                .role(Role::Tab)
+                .aria_selected(false)
+                .aria_label("历史")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.sidebar_tab = SidebarTab::History;
                     this.go(View::Main(MainScreen::Workspace), cx)
@@ -149,6 +161,9 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
             let id_click = env_id.clone();
             base_main
                 .id(("env-row", idx))
+                .role(Role::Tab)
+                .aria_selected(active)
+                .aria_label(format!("环境 {}", env.name))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.switch_environment(id_click.clone(), window, cx);
@@ -280,6 +295,9 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
         .child(
             global_row
                 .id("global-vars-row")
+                .role(Role::Tab)
+                .aria_selected(app.viewing_global)
+                .aria_label("全局变量")
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.switch_to_globals(window, cx);
                 })),
