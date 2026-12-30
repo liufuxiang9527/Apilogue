@@ -444,6 +444,23 @@ impl NetworkSettingsData {
 }
 
 /// M16 online update preferences (UPD-01 / UPD-02 / UPD-03 / UPD-11).
+/// UPD-15: maximum number of persisted update log entries (newest first).
+pub const UPDATE_LOG_MAX: usize = 50;
+
+/// UPD-15: one update check / download / verify / install / rollback log entry.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct UpdateLogEntry {
+    pub timestamp_ms: u64,
+    /// `check` / `download` / `install` / `skip` / `rollback`.
+    pub kind: String,
+    /// `info` / `warn` / `error`.
+    pub level: String,
+    /// Related SemVer (empty when not version-specific).
+    pub version: String,
+    pub message: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct UpdateSettingsData {
@@ -459,6 +476,10 @@ pub struct UpdateSettingsData {
     pub skipped_version: String,
     /// Unix ms timestamp of the last automatic check attempt.
     pub last_check_ms: u64,
+    /// UPD-15: recent check / download / verify / install / rollback events
+    /// (newest first, truncated to [`UPDATE_LOG_MAX`], local only).
+    #[serde(default)]
+    pub log: Vec<UpdateLogEntry>,
 }
 
 impl Default for UpdateSettingsData {
@@ -470,12 +491,16 @@ impl Default for UpdateSettingsData {
             mirror_url: String::new(),
             skipped_version: String::new(),
             last_check_ms: 0,
+            log: Vec::new(),
         }
     }
 }
 
 impl UpdateSettingsData {
-    pub fn normalized(self) -> Self {
+    pub fn normalized(mut self) -> Self {
+        if self.log.len() > UPDATE_LOG_MAX {
+            self.log.truncate(UPDATE_LOG_MAX);
+        }
         Self {
             auto_check: self.auto_check,
             interval_minutes: self.interval_minutes.clamp(30, 10_080),
@@ -483,6 +508,7 @@ impl UpdateSettingsData {
             mirror_url: self.mirror_url.trim().to_string(),
             skipped_version: self.skipped_version.trim().trim_start_matches(['v', 'V']).to_string(),
             last_check_ms: self.last_check_ms,
+            log: self.log,
         }
     }
 }
@@ -2325,6 +2351,26 @@ mod tests {
         assert_eq!(UpdateSettingsData { interval_minutes: 1, ..Default::default() }.normalized().interval_minutes, 30);
         assert_eq!(UpdateSettingsData { interval_minutes: 99999, ..Default::default() }.normalized().interval_minutes, 10_080);
         assert_eq!(UpdateSettingsData { skipped_version: " v0.7.0 ".into(), ..Default::default() }.normalized().skipped_version, "0.7.0");
+        assert!(UpdateSettingsData::default().log.is_empty());
+        let many_logs = UpdateSettingsData {
+            log: (0..(UPDATE_LOG_MAX + 7))
+                .map(|i| UpdateLogEntry {
+                    timestamp_ms: i as u64,
+                    kind: "check".into(),
+                    level: "info".into(),
+                    version: String::new(),
+                    message: format!("log-{i}"),
+                })
+                .collect(),
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(many_logs.log.len(), UPDATE_LOG_MAX);
+        assert_eq!(many_logs.log[0].message, "log-0");
+        // Legacy state without the log field still loads.
+        let legacy_update: UpdateSettingsData =
+            serde_json::from_str(r#"{"auto_check":false,"interval_minutes":60}"#).unwrap();
+        assert!(legacy_update.log.is_empty());
         let ws_default = WebSocketSettingsData::default();
         assert_eq!(ws_default.ping_interval_ms, 30_000);
         assert_eq!(ws_default.max_message_bytes, 1024 * 1024);
@@ -2370,6 +2416,13 @@ mod tests {
             mirror_url: "https://mirror.example/app/".into(),
             skipped_version: "0.7.0".into(),
             last_check_ms: 1_700_000_000_000,
+            log: vec![UpdateLogEntry {
+                timestamp_ms: 1_700_000_000_123,
+                kind: "check".into(),
+                level: "info".into(),
+                version: "0.7.0".into(),
+                message: "发现新版本 v0.7.0".into(),
+            }],
         };
         state.history_redact_sensitive = false;
         state

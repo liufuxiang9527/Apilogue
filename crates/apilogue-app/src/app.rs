@@ -24,10 +24,10 @@ use apilogue_storage::{
     PathVarData, RequestData, RequestDraftData, ResponseExampleData, ResponseLayout,
     ResponseSnapshotData, ResponseViewData, RunnerConfigData, SnapshotResponseData, TrashEntry,
     SseSavedRequestData, SseSettingsData, SyncAuditEntry, SyncAuditFileOp, TrashKind,
-    UpdateSettingsData, VariableData,
+    UpdateLogEntry, UpdateSettingsData, VariableData,
     WebDavData, WebSocketSavedRequestData, WebSocketSettingsData, WorkspaceLayoutData,
     MAX_COOKIES, MAX_HISTORY,
-    MAX_RESPONSE_EXAMPLES, MAX_SNAPSHOTS, MAX_TRASH, SYNC_AUDIT_MAX,
+    MAX_RESPONSE_EXAMPLES, MAX_SNAPSHOTS, MAX_TRASH, SYNC_AUDIT_MAX, UPDATE_LOG_MAX,
 };
 use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -2302,6 +2302,9 @@ pub struct ApilogueApp {
     pub update_mirror_input: Entity<InputState>,
     pub update_last_check_ms: u64,
     pub update_skipped_version: String,
+    /// UPD-15: recent update check / download / verify / install / rollback log
+    /// (newest first, persisted in state.json.update.log, local only).
+    pub update_log: Vec<UpdateLogEntry>,
     /// Session-only update check / download state.
     pub update_phase: UpdatePhase,
     pub update_feedback: Option<(bool, String)>,
@@ -4439,6 +4442,7 @@ impl ApilogueApp {
             update_mirror_input,
             update_last_check_ms: saved_update.last_check_ms,
             update_skipped_version: saved_update.skipped_version.clone(),
+            update_log: saved_update.log.clone(),
             update_phase: UpdatePhase::Idle,
             update_feedback: None,
             update_check_generation: 0,
@@ -19707,8 +19711,54 @@ impl ApilogueApp {
                 .to_string(),
             skipped_version: self.update_skipped_version.clone(),
             last_check_ms: self.update_last_check_ms,
+            log: self.update_log.clone(),
         }
         .normalized()
+    }
+
+    /// UPD-15: append a redacted update lifecycle log entry (kept newest first,
+    /// truncated to 50), mirror it to the DATA-07 diagnostic log and persist
+    /// only the `update` / `update_channel` fields of state.json.
+    fn record_update_log(
+        &mut self,
+        kind: &str,
+        level: &str,
+        version: &str,
+        message: impl Into<String>,
+        cx: &App,
+    ) {
+        let message = crate::diag_log::redact_diag_text(&message.into());
+        self.update_log.insert(
+            0,
+            UpdateLogEntry {
+                timestamp_ms: now_unix_ms() as u64,
+                kind: kind.to_string(),
+                level: level.to_string(),
+                version: version.trim().trim_start_matches(['v', 'V']).to_string(),
+                message: message.clone(),
+            },
+        );
+        if self.update_log.len() > UPDATE_LOG_MAX {
+            self.update_log.truncate(UPDATE_LOG_MAX);
+        }
+        let diag_level = match level {
+            "error" => DiagLevel::Error,
+            "warn" => DiagLevel::Warn,
+            _ => DiagLevel::Info,
+        };
+        log_diag(
+            diag_level,
+            "update",
+            format!(
+                "[{kind}{}] {message}",
+                if version.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" v{}", version.trim().trim_start_matches(['v', 'V']))
+                }
+            ),
+        );
+        self.persist_update_fields(cx);
     }
 
     /// Persist only the update settings (UPD-15) without touching the request
@@ -19755,6 +19805,7 @@ impl ApilogueApp {
             self.update_phase = UpdatePhase::Idle;
         }
         self.persist_update_fields(cx);
+        self.record_update_log("skip", "info", "", "已清除跳过版本，下次检查会重新提示", cx);
         self.push_toast(ToastTone::Info, "已清除跳过版本，下次检查会重新提示", cx);
         cx.notify();
     }
@@ -19854,6 +19905,17 @@ impl ApilogueApp {
         let skipped = self.update_skipped_version.clone();
         self.update_phase = UpdatePhase::Checking;
         self.update_feedback = None;
+        self.record_update_log(
+            "check",
+            "info",
+            "",
+            format!(
+                "开始检查更新（{} · 通道 {}）",
+                if manual { "手动" } else { "自动" },
+                self.update_channel.id()
+            ),
+            cx,
+        );
         if manual {
             self.show_update = true;
             self.push_toast(
@@ -19878,6 +19940,13 @@ impl ApilogueApp {
                 match result {
                     Ok(apilogue_update::CheckResult::Available { manifest }) => {
                         let version = manifest.version.clone();
+                        this.record_update_log(
+                            "check",
+                            "info",
+                            &version,
+                            format!("发现新版本 v{version}"),
+                            cx,
+                        );
                         this.update_phase = UpdatePhase::Available {
                             manifest,
                             skipped: false,
@@ -19893,6 +19962,20 @@ impl ApilogueApp {
                     }
                     Ok(apilogue_update::CheckResult::Skipped { manifest }) => {
                         let version = manifest.version.clone();
+                        this.record_update_log(
+                            "check",
+                            "info",
+                            &version,
+                            format!(
+                                "v{version} 已在跳过列表（{}）",
+                                if manual {
+                                    "手动检查仍显示"
+                                } else {
+                                    "自动检查不提示"
+                                }
+                            ),
+                            cx,
+                        );
                         if manual {
                             this.update_phase = UpdatePhase::Available {
                                 manifest,
@@ -19912,9 +19995,18 @@ impl ApilogueApp {
                         }
                     }
                     Ok(apilogue_update::CheckResult::UpToDate { current, latest }) => {
+                        let current = current.clone();
+                        let latest = latest.clone();
+                        this.record_update_log(
+                            "check",
+                            "info",
+                            &current,
+                            format!("当前已是最新版本 v{current}（最新 v{latest}）"),
+                            cx,
+                        );
                         this.update_phase = UpdatePhase::UpToDate {
                             current: current.clone(),
-                            latest: latest.clone(),
+                            latest,
                         };
                         this.update_feedback =
                             Some((true, format!("当前已是最新版本 v{current}")));
@@ -19929,6 +20021,13 @@ impl ApilogueApp {
                     }
                     Err(err) => {
                         let message = err.to_string();
+                        this.record_update_log(
+                            "check",
+                            "error",
+                            "",
+                            format!("检查更新失败：{message}"),
+                            cx,
+                        );
                         this.update_phase = UpdatePhase::Error {
                             message: message.clone(),
                             manifest: None,
@@ -19992,6 +20091,13 @@ impl ApilogueApp {
             Ok(url) => url,
             Err(err) => {
                 let message = err.to_string();
+                self.record_update_log(
+                    "download",
+                    "error",
+                    &manifest.version,
+                    format!("无法开始下载：{message}"),
+                    cx,
+                );
                 self.update_phase = UpdatePhase::Error {
                     message: message.clone(),
                     manifest: Some(manifest),
@@ -20008,6 +20114,13 @@ impl ApilogueApp {
         };
         if let Err(err) = apilogue_update::validate_update_url(&download_url) {
             let message = err.to_string();
+            self.record_update_log(
+                "download",
+                "error",
+                &manifest.version,
+                format!("无法开始下载（下载地址无效）：{message}"),
+                cx,
+            );
             self.update_phase = UpdatePhase::Error {
                 message: message.clone(),
                 manifest: Some(manifest),
@@ -20042,6 +20155,20 @@ impl ApilogueApp {
         };
         self.update_feedback = None;
         self.show_update = true;
+        self.record_update_log(
+            "download",
+            "info",
+            &manifest.version,
+            format!(
+                "开始下载更新包 v{}（{} 字节）→ {}",
+                manifest.version,
+                manifest.size,
+                dest.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            ),
+            cx,
+        );
         cx.notify();
 
         let url_bg = download_url.clone();
@@ -20127,8 +20254,20 @@ impl ApilogueApp {
                     return;
                 }
                 this.update_download_control = None;
+                let version = manifest_res.version.clone();
                 match result {
                     Ok(done) => {
+                        this.record_update_log(
+                            "download",
+                            "info",
+                            &version,
+                            format!(
+                                "下载完成并通过 SHA-256 与 Ed25519 校验 · {} 字节 · {}",
+                                done.bytes,
+                                done.path.display()
+                            ),
+                            cx,
+                        );
                         this.update_phase = UpdatePhase::Downloaded {
                             manifest: manifest_res.clone(),
                             path: done.path.clone(),
@@ -20149,6 +20288,13 @@ impl ApilogueApp {
                         );
                     }
                     Err(apilogue_update::UpdateError::Cancelled) => {
+                        this.record_update_log(
+                            "rollback",
+                            "warn",
+                            &version,
+                            "已取消下载，回滚清理临时 .part 文件",
+                            cx,
+                        );
                         this.update_phase = UpdatePhase::Available {
                             manifest: manifest_res,
                             skipped: false,
@@ -20158,6 +20304,27 @@ impl ApilogueApp {
                     }
                     Err(err) => {
                         let message = err.to_string();
+                        let verify_failed = message.contains("校验")
+                            || message.contains("签名")
+                            || message.contains("SHA-256")
+                            || message.contains("Ed25519");
+                        if verify_failed {
+                            this.record_update_log(
+                                "rollback",
+                                "error",
+                                &version,
+                                format!("校验失败并回滚清理临时文件：{message}"),
+                                cx,
+                            );
+                        } else {
+                            this.record_update_log(
+                                "download",
+                                "error",
+                                &version,
+                                format!("下载失败：{message}"),
+                                cx,
+                            );
+                        }
                         this.update_phase = UpdatePhase::Error {
                             message: message.clone(),
                             manifest: Some(manifest_res),
@@ -20180,6 +20347,19 @@ impl ApilogueApp {
         if let Some(control) = &self.update_download_control {
             control.cancel.store(true, Ordering::Relaxed);
             self.update_feedback = Some((false, "正在取消下载并清理临时文件…".into()));
+            if let Some(version) = self
+                .update_phase
+                .manifest()
+                .map(|manifest| manifest.version.clone())
+            {
+                self.record_update_log(
+                    "download",
+                    "info",
+                    &version,
+                    "已请求取消下载（将清理临时文件）",
+                    cx,
+                );
+            }
             cx.notify();
         }
     }
@@ -20197,6 +20377,14 @@ impl ApilogueApp {
         }
         self.show_update = false;
         self.persist_update_fields(cx);
+        let version = self.update_skipped_version.clone();
+        self.record_update_log(
+            "skip",
+            "info",
+            &version,
+            format!("已跳过 v{version}，后续版本仍会提醒"),
+            cx,
+        );
         self.push_toast(
             ToastTone::Info,
             format!("已跳过 v{}，后续版本仍会提醒", self.update_skipped_version),
@@ -20221,11 +20409,23 @@ impl ApilogueApp {
     }
 
     pub fn run_downloaded_update(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.downloaded_update_path() else {
+        let Some((version, path)) = (match &self.update_phase {
+            UpdatePhase::Downloaded { manifest, path, .. } => {
+                Some((manifest.version.clone(), path.clone()))
+            }
+            _ => None,
+        }) else {
             return;
         };
         match launch_installer_file(&path) {
             Ok(()) => {
+                self.record_update_log(
+                    "install",
+                    "info",
+                    &version,
+                    format!("已启动更新安装包：{}", path.display()),
+                    cx,
+                );
                 self.push_toast(
                     ToastTone::Info,
                     "已启动下载的安装包；安装完成后请重启 Apilogue（会话与草稿会自动恢复）",
@@ -20233,6 +20433,13 @@ impl ApilogueApp {
                 );
             }
             Err(err) => {
+                self.record_update_log(
+                    "install",
+                    "error",
+                    &version,
+                    format!("无法启动更新安装包：{err}"),
+                    cx,
+                );
                 self.push_toast(ToastTone::Error, format!("无法启动更新包：{err}"), cx);
             }
         }
@@ -26554,6 +26761,7 @@ pub fn build_diagnostics_package(
         "log_file": diag_log::diag_log_path(data_dir).display().to_string(),
         "crash_log": crash_log.map(diag_log::redact_diag_text),
         "logs": logs,
+        "update_log": &state.update.log,
         "state_summary": {
             "collections": state.collections.len(),
             "requests": requests,
@@ -27778,6 +27986,13 @@ mod tests {
         state.theme = "warm".into();
         state.ui_scale = 125;
         state.update_channel = "beta".into();
+        state.update.log = vec![apilogue_storage::UpdateLogEntry {
+            timestamp_ms: 123,
+            kind: "check".into(),
+            level: "info".into(),
+            version: "0.7.0".into(),
+            message: "发现新版本 v0.7.0".into(),
+        }];
         state.collections = vec![apilogue_storage::CollectionData {
             id: "col-diag".into(),
             name: "Diag".into(),
@@ -27811,6 +28026,9 @@ mod tests {
         assert_eq!(parsed["logs"].as_array().unwrap().len(), 2);
         assert_eq!(parsed["logs"][0]["level"], "info");
         assert_eq!(parsed["logs"][1]["level"], "warn");
+        assert_eq!(parsed["update_log"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["update_log"][0]["kind"], "check");
+        assert_eq!(parsed["update_log"][0]["version"], "0.7.0");
         assert!(parsed["logs"][1]["message"]
             .as_str()
             .unwrap()

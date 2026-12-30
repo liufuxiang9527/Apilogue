@@ -436,6 +436,113 @@ fn update_channel_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueA
         .into_any_element()
 }
 
+fn update_log_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
+    let t = *t;
+    let mut list = col().gap(px(6.));
+    if app.update_log.is_empty() {
+        list = list.child(paragraph(
+            "暂无更新日志；检查、下载、校验、安装、跳过与回滚清理事件会记录在此（最近 50 条，仅本机保存）。",
+            11.,
+            t.text_faint,
+        ));
+    } else {
+        for entry in app.update_log.iter().take(12) {
+            let (kind_label, kind_color, kind_bg) = match entry.kind.as_str() {
+                "check" => ("检查", t.text_2, t.panel_2),
+                "download" => ("下载", t.accent_text, t.accent_soft),
+                "install" => ("安装", t.ok_text, t.ok_soft),
+                "skip" => ("跳过", t.warn_text, t.warn_soft),
+                "rollback" => ("回滚", t.warn_text, t.warn_soft),
+                _ => ("事件", t.text_2, t.panel_2),
+            };
+            let (_, time_color) = if entry.level == "error" {
+                (entry.level.as_str(), t.danger_text)
+            } else if entry.level == "warn" {
+                (entry.level.as_str(), t.warn_text)
+            } else {
+                (entry.level.as_str(), t.text_faint)
+            };
+            let stamp = format_backup_stamp(entry.timestamp_ms);
+            let time_label = if stamp.len() == 15 {
+                format!("{}:{}:{}", &stamp[9..11], &stamp[11..13], &stamp[13..15])
+            } else {
+                stamp
+            };
+            let mut meta = row().items_center().gap(px(6.)).child(tag(
+                &t,
+                kind_color,
+                kind_bg,
+                kind_label,
+            ));
+            if !entry.version.is_empty() {
+                meta = meta.child(mono(
+                    format!("v{}", entry.version),
+                    10.,
+                    t.text_muted,
+                    FontWeight::NORMAL,
+                ));
+            }
+            list = list.child(
+                row()
+                    .items_start()
+                    .gap(px(9.))
+                    .child(
+                        mono(
+                            time_label,
+                            10.,
+                            time_color,
+                            FontWeight::NORMAL,
+                        ),
+                    )
+                    .child(meta.flex_none())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(paragraph(entry.message.clone(), 11., t.text_2)),
+                    ),
+            );
+        }
+    }
+    card(&t)
+        .flex_none()
+        .child(
+            row()
+                .justify_between()
+                .px(px(16.))
+                .pt(px(13.))
+                .child(
+                    row()
+                        .gap(px(7.))
+                        .child(icon(Ic::Refresh, t.text_muted, 14.))
+                        .child(bold("更新日志", 12.5, t.text)),
+                )
+                .child(normal(
+                    format!(
+                        "最近 {} / {} 条 · 本机保存 · 随诊断包导出",
+                        app.update_log.len(),
+                        apilogue_storage::UPDATE_LOG_MAX
+                    ),
+                    11.,
+                    t.text_faint,
+                )),
+        )
+        .child(
+            col()
+                .px(px(16.))
+                .pt(px(10.))
+                .pb(px(14.))
+                .gap(px(8.))
+                .child(list)
+                .child(paragraph(
+                    "记录检查（手动 / 自动与结果）、下载开始 / 完成 / 失败、取消或校验失败后的回滚清理、跳过版本与启动安装包；消息写入前经过凭据脱敏，「导出诊断包（JSON）」包含完整更新日志与状态摘要。更新失败不会自动回退已安装版本（UPD-08 限制）。",
+                    10.5,
+                    t.text_faint,
+                )),
+        )
+        .into_any_element()
+}
+
 fn licenses_card(t: &Tokens) -> AnyElement {
     let mut list = col().flex_none();
     for (name, license) in LICENSE_ROWS {
@@ -738,6 +845,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                                 .gap(px(12.))
                                 .child(hero_card(&t))
                                 .child(update_channel_card(app, &t, cx))
+                                .child(update_log_card(app, &t))
                                 .child(licenses_card(&t)),
                         )
                         .child(
