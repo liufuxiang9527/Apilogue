@@ -6201,6 +6201,12 @@ fn headers_panel(
         )
     };
 
+    // RES-13: segmented DNS / TCP / TLS / wait / download timeline.
+    let timeline_block: Option<AnyElement> = data
+        .timeline
+        .as_ref()
+        .map(|timeline| network_timeline_card(&t, timeline));
+
     let content: AnyElement = if app.response_headers_raw {
         let mut body = col().px(px(12.)).py(px(10.)).w_full();
         for (idx, line) in raw_text.lines().enumerate() {
@@ -6282,10 +6288,111 @@ fn headers_panel(
         .overflow_hidden()
         .child(toolbar)
         .child(meta);
+    if let Some(timeline) = timeline_block {
+        panel = panel.child(timeline);
+    }
     if let Some(redirects) = redirects_block {
         panel = panel.child(redirects);
     }
     panel.child(content).into_any_element()
+}
+
+/// RES-13: horizontal segmented timing bar for DNS / TCP / TLS / wait / download.
+fn network_timeline_card(t: &Tokens, timeline: &apilogue_http::NetworkTimeline) -> AnyElement {
+    let t = *t;
+    let phases: Vec<(&'static str, Option<u64>, Rgba, &'static str)> = vec![
+        ("DNS 解析", timeline.dns_ms, t.syn_key, "dns"),
+        ("TCP 连接", timeline.tcp_ms, t.accent, "tcp"),
+        ("TLS 握手", timeline.tls_ms, t.syn_str, "tls"),
+        ("等待响应", Some(timeline.wait_ms), t.warn, "wait"),
+        ("下载响应", Some(timeline.download_ms), t.syn_num, "download"),
+    ];
+    let total = timeline
+        .ttfb_ms
+        .saturating_add(timeline.download_ms)
+        .max(1);
+    let bar_width = 420.0_f32;
+    // Local connections often take <1 ms per phase; use a floor weight so the
+    // bar still shows every measured segment. Unmeasured phases (e.g. TLS on
+    // plain HTTP) are omitted from the bar and legend shows a dash.
+    let weight_total: f32 = phases
+        .iter()
+        .filter_map(|(_, ms, _, _)| ms.map(|v| v.max(1) as f32))
+        .sum::<f32>()
+        .max(1.0);
+    let measured: Vec<_> = phases.iter().filter(|(_, ms, _, _)| ms.is_some()).collect();
+    let mut bar = row()
+        .w(px(bar_width))
+        .h(px(8.))
+        .rounded(px(4.))
+        .overflow_hidden()
+        .bg(t.panel_2);
+    for (idx, (_, ms, color, _)) in measured.iter().enumerate() {
+        let weight = ms.unwrap_or(0).max(1) as f32;
+        let width = (bar_width * weight / weight_total).max(1.0);
+        if idx + 1 == measured.len() {
+            bar = bar.child(div().flex_1().h_full().bg(*color));
+        } else {
+            bar = bar.child(div().w(px(width)).h_full().bg(*color));
+        }
+    }
+    let mut legend = row().flex_wrap().gap(px(10.)).w_full();
+    for (label, ms, color, id) in &phases {
+        let (value, pct) = match ms {
+            Some(ms) => (
+                format!("{label} {ms} ms"),
+                format!("{:.0}%", (*ms as f64 / total as f64) * 100.0),
+            ),
+            None => (format!("{label} —"), "未探测".to_string()),
+        };
+        legend = legend.child(
+            row()
+                .id(format!("timeline-phase-{id}"))
+                .gap(px(5.))
+                .items_center()
+                .child(div().w(px(7.)).h(px(7.)).rounded(px(2.)).bg(*color))
+                .child(mono(value, 10.5, t.text_2, FontWeight::MEDIUM))
+                .child(normal(pct, 10., t.text_faint)),
+        );
+    }
+    let mut card = col()
+        .flex_none()
+        .w_full()
+        .px(px(12.))
+        .py(px(8.))
+        .gap(px(6.))
+        .border_b_1()
+        .border_color(t.line)
+        .child(
+            row()
+                .gap(px(6.))
+                .items_center()
+                .child(icon(Ic::Clock, t.accent_text, 11.))
+                .child(semibold("网络时间线", 11., t.text_2))
+                .child(normal("DNS / TCP / TLS / TTFB / 下载", 10., t.text_faint))
+                .child(div().flex_1())
+                .child(mono(
+                    format!(
+                        "总 {} ms · 首字节 {} ms · 下载 {} ms",
+                        timeline.total_ms, timeline.ttfb_ms, timeline.download_ms
+                    ),
+                    10.5,
+                    t.text_faint,
+                    FontWeight::NORMAL,
+                )),
+        )
+        .child(bar)
+        .child(legend);
+    if let Some(note) = timeline.note.as_deref().filter(|n| !n.trim().is_empty()) {
+        card = card.child(
+            row()
+                .gap(px(6.))
+                .items_center()
+                .child(icon(Ic::Alert, t.warn_text, 11.))
+                .child(normal(note.to_string(), 10., t.warn_text)),
+        );
+    }
+    card.into_any_element()
 }
 
 fn preview_note(t: &Tokens, text: &str) -> AnyElement {

@@ -10,9 +10,10 @@ use reqwest::redirect::Policy;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Cursor, Read};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Upper bound for the decompressed response body kept in memory (RES-11 /
 /// RES-18). Prevents gzip/deflate/brotli/zstd bombs and unbounded downloads from
@@ -31,6 +32,223 @@ pub struct RedirectHop {
     /// Resolved absolute target URL for the next hop.
     pub target_url: String,
     pub elapsed_ms: u64,
+}
+
+/// RES-13: segmented network timing for the final request. DNS / TCP / TLS
+/// phases come from a best-effort connection probe (skipped through explicit
+/// proxies); `wait_ms` is the remainder of the real time-to-first-byte after
+/// the connect phases, and `download_ms` is the body read time.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NetworkTimeline {
+    pub dns_ms: Option<u64>,
+    pub tcp_ms: Option<u64>,
+    pub tls_ms: Option<u64>,
+    /// Time from request sent (or connection established when probed) until
+    /// response headers arrived, excluding the connect phases above.
+    pub wait_ms: u64,
+    pub ttfb_ms: u64,
+    pub download_ms: u64,
+    pub total_ms: u64,
+    /// Explains why connect phases were not probed (proxy, failure, redirect).
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ConnectProbe {
+    dns_ms: Option<u64>,
+    tcp_ms: Option<u64>,
+    tls_ms: Option<u64>,
+    note: Option<String>,
+}
+
+impl ConnectProbe {
+    fn skipped(note: &str) -> Self {
+        Self {
+            note: Some(note.to_string()),
+            ..Self::default()
+        }
+    }
+
+    fn into_timeline(
+        self,
+        ttfb_ms: u64,
+        download_ms: u64,
+        total_ms: u64,
+        had_redirects: bool,
+    ) -> NetworkTimeline {
+        let connect = self.dns_ms.unwrap_or(0)
+            + self.tcp_ms.unwrap_or(0)
+            + self.tls_ms.unwrap_or(0);
+        let mut note = self.note;
+        if had_redirects {
+            let extra = "已跟随重定向：网络分段为初始 URL 的探测结果";
+            note = Some(match note {
+                Some(existing) => format!("{existing}；{extra}"),
+                None => extra.to_string(),
+            });
+        }
+        NetworkTimeline {
+            dns_ms: self.dns_ms,
+            tcp_ms: self.tcp_ms,
+            tls_ms: self.tls_ms,
+            wait_ms: ttfb_ms.saturating_sub(connect),
+            ttfb_ms,
+            download_ms,
+            total_ms,
+            note,
+        }
+    }
+}
+
+fn elapsed_ms_u64(duration: Duration) -> u64 {
+    duration.as_millis() as u64
+}
+
+fn pem_certificate_blocks(pem: &str) -> Vec<String> {
+    let start_marker = "-----BEGIN CERTIFICATE-----";
+    let end_marker = "-----END CERTIFICATE-----";
+    let mut blocks = Vec::new();
+    let mut rest = pem;
+    while let Some(start) = rest.find(start_marker) {
+        let after = &rest[start..];
+        let Some(end_rel) = after.find(end_marker) else {
+            break;
+        };
+        blocks.push(after[..end_rel + end_marker.len()].to_string());
+        rest = &after[end_rel + end_marker.len()..];
+    }
+    blocks
+}
+
+/// Best-effort DNS / TCP / TLS timing probe for RES-13. Never fails the
+/// request: errors are recorded in `note` and the remaining phases stay empty.
+fn probe_connection(
+    url: &str,
+    timeout: Duration,
+    verify_tls: bool,
+    ca_cert_path: Option<&str>,
+) -> ConnectProbe {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return ConnectProbe::skipped("URL 无法解析，未探测网络分段");
+    };
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return ConnectProbe::skipped("仅 http / https 支持网络时间线探测");
+    }
+    let Some(host) = parsed.host_str() else {
+        return ConnectProbe::skipped("URL 缺少主机名，未探测网络分段");
+    };
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let port = parsed.port_or_known_default().unwrap_or(default_port);
+    let budget = timeout.min(Duration::from_secs(3));
+    let deadline = Instant::now() + budget;
+
+    let dns_start = Instant::now();
+    let addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        match (host, port).to_socket_addrs() {
+            Ok(iter) => iter.collect(),
+            Err(err) => {
+                return ConnectProbe {
+                    dns_ms: Some(elapsed_ms_u64(dns_start.elapsed())),
+                    note: Some(format!("DNS 解析探测失败：{err}")),
+                    ..ConnectProbe::default()
+                };
+            }
+        }
+    };
+    let dns_ms = elapsed_ms_u64(dns_start.elapsed());
+    let Some(addr) = addrs.into_iter().next() else {
+        return ConnectProbe {
+            dns_ms: Some(dns_ms),
+            note: Some("DNS 解析未返回地址".to_string()),
+            ..ConnectProbe::default()
+        };
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return ConnectProbe {
+            dns_ms: Some(dns_ms),
+            note: Some("探测预算已用完，未完成 TCP / TLS".to_string()),
+            ..ConnectProbe::default()
+        };
+    }
+    let tcp_start = Instant::now();
+    let stream = match TcpStream::connect_timeout(&addr, remaining) {
+        Ok(stream) => stream,
+        Err(err) => {
+            return ConnectProbe {
+                dns_ms: Some(dns_ms),
+                note: Some(format!("TCP 连接探测失败：{err}")),
+                ..ConnectProbe::default()
+            };
+        }
+    };
+    let tcp_ms = elapsed_ms_u64(tcp_start.elapsed());
+    if scheme != "https" {
+        return ConnectProbe {
+            dns_ms: Some(dns_ms),
+            tcp_ms: Some(tcp_ms),
+            tls_ms: None,
+            note: None,
+        };
+    }
+
+    let mut builder = native_tls::TlsConnector::builder();
+    if !verify_tls {
+        builder.danger_accept_invalid_certs(true);
+    }
+    let mut tls_note: Option<String> = None;
+    if let Some(path) = ca_cert_path.map(str::trim).filter(|p| !p.is_empty()) {
+        match std::fs::read_to_string(path) {
+            Ok(pem) => {
+                for block in pem_certificate_blocks(&pem) {
+                    if let Ok(cert) = native_tls::Certificate::from_pem(block.as_bytes()) {
+                        builder.add_root_certificate(cert);
+                    }
+                }
+            }
+            Err(err) => {
+                tls_note = Some(format!("无法读取自定义 CA 用于 TLS 探测：{err}"));
+            }
+        }
+    }
+    let connector = match builder.build() {
+        Ok(connector) => connector,
+        Err(err) => {
+            return ConnectProbe {
+                dns_ms: Some(dns_ms),
+                tcp_ms: Some(tcp_ms),
+                tls_ms: None,
+                note: Some(match tls_note {
+                    Some(existing) => format!("{existing}；无法构建 TLS 探测器：{err}"),
+                    None => format!("无法构建 TLS 探测器：{err}"),
+                }),
+            };
+        }
+    };
+    let tls_start = Instant::now();
+    match connector.connect(host, stream) {
+        Ok(_) => ConnectProbe {
+            dns_ms: Some(dns_ms),
+            tcp_ms: Some(tcp_ms),
+            tls_ms: Some(elapsed_ms_u64(tls_start.elapsed())),
+            note: tls_note,
+        },
+        Err(err) => {
+            let message = match tls_note {
+                Some(existing) => format!("{existing}；TLS 握手探测失败：{err}"),
+                None => format!("TLS 握手探测失败：{err}"),
+            };
+            ConnectProbe {
+                dns_ms: Some(dns_ms),
+                tcp_ms: Some(tcp_ms),
+                tls_ms: Some(elapsed_ms_u64(tls_start.elapsed())),
+                note: Some(message),
+            }
+        }
+    }
 }
 
 /// One `Set-Cookie` header and the URL of the response that set it, captured
@@ -68,6 +286,9 @@ pub struct HttpResponseData {
     pub ttfb_ms: u64,
     /// Time spent reading the final response body after headers arrived.
     pub download_ms: u64,
+    /// RES-13: segmented DNS / TCP / TLS / wait / download timings when the
+    /// caller asked for timeline collection via `PreparedRequest.collect_timeline`.
+    pub timeline: Option<NetworkTimeline>,
     /// Every redirect hop that was followed (empty when disabled or none).
     pub redirects: Vec<RedirectHop>,
     /// Security warning emitted when a followed redirect targets a local /
@@ -952,6 +1173,24 @@ fn send_internal(
     let mut set_cookies: Vec<SetCookieRecord> = Vec::new();
     let http_client = client_for(req)?;
     let max_redirects = req.max_redirects.max(1);
+    // RES-13: probe DNS / TCP / TLS phases once before the timed request. The
+    // probe is optional and never affects request success or timing.
+    let connect_probe = if req.collect_timeline {
+        let env = ProxyEnvironment::from_process();
+        match resolve_proxy(&req.url, req.proxy.as_deref(), &env) {
+            ProxyChoice::Proxy(_) => {
+                ConnectProbe::skipped("经代理连接：未单独探测 DNS / TCP / TLS 分段")
+            }
+            _ => probe_connection(
+                &req.url,
+                req.timeout,
+                req.verify_tls,
+                req.ca_cert_path.as_deref(),
+            ),
+        }
+    } else {
+        ConnectProbe::default()
+    };
     let started = Instant::now();
 
     loop {
@@ -1143,6 +1382,18 @@ fn send_internal(
         };
         let hop_total = hop_start.elapsed();
         let elapsed_ms = started.elapsed().as_millis();
+        let ttfb_ms = ttfb.as_millis() as u64;
+        let download_ms = hop_total.saturating_sub(ttfb).as_millis() as u64;
+        let timeline = if req.collect_timeline {
+            Some(connect_probe.into_timeline(
+                ttfb_ms,
+                download_ms,
+                elapsed_ms as u64,
+                !redirects.is_empty(),
+            ))
+        } else {
+            None
+        };
         let is_binary = looks_binary(&bytes, &content_type);
         let (body_text, charset, decode_error) = decode_body(&bytes, charset_label.as_deref());
         let headers_bytes_len =
@@ -1159,8 +1410,9 @@ fn send_internal(
             encoding_note,
             decode_error,
             headers_bytes_len,
-            ttfb_ms: ttfb.as_millis() as u64,
-            download_ms: hop_total.saturating_sub(ttfb).as_millis() as u64,
+            ttfb_ms,
+            download_ms,
+            timeline,
             redirects,
             redirect_security_note,
             set_cookies,
@@ -1524,6 +1776,7 @@ mod tests {
             headers: vec![("Accept".into(), "application/json".into())],
             body: None,
             stream_body: None,
+            collect_timeline: false,
             timeout: Duration::from_secs(5),
             follow_redirects: true,
             max_redirects: 10,
@@ -2618,5 +2871,93 @@ mod tests {
         assert!(!looks_binary(br#"{"ok":true}"#, "application/json; charset=utf-8"));
         assert!(!looks_binary("中文文本".as_bytes(), "text/plain; charset=utf-8"));
         assert!(!looks_binary(b"a\tb\r\nc", ""));
+    }
+
+    #[test]
+    fn timeline_probe_reports_dns_tcp_wait_and_download_segments() {
+        // Direct probe against a local listener.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            drop(stream);
+        });
+        let probe = probe_connection(
+            &format!("http://{addr}/timeline"),
+            Duration::from_secs(2),
+            true,
+            None,
+        );
+        assert!(probe.dns_ms.is_some());
+        assert!(probe.tcp_ms.is_some());
+        assert!(probe.tls_ms.is_none());
+        assert!(probe.note.is_none(), "{:?}", probe.note);
+        let tl = probe.into_timeline(30, 4, 40, false);
+        assert_eq!(tl.ttfb_ms, 30);
+        assert_eq!(tl.download_ms, 4);
+        assert_eq!(tl.total_ms, 40);
+        assert_eq!(
+            tl.wait_ms,
+            30u64.saturating_sub(tl.dns_ms.unwrap() + tl.tcp_ms.unwrap())
+        );
+        assert!(tl.wait_ms <= 30);
+        assert_eq!(tl.note, None);
+        handle.join().unwrap();
+
+        // Full request with timeline collection enabled.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let handle = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream
+                            .set_nonblocking(false)
+                            .unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_millis(500)))
+                            .unwrap();
+                        let mut buf = [0u8; 1024];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n > 0 {
+                            let response = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+                            let _ = std::io::Write::write_all(&mut stream, response);
+                            let _ = std::io::Write::flush(&mut stream);
+                            return;
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return,
+                }
+            }
+        });
+        let mut prepared = base_request(Method::Get, format!("http://{addr}/timeline"));
+        prepared.collect_timeline = true;
+        let res = send(&prepared).unwrap();
+        let tl = res.timeline.expect("timeline collected");
+        assert_eq!(tl.ttfb_ms, res.ttfb_ms);
+        assert_eq!(tl.download_ms, res.download_ms);
+        assert_eq!(tl.total_ms, res.elapsed_ms as u64);
+        assert_eq!(res.body_text, "hello");
+        handle.join().unwrap();
+
+        // Timeline stays off unless requested.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            let _ = std::io::Write::write_all(&mut stream, response);
+        });
+        let prepared = base_request(Method::Get, format!("http://{addr}/"));
+        let res = send(&prepared).unwrap();
+        assert!(res.timeline.is_none());
+        handle.join().unwrap();
     }
 }

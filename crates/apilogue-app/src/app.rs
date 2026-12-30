@@ -20749,6 +20749,8 @@ impl ApilogueApp {
                 if let Some(warning) = apply_network_pac(&network, &mut prepared) {
                     warnings.push(warning);
                 }
+                // RES-13: collect DNS / TCP / TLS / wait / download segments.
+                prepared.collect_timeline = true;
                 self.warnings = warnings;
                 if self.cookie_jar_enabled {
                     apply_cookie_jar_to_headers(
@@ -31596,6 +31598,7 @@ mod tests {
             headers_bytes_len: 120,
             ttfb_ms: 20,
             download_ms: 8,
+            timeline: None,
             redirects: Vec::new(),
             redirect_security_note: None,
             set_cookies: Vec::new(),

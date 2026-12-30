@@ -96,6 +96,10 @@ pub struct PreparedRequest {
     /// REQ-26: lazily-streamed file / multipart body (populated when
     /// `RequestSpec.stream_files` is true).
     pub stream_body: Option<StreamBody>,
+    /// RES-13: when true, the HTTP transport probes DNS / TCP / TLS timings
+    /// and reports a segmented `NetworkTimeline`. Off by default so library
+    /// callers and tests do not pay for an extra connection probe.
+    pub collect_timeline: bool,
     pub timeout: Duration,
     pub follow_redirects: bool,
     pub max_redirects: usize,
@@ -434,6 +438,7 @@ pub fn prepare(
             headers,
             body,
             stream_body,
+            collect_timeline: false,
             timeout: Duration::from_millis(timeout_ms),
             follow_redirects: request.follow_redirects,
             max_redirects: request.max_redirects.clamp(1, 50),

@@ -340,6 +340,7 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "http",
+ "native-tls",
  "reqwest",
  "zstd",
 ]
