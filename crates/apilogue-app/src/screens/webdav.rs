@@ -658,12 +658,15 @@ fn auto_sync_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) 
     let interval = app.webdav_auto_sync_interval_setting(cx);
     let in_flight = app.webdav_auto_sync_trigger.is_some();
     let dirty = app.webdav_auto_sync_dirty_since.is_some();
+    let retry_pending = app.webdav_auto_sync_retry_pending();
 
     let head_right = if enabled {
         if paused {
             "已暂停".to_string()
         } else if let Some(trigger) = app.webdav_auto_sync_trigger {
             format!("运行中 · {trigger}")
+        } else if retry_pending {
+            format!("已开启 · 等待重试（第 {} 次）", app.webdav_auto_sync_retry_attempt)
         } else {
             format!("已开启 · 每 {interval} 分钟")
         }
@@ -761,6 +764,24 @@ fn auto_sync_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) 
     .id("webdav-auto-sync-pause")
     .on_click(cx.listener(|this, _, _, cx| this.toggle_webdav_auto_sync_pause(cx)));
 
+    let retry_btn = if retry_pending && enabled && !paused {
+        button(
+            t,
+            BtnKind::Soft,
+            Some(Ic::Refresh),
+            "立即重试",
+            26.,
+            true,
+        )
+        .id("webdav-auto-sync-retry-now")
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.retry_auto_sync_now(window, cx)
+        }))
+        .into_any_element()
+    } else {
+        div().into_any_element()
+    };
+
     let (status_bg, status_border, status_fg, status_ic) = if !enabled {
         (t.bg_2, t.line, t.text_muted, Ic::Info)
     } else if paused {
@@ -772,6 +793,8 @@ fn auto_sync_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) 
         )
     } else if in_flight {
         (t.accent_soft, t.accent_line, t.accent_text, Ic::Refresh)
+    } else if retry_pending {
+        (t.warn_soft, alpha_hex(0xfbbf24, 0.26), t.warn_text, Ic::Clock)
     } else if dirty {
         (t.accent_soft, t.accent_line, t.accent_text, Ic::Clock)
     } else {
@@ -811,7 +834,8 @@ fn auto_sync_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) 
                                 .child(normal("分钟（1–1440）", 10.5, t.text_faint)),
                         )
                         .child(startup_toggle)
-                        .child(pause_btn),
+                        .child(pause_btn)
+                        .child(retry_btn),
                 )
                 .child(
                     row()

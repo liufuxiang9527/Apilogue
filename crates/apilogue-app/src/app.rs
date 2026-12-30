@@ -594,12 +594,15 @@ pub const AUTO_SYNC_DEBOUNCE_MS: u64 = 2_000;
 /// DAV-10: default / fallback interval for periodic automatic sync.
 pub const AUTO_SYNC_DEFAULT_INTERVAL_MINUTES: u32 = 15;
 
-/// DAV-10: why an automatic WebDAV sync is due.
+/// DAV-10 / DAV-12: why an automatic WebDAV sync is due.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AutoSyncTrigger {
     Startup,
     LocalChange,
     Interval,
+    /// DAV-12: retry of a previous automatic sync failure after exponential
+    /// backoff.
+    Retry,
 }
 
 impl AutoSyncTrigger {
@@ -608,8 +611,23 @@ impl AutoSyncTrigger {
             AutoSyncTrigger::Startup => "启动时同步",
             AutoSyncTrigger::LocalChange => "本地变更",
             AutoSyncTrigger::Interval => "定时同步",
+            AutoSyncTrigger::Retry => "失败重试",
         }
     }
+}
+
+/// DAV-12: base delay for exponential backoff of failed automatic syncs.
+pub const AUTO_SYNC_RETRY_BASE_MS: u64 = 2_000;
+/// DAV-12: cap for exponential backoff (60 seconds).
+pub const AUTO_SYNC_RETRY_MAX_MS: u64 = 60_000;
+
+/// DAV-12: retry delay after `attempt` consecutive failures (1-based):
+/// 2s, 4s, 8s, 16s, 32s, 60s, 60s, ...
+pub fn auto_sync_retry_delay_ms(attempt: u32) -> u64 {
+    let exponent = attempt.saturating_sub(1).min(5);
+    AUTO_SYNC_RETRY_BASE_MS
+        .saturating_mul(1u64 << exponent)
+        .min(AUTO_SYNC_RETRY_MAX_MS)
 }
 
 /// DAV-10: parse the automatic sync interval input (minutes, 1–1440) with a
@@ -637,11 +655,11 @@ pub fn parse_auto_sync_interval_minutes(text: &str) -> (u32, Option<String>) {
     }
 }
 
-/// DAV-10: decide whether the automatic sync scheduler should trigger now.
-/// Priority: startup sync → debounced local change → periodic interval.
-/// Returns `None` when auto sync is disabled / paused / already running, when
-/// another sync or the first-sync wizard is active, or when no server URL is
-/// configured yet.
+/// DAV-10 / DAV-12: decide whether the automatic sync scheduler should trigger
+/// now. Priority: startup sync → failure retry (due) → debounced local change →
+/// periodic interval. Returns `None` when auto sync is disabled / paused /
+/// already running, when another sync or the first-sync wizard is active, or
+/// when no server URL is configured yet.
 #[allow(clippy::too_many_arguments)]
 pub fn auto_sync_tick_trigger(
     enabled: bool,
@@ -651,6 +669,7 @@ pub fn auto_sync_tick_trigger(
     wizard_open: bool,
     has_url: bool,
     startup_due: bool,
+    retry_due: bool,
     dirty_elapsed_ms: Option<u64>,
     since_activity_ms: u64,
     interval_ms: u64,
@@ -660,6 +679,9 @@ pub fn auto_sync_tick_trigger(
     }
     if startup_due {
         return Some(AutoSyncTrigger::Startup);
+    }
+    if retry_due {
+        return Some(AutoSyncTrigger::Retry);
     }
     if let Some(elapsed) = dirty_elapsed_ms {
         if elapsed >= AUTO_SYNC_DEBOUNCE_MS {
@@ -2425,6 +2447,12 @@ pub struct ApilogueApp {
     pub webdav_auto_sync_trigger: Option<&'static str>,
     /// Time of the latest local change waiting for the debounce window.
     pub webdav_auto_sync_dirty_since: Option<std::time::Instant>,
+    /// DAV-12: next scheduled retry after an automatic sync failure.
+    pub webdav_auto_sync_retry_at: Option<std::time::Instant>,
+    /// DAV-12: consecutive automatic sync failure count (for exponential backoff).
+    pub webdav_auto_sync_retry_attempt: u32,
+    /// DAV-12: delay (ms) of the current pending retry.
+    pub webdav_auto_sync_retry_delay_ms: u64,
     /// Baseline for periodic automatic sync (session only).
     pub webdav_auto_sync_activity_at: std::time::Instant,
     /// Suppresses auto-sync scheduling for persists caused by sync results or
@@ -4541,6 +4569,9 @@ impl ApilogueApp {
             webdav_auto_sync_in_flight: false,
             webdav_auto_sync_trigger: None,
             webdav_auto_sync_dirty_since: None,
+            webdav_auto_sync_retry_at: None,
+            webdav_auto_sync_retry_attempt: 0,
+            webdav_auto_sync_retry_delay_ms: 0,
             webdav_auto_sync_activity_at: std::time::Instant::now(),
             suppress_auto_sync: false,
             network_proxy_mode,
@@ -12675,6 +12706,7 @@ impl ApilogueApp {
     /// DAV-10: enable / disable automatic background sync.
     pub fn toggle_webdav_auto_sync(&mut self, cx: &mut Context<Self>) {
         self.webdav_auto_sync_enabled = !self.webdav_auto_sync_enabled;
+        self.reset_auto_sync_retry();
         if self.webdav_auto_sync_enabled {
             self.webdav_auto_sync_paused = false;
             self.webdav_auto_sync_startup_due = self.webdav_auto_sync_on_startup;
@@ -12735,6 +12767,7 @@ impl ApilogueApp {
     /// paused are synced shortly after.
     pub fn toggle_webdav_auto_sync_pause(&mut self, cx: &mut Context<Self>) {
         self.webdav_auto_sync_paused = !self.webdav_auto_sync_paused;
+        self.reset_auto_sync_retry();
         if self.webdav_auto_sync_paused {
             self.webdav_auto_sync_startup_due = false;
             self.webdav_auto_sync_dirty_since = None;
@@ -12779,6 +12812,19 @@ impl ApilogueApp {
         if let Some(trigger) = self.webdav_auto_sync_trigger {
             return format!("自动同步进行中（{trigger}）…");
         }
+        if let Some(at) = self.webdav_auto_sync_retry_at {
+            let now = std::time::Instant::now();
+            let attempt = self.webdav_auto_sync_retry_attempt.max(1);
+            if now >= at {
+                return format!("上次自动同步失败，即将进行第 {attempt} 次重试…");
+            }
+            let remaining_ms = at.duration_since(now).as_millis() as u64;
+            return format!(
+                "上次自动同步失败，等待约 {} 秒后进行第 {attempt} 次重试（指数退避，上限 {} 秒）；可点击「立即重试」。",
+                remaining_ms.div_ceil(1000),
+                AUTO_SYNC_RETRY_MAX_MS / 1000
+            );
+        }
         if self.webdav_auto_sync_dirty_since.is_some() {
             return format!(
                 "检测到本地变更：等待约 {} 秒防抖后自动同步…",
@@ -12801,6 +12847,64 @@ impl ApilogueApp {
         )
     }
 
+    /// DAV-12: whether a failed automatic sync is waiting for its backoff retry.
+    pub fn webdav_auto_sync_retry_pending(&self) -> bool {
+        self.webdav_auto_sync_retry_at.is_some()
+    }
+
+    /// DAV-12: clear any pending retry / failure counter.
+    pub fn reset_auto_sync_retry(&mut self) {
+        self.webdav_auto_sync_retry_at = None;
+        self.webdav_auto_sync_retry_attempt = 0;
+        self.webdav_auto_sync_retry_delay_ms = 0;
+    }
+
+    /// DAV-12: schedule the next retry after a failed automatic sync using
+    /// exponential backoff (2s, 4s, 8s, 16s, 32s, 60s, 60s...).
+    fn schedule_auto_sync_retry(&mut self, detail: &str) {
+        self.webdav_auto_sync_retry_attempt =
+            self.webdav_auto_sync_retry_attempt.saturating_add(1).max(1);
+        let attempt = self.webdav_auto_sync_retry_attempt;
+        let delay = auto_sync_retry_delay_ms(attempt);
+        self.webdav_auto_sync_retry_delay_ms = delay;
+        self.webdav_auto_sync_retry_at = Some(
+            std::time::Instant::now() + std::time::Duration::from_millis(delay),
+        );
+        let message = format!(
+            "自动同步失败（{detail}）：将在 {:.1} 秒后进行第 {attempt} 次重试（指数退避，上限 {} 秒）",
+            delay as f64 / 1000.0,
+            AUTO_SYNC_RETRY_MAX_MS / 1000
+        );
+        self.push_sync_log(SyncLogLevel::Info, message.clone());
+        log_diag(DiagLevel::Warn, "webdav", message);
+    }
+
+    /// DAV-12: skip the remaining backoff and retry immediately (manual retry).
+    pub fn retry_auto_sync_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.webdav_auto_sync_enabled {
+            self.push_toast(ToastTone::Info, "自动同步未开启，可使用「立即同步」", cx);
+            return;
+        }
+        if self.webdav_auto_sync_paused {
+            self.push_toast(ToastTone::Info, "自动同步已暂停，请先继续自动同步", cx);
+            return;
+        }
+        if self.webdav_auto_sync_in_flight || matches!(self.sync_status, SyncStatus::Busy(_)) {
+            return;
+        }
+        let has_url = !self.webdav_url_input.read(cx).value().trim().is_empty();
+        if !has_url {
+            self.push_toast(ToastTone::Info, "请先填写 WebDAV 服务器地址", cx);
+            return;
+        }
+        if !self.current_sync_scope().any() {
+            return;
+        }
+        self.webdav_auto_sync_retry_at = Some(std::time::Instant::now());
+        self.push_sync_log(SyncLogLevel::Info, "手动触发失败重试（跳过剩余退避等待）");
+        self.start_auto_sync(AutoSyncTrigger::Retry, window, cx);
+    }
+
     /// DAV-10: scheduler tick called every 250 ms from the background loop.
     fn tick_auto_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.webdav_auto_sync_enabled || self.webdav_auto_sync_paused {
@@ -12810,6 +12914,16 @@ impl ApilogueApp {
         if !has_url {
             return;
         }
+        // DAV-12: while a retry is pending, wait for the backoff deadline instead
+        // of reacting to every local change / interval tick.
+        let retry_due = if let Some(at) = self.webdav_auto_sync_retry_at {
+            if std::time::Instant::now() < at {
+                return;
+            }
+            true
+        } else {
+            false
+        };
         let interval_minutes = self.webdav_auto_sync_interval_setting(cx) as u64;
         let busy = matches!(self.sync_status, SyncStatus::Busy(_));
         let wizard_open = self.show_merge_wizard || self.pending_remote_sync.is_some();
@@ -12825,6 +12939,7 @@ impl ApilogueApp {
             wizard_open,
             has_url,
             self.webdav_auto_sync_startup_due,
+            retry_due,
             dirty_elapsed_ms,
             since_activity_ms,
             interval_minutes * 60_000,
@@ -12850,7 +12965,9 @@ impl ApilogueApp {
             AutoSyncTrigger::Startup => self.webdav_auto_sync_startup_due = false,
             AutoSyncTrigger::LocalChange => self.webdav_auto_sync_dirty_since = None,
             AutoSyncTrigger::Interval => {}
+            AutoSyncTrigger::Retry => {}
         }
+        self.webdav_auto_sync_retry_at = None;
         self.webdav_sync_with_trigger(window, cx, Some(trigger));
     }
 
@@ -13945,6 +14062,9 @@ impl ApilogueApp {
         if self.sync_scope_empty_guard(cx) {
             return;
         }
+        if auto_trigger.is_none() {
+            self.reset_auto_sync_retry();
+        }
         if let Some(trigger) = auto_trigger {
             self.webdav_auto_sync_in_flight = true;
             self.webdav_auto_sync_trigger = Some(trigger.label());
@@ -14011,6 +14131,13 @@ impl ApilogueApp {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.suppress_auto_sync = true;
+                let auto_retryable = match &result {
+                    Err(apilogue_sync::SyncError::Transport(_)) => true,
+                    Err(apilogue_sync::SyncError::Status { status, .. }) => {
+                        *status == 429 || *status >= 500
+                    }
+                    _ => false,
+                };
                 match result {
                     Ok(SyncRunOutcome::NeedsMergeWizard(bundle)) => {
                         this.pending_remote_sync = Some(bundle);
@@ -14375,7 +14502,13 @@ impl ApilogueApp {
                             SyncLogLevel::Error,
                             format!("自动同步失败（{}）：{detail}", trigger.label()),
                         );
+                        if auto_retryable {
+                            this.schedule_auto_sync_retry(&detail);
+                        } else {
+                            this.reset_auto_sync_retry();
+                        }
                     } else {
+                        this.reset_auto_sync_retry();
                         this.push_sync_log(
                             SyncLogLevel::Info,
                             format!("自动同步完成（{}）：{detail}", trigger.label()),
@@ -29883,8 +30016,9 @@ mod tests {
     #[test]
     fn auto_sync_trigger_prioritizes_startup_debounce_and_interval() {
         use super::{
-            auto_sync_tick_trigger, parse_auto_sync_interval_minutes, AutoSyncTrigger,
-            AUTO_SYNC_DEBOUNCE_MS, AUTO_SYNC_DEFAULT_INTERVAL_MINUTES,
+            auto_sync_retry_delay_ms, auto_sync_tick_trigger, parse_auto_sync_interval_minutes,
+            AutoSyncTrigger, AUTO_SYNC_DEBOUNCE_MS, AUTO_SYNC_DEFAULT_INTERVAL_MINUTES,
+            AUTO_SYNC_RETRY_MAX_MS,
         };
         let interval = 15 * 60_000u64;
         // Disabled / paused / in-flight / busy / wizard / missing URL => no trigger.
@@ -29905,6 +30039,7 @@ mod tests {
                     args.4,
                     args.5,
                     args.6,
+                    false,
                     Some(10_000),
                     10_000,
                     interval
@@ -29913,13 +30048,47 @@ mod tests {
                 "blocked case {args:?}"
             );
         }
-        // Startup sync wins over a due local change and the periodic timer.
+        // Startup sync wins over a due retry / local change / periodic timer.
         assert_eq!(
             auto_sync_tick_trigger(
-                true, false, false, false, false, true, true, Some(10_000), 10_000, interval
+                true, false, false, false, false, true, true, false, Some(10_000), 10_000,
+                interval
             ),
             Some(AutoSyncTrigger::Startup)
         );
+        assert_eq!(
+            auto_sync_tick_trigger(
+                true, false, false, false, false, true, true, true, Some(10_000), 10_000,
+                interval
+            ),
+            Some(AutoSyncTrigger::Startup)
+        );
+        // DAV-12: a due retry wins over a due local change / interval.
+        assert_eq!(
+            auto_sync_tick_trigger(
+                true, false, false, false, false, true, false, true, Some(10_000), interval,
+                interval
+            ),
+            Some(AutoSyncTrigger::Retry)
+        );
+        // When the retry flag is false, the scheduler falls through to the
+        // local change / periodic interval rules.
+        assert_eq!(
+            auto_sync_tick_trigger(
+                true, false, false, false, false, true, false, false, None, interval,
+                interval
+            ),
+            Some(AutoSyncTrigger::Interval)
+        );
+        // Exponential backoff: 2s, 4s, 8s, 16s, 32s, 60s, capped at 60s.
+        assert_eq!(auto_sync_retry_delay_ms(0), 2_000);
+        assert_eq!(auto_sync_retry_delay_ms(1), 2_000);
+        assert_eq!(auto_sync_retry_delay_ms(2), 4_000);
+        assert_eq!(auto_sync_retry_delay_ms(3), 8_000);
+        assert_eq!(auto_sync_retry_delay_ms(4), 16_000);
+        assert_eq!(auto_sync_retry_delay_ms(5), 32_000);
+        assert_eq!(auto_sync_retry_delay_ms(6), AUTO_SYNC_RETRY_MAX_MS);
+        assert_eq!(auto_sync_retry_delay_ms(100), AUTO_SYNC_RETRY_MAX_MS);
         // Debounced local change: only fires once the debounce window elapsed.
         assert_eq!(
             auto_sync_tick_trigger(
@@ -29929,6 +30098,7 @@ mod tests {
                 false,
                 false,
                 true,
+                false,
                 false,
                 Some(AUTO_SYNC_DEBOUNCE_MS - 1),
                 0,
@@ -29945,6 +30115,7 @@ mod tests {
                 false,
                 true,
                 false,
+                false,
                 Some(AUTO_SYNC_DEBOUNCE_MS),
                 0,
                 interval
@@ -29954,13 +30125,14 @@ mod tests {
         // Periodic interval fires when idle; a 0 interval never fires.
         assert_eq!(
             auto_sync_tick_trigger(
-                true, false, false, false, false, true, false, None, interval - 1, interval
+                true, false, false, false, false, true, false, false, None, interval - 1,
+                interval
             ),
             None
         );
         assert_eq!(
             auto_sync_tick_trigger(
-                true, false, false, false, false, true, false, None, interval, interval
+                true, false, false, false, false, true, false, false, None, interval, interval
             ),
             Some(AutoSyncTrigger::Interval)
         );
@@ -29968,13 +30140,14 @@ mod tests {
         // the debounce window (uploads the latest local state).
         assert_eq!(
             auto_sync_tick_trigger(
-                true, false, false, false, false, true, false, Some(500), interval, interval
+                true, false, false, false, false, true, false, false, Some(500), interval,
+                interval
             ),
             Some(AutoSyncTrigger::Interval)
         );
         assert_eq!(
             auto_sync_tick_trigger(
-                true, false, false, false, false, true, false, None, 1_000_000, 0
+                true, false, false, false, false, true, false, false, None, 1_000_000, 0
             ),
             None
         );
@@ -29995,6 +30168,7 @@ mod tests {
         assert_eq!(AutoSyncTrigger::Startup.label(), "启动时同步");
         assert_eq!(AutoSyncTrigger::LocalChange.label(), "本地变更");
         assert_eq!(AutoSyncTrigger::Interval.label(), "定时同步");
+        assert_eq!(AutoSyncTrigger::Retry.label(), "失败重试");
     }
 
     #[test]
