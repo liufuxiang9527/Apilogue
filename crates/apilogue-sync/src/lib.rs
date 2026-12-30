@@ -1,13 +1,19 @@
 //! WebDAV sync core (MVP): connection test, upload, download and time-based
 //! bidirectional sync with SHA-256 integrity checks.
 //!
-//! Remote layout (under `<base>/<remote_dir>/`):
+//! Remote layout (under `<base>/<remote_dir>/`), DAV-13 split layout:
 //! ```text
-//! manifest.json         # schema_version, app_version, updated_at, device, size, sha256
+//! manifest.json         # schema_version 6, layout="split", overall sha256, parts{path→sha256,size}
 //! manifest.backup.json  # DAV-23 redundant manifest copy (used when manifest.json is corrupt/missing)
-//! workspace.json        # SyncSnapshot: selected modules (collections / environments / globals / settings / history)
-//! snapshots/<sha256>.json  # DAV-23 content-addressed copy of workspace.json for recovery
+//! settings.json         # workspace settings block (collections/env/globals/history cleared)
+//! collections/0000-<id>.json  # one file per collection (only changed files are uploaded)
+//! environments/0000-<id>.json # one file per environment
+//! globals.json          # global variables
+//! history.json          # optional request history (only when history sync is enabled)
+//! parts/<sha256>.json   # DAV-23 content-addressed backup of every changed part for recovery
 //! ```
+//! Legacy monolithic layout (schema ≤ 5) with `workspace.json` + `snapshots/<sha256>.json`
+//! is still readable for backwards compatibility.
 //! The sync scope (DAV-04) defaults to collections, environments and globals;
 //! workspace settings and history are opt-in. Theme and the WebDAV connection
 //! settings are never synced.
@@ -21,6 +27,7 @@ use reqwest::header::CONTENT_TYPE;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -30,10 +37,17 @@ pub const MANIFEST_FILE: &str = "manifest.json";
 /// DAV-23: redundant manifest copy written before `manifest.json`; used as a
 /// fallback when the primary manifest is corrupted or missing on the server.
 pub const MANIFEST_BACKUP_FILE: &str = "manifest.backup.json";
+/// Legacy monolithic payload file (schema ≤ 5). Split uploads (DAV-13) keep
+/// individual entity files + content-addressed backups instead.
 pub const DATA_FILE: &str = "workspace.json";
-/// DAV-23: remote subdirectory holding content-addressed snapshot copies.
+/// DAV-23: remote subdirectory holding content-addressed snapshot copies
+/// (legacy monolithic layout).
 pub const SNAPSHOT_DIR: &str = "snapshots";
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 5;
+/// DAV-13: remote subdirectory holding content-addressed per-part backups.
+pub const PARTS_DIR: &str = "parts";
+/// DAV-13: manifest `layout` value for split, incremental storage.
+pub const LAYOUT_SPLIT: &str = "split";
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 6;
 
 /// DAV-23: remote path of the content-addressed recovery copy for `sha256`.
 pub fn snapshot_object_path(sha256: &str) -> String {
@@ -464,6 +478,13 @@ pub fn merge_snapshot_for_upload(
     out
 }
 
+/// DAV-13: per-part integrity metadata stored in the manifest for split layout.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct PartMeta {
+    pub sha256: String,
+    pub size: usize,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Manifest {
     pub schema_version: u32,
@@ -471,8 +492,15 @@ pub struct Manifest {
     /// Unix milliseconds when the current remote snapshot was uploaded.
     pub updated_at: u64,
     pub device: String,
+    /// Overall SHA-256 of the canonical full snapshot payload.
     pub sha256: String,
     pub size: usize,
+    /// DAV-13: `split` for incremental entity files; empty for legacy monolith.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub layout: String,
+    /// DAV-13: relative remote path → part metadata (split layout only).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub parts: BTreeMap<String, PartMeta>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -546,11 +574,13 @@ pub struct IntegrityReport {
     /// Manifest was read from `manifest.backup.json` because `manifest.json`
     /// was missing or corrupt.
     pub manifest_recovered: bool,
-    /// Payload was read from `snapshots/<sha256>.json` because `workspace.json`
-    /// was missing, corrupt or failed its SHA-256 check.
+    /// Payload was read from the redundant copy because the primary payload
+    /// file (or a split part) was missing, corrupt or failed its SHA-256 check.
     pub snapshot_recovered: bool,
     /// Verified SHA-256 of the snapshot that was used.
     pub sha256: String,
+    /// DAV-13: split part paths that were recovered from `parts/<sha256>.json`.
+    pub recovered_parts: Vec<String>,
 }
 
 impl IntegrityReport {
@@ -568,12 +598,24 @@ impl IntegrityReport {
         if self.is_intact() {
             return format!("完整性校验通过（SHA-256 {}…）", self.hash_short());
         }
-        let mut parts: Vec<&str> = Vec::new();
+        let mut parts: Vec<String> = Vec::new();
         if self.manifest_recovered {
-            parts.push("manifest.json 损坏或缺失，已从 manifest.backup.json 恢复");
+            parts.push("manifest.json 损坏或缺失，已从 manifest.backup.json 恢复".to_string());
         }
-        if self.snapshot_recovered {
-            parts.push("workspace.json 损坏或缺失，已从快照副本 snapshots/<hash>.json 恢复");
+        if !self.recovered_parts.is_empty() {
+            let keys: Vec<&str> = self
+                .recovered_parts
+                .iter()
+                .take(3)
+                .map(|s| s.as_str())
+                .collect();
+            let suffix = if self.recovered_parts.len() > 3 { " 等" } else { "" };
+            parts.push(format!(
+                "分片文件 {}{suffix} 损坏或缺失，已从内容寻址备份 parts/<hash>.json 恢复",
+                keys.join("、")
+            ));
+        } else if self.snapshot_recovered {
+            parts.push("workspace.json 损坏或缺失，已从快照副本 snapshots/<hash>.json 恢复".to_string());
         }
         format!(
             "完整性恢复：{} · 已重新校验 SHA-256 {}…，本地数据未受影响",
@@ -1168,32 +1210,179 @@ impl WebDavClient {
 
 /* ----------------------------- operations ----------------------------- */
 
-/// Upload the local snapshot and a fresh manifest to the remote directory.
-///
-/// DAV-23 integrity layout: a content-addressed copy of the payload
-/// (`snapshots/<sha256>.json`) and a redundant manifest (`manifest.backup.json`)
-/// are written before the primary `manifest.json`, which remains the commit
-/// point. A single corrupt or missing primary file on the server can then be
-/// recovered without touching local data.
-pub fn upload(client: &WebDavClient, snapshot: &SyncSnapshot) -> Result<Manifest, SyncError> {
+/// DAV-13: result of an upload — which part files were actually transferred.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadReport {
+    pub manifest: Manifest,
+    /// Remote part paths written during this upload (changed parts only).
+    pub uploaded: Vec<String>,
+    /// Unchanged parts reused from the previous split manifest.
+    pub reused: usize,
+}
+
+fn part_safe_id(id: &str) -> String {
+    let mut out = String::new();
+    for ch in id.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('.').trim_matches('_');
+    if trimmed.is_empty() {
+        "item".to_string()
+    } else {
+        trimmed.chars().take(60).collect()
+    }
+}
+
+/// DAV-13: split a snapshot into independently uploadable parts. The order of
+/// collections / environments is preserved through zero-padded key prefixes.
+fn split_snapshot_parts(snapshot: &SyncSnapshot) -> Result<BTreeMap<String, Vec<u8>>, SyncError> {
+    let mut parts: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut settings = snapshot.clone();
+    settings.collections.clear();
+    settings.environments.clear();
+    settings.globals.clear();
+    settings.history = None;
+    let to_bytes = |value: &serde_json::Value| -> Result<Vec<u8>, SyncError> {
+        serde_json::to_vec_pretty(value)
+            .map_err(|e| SyncError::InvalidManifest(format!("序列化分片失败：{e}")))
+    };
+    let settings_value = serde_json::to_value(&settings)
+        .map_err(|e| SyncError::InvalidManifest(format!("序列化 settings 分片失败：{e}")))?;
+    parts.insert("settings.json".into(), to_bytes(&settings_value)?);
+    parts.insert(
+        "globals.json".into(),
+        serde_json::to_vec_pretty(&snapshot.globals)
+            .map_err(|e| SyncError::InvalidManifest(format!("序列化 globals 分片失败：{e}")))?,
+    );
+    if let Some(history) = &snapshot.history {
+        parts.insert(
+            "history.json".into(),
+            serde_json::to_vec_pretty(history)
+                .map_err(|e| SyncError::InvalidManifest(format!("序列化 history 分片失败：{e}")))?,
+        );
+    }
+    for (index, collection) in snapshot.collections.iter().enumerate() {
+        let key = format!(
+            "collections/{index:04}-{}.json",
+            part_safe_id(&collection.id)
+        );
+        parts.insert(
+            key,
+            serde_json::to_vec_pretty(collection).map_err(|e| {
+                SyncError::InvalidManifest(format!("序列化集合分片失败：{e}"))
+            })?,
+        );
+    }
+    for (index, env) in snapshot.environments.iter().enumerate() {
+        let key = format!("environments/{index:04}-{}.json", part_safe_id(&env.id));
+        parts.insert(
+            key,
+            serde_json::to_vec_pretty(env)
+                .map_err(|e| SyncError::InvalidManifest(format!("序列化环境分片失败：{e}")))?,
+        );
+    }
+    Ok(parts)
+}
+
+/// Upload the local snapshot using DAV-13 split storage. When `previous` is a
+/// split manifest, unchanged part files are skipped (only changed parts, their
+/// content-addressed backups and the manifest are uploaded). DAV-23 recovery
+/// copies (`parts/<sha256>.json` + `manifest.backup.json`) are written before
+/// the primary manifest, which remains the commit point.
+pub fn upload_tracked(
+    client: &WebDavClient,
+    snapshot: &SyncSnapshot,
+    previous: Option<&Manifest>,
+) -> Result<UploadReport, SyncError> {
     client.ensure_remote_dir()?;
-    let data = snapshot_bytes(snapshot)?;
+    let full_bytes = snapshot_bytes(snapshot)?;
+    let part_bytes = split_snapshot_parts(snapshot)?;
+    let prev_split = previous.filter(|m| m.layout == LAYOUT_SPLIT);
+    let prev_parts = prev_split.map(|m| &m.parts);
+
+    let mut parts_meta: BTreeMap<String, PartMeta> = BTreeMap::new();
+    let mut uploaded: Vec<String> = Vec::new();
+    let mut reused = 0usize;
+    let mut ensured_collections_dir = false;
+    let mut ensured_environments_dir = false;
+    let mut ensured_parts_dir = false;
+    for (key, bytes) in &part_bytes {
+        let sha = sha256_hex(bytes);
+        let meta = PartMeta {
+            sha256: sha.clone(),
+            size: bytes.len(),
+        };
+        let unchanged = prev_parts
+            .and_then(|parts| parts.get(key))
+            .map(|old| old.sha256 == sha)
+            .unwrap_or(false);
+        parts_meta.insert(key.clone(), meta);
+        if unchanged {
+            reused += 1;
+            continue;
+        }
+        if key.starts_with("collections/") && !ensured_collections_dir {
+            client.ensure_subdir("collections")?;
+            ensured_collections_dir = true;
+        }
+        if key.starts_with("environments/") && !ensured_environments_dir {
+            client.ensure_subdir("environments")?;
+            ensured_environments_dir = true;
+        }
+        if !ensured_parts_dir {
+            client.ensure_subdir(PARTS_DIR)?;
+            ensured_parts_dir = true;
+        }
+        client.put(key, bytes)?;
+        let backup_path = format!("{PARTS_DIR}/{sha}.json");
+        let backup_exists = prev_parts
+            .map(|parts| parts.values().any(|m| m.sha256 == sha))
+            .unwrap_or(false);
+        if !backup_exists {
+            client.put(&backup_path, bytes)?;
+        }
+        uploaded.push(key.clone());
+    }
+
     let manifest = Manifest {
         schema_version: SNAPSHOT_SCHEMA_VERSION,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         updated_at: now_millis(),
         device: device_name(),
-        sha256: sha256_hex(&data),
-        size: data.len(),
+        sha256: sha256_hex(&full_bytes),
+        size: full_bytes.len(),
+        layout: LAYOUT_SPLIT.to_string(),
+        parts: parts_meta,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| SyncError::InvalidManifest(e.to_string()))?;
-    client.ensure_subdir(SNAPSHOT_DIR)?;
-    client.put(&snapshot_object_path(&manifest.sha256), &data)?;
-    client.put(DATA_FILE, &data)?;
     client.put(MANIFEST_BACKUP_FILE, &manifest_bytes)?;
     client.put(MANIFEST_FILE, &manifest_bytes)?;
-    Ok(manifest)
+    Ok(UploadReport {
+        manifest,
+        uploaded,
+        reused,
+    })
+}
+
+/// Upload the local snapshot and a fresh manifest to the remote directory
+/// (full split upload; unchanged parts require `upload_tracked` with a previous
+/// manifest).
+pub fn upload(client: &WebDavClient, snapshot: &SyncSnapshot) -> Result<Manifest, SyncError> {
+    upload_tracked(client, snapshot, None).map(|r| r.manifest)
+}
+
+/// Upload while reusing unchanged split parts from `previous` (DAV-13).
+pub fn upload_with_previous(
+    client: &WebDavClient,
+    snapshot: &SyncSnapshot,
+    previous: Option<&Manifest>,
+) -> Result<Manifest, SyncError> {
+    upload_tracked(client, snapshot, previous).map(|r| r.manifest)
 }
 
 fn check_manifest_schema(manifest: &Manifest) -> Result<(), SyncError> {
@@ -1244,21 +1433,133 @@ fn read_remote_manifest(client: &WebDavClient) -> Result<Option<(Manifest, bool)
     }
 }
 
+/// DAV-13: read every split part, verify per-part SHA-256 (falling back to
+/// `parts/<sha256>.json`), rebuild the snapshot in original order and verify
+/// the overall manifest SHA-256.
+fn fetch_split_snapshot(
+    client: &WebDavClient,
+    manifest: &Manifest,
+    manifest_recovered: bool,
+) -> Result<RemoteBundle, SyncError> {
+    let mut recovered_parts: Vec<String> = Vec::new();
+    let get_part = |key: &str, recovered: &mut Vec<String>| -> Result<Vec<u8>, SyncError> {
+        let Some(meta) = manifest.parts.get(key) else {
+            return Err(SyncError::Integrity(format!(
+                "manifest 缺少分片 {key}；本地数据保持不变"
+            )));
+        };
+        let expected = meta.sha256.as_str();
+        if !is_sha256_hex(expected) {
+            return Err(SyncError::Integrity(format!(
+                "分片 {key} 的 SHA-256 格式无效；本地数据保持不变"
+            )));
+        }
+        let problem: String = match client.get(key)? {
+            Some(bytes) if sha256_hex(&bytes) == expected => return Ok(bytes),
+            Some(_) => format!("{key} 的 SHA-256 与 manifest 不一致（可能已损坏）"),
+            None => format!("远端缺少 {key}"),
+        };
+        let backup_path = format!("{PARTS_DIR}/{expected}.json");
+        match client.get(&backup_path)? {
+            Some(bytes) if sha256_hex(&bytes) == expected => {
+                recovered.push(key.to_string());
+                Ok(bytes)
+            }
+            Some(_) => Err(SyncError::Integrity(format!(
+                "{problem}；备份 {backup_path} 校验失败，未通过 SHA-256 校验；本地数据保持不变"
+            ))),
+            None => Err(SyncError::Integrity(format!(
+                "{problem}；未找到备份 {backup_path}；本地数据保持不变"
+            ))),
+        }
+    };
+    let parse_error = |key: &str, err: serde_json::Error| {
+        SyncError::Integrity(format!(
+            "分片 {key} 解析失败（{err}）；本地数据保持不变"
+        ))
+    };
+
+    let settings_bytes = get_part("settings.json", &mut recovered_parts)?;
+    let mut snapshot: SyncSnapshot =
+        serde_json::from_slice(&settings_bytes).map_err(|e| parse_error("settings.json", e))?;
+    snapshot.collections.clear();
+    snapshot.environments.clear();
+    snapshot.globals.clear();
+    snapshot.history = None;
+
+    for key in manifest
+        .parts
+        .keys()
+        .filter(|key| key.starts_with("collections/"))
+    {
+        let bytes = get_part(key, &mut recovered_parts)?;
+        let collection: CollectionData =
+            serde_json::from_slice(&bytes).map_err(|e| parse_error(key, e))?;
+        snapshot.collections.push(collection);
+    }
+    for key in manifest
+        .parts
+        .keys()
+        .filter(|key| key.starts_with("environments/"))
+    {
+        let bytes = get_part(key, &mut recovered_parts)?;
+        let env: EnvironmentData =
+            serde_json::from_slice(&bytes).map_err(|e| parse_error(key, e))?;
+        snapshot.environments.push(env);
+    }
+    if manifest.parts.contains_key("globals.json") {
+        let bytes = get_part("globals.json", &mut recovered_parts)?;
+        snapshot.globals = serde_json::from_slice(&bytes)
+            .map_err(|e| parse_error("globals.json", e))?;
+    }
+    if manifest.parts.contains_key("history.json") {
+        let bytes = get_part("history.json", &mut recovered_parts)?;
+        snapshot.history =
+            Some(serde_json::from_slice(&bytes).map_err(|e| parse_error("history.json", e))?);
+    } else {
+        snapshot.history = None;
+    }
+
+    let rebuilt_bytes = snapshot_bytes(&snapshot)?;
+    if sha256_hex(&rebuilt_bytes) != manifest.sha256 {
+        return Err(SyncError::Integrity(
+            "按分片重建的远端快照与 manifest 的 SHA-256 不一致（分片缺失或被修改）；本地数据保持不变"
+                .into(),
+        ));
+    }
+    let any_recovered = !recovered_parts.is_empty();
+    Ok(RemoteBundle {
+        integrity: IntegrityReport {
+            manifest_recovered,
+            snapshot_recovered: any_recovered,
+            sha256: manifest.sha256.clone(),
+            recovered_parts,
+        },
+        manifest: manifest.clone(),
+        snapshot,
+    })
+}
+
 /// Fetch manifest + data and verify the SHA-256 checksum.
 ///
-/// DAV-23: when the primary manifest or `workspace.json` is corrupt / missing,
-/// the redundant copies are used automatically and verified again before the
-/// snapshot is returned. If no valid copy can be recovered the call fails with
-/// [`SyncError::Integrity`] so callers keep the local data untouched.
+/// DAV-13: split manifests are reassembled from entity parts (verified per
+/// part and overall). Legacy monolithic manifests fall back to `workspace.json`
+/// + `snapshots/<sha256>.json`. DAV-23: when the primary manifest or payload is
+/// corrupt / missing, redundant copies are used automatically and verified
+/// again before the snapshot is returned. If no valid copy can be recovered the
+/// call fails with [`SyncError::Integrity`] so callers keep local data untouched.
 pub fn fetch_remote(client: &WebDavClient) -> Result<Option<RemoteBundle>, SyncError> {
     let Some((manifest, manifest_recovered)) = read_remote_manifest(client)? else {
         return Ok(None);
     };
     check_manifest_schema(&manifest)?;
+    if manifest.layout == LAYOUT_SPLIT {
+        return fetch_split_snapshot(client, &manifest, manifest_recovered).map(Some);
+    }
     let sha = manifest.sha256.clone();
     let valid_sha = is_sha256_hex(&sha);
 
-    // 1) Primary payload: `workspace.json`.
+    // 1) Primary payload: `workspace.json` (legacy monolith).
     let problem: String = if let Some(data) = client.get(DATA_FILE)? {
         if !valid_sha {
             format!("manifest 中 SHA-256 格式无效：{sha}")
@@ -1272,6 +1573,7 @@ pub fn fetch_remote(client: &WebDavClient) -> Result<Option<RemoteBundle>, SyncE
                             manifest_recovered,
                             snapshot_recovered: false,
                             sha256: sha,
+                            recovered_parts: Vec::new(),
                         },
                         manifest,
                         snapshot,
@@ -1284,7 +1586,7 @@ pub fn fetch_remote(client: &WebDavClient) -> Result<Option<RemoteBundle>, SyncE
         format!("远端缺少 {DATA_FILE}")
     };
 
-    // 2) DAV-23 fallback: content-addressed snapshot copy.
+    // 2) DAV-23 fallback: content-addressed snapshot copy (legacy monolith).
     if !valid_sha {
         return Err(SyncError::Integrity(format!(
             "{problem}；无法定位快照副本；本地数据保持不变"
@@ -1304,6 +1606,7 @@ pub fn fetch_remote(client: &WebDavClient) -> Result<Option<RemoteBundle>, SyncE
                         manifest_recovered,
                         snapshot_recovered: true,
                         sha256: sha,
+                        recovered_parts: Vec::new(),
                     },
                     manifest,
                     snapshot,
@@ -1373,17 +1676,20 @@ pub fn sync_auto_with_remote(
     if remote.manifest.sha256 == local_hash {
         return Ok(SyncOutcome::UpToDate(remote.manifest));
     }
+    let upload = |client: &WebDavClient| {
+        upload_with_previous(client, local, Some(&remote.manifest)).map(SyncOutcome::Uploaded)
+    };
     match policy {
         ConflictPolicy::KeepNewer => {
             if remote.manifest.updated_at > local_modified_at {
                 Ok(SyncOutcome::Downloaded(remote.snapshot))
             } else if local_modified_at > remote.manifest.updated_at {
-                upload(client, local).map(SyncOutcome::Uploaded)
+                upload(client)
             } else {
                 Err(SyncError::Conflict)
             }
         }
-        ConflictPolicy::LocalPriority => upload(client, local).map(SyncOutcome::Uploaded),
+        ConflictPolicy::LocalPriority => upload(client),
         ConflictPolicy::RemotePriority => Ok(SyncOutcome::Downloaded(remote.snapshot)),
         ConflictPolicy::KeepBoth => Ok(SyncOutcome::ConflictKept(remote.snapshot)),
     }
@@ -1937,16 +2243,16 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
         let dav = spawn_mock_dav(false);
         let client = WebDavClient::new(&config(&dav.base_url, "", "")).unwrap();
         let snapshot = sample_snapshot("retry");
-        let workspace_path = "/dav/Apilogue/workspace.json".to_string();
+        let part_path = "/dav/Apilogue/settings.json".to_string();
         dav.rate_limit
             .lock()
             .unwrap()
-            .insert(workspace_path.clone(), 2);
+            .insert(part_path.clone(), 2);
         let manifest = upload(&client, &snapshot).unwrap();
         assert_eq!(manifest.sha256.len(), 64);
-        assert!(dav.state.lock().unwrap().contains_key(&workspace_path));
+        assert!(dav.state.lock().unwrap().contains_key(&part_path));
         assert_eq!(
-            dav.put_attempts.lock().unwrap().get(&workspace_path),
+            dav.put_attempts.lock().unwrap().get(&part_path),
             Some(&3),
             "two throttled attempts followed by one success"
         );
@@ -1957,7 +2263,7 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
         dav.rate_limit
             .lock()
             .unwrap()
-            .insert(workspace_path.clone(), 10);
+            .insert(part_path.clone(), 10);
         let err = upload(&client, &snapshot).unwrap_err();
         assert_eq!(
             err,
@@ -1967,7 +2273,7 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
             }
         );
         assert_eq!(
-            dav.put_attempts.lock().unwrap().get(&workspace_path),
+            dav.put_attempts.lock().unwrap().get(&part_path),
             Some(&3)
         );
     }
@@ -1998,11 +2304,17 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
 
         let manifest = upload(&client, &snapshot).unwrap();
         assert_eq!(manifest.schema_version, SNAPSHOT_SCHEMA_VERSION);
+        assert_eq!(manifest.layout, LAYOUT_SPLIT);
         assert!(manifest.size > 0);
         assert_eq!(manifest.sha256.len(), 64);
         assert!(manifest.updated_at > 0);
+        assert!(!manifest.parts.is_empty());
+        for (key, meta) in &manifest.parts {
+            assert_eq!(meta.sha256.len(), 64);
+            assert!(meta.size > 0, "part {key} should not be empty");
+        }
 
-        // Remote files exist at the expected paths with verified checksum.
+        // DAV-13 split layout: manifest + individual entity files + backups.
         {
             let state = dav.state.lock().unwrap();
             assert!(
@@ -2010,10 +2322,20 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
                 "keys={:?}",
                 state.keys().collect::<Vec<_>>()
             );
-            assert!(state.contains_key("/dav/Apilogue/workspace.json"));
-            let data = &state["/dav/Apilogue/workspace.json"];
-            assert_eq!(sha256_hex(data), manifest.sha256);
-            assert_eq!(data.len(), manifest.size);
+            assert!(state.contains_key("/dav/Apilogue/manifest.backup.json"));
+            assert!(state.contains_key("/dav/Apilogue/settings.json"));
+            assert!(state.contains_key("/dav/Apilogue/globals.json"));
+            assert!(state.contains_key("/dav/Apilogue/collections/0000-col-users.json"));
+            assert!(state.contains_key("/dav/Apilogue/environments/0000-dev.json"));
+            assert!(!state.contains_key("/dav/Apilogue/workspace.json"));
+            for (key, meta) in &manifest.parts {
+                let bytes = &state[&format!("/dav/Apilogue/{key}")];
+                assert_eq!(sha256_hex(bytes), meta.sha256);
+                assert_eq!(bytes.len(), meta.size);
+                let backup = format!("/dav/Apilogue/parts/{}.json", meta.sha256);
+                assert!(state.contains_key(&backup));
+                assert_eq!(sha256_hex(&state[&backup]), meta.sha256);
+            }
         }
 
         let info = client.test_connection().unwrap();
@@ -2023,6 +2345,7 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
         let bundle = fetch_remote(&client).unwrap().unwrap();
         assert_eq!(bundle.snapshot, snapshot);
         assert_eq!(bundle.manifest, manifest);
+        assert!(bundle.integrity.is_intact());
         assert_eq!(download(&client).unwrap(), snapshot);
     }
 
@@ -2035,20 +2358,28 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
     }
 
     #[test]
-    fn dav23_upload_writes_redundant_manifest_and_snapshot_object() {
+    fn dav23_upload_writes_redundant_manifest_and_part_backups() {
         let dav = spawn_mock_dav(false);
         let client = WebDavClient::new(&config(&dav.base_url, "", "")).unwrap();
         let snapshot = sample_snapshot("users");
         let manifest = upload(&client, &snapshot).unwrap();
-        let object_path = format!("/dav/Apilogue/{}", snapshot_object_path(&manifest.sha256));
         let state = dav.state.lock().unwrap();
+        assert_eq!(manifest.layout, LAYOUT_SPLIT);
         assert!(state.contains_key("/dav/Apilogue/manifest.backup.json"));
-        assert!(state.contains_key(&object_path), "keys={:?}", state.keys().collect::<Vec<_>>());
-        assert_eq!(sha256_hex(&state[&object_path]), manifest.sha256);
         assert_eq!(
             state["/dav/Apilogue/manifest.backup.json"],
             state["/dav/Apilogue/manifest.json"]
         );
+        for (key, meta) in &manifest.parts {
+            let backup_path = format!("/dav/Apilogue/parts/{}.json", meta.sha256);
+            assert!(
+                state.contains_key(&backup_path),
+                "missing backup for {key}: keys={:?}",
+                state.keys().collect::<Vec<_>>()
+            );
+            assert_eq!(sha256_hex(&state[&backup_path]), meta.sha256);
+            assert_eq!(state[&format!("/dav/Apilogue/{key}")].len(), meta.size);
+        }
         assert!(is_sha256_hex(&manifest.sha256));
         assert!(!is_sha256_hex("not-a-hash"));
         // Fresh fetch is intact: no recovery was needed.
@@ -2065,20 +2396,25 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
         let client = WebDavClient::new(&config(&dav.base_url, "", "")).unwrap();
         let snapshot = sample_snapshot("users");
         let manifest = upload(&client, &snapshot).unwrap();
-        let object_path = format!("/dav/Apilogue/{}", snapshot_object_path(&manifest.sha256));
+        let part_key = "collections/0000-col-users.json".to_string();
+        let part_meta = manifest.parts[&part_key].clone();
+        let part_path = format!("/dav/Apilogue/{part_key}");
+        let backup_path = format!("/dav/Apilogue/parts/{}.json", part_meta.sha256);
 
-        // 1) workspace.json is tampered while manifest stays valid → recover from snapshot object.
+        // 1) One split part is tampered while manifest stays valid → recover from parts/<sha>.json.
         dav.state
             .lock()
             .unwrap()
-            .insert("/dav/Apilogue/workspace.json".into(), b"{\"tampered\":true}".to_vec());
+            .insert(part_path.clone(), b"{\"tampered\":true}".to_vec());
         let bundle = fetch_remote(&client).unwrap().unwrap();
         assert_eq!(bundle.snapshot, snapshot);
         assert!(!bundle.integrity.manifest_recovered);
         assert!(bundle.integrity.snapshot_recovered);
         assert!(bundle.integrity.was_recovered());
         assert_eq!(bundle.integrity.sha256, manifest.sha256);
-        assert!(bundle.integrity.summary().contains("workspace.json"));
+        assert_eq!(bundle.integrity.recovered_parts, vec![part_key.clone()]);
+        assert!(bundle.integrity.summary().contains(&part_key));
+        assert!(bundle.integrity.summary().contains("parts/<hash>.json"));
         assert_eq!(download(&client).unwrap(), snapshot);
         // sync_auto also works from the recovered copy (content matches manifest hash).
         assert!(matches!(
@@ -2086,19 +2422,20 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
             SyncOutcome::UpToDate(_) | SyncOutcome::Uploaded(_)
         ));
 
-        // 2) Missing workspace.json is also recovered from the snapshot object.
-        dav.state.lock().unwrap().remove("/dav/Apilogue/workspace.json");
+        // 2) Missing part is also recovered from its content-addressed backup.
+        dav.state.lock().unwrap().remove(&part_path);
         let bundle = fetch_remote(&client).unwrap().unwrap();
         assert_eq!(bundle.snapshot, snapshot);
         assert!(bundle.integrity.snapshot_recovered);
+        assert_eq!(bundle.integrity.recovered_parts, vec![part_key.clone()]);
 
-        // 3) Restore workspace.json (original bytes) but corrupt manifest.json
+        // 3) Restore the part but corrupt manifest.json
         //    → recover manifest from manifest.backup.json.
-        let original_bytes = dav.state.lock().unwrap()[&object_path].clone();
+        let original_bytes = dav.state.lock().unwrap()[&backup_path].clone();
         dav.state
             .lock()
             .unwrap()
-            .insert("/dav/Apilogue/workspace.json".into(), original_bytes);
+            .insert(part_path.clone(), original_bytes);
         dav.state
             .lock()
             .unwrap()
@@ -2108,27 +2445,28 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
         assert_eq!(bundle.manifest, manifest);
         assert!(bundle.integrity.manifest_recovered);
         assert!(!bundle.integrity.snapshot_recovered);
+        assert!(bundle.integrity.recovered_parts.is_empty());
 
-        // 4) Both workspace.json and snapshot object corrupt → fail without returning data.
+        // 4) Both part and its backup corrupt → fail without returning data.
         dav.state
             .lock()
             .unwrap()
-            .insert("/dav/Apilogue/workspace.json".into(), b"{\"tampered\":true}".to_vec());
+            .insert(part_path.clone(), b"{\"tampered\":true}".to_vec());
         dav.state
             .lock()
             .unwrap()
-            .insert(object_path.clone(), b"{\"also-tampered\":true}".to_vec());
+            .insert(backup_path.clone(), b"{\"also-tampered\":true}".to_vec());
         let err = download(&client).unwrap_err();
         assert!(matches!(err, SyncError::Integrity(_)), "unexpected error: {err:?}");
         let text = err.to_string();
         assert!(text.contains("数据完整性保护"), "{text}");
         assert!(text.contains("本地数据保持不变"), "{text}");
 
-        // 5) Snapshot object missing and workspace corrupt → Integrity error as well.
-        dav.state.lock().unwrap().remove(&object_path);
+        // 5) Backup missing and part corrupt → Integrity error as well.
+        dav.state.lock().unwrap().remove(&backup_path);
         let err = fetch_remote(&client).unwrap_err();
         assert!(matches!(err, SyncError::Integrity(_)), "unexpected error: {err:?}");
-        assert!(err.to_string().contains("未找到快照副本"));
+        assert!(err.to_string().contains("未找到备份"));
 
         // 6) Primary + backup manifest both corrupt → Integrity error.
         dav.state
@@ -2138,6 +2476,169 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
         let err = fetch_remote(&client).unwrap_err();
         assert!(matches!(err, SyncError::Integrity(_)), "unexpected error: {err:?}");
         assert!(err.to_string().contains("manifest.backup.json"));
+    }
+
+    #[test]
+    fn legacy_monolith_manifest_still_fetches_and_recovers() {
+        let dav = spawn_mock_dav(false);
+        let client = WebDavClient::new(&config(&dav.base_url, "", "")).unwrap();
+        let snapshot = sample_snapshot("legacy");
+        let data = snapshot_bytes(&snapshot).unwrap();
+        let sha = sha256_hex(&data);
+        let manifest = Manifest {
+            schema_version: 5,
+            app_version: "0.6.2".into(),
+            updated_at: 123,
+            device: "OldDevice".into(),
+            sha256: sha.clone(),
+            size: data.len(),
+            layout: String::new(),
+            parts: BTreeMap::new(),
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+        {
+            let mut state = dav.state.lock().unwrap();
+            state.insert("/dav/Apilogue/workspace.json".into(), data.clone());
+            state.insert(
+                format!("/dav/Apilogue/snapshots/{sha}.json"),
+                data.clone(),
+            );
+            state.insert("/dav/Apilogue/manifest.json".into(), manifest_bytes);
+        }
+        let bundle = fetch_remote(&client).unwrap().unwrap();
+        assert_eq!(bundle.snapshot, snapshot);
+        assert!(bundle.integrity.is_intact());
+
+        // Corrupt workspace.json → legacy fallback snapshots/<sha>.json still works.
+        dav.state
+            .lock()
+            .unwrap()
+            .insert("/dav/Apilogue/workspace.json".into(), b"{\"bad\":1}".to_vec());
+        let bundle = fetch_remote(&client).unwrap().unwrap();
+        assert_eq!(bundle.snapshot, snapshot);
+        assert!(bundle.integrity.snapshot_recovered);
+        assert!(bundle.integrity.recovered_parts.is_empty());
+        assert!(bundle.integrity.summary().contains("workspace.json"));
+
+        // Corrupt both → Integrity error (no silent data loss).
+        dav.state.lock().unwrap().insert(
+            format!("/dav/Apilogue/snapshots/{sha}.json"),
+            b"broken".to_vec(),
+        );
+        let err = fetch_remote(&client).unwrap_err();
+        assert!(matches!(err, SyncError::Integrity(_)), "unexpected error: {err:?}");
+    }
+
+    #[test]
+    fn dav13_incremental_upload_only_transfers_changed_parts() {
+        let dav = spawn_mock_dav(false);
+        let client = WebDavClient::new(&config(&dav.base_url, "", "")).unwrap();
+        let mut first = sample_snapshot("users");
+        let mut second_col = first.collections[0].clone();
+        second_col.id = "col-orders".into();
+        second_col.name = "订单服务".into();
+        first.collections.push(second_col);
+        let report1 = upload_tracked(&client, &first, None).unwrap();
+        assert_eq!(report1.manifest.layout, LAYOUT_SPLIT);
+        assert_eq!(report1.reused, 0);
+        // settings + globals + 2 collections + 1 environment
+        assert_eq!(report1.uploaded.len(), 5);
+        assert!(report1
+            .manifest
+            .parts
+            .keys()
+            .any(|k| k == "collections/0001-col-orders.json"));
+        assert!(report1
+            .manifest
+            .parts
+            .keys()
+            .any(|k| k == "environments/0000-dev.json"));
+
+        // Change only the first collection; everything else must be reused.
+        let mut second = first.clone();
+        second.collections[0].name = "用户服务 v2".into();
+        let attempts_before: HashMap<String, usize> = dav.put_attempts.lock().unwrap().clone();
+        let report2 = upload_tracked(&client, &second, Some(&report1.manifest)).unwrap();
+        assert_eq!(
+            report2.uploaded,
+            vec!["collections/0000-col-users.json".to_string()]
+        );
+        assert_eq!(report2.reused, 4);
+        assert_eq!(
+            report2.manifest.parts["collections/0000-col-users.json"].sha256,
+            sha256_hex(
+                &serde_json::to_vec_pretty(&second.collections[0]).unwrap()
+            )
+        );
+        // Unchanged part hashes stay identical; only the changed part path was PUT again.
+        for key in [
+            "settings.json",
+            "globals.json",
+            "collections/0001-col-orders.json",
+            "environments/0000-dev.json",
+        ] {
+            assert_eq!(
+                report1.manifest.parts[key].sha256,
+                report2.manifest.parts[key].sha256,
+                "part {key} should be reused"
+            );
+        }
+        let attempts_after = dav.put_attempts.lock().unwrap().clone();
+        let attempt_path = |key: &str| format!("/dav/Apilogue/{key}");
+        for key in [
+            "settings.json",
+            "globals.json",
+            "collections/0001-col-orders.json",
+            "environments/0000-dev.json",
+        ] {
+            assert_eq!(
+                attempts_after.get(&attempt_path(key)),
+                attempts_before.get(&attempt_path(key)),
+                "unchanged part {key} must not be re-uploaded"
+            );
+        }
+        assert_eq!(
+            attempts_after
+                .get(&attempt_path("collections/0000-col-users.json"))
+                .copied(),
+            Some(2)
+        );
+        assert_eq!(
+            attempts_after.get(&attempt_path("manifest.json")).copied(),
+            Some(2)
+        );
+
+        // The remote reassembles to the updated snapshot.
+        let bundle = fetch_remote(&client).unwrap().unwrap();
+        assert_eq!(bundle.snapshot, second);
+        assert!(bundle.integrity.is_intact());
+
+        // Change only one environment: only that env part is uploaded.
+        let mut third = second.clone();
+        third.environments[0].name = "开发环境 v2".into();
+        let report3 = upload_tracked(&client, &third, Some(&report2.manifest)).unwrap();
+        assert_eq!(
+            report3.uploaded,
+            vec!["environments/0000-dev.json".to_string()]
+        );
+        assert_eq!(report3.reused, 4);
+        assert_eq!(fetch_remote(&client).unwrap().unwrap().snapshot, third);
+
+        // Adding history turns history.json into a new part; removing it drops the key.
+        let mut fourth = third.clone();
+        fourth.history = Some(vec![history_entry("https://api.example.com/new")]);
+        let report4 = upload_tracked(&client, &fourth, Some(&report3.manifest)).unwrap();
+        assert!(report4
+            .uploaded
+            .iter()
+            .any(|k| k == "history.json"));
+        assert!(report4.manifest.parts.contains_key("history.json"));
+        assert_eq!(fetch_remote(&client).unwrap().unwrap().snapshot.history, fourth.history);
+        let mut fifth = third.clone();
+        fifth.history = None;
+        let report5 = upload_tracked(&client, &fifth, Some(&report4.manifest)).unwrap();
+        assert!(!report5.manifest.parts.contains_key("history.json"));
+        assert_eq!(fetch_remote(&client).unwrap().unwrap().snapshot, fifth);
     }
 
     #[test]

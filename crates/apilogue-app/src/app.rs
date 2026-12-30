@@ -15399,19 +15399,24 @@ impl ApilogueApp {
             );
             let summary = apilogue_sync::summarize_snapshot_diff(&base, &merged, scope);
             let had_remote = remote.is_some();
-            apilogue_sync::upload(&client, &merged)
-                .map(|manifest| (manifest, summary, had_remote, integrity))
+            apilogue_sync::upload_tracked(
+                &client,
+                &merged,
+                remote.as_ref().map(|b| &b.manifest),
+            )
+            .map(|report| (report, summary, had_remote, integrity))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, _window, cx| {
                 this.suppress_auto_sync = true;
                 match result {
-                    Ok((manifest, summary, had_remote, integrity)) => {
+                    Ok((upload_report, summary, had_remote, integrity)) => {
+                        let manifest = &upload_report.manifest;
                         this.record_integrity_recovery(&integrity);
                         let hash: String = manifest.sha256.chars().take(10).collect();
                         let summary_label = summary.label();
-                        let manifest_size = serde_json::to_vec_pretty(&manifest)
+                        let manifest_size = serde_json::to_vec_pretty(manifest)
                             .map(|bytes| bytes.len() as u64)
                             .unwrap_or(0);
                         let dir_path = {
@@ -15438,28 +15443,29 @@ impl ApilogueApp {
                         if had_remote {
                             files.push(SyncAuditFileOp::new(
                                 "GET",
-                                "workspace.json",
+                                "（增量分片）",
                                 0,
-                                "拉取远端基线",
+                                "按需读取远端未变更分片用于合并",
+                            ));
+                        }
+                        for key in &upload_report.uploaded {
+                            let size = manifest
+                                .parts
+                                .get(key)
+                                .map(|m| m.size as u64)
+                                .unwrap_or(0);
+                            files.push(SyncAuditFileOp::new(
+                                "PUT",
+                                key.clone(),
+                                size,
+                                "增量上传变更分片（DAV-13）",
                             ));
                         }
                         files.push(SyncAuditFileOp::new(
                             "PUT",
-                            "workspace.json",
-                            manifest.size as u64,
-                            format!("上传快照 · SHA-256 {hash}…"),
-                        ));
-                        files.push(SyncAuditFileOp::new(
-                            "PUT",
-                            format!("snapshots/{hash}….json"),
-                            manifest.size as u64,
-                            "写入内容寻址快照副本（DAV-23 恢复用）",
-                        ));
-                        files.push(SyncAuditFileOp::new(
-                            "PUT",
                             "manifest.backup.json",
                             manifest_size,
-                            "写入清单备份（DAV-23 恢复用）",
+                            "写入清单备份与分片内容寻址备份（DAV-23 恢复用）",
                         ));
                         files.push(SyncAuditFileOp::new(
                             "PUT",
@@ -15468,6 +15474,8 @@ impl ApilogueApp {
                             format!("写入清单 · 设备 {}", manifest.device),
                         ));
                         files.extend(integrity_audit_ops(&integrity));
+                        let uploaded_count = upload_report.uploaded.len();
+                        let reused_count = upload_report.reused;
                         let entry = make_sync_audit_entry(
                             started,
                             "upload",
@@ -15475,7 +15483,9 @@ impl ApilogueApp {
                             &remote_url,
                             &remote_dir,
                             &scope_label,
-                            format!("上传成功（范围：{scope_label}） · 结果：{summary_label}"),
+                            format!(
+                                "上传成功（范围：{scope_label}，增量 {uploaded_count} 分片 / 复用 {reused_count} 分片） · 结果：{summary_label}"
+                            ),
                             files,
                         );
                         this.record_sync_audit(entry);
@@ -15484,7 +15494,7 @@ impl ApilogueApp {
                         this.push_sync_log(
                             SyncLogLevel::Up,
                             format!(
-                                "上传成功（范围：{scope_label}） · {} B · SHA-256 {hash}… · 设备 {}",
+                                "上传成功（范围：{scope_label}） · 增量 {uploaded_count} 分片 / 复用 {reused_count} 分片 · {} B · SHA-256 {hash}… · 设备 {}",
                                 manifest.size, manifest.device
                             ),
                         );
@@ -15506,7 +15516,7 @@ impl ApilogueApp {
                             msg.clone(),
                             vec![
                                 SyncAuditFileOp::new("GET", "manifest.json", 0, "失败"),
-                                SyncAuditFileOp::new("PUT", "workspace.json", 0, "未完成"),
+                                SyncAuditFileOp::new("PUT", "（增量分片）", 0, "未完成"),
                             ],
                         );
                         this.record_sync_audit(entry);
@@ -15572,7 +15582,7 @@ impl ApilogueApp {
                             ),
                             SyncAuditFileOp::new(
                                 "GET",
-                                "workspace.json",
+                                "（增量分片）",
                                 0,
                                 "读取并校验 SHA-256",
                             ),
@@ -15678,6 +15688,7 @@ impl ApilogueApp {
                 .as_ref()
                 .map(|b| b.integrity.clone())
                 .unwrap_or_default();
+            let previous_manifest = remote.as_ref().map(|b| b.manifest.clone());
             let base = remote
                 .as_ref()
                 .map(|b| b.snapshot.clone())
@@ -15696,7 +15707,11 @@ impl ApilogueApp {
                 .unwrap_or(true);
             if merge_wizard_required(confirmed, remote_present, same_content) {
                 let bundle = remote.expect("checked present");
-                return Ok((SyncRunOutcome::NeedsMergeWizard(bundle), integrity));
+                return Ok((
+                    SyncRunOutcome::NeedsMergeWizard(bundle),
+                    integrity,
+                    Vec::new(),
+                ));
             }
             let outcome = apilogue_sync::sync_auto_with_remote(
                 &client,
@@ -15705,6 +15720,23 @@ impl ApilogueApp {
                 remote,
                 policy,
             )?;
+            let changed_parts: Vec<String> = match (&outcome, &previous_manifest) {
+                (apilogue_sync::SyncOutcome::Uploaded(manifest), Some(prev)) => manifest
+                    .parts
+                    .iter()
+                    .filter(|(key, meta)| {
+                        prev.parts
+                            .get(*key)
+                            .map(|old| old.sha256 != meta.sha256)
+                            .unwrap_or(true)
+                    })
+                    .map(|(key, _)| key.clone())
+                    .collect(),
+                (apilogue_sync::SyncOutcome::Uploaded(manifest), None) => {
+                    manifest.parts.keys().cloned().collect()
+                }
+                _ => Vec::new(),
+            };
             let summary = match &outcome {
                 apilogue_sync::SyncOutcome::Uploaded(_) => {
                     apilogue_sync::summarize_snapshot_diff(&base, &merged, scope)
@@ -15714,6 +15746,7 @@ impl ApilogueApp {
             Ok((
                 SyncRunOutcome::Done(outcome, summary, remote_present),
                 integrity,
+                changed_parts,
             ))
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -15728,7 +15761,7 @@ impl ApilogueApp {
                     _ => false,
                 };
                 match result {
-                    Ok((SyncRunOutcome::NeedsMergeWizard(bundle), integrity)) => {
+                    Ok((SyncRunOutcome::NeedsMergeWizard(bundle), integrity, _changed_parts)) => {
                         this.record_integrity_recovery(&integrity);
                         this.merge_wizard_diff = diff_sync_snapshots(
                             &local_snapshot_for_diff,
@@ -15749,7 +15782,7 @@ impl ApilogueApp {
                             ),
                             SyncAuditFileOp::new(
                                 "GET",
-                                "workspace.json",
+                                "（增量分片）",
                                 0,
                                 "读取远端快照",
                             ),
@@ -15768,7 +15801,11 @@ impl ApilogueApp {
                         this.record_sync_audit(entry);
                         this.push_sync_log(SyncLogLevel::Info, message);
                     }
-                    Ok((SyncRunOutcome::Done(outcome, summary, had_remote), integrity)) => {
+                    Ok((
+                        SyncRunOutcome::Done(outcome, summary, had_remote),
+                        integrity,
+                        changed_parts,
+                    )) => {
                         this.record_integrity_recovery(&integrity);
                         match outcome {
                         apilogue_sync::SyncOutcome::UpToDate(_) => {
@@ -15785,9 +15822,9 @@ impl ApilogueApp {
                                 ),
                                 SyncAuditFileOp::new(
                                     "GET",
-                                    "workspace.json",
+                                    "（增量分片）",
                                     0,
-                                    "200 OK · SHA-256 一致",
+                                    "200 OK · 按分片校验 SHA-256 一致",
                                 ),
                             ];
                             files.extend(integrity_audit_ops(&integrity));
@@ -15814,6 +15851,8 @@ impl ApilogueApp {
                         apilogue_sync::SyncOutcome::Uploaded(manifest) => {
                             let summary_label = summary.label();
                             let hash: String = manifest.sha256.chars().take(10).collect();
+                            let uploaded_count = changed_parts.len();
+                            let reused_count = manifest.parts.len().saturating_sub(uploaded_count);
                             let manifest_size = serde_json::to_vec_pretty(&manifest)
                                 .map(|bytes| bytes.len() as u64)
                                 .unwrap_or(0);
@@ -15825,6 +15864,56 @@ impl ApilogueApp {
                                     format!("/{d}")
                                 }
                             };
+                            let mut files = vec![SyncAuditFileOp::new(
+                                "GET",
+                                "manifest.json",
+                                0,
+                                if had_remote {
+                                    "拉取远端基线"
+                                } else {
+                                    "探测远端基线（远端为空）"
+                                },
+                            )];
+                            if had_remote {
+                                files.push(SyncAuditFileOp::new(
+                                    "GET",
+                                    "（增量分片）",
+                                    0,
+                                    "按需读取远端未变更分片",
+                                ));
+                            }
+                            files.push(SyncAuditFileOp::new(
+                                "MKCOL",
+                                dir_path,
+                                0,
+                                "确保远程目录存在",
+                            ));
+                            for key in &changed_parts {
+                                let size = manifest
+                                    .parts
+                                    .get(key)
+                                    .map(|m| m.size as u64)
+                                    .unwrap_or(0);
+                                files.push(SyncAuditFileOp::new(
+                                    "PUT",
+                                    key.clone(),
+                                    size,
+                                    "增量上传变更分片（DAV-13）",
+                                ));
+                            }
+                            files.push(SyncAuditFileOp::new(
+                                "PUT",
+                                "manifest.backup.json",
+                                manifest_size,
+                                "写入清单备份与分片内容寻址备份（DAV-23 恢复用）",
+                            ));
+                            files.push(SyncAuditFileOp::new(
+                                "PUT",
+                                "manifest.json",
+                                manifest_size,
+                                format!("写入清单 · 设备 {}", manifest.device),
+                            ));
+                            files.extend(integrity_audit_ops(&integrity));
                             let entry = make_sync_audit_entry(
                                 started,
                                 "sync",
@@ -15833,60 +15922,9 @@ impl ApilogueApp {
                                 &remote_dir,
                                 &scope_label,
                                 format!(
-                                    "双向同步：本地较新，已上传（范围：{scope_label}） · 结果：{summary_label}"
+                                    "双向同步：本地较新，已上传（范围：{scope_label}，增量 {uploaded_count} 分片 / 复用 {reused_count} 分片） · 结果：{summary_label}"
                                 ),
-                                {
-                                    let mut files = vec![SyncAuditFileOp::new(
-                                        "GET",
-                                        "manifest.json",
-                                        0,
-                                        if had_remote {
-                                            "拉取远端基线"
-                                        } else {
-                                            "探测远端基线（远端为空）"
-                                        },
-                                    )];
-                                    if had_remote {
-                                        files.push(SyncAuditFileOp::new(
-                                            "GET",
-                                            "workspace.json",
-                                            0,
-                                            "拉取远端基线",
-                                        ));
-                                    }
-                                    files.push(SyncAuditFileOp::new(
-                                        "MKCOL",
-                                        dir_path,
-                                        0,
-                                        "确保远程目录存在",
-                                    ));
-                                    files.push(SyncAuditFileOp::new(
-                                        "PUT",
-                                        "workspace.json",
-                                        manifest.size as u64,
-                                        format!("上传快照 · SHA-256 {hash}…"),
-                                    ));
-                                    files.push(SyncAuditFileOp::new(
-                                        "PUT",
-                                        format!("snapshots/{hash}….json"),
-                                        manifest.size as u64,
-                                        "写入内容寻址快照副本（DAV-23 恢复用）",
-                                    ));
-                                    files.push(SyncAuditFileOp::new(
-                                        "PUT",
-                                        "manifest.backup.json",
-                                        manifest_size,
-                                        "写入清单备份（DAV-23 恢复用）",
-                                    ));
-                                    files.push(SyncAuditFileOp::new(
-                                        "PUT",
-                                        "manifest.json",
-                                        manifest_size,
-                                        format!("写入清单 · 设备 {}", manifest.device),
-                                    ));
-                                    files.extend(integrity_audit_ops(&integrity));
-                                    files
-                                },
+                                files,
                             );
                             this.record_sync_audit(entry);
                             this.mark_initial_sync_confirmed();
@@ -15894,7 +15932,7 @@ impl ApilogueApp {
                             this.push_sync_log(
                                 SyncLogLevel::Up,
                                 format!(
-                                    "双向同步：本地较新，已上传（范围：{scope_label}，{} B）",
+                                    "双向同步：本地较新，已上传（范围：{scope_label}，增量 {uploaded_count} 分片 / 复用 {reused_count} 分片，{} B，SHA-256 {hash}…）",
                                     manifest.size
                                 ),
                             );
@@ -15928,9 +15966,9 @@ impl ApilogueApp {
                                 ),
                                 SyncAuditFileOp::new(
                                     "GET",
-                                    "workspace.json",
+                                    "（增量分片）",
                                     0,
-                                    "读取并校验 SHA-256",
+                                    "按分片读取并校验 SHA-256",
                                 ),
                             ];
                             files.extend(integrity_audit_ops(&integrity));
@@ -15996,7 +16034,7 @@ impl ApilogueApp {
                                         ),
                                         SyncAuditFileOp::new(
                                             "GET",
-                                            "workspace.json",
+                                            "（增量分片）",
                                             0,
                                             "读取远端快照",
                                         ),
@@ -16040,7 +16078,7 @@ impl ApilogueApp {
                                         ),
                                         SyncAuditFileOp::new(
                                             "GET",
-                                            "workspace.json",
+                                            "（增量分片）",
                                             0,
                                             "读取远端快照",
                                         ),
@@ -34624,12 +34662,14 @@ function FindProxyForURL(url, host) {
             manifest_recovered: false,
             snapshot_recovered: false,
             sha256: "a".repeat(64),
+            recovered_parts: Vec::new(),
         };
         assert!(integrity_audit_ops(&intact).is_empty());
         let recovered = IntegrityReport {
             manifest_recovered: true,
             snapshot_recovered: true,
             sha256: "abcdef0123456789".repeat(4),
+            recovered_parts: vec!["collections/0000-col-users.json".to_string()],
         };
         let ops = integrity_audit_ops(&recovered);
         assert_eq!(ops.len(), 2);
@@ -34637,8 +34677,19 @@ function FindProxyForURL(url, host) {
         assert_eq!(ops[0].path, "manifest.backup.json");
         assert!(ops[0].note.contains("已从备份恢复"));
         assert_eq!(ops[1].action, "RECOVER");
-        assert!(ops[1].path.starts_with("snapshots/abcdef012345"));
+        assert_eq!(ops[1].path, "collections/0000-col-users.json");
+        assert!(ops[1].note.contains("parts/<hash>.json"));
         assert!(ops[1].note.contains("SHA-256 校验"));
+        // Legacy monolithic recovery still points at snapshots/<hash>.json.
+        let legacy = IntegrityReport {
+            manifest_recovered: false,
+            snapshot_recovered: true,
+            sha256: "abcdef0123456789".repeat(4),
+            recovered_parts: Vec::new(),
+        };
+        let legacy_ops = integrity_audit_ops(&legacy);
+        assert_eq!(legacy_ops.len(), 1);
+        assert!(legacy_ops[0].path.starts_with("snapshots/abcdef012345"));
 
         let started = std::time::Instant::now();
         let entry = make_sync_audit_entry(
@@ -35931,7 +35982,16 @@ fn integrity_audit_ops(integrity: &apilogue_sync::IntegrityReport) -> Vec<SyncAu
             "manifest.json 损坏或缺失，已从备份恢复并通过 schema 校验",
         ));
     }
-    if integrity.snapshot_recovered {
+    if !integrity.recovered_parts.is_empty() {
+        for part in &integrity.recovered_parts {
+            ops.push(SyncAuditFileOp::new(
+                "RECOVER",
+                part.clone(),
+                0,
+                "分片损坏或缺失，已从内容寻址备份 parts/<hash>.json 恢复并通过 SHA-256 校验",
+            ));
+        }
+    } else if integrity.snapshot_recovered {
         let short: String = integrity.sha256.chars().take(12).collect();
         ops.push(SyncAuditFileOp::new(
             "RECOVER",
