@@ -4333,7 +4333,13 @@ fn auth_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
         .child(
             row()
                 .gap(px(8.))
-                .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::Inherit, "继承集合"))
+                .child(auth_kind_chip(
+                    &t,
+                    cx,
+                    app.auth_kind,
+                    AuthKind::Inherit,
+                    "继承文件夹 / 集合",
+                ))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::None, "无授权"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::Bearer, "Bearer Token"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::Basic, "Basic Auth"))
@@ -4343,19 +4349,17 @@ fn auth_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
 
     match app.auth_kind {
         AuthKind::Inherit => {
-            let (col_name, summary) = match app.active_collection() {
-                Some(col) => (col.name.clone(), describe_auth(&col.auth)),
-                None => ("当前集合".to_string(), "无授权".to_string()),
-            };
+            let (source, resolved) = app.inherited_auth_info();
+            let summary = describe_auth(&resolved);
             let (title, detail) = if summary == "无授权" {
                 (
-                    format!("继承集合「{col_name}」的授权（当前未配置）"),
-                    "所属集合尚未配置授权，本次请求不会携带授权信息。可在集合配置的「授权」标签中设置 Bearer / Basic / API Key；选择上方其他类型可为此请求单独覆盖。".to_string(),
+                    format!("继承{source}的授权（当前未配置）"),
+                    "所属文件夹与集合均未配置授权，本次请求不会携带授权信息。可在文件夹或集合配置的「授权」标签中设置 Bearer / Basic / API Key / OAuth2；选择上方其他类型可为此请求单独覆盖。".to_string(),
                 )
             } else {
                 (
-                    format!("继承集合「{col_name}」的授权：{summary}"),
-                    "发送请求（以及集合运行器）会自动使用集合级授权配置；如需为此请求单独设置，点击上方其他授权类型即可覆盖。".to_string(),
+                    format!("继承{source}的授权：{summary}"),
+                    "发送请求（以及集合运行器）按 最近文件夹 → 上级文件夹 → 集合 的顺序解析继承授权；如需为此请求单独设置，点击上方其他授权类型即可覆盖。".to_string(),
                 )
             };
             form = form.child(
@@ -9174,7 +9178,7 @@ pub fn collection_scripts_modal(
     let active_tab = app.collection_modal_tab;
     let modal_title = if is_folder { "文件夹配置" } else { "集合配置" };
     let subtitle = if is_folder {
-        format!("{name} · 脚本 / 描述 · 执行顺序：集合 → 文件夹 → 请求")
+        format!("{name} · 脚本 / 授权 / 描述 · 执行顺序：集合 → 文件夹 → 请求")
     } else {
         format!("{name} · 脚本 / 变量 / 授权 / 描述")
     };
@@ -9214,6 +9218,7 @@ pub fn collection_scripts_modal(
         let tab_list: Vec<CollectionModalTab> = if is_folder {
             vec![
                 CollectionModalTab::Scripts,
+                CollectionModalTab::Auth,
                 CollectionModalTab::Description,
             ]
         } else {
@@ -9347,7 +9352,11 @@ pub fn collection_scripts_modal(
             "集合变量优先级：全局 < 集合 < 环境；请求通过 {{变量名}} 引用，脚本中可用 pm.collectionVariables.get/set/unset 读写。"
         }
         CollectionModalTab::Auth => {
-            "集合授权供授权方式为「继承集合」的请求使用（可在请求授权标签中覆盖）；支持 {{变量}}，发送时自动注入。"
+            if is_folder {
+                "文件夹授权覆盖集合授权，供授权方式为「继承文件夹 / 集合」的请求与子文件夹使用（内层文件夹优先，可在请求授权标签中覆盖）；支持 {{变量}}，发送时自动注入。"
+            } else {
+                "集合授权供授权方式为「继承文件夹 / 集合」的请求使用（可被文件夹或请求授权覆盖）；支持 {{变量}}，发送时自动注入。"
+            }
         }
         CollectionModalTab::Description => {
             if is_folder {
@@ -9690,6 +9699,10 @@ fn collection_auth_pane(
     cx: &mut Context<ApilogueApp>,
 ) -> AnyElement {
     let t = *t;
+    let is_folder = matches!(
+        app.script_target,
+        Some(crate::app::ScriptTarget::Folder(_))
+    );
     let kind_chip = |kind: AuthKind, label: &'static str| -> AnyElement {
         let active = app.collection_auth_kind == kind;
         let base = row()
@@ -9744,25 +9757,33 @@ fn collection_auth_pane(
         chip.into_any_element()
     };
 
-    let mut form = col()
-        .w_full()
-        .gap(px(10.))
-        .child(
-            row()
-                .gap(px(8.))
-                .child(kind_chip(AuthKind::None, "无授权"))
-                .child(kind_chip(AuthKind::Bearer, "Bearer Token"))
-                .child(kind_chip(AuthKind::Basic, "Basic Auth"))
-                .child(kind_chip(AuthKind::ApiKey, "API Key"))
-                .child(kind_chip(AuthKind::OAuth2, "OAuth 2.0")),
-        );
+    let oauth_target = if is_folder {
+        OAuthFlowTarget::Folder
+    } else {
+        OAuthFlowTarget::Collection
+    };
+    let mut kind_row = row().gap(px(8.));
+    if is_folder {
+        kind_row = kind_row.child(kind_chip(AuthKind::Inherit, "继承上级"));
+    } else {
+        kind_row = kind_row.child(kind_chip(AuthKind::None, "无授权"));
+    }
+    let mut form = col().w_full().gap(px(10.)).child(
+        kind_row
+            .child(kind_chip(AuthKind::Bearer, "Bearer Token"))
+            .child(kind_chip(AuthKind::Basic, "Basic Auth"))
+            .child(kind_chip(AuthKind::ApiKey, "API Key"))
+            .child(kind_chip(AuthKind::OAuth2, "OAuth 2.0")),
+    );
 
     match app.collection_auth_kind {
         AuthKind::None | AuthKind::Inherit => {
-            form = form.child(hint_text(
-                &t,
-                "集合未配置授权：请求的授权方式为「继承集合」时不会注入任何授权信息。选择上方类型后，所有继承集合授权的请求都会自动带上。",
-            ));
+            let hint = if is_folder {
+                "当前文件夹未配置授权覆盖：继承父文件夹或集合的授权配置。选择上方类型后，此文件夹（含子文件夹）中授权方式为「继承文件夹 / 集合」的请求都会带上该授权。"
+            } else {
+                "集合未配置授权：请求的授权方式为「继承文件夹 / 集合」时不会注入任何授权信息。选择上方类型后，所有继承集合授权的请求都会自动带上。"
+            };
+            form = form.child(hint_text(&t, hint));
         }
         AuthKind::Bearer => {
             form = form
@@ -9953,10 +9974,10 @@ fn collection_auth_pane(
                                                 true,
                                             )
                                             .id("cauth-oauth-authcode-open")
-                                            .on_click(cx.listener(|this, _, window, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.open_oauth_flow(
                                                     OAuthFlowKind::AuthorizationCode,
-                                                    OAuthFlowTarget::Collection,
+                                                    oauth_target,
                                                     window,
                                                     cx,
                                                 )
@@ -9972,10 +9993,10 @@ fn collection_auth_pane(
                                                 true,
                                             )
                                             .id("cauth-oauth-device-open")
-                                            .on_click(cx.listener(|this, _, window, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.open_oauth_flow(
                                                     OAuthFlowKind::DeviceCode,
-                                                    OAuthFlowTarget::Collection,
+                                                    oauth_target,
                                                     window,
                                                     cx,
                                                 )
@@ -10038,7 +10059,7 @@ fn collection_auth_pane(
                 )
                 .child(hint_text(
                     &t,
-                    "继承集合授权的请求（以及集合运行器）发送时会使用缓存的 OAuth2 访问令牌；令牌为空或过期时，请求发送前自动刷新（提前 30 秒，刷新失败会提示重新授权）；集合变量可在 Token URL / Client ID / Scope 中引用。授权码流程使用本机 127.0.0.1 临时回调（端口被占用自动换下一个），支持手动粘贴回调 URL / 授权码；设备码流程无需本地回调端口。",
+                    "继承此授权的请求（以及集合运行器）发送时会使用缓存的 OAuth2 访问令牌；令牌为空或过期时，请求发送前自动刷新（提前 30 秒，刷新失败会提示重新授权）；集合变量可在 Token URL / Client ID / Scope 中引用。授权码流程使用本机 127.0.0.1 临时回调（端口被占用自动换下一个），支持手动粘贴回调 URL / 授权码；设备码流程无需本地回调端口。",
                 ));
             if let Some((ok, msg)) = &app.oauth_feedback {
                 let fg = if *ok { t.ok_text } else { t.danger_text };

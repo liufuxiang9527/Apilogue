@@ -211,6 +211,9 @@ fn scrub_url_for_git(url: &str) -> String {
 fn redact_collection(collection: &CollectionData) -> CollectionData {
     let mut copy = collection.clone();
     scrub_auth(&mut copy.auth);
+    for folder in &mut copy.folders {
+        scrub_auth(&mut folder.auth);
+    }
     scrub_variables(&mut copy.variables);
     for request in &mut copy.requests {
         scrub_auth(&mut request.auth);

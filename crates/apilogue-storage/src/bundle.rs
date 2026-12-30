@@ -346,6 +346,9 @@ fn scrub_bundle_credentials(bundle: &mut BundleData) {
     scrub_auth(&mut bundle.settings.auth);
     for collection in &mut bundle.collections {
         scrub_auth(&mut collection.auth);
+        for folder in &mut collection.folders {
+            scrub_auth(&mut folder.auth);
+        }
         for var in &mut collection.variables {
             if var.secret {
                 var.value.clear();
@@ -850,6 +853,7 @@ mod tests {
                     pre_request_script: "fpre();".into(),
                     test_script: "ftest();".into(),
                     favorite: false,
+                    auth: Default::default(),
                 }],
                 favorite: false,
                 requests: vec![request(
@@ -1445,6 +1449,37 @@ mod tests {
         });
         assert!(BundleSelection::default().has_importable_selection(&globals_only));
         assert!(BundleSelection::default().selects_all(&globals_only));
+    }
+
+    #[test]
+    fn bundle_scrubs_and_keeps_folder_auth_credentials_with_export_option() {
+        let mut state = sample_state();
+        state.collections[0].folders[0].auth = AuthData {
+            kind: "bearer".into(),
+            token: "folder-literal-token".into(),
+            ..AuthData::default()
+        };
+        let scrubbed = bundle_from_state(&state, BundleExportOptions::default());
+        assert_eq!(scrubbed.collections[0].folders[0].auth.token, "");
+        assert_eq!(scrubbed.collections[0].folders[0].auth.kind, "bearer");
+        let full = bundle_from_state(
+            &state,
+            BundleExportOptions {
+                include_history: false,
+                include_credentials: true,
+            },
+        );
+        assert_eq!(
+            full.collections[0].folders[0].auth.token,
+            "folder-literal-token"
+        );
+        // Folder auth survives a bundle round-trip.
+        let json = bundle_to_json(&full).expect("serialize bundle");
+        let parsed = parse_bundle_json(&json).expect("parse bundle");
+        assert_eq!(
+            parsed.collections[0].folders[0].auth.token,
+            "folder-literal-token"
+        );
     }
 }
 

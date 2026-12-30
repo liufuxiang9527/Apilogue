@@ -274,6 +274,9 @@ fn protect_collection(
     vault: &platform::Vault,
 ) -> Result<(), String> {
     protect_auth(&mut collection.auth, vault)?;
+    for folder in &mut collection.folders {
+        protect_auth(&mut folder.auth, vault)?;
+    }
     for var in &mut collection.variables {
         if var.secret {
             protect_value(&mut var.value, vault)?;
@@ -290,6 +293,9 @@ fn protect_collection(
 
 fn unprotect_collection(collection: &mut crate::CollectionData, vault: &platform::Vault) {
     unprotect_auth(&mut collection.auth, vault);
+    for folder in &mut collection.folders {
+        unprotect_auth(&mut folder.auth, vault);
+    }
     for var in &mut collection.variables {
         if var.secret {
             unprotect_value(&mut var.value, vault);

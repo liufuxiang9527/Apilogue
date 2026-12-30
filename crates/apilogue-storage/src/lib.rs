@@ -314,6 +314,10 @@ pub struct FolderData {
     pub test_script: String,
     /// Pinned to the top of its parent (COL-03 收藏置顶).
     pub favorite: bool,
+    /// REQ-14: folder-level authorization. Requests (and child folders) whose
+    /// auth kind is `inherit` resolve the nearest configured folder, then the
+    /// collection. `none` / `inherit` / empty mean "inherit from parent".
+    pub auth: AuthData,
 }
 
 /// Top-level collection shown in the sidebar tree: folders (nested) plus a flat
@@ -2239,6 +2243,7 @@ mod tests {
                     pre_request_script: "console.log('folder pre');".into(),
                     test_script: "console.log('folder test');".into(),
                     favorite: false,
+                    auth: Default::default(),
                 }],
                 favorite: false,
                 requests: vec![RequestData {
@@ -3826,6 +3831,41 @@ mod tests {
         assert!(legacy.initial_value.is_none());
         assert_eq!(legacy.initial(), "v");
         assert!(!legacy.has_local_override());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_auth_roundtrips_encrypts_credentials_and_defaults_to_legacy_compat() {
+        let dir = temp_dir("folder-auth");
+        let mut state = sample_state();
+        state.collections = vec![CollectionData {
+            id: "col".into(),
+            name: "集合".into(),
+            folders: vec![FolderData {
+                id: "fld".into(),
+                name: "用户".into(),
+                auth: AuthData {
+                    kind: "basic".into(),
+                    username: "alice".into(),
+                    password: "folder-secret-pass".into(),
+                    ..AuthData::default()
+                },
+                ..FolderData::default()
+            }],
+            ..CollectionData::default()
+        }];
+        save_state(&dir, &state).expect("save state");
+        let raw = fs::read_to_string(state_path(&dir)).unwrap();
+        assert!(!raw.contains("folder-secret-pass"), "raw={raw}");
+        assert!(raw.contains("enc:v1:"), "raw={raw}");
+        let loaded = load_state(&dir).expect("load state");
+        let auth = &loaded.collections[0].folders[0].auth;
+        assert_eq!(auth.kind, "basic");
+        assert_eq!(auth.username, "alice");
+        assert_eq!(auth.password, "folder-secret-pass");
+        // Legacy folder JSON without `auth` defaults to "no override".
+        let legacy: FolderData = serde_json::from_str(r#"{"id":"f","name":"旧"}"#).unwrap();
+        assert_eq!(legacy.auth.kind, "none");
         let _ = fs::remove_dir_all(&dir);
     }
 }

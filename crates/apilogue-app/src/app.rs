@@ -618,7 +618,7 @@ fn sync_diff_auth_summary(auth: &AuthData) -> String {
         return "无授权".to_string();
     }
     if auth.kind == "inherit" {
-        return "继承集合".to_string();
+        return "继承文件夹 / 集合".to_string();
     }
     format!(
         "{} · {} · token={} · 用户名={} · 密码={} · key={} / {}",
@@ -1078,6 +1078,13 @@ pub fn diff_sync_snapshots(
                                     format!("{fbase} · Tests 脚本"),
                                     &lf.test_script,
                                     &rf.test_script,
+                                );
+                                sync_diff_auth(
+                                    &mut diffs,
+                                    "文件夹",
+                                    format!("{fbase} · 授权"),
+                                    &lf.auth,
+                                    &rf.auth,
                                 );
                             }
                             (None, None) => {}
@@ -1818,6 +1825,7 @@ impl OAuthFlowKind {
 pub enum OAuthFlowTarget {
     Request,
     Collection,
+    Folder,
 }
 
 impl OAuthFlowTarget {
@@ -1825,6 +1833,7 @@ impl OAuthFlowTarget {
         match self {
             OAuthFlowTarget::Request => "当前请求授权",
             OAuthFlowTarget::Collection => "集合授权",
+            OAuthFlowTarget::Folder => "文件夹授权",
         }
     }
 }
@@ -5776,7 +5785,7 @@ impl ApilogueApp {
     fn oauth_flow_auth_snapshot(&self, cx: &App) -> AuthData {
         match self.oauth_flow_target {
             OAuthFlowTarget::Request => self.editor_auth_data(cx),
-            OAuthFlowTarget::Collection => AuthData {
+            OAuthFlowTarget::Collection | OAuthFlowTarget::Folder => AuthData {
                 kind: AuthKind::OAuth2.id().to_string(),
                 oauth_token_url: self
                     .collection_oauth_token_url_input
@@ -5825,13 +5834,29 @@ impl ApilogueApp {
 
     fn oauth_flow_vars(&self, cx: &App) -> BTreeMap<String, String> {
         match self.oauth_flow_target {
-            OAuthFlowTarget::Collection => {
-                self.variable_map_for(self.collected_target_collection().as_deref(), cx)
+            OAuthFlowTarget::Collection | OAuthFlowTarget::Folder => {
+                let cid = self
+                    .collected_target_collection()
+                    .or_else(|| self.collected_target_folder().map(|(cid, _)| cid));
+                self.variable_map_for(cid.as_deref(), cx)
             }
             OAuthFlowTarget::Request => {
                 let cid = self.active_collection().map(|c| c.id.clone());
                 self.variable_map_for(cid.as_deref(), cx)
             }
+        }
+    }
+
+    /// REQ-14: owning collection + folder id when the config modal targets a folder.
+    fn collected_target_folder(&self) -> Option<(String, String)> {
+        match &self.script_target {
+            Some(ScriptTarget::Folder(fid)) => self.collections.iter().find_map(|c| {
+                c.folders
+                    .iter()
+                    .any(|f| &f.id == fid)
+                    .then(|| (c.id.clone(), fid.clone()))
+            }),
+            _ => None,
         }
     }
 
@@ -5854,6 +5879,20 @@ impl ApilogueApp {
                     col.auth.oauth_access_token = auth.oauth_access_token.clone();
                     col.auth.oauth_refresh_token = auth.oauth_refresh_token.clone();
                     col.auth.oauth_expires_at_ms = auth.oauth_expires_at_ms;
+                }
+            }
+            OAuthFlowTarget::Folder => {
+                self.collection_oauth_access_token = auth.oauth_access_token.clone();
+                self.collection_oauth_refresh_token = auth.oauth_refresh_token.clone();
+                self.collection_oauth_expires_at_ms = auth.oauth_expires_at_ms;
+                if let Some((cid, fid)) = self.collected_target_folder() {
+                    if let Some(col) = self.collections.iter_mut().find(|c| c.id == cid) {
+                        if let Some(folder) = col.folders.iter_mut().find(|f| f.id == fid) {
+                            folder.auth.oauth_access_token = auth.oauth_access_token.clone();
+                            folder.auth.oauth_refresh_token = auth.oauth_refresh_token.clone();
+                            folder.auth.oauth_expires_at_ms = auth.oauth_expires_at_ms;
+                        }
+                    }
                 }
             }
         }
@@ -6321,14 +6360,29 @@ impl ApilogueApp {
         cx.notify();
     }
 
-    /// Write a refreshed OAuth token cache back to the editor or collection.
+    /// Write a refreshed OAuth token cache back to the editor, the folder it
+    /// inherited from, or the collection (REQ-14).
     fn store_refreshed_oauth(&mut self, auth: &AuthData, cx: &App) {
         if self.auth_kind == AuthKind::Inherit {
+            let folder_id = self.active_request_folder_id();
             if let Some(cid) = self.active_collection().map(|c| c.id.clone()) {
+                let source_folder = self
+                    .collections
+                    .iter()
+                    .find(|c| c.id == cid)
+                    .and_then(|col| inherited_auth_folder_id(col, folder_id.as_deref()));
                 if let Some(col) = self.collections.iter_mut().find(|c| c.id == cid) {
-                    col.auth.oauth_access_token = auth.oauth_access_token.clone();
-                    col.auth.oauth_refresh_token = auth.oauth_refresh_token.clone();
-                    col.auth.oauth_expires_at_ms = auth.oauth_expires_at_ms;
+                    if let Some(fid) = source_folder {
+                        if let Some(folder) = col.folders.iter_mut().find(|f| f.id == fid) {
+                            folder.auth.oauth_access_token = auth.oauth_access_token.clone();
+                            folder.auth.oauth_refresh_token = auth.oauth_refresh_token.clone();
+                            folder.auth.oauth_expires_at_ms = auth.oauth_expires_at_ms;
+                        }
+                    } else {
+                        col.auth.oauth_access_token = auth.oauth_access_token.clone();
+                        col.auth.oauth_refresh_token = auth.oauth_refresh_token.clone();
+                        col.auth.oauth_expires_at_ms = auth.oauth_expires_at_ms;
+                    }
                 }
             }
         } else {
@@ -6654,14 +6708,40 @@ impl ApilogueApp {
     }
 
     /// Auth that will actually be applied for the active editor request:
-    /// explicit request auth, or the owning collection's auth when "继承".
+    /// explicit request auth, or the nearest configured folder / collection auth
+    /// when "继承" (REQ-14).
     pub fn effective_editor_auth(&self, cx: &App) -> AuthData {
         if self.auth_kind == AuthKind::Inherit {
+            let folder_id = self.active_request_folder_id();
             self.active_collection()
-                .map(|c| concrete_auth(&c.auth))
+                .map(|c| resolve_inherited_auth(c, folder_id.as_deref()).0)
                 .unwrap_or_default()
         } else {
             concrete_auth(&self.editor_auth_data(cx))
+        }
+    }
+
+    /// Folder id of the request currently loaded in the editor (REQ-14).
+    fn active_request_folder_id(&self) -> Option<String> {
+        self.active_request
+            .as_deref()
+            .and_then(|rid| request_in(&self.collections, rid))
+            .and_then(|r| r.folder_id.clone())
+    }
+
+    /// REQ-14: label + resolved auth for the editor's "inherit" authorization.
+    /// Returns `(source label e.g. 文件夹「x」 / 集合「y」, auth)`.
+    pub fn inherited_auth_info(&self) -> (String, AuthData) {
+        let folder_id = self.active_request_folder_id();
+        match self.active_collection() {
+            Some(col) => {
+                let (auth, folder) = resolve_inherited_auth(col, folder_id.as_deref());
+                match folder {
+                    Some(f) => (format!("文件夹「{}」", f.name), auth),
+                    None => (format!("集合「{}」", col.name), auth),
+                }
+            }
+            None => ("当前集合".to_string(), AuthData::default()),
         }
     }
 
@@ -7704,61 +7784,127 @@ impl ApilogueApp {
         if self.collection_auth_kind == AuthKind::Inherit {
             self.collection_auth_kind = AuthKind::None;
         }
-        self.collection_auth_location = AuthLocation::from_id(&collection_auth.api_key_in);
+        self.apply_collection_auth_inputs(&collection_auth, window, cx);
+        self.rebuild_collection_var_rows(&col.variables, window, cx);
+    }
+
+    /// REQ-14: load an auth config into the collection / folder config modal inputs.
+    fn apply_collection_auth_inputs(
+        &mut self,
+        auth: &AuthData,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.collection_auth_location = AuthLocation::from_id(&auth.api_key_in);
         self.collection_auth_token_input
-            .update(cx, |s, cx| s.set_value(collection_auth.token.clone(), window, cx));
+            .update(cx, |s, cx| s.set_value(auth.token.clone(), window, cx));
         self.collection_auth_user_input
-            .update(cx, |s, cx| s.set_value(collection_auth.username.clone(), window, cx));
+            .update(cx, |s, cx| s.set_value(auth.username.clone(), window, cx));
         self.collection_auth_pass_input
-            .update(cx, |s, cx| s.set_value(collection_auth.password.clone(), window, cx));
-        self.collection_auth_key_name_input.update(cx, |s, cx| {
-            s.set_value(collection_auth.api_key_name.clone(), window, cx)
-        });
-        self.collection_auth_key_value_input.update(cx, |s, cx| {
-            s.set_value(collection_auth.api_key_value.clone(), window, cx)
-        });
-        self.collection_oauth_token_url_input.update(cx, |s, cx| {
-            s.set_value(collection_auth.oauth_token_url.clone(), window, cx)
-        });
-        self.collection_oauth_client_id_input.update(cx, |s, cx| {
-            s.set_value(collection_auth.oauth_client_id.clone(), window, cx)
-        });
+            .update(cx, |s, cx| s.set_value(auth.password.clone(), window, cx));
+        self.collection_auth_key_name_input
+            .update(cx, |s, cx| s.set_value(auth.api_key_name.clone(), window, cx));
+        self.collection_auth_key_value_input
+            .update(cx, |s, cx| s.set_value(auth.api_key_value.clone(), window, cx));
+        self.collection_oauth_token_url_input
+            .update(cx, |s, cx| s.set_value(auth.oauth_token_url.clone(), window, cx));
+        self.collection_oauth_client_id_input
+            .update(cx, |s, cx| s.set_value(auth.oauth_client_id.clone(), window, cx));
         self.collection_oauth_client_secret_input.update(cx, |s, cx| {
-            s.set_value(collection_auth.oauth_client_secret.clone(), window, cx)
+            s.set_value(auth.oauth_client_secret.clone(), window, cx)
         });
-        self.collection_oauth_scope_input.update(cx, |s, cx| {
-            s.set_value(collection_auth.oauth_scope.clone(), window, cx)
-        });
+        self.collection_oauth_scope_input
+            .update(cx, |s, cx| s.set_value(auth.oauth_scope.clone(), window, cx));
         self.collection_oauth_authorization_url_input.update(cx, |s, cx| {
-            s.set_value(collection_auth.oauth_authorization_url.clone(), window, cx)
+            s.set_value(auth.oauth_authorization_url.clone(), window, cx)
         });
         self.collection_oauth_device_authorization_url_input
             .update(cx, |s, cx| {
                 s.set_value(
-                    collection_auth.oauth_device_authorization_url.clone(),
+                    auth.oauth_device_authorization_url.clone(),
                     window,
                     cx,
                 )
             });
         self.collection_oauth_redirect_port_input.update(cx, |s, cx| {
             s.set_value(
-                if collection_auth.oauth_redirect_port == 0 {
+                if auth.oauth_redirect_port == 0 {
                     String::new()
                 } else {
-                    collection_auth.oauth_redirect_port.to_string()
+                    auth.oauth_redirect_port.to_string()
                 },
                 window,
                 cx,
             )
         });
-        self.collection_oauth_access_token = collection_auth.oauth_access_token.clone();
-        self.collection_oauth_refresh_token = collection_auth.oauth_refresh_token.clone();
-        self.collection_oauth_expires_at_ms = collection_auth.oauth_expires_at_ms;
+        self.collection_oauth_access_token = auth.oauth_access_token.clone();
+        self.collection_oauth_refresh_token = auth.oauth_refresh_token.clone();
+        self.collection_oauth_expires_at_ms = auth.oauth_expires_at_ms;
         self.oauth_feedback = None;
-        self.rebuild_collection_var_rows(&col.variables, window, cx);
     }
 
-    /// Open the folder-level config modal (scripts + description) for `folder_id`.
+    /// REQ-14: read the auth config currently edited in the collection / folder modal.
+    fn collection_auth_from_inputs(&self, cx: &App) -> AuthData {
+        AuthData {
+            kind: self.collection_auth_kind.id().to_string(),
+            token: self.collection_auth_token_input.read(cx).value().to_string(),
+            username: self.collection_auth_user_input.read(cx).value().to_string(),
+            password: self.collection_auth_pass_input.read(cx).value().to_string(),
+            api_key_name: self
+                .collection_auth_key_name_input
+                .read(cx)
+                .value()
+                .to_string(),
+            api_key_value: self
+                .collection_auth_key_value_input
+                .read(cx)
+                .value()
+                .to_string(),
+            api_key_in: self.collection_auth_location.id().to_string(),
+            oauth_token_url: self
+                .collection_oauth_token_url_input
+                .read(cx)
+                .value()
+                .to_string(),
+            oauth_client_id: self
+                .collection_oauth_client_id_input
+                .read(cx)
+                .value()
+                .to_string(),
+            oauth_client_secret: self
+                .collection_oauth_client_secret_input
+                .read(cx)
+                .value()
+                .to_string(),
+            oauth_scope: self
+                .collection_oauth_scope_input
+                .read(cx)
+                .value()
+                .to_string(),
+            oauth_access_token: self.collection_oauth_access_token.clone(),
+            oauth_refresh_token: self.collection_oauth_refresh_token.clone(),
+            oauth_expires_at_ms: self.collection_oauth_expires_at_ms,
+            oauth_authorization_url: self
+                .collection_oauth_authorization_url_input
+                .read(cx)
+                .value()
+                .to_string(),
+            oauth_device_authorization_url: self
+                .collection_oauth_device_authorization_url_input
+                .read(cx)
+                .value()
+                .to_string(),
+            oauth_redirect_port: self
+                .collection_oauth_redirect_port_input
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(0),
+        }
+    }
+
+    /// Open the folder-level config modal (scripts + auth + description) for `folder_id`.
     pub fn open_folder_scripts(
         &mut self,
         folder_id: &str,
@@ -7775,9 +7921,10 @@ impl ApilogueApp {
                     f.pre_request_script.clone(),
                     f.test_script.clone(),
                     f.description.clone(),
+                    f.auth.clone(),
                 )
             });
-        let Some((pre, test, description)) = found else {
+        let Some((pre, test, description, folder_auth)) = found else {
             return;
         };
         self.collection_modal_tab = CollectionModalTab::Scripts;
@@ -7785,6 +7932,14 @@ impl ApilogueApp {
         self.load_script_modal(target, pre, test, window, cx);
         self.collection_description_input
             .update(cx, |s, cx| s.set_value(description, window, cx));
+        let folder_auth = concrete_auth(&folder_auth);
+        let loaded_kind = AuthKind::from_id(&folder_auth.kind);
+        self.collection_auth_kind = if loaded_kind == AuthKind::None {
+            AuthKind::Inherit
+        } else {
+            loaded_kind
+        };
+        self.apply_collection_auth_inputs(&folder_auth, window, cx);
     }
 
     pub fn close_collection_scripts(&mut self, cx: &mut Context<Self>) {
@@ -7799,7 +7954,9 @@ impl ApilogueApp {
         if matches!(self.script_target, Some(ScriptTarget::Folder(_)))
             && !matches!(
                 tab,
-                CollectionModalTab::Scripts | CollectionModalTab::Description
+                CollectionModalTab::Scripts
+                    | CollectionModalTab::Auth
+                    | CollectionModalTab::Description
             )
         {
             return;
@@ -7931,12 +8088,19 @@ impl ApilogueApp {
     }
 
     pub fn set_collection_auth_kind(&mut self, kind: AuthKind, cx: &mut Context<Self>) {
-        if kind == AuthKind::Inherit {
+        // REQ-14: folders may explicitly "inherit from parent"; collections have
+        // no parent above them (collection auth is the root of the chain).
+        if kind == AuthKind::Inherit && !self.collection_target_is_folder() {
             return;
         }
         self.collection_auth_kind = kind;
         self.oauth_feedback = None;
         cx.notify();
+    }
+
+    /// REQ-14: whether the open collection config modal targets a folder.
+    fn collection_target_is_folder(&self) -> bool {
+        matches!(self.script_target, Some(ScriptTarget::Folder(_)))
     }
 
     /// SEC-06: fetch a token for the collection-level OAuth2 config in the
@@ -7982,7 +8146,10 @@ impl ApilogueApp {
                 .unwrap_or(0),
             ..AuthData::default()
         };
-        let vars = self.variable_map_for(self.collected_target_collection().as_deref(), cx);
+        let target_cid = self
+            .collected_target_collection()
+            .or_else(|| self.collected_target_folder().map(|(cid, _)| cid));
+        let vars = self.variable_map_for(target_cid.as_deref(), cx);
         let now_ms = now_unix_ms() as u64;
         match fetch_oauth_token_for(&mut auth, &vars, now_ms) {
             Ok(()) => {
@@ -7993,7 +8160,15 @@ impl ApilogueApp {
                     true,
                     oauth_token_status_text(&self.collection_oauth_access_token, self.collection_oauth_expires_at_ms),
                 ));
-                if let Some(col) = self.collected_target_collection().and_then(|cid| {
+                if let Some((cid, fid)) = self.collected_target_folder() {
+                    if let Some(col) = self.collections.iter_mut().find(|c| c.id == cid) {
+                        if let Some(folder) = col.folders.iter_mut().find(|f| f.id == fid) {
+                            folder.auth.oauth_access_token = auth.oauth_access_token;
+                            folder.auth.oauth_refresh_token = auth.oauth_refresh_token;
+                            folder.auth.oauth_expires_at_ms = auth.oauth_expires_at_ms;
+                        }
+                    }
+                } else if let Some(col) = self.collected_target_collection().and_then(|cid| {
                     self.collections.iter_mut().find(|c| c.id == cid)
                 }) {
                     col.auth.oauth_access_token = auth.oauth_access_token;
@@ -8010,12 +8185,20 @@ impl ApilogueApp {
         cx.notify();
     }
 
-    /// SEC-06: clear the cached OAuth2 tokens for the collection config.
+    /// SEC-06: clear the cached OAuth2 tokens for the collection / folder config.
     pub fn clear_collection_oauth_token(&mut self, cx: &mut Context<Self>) {
         self.collection_oauth_access_token.clear();
         self.collection_oauth_refresh_token.clear();
         self.collection_oauth_expires_at_ms = 0;
-        if let Some(col) = self.collected_target_collection().and_then(|cid| {
+        if let Some((cid, fid)) = self.collected_target_folder() {
+            if let Some(col) = self.collections.iter_mut().find(|c| c.id == cid) {
+                if let Some(folder) = col.folders.iter_mut().find(|f| f.id == fid) {
+                    folder.auth.oauth_access_token.clear();
+                    folder.auth.oauth_refresh_token.clear();
+                    folder.auth.oauth_expires_at_ms = 0;
+                }
+            }
+        } else if let Some(col) = self.collected_target_collection().and_then(|cid| {
             self.collections.iter_mut().find(|c| c.id == cid)
         }) {
             col.auth.oauth_access_token.clear();
@@ -8147,63 +8330,7 @@ impl ApilogueApp {
                     .read(cx)
                     .value()
                     .to_string();
-                let auth = AuthData {
-                    kind: self.collection_auth_kind.id().to_string(),
-                    token: self.collection_auth_token_input.read(cx).value().to_string(),
-                    username: self.collection_auth_user_input.read(cx).value().to_string(),
-                    password: self.collection_auth_pass_input.read(cx).value().to_string(),
-                    api_key_name: self
-                        .collection_auth_key_name_input
-                        .read(cx)
-                        .value()
-                        .to_string(),
-                    api_key_value: self
-                        .collection_auth_key_value_input
-                        .read(cx)
-                        .value()
-                        .to_string(),
-                    api_key_in: self.collection_auth_location.id().to_string(),
-                    oauth_token_url: self
-                        .collection_oauth_token_url_input
-                        .read(cx)
-                        .value()
-                        .to_string(),
-                    oauth_client_id: self
-                        .collection_oauth_client_id_input
-                        .read(cx)
-                        .value()
-                        .to_string(),
-                    oauth_client_secret: self
-                        .collection_oauth_client_secret_input
-                        .read(cx)
-                        .value()
-                        .to_string(),
-                    oauth_scope: self
-                        .collection_oauth_scope_input
-                        .read(cx)
-                        .value()
-                        .to_string(),
-                    oauth_access_token: self.collection_oauth_access_token.clone(),
-                    oauth_refresh_token: self.collection_oauth_refresh_token.clone(),
-                    oauth_expires_at_ms: self.collection_oauth_expires_at_ms,
-                    oauth_authorization_url: self
-                        .collection_oauth_authorization_url_input
-                        .read(cx)
-                        .value()
-                        .to_string(),
-                    oauth_device_authorization_url: self
-                        .collection_oauth_device_authorization_url_input
-                        .read(cx)
-                        .value()
-                        .to_string(),
-                    oauth_redirect_port: self
-                        .collection_oauth_redirect_port_input
-                        .read(cx)
-                        .value()
-                        .trim()
-                        .parse::<u32>()
-                        .unwrap_or(0),
-                };
+                let auth = self.collection_auth_from_inputs(cx);
                 let variables = self.current_collection_variables(cx);
                 if let Some(col) = self.collections.iter_mut().find(|c| c.id == cid) {
                     col.pre_request_script = pre;
@@ -8219,11 +8346,13 @@ impl ApilogueApp {
                     .read(cx)
                     .value()
                     .to_string();
+                let auth = self.collection_auth_from_inputs(cx);
                 'outer: for col in &mut self.collections {
                     if let Some(folder) = col.folders.iter_mut().find(|f| f.id == fid) {
                         folder.pre_request_script = pre;
                         folder.test_script = test;
                         folder.description = description;
+                        folder.auth = auth;
                         break 'outer;
                     }
                 }
@@ -8297,6 +8426,7 @@ impl ApilogueApp {
             pre_request_script: String::new(),
             test_script: String::new(),
             favorite: false,
+            auth: Default::default(),
         });
         self.collapsed_collections.retain(|c| c != collection_id);
         if let Some(pid) = parent_id {
@@ -26206,11 +26336,43 @@ fn concrete_auth(auth: &AuthData) -> AuthData {
     }
 }
 
-/// Effective auth of a saved request: requests whose auth kind is `inherit`
-/// use their collection's auth; all others use their own config (COL-06).
+/// REQ-14: whether a folder defines a concrete authorization override (empty,
+/// `none` and `inherit` all mean "inherit from the parent / collection").
+fn folder_auth_overrides(auth: &AuthData) -> bool {
+    let kind = auth.kind.trim();
+    !kind.is_empty() && kind != "none" && kind != "inherit"
+}
+
+/// REQ-14: resolve inherited auth for a request inside `folder_id`: walk the
+/// folder chain innermost → outermost, use the first configured folder auth,
+/// otherwise fall back to the collection auth. Returns the resolved auth and
+/// the folder it came from (if any).
+fn resolve_inherited_auth<'a>(
+    collection: &'a CollectionData,
+    folder_id: Option<&str>,
+) -> (AuthData, Option<&'a FolderData>) {
+    let chain = folder_chain_for(collection, folder_id);
+    for folder in chain.iter().rev() {
+        if folder_auth_overrides(&folder.auth) {
+            return (concrete_auth(&folder.auth), Some(*folder));
+        }
+    }
+    (concrete_auth(&collection.auth), None)
+}
+
+/// REQ-14: folder id providing the inherited auth, or `None` for collection auth.
+fn inherited_auth_folder_id(collection: &CollectionData, folder_id: Option<&str>) -> Option<String> {
+    resolve_inherited_auth(collection, folder_id)
+        .1
+        .map(|f| f.id.clone())
+}
+
+/// Effective auth of a saved request (REQ-14): requests whose auth kind is
+/// `inherit` resolve the nearest folder override, then the collection; all
+/// others use their own config.
 fn effective_request_auth(collection: &CollectionData, request: &RequestData) -> AuthData {
     if request.auth.kind == "inherit" {
-        concrete_auth(&collection.auth)
+        resolve_inherited_auth(collection, request.folder_id.as_deref()).0
     } else {
         concrete_auth(&request.auth)
     }
@@ -27891,6 +28053,7 @@ mod tests {
         collection_to_postman, compose_script, curl_name_from_url, default_collections,
         default_open_tabs, describe_auth, collection_matches_filter, describe_bundle_summary,
         collection_variable_references, diff_response_bodies, effective_request_auth,
+        resolve_inherited_auth,
         ensure_import_folder, env_viewer_value, environment_variable_counts,
         execute_runner_request, expand_variable_references, favorite_first_order,
         detect_script_api_completion, detect_variable_completion, filter_variable_completions,
@@ -29398,6 +29561,7 @@ mod tests {
                 pre_request_script: String::new(),
                 test_script: String::new(),
                 favorite: false,
+                auth: Default::default(),
             }],
             requests: vec![
                 RequestData {
@@ -29572,6 +29736,7 @@ mod tests {
             pre_request_script: pre.into(),
             test_script: test.into(),
             favorite: false,
+            auth: Default::default(),
         };
         let collection = CollectionData {
             id: "col".into(),
@@ -29612,6 +29777,81 @@ mod tests {
         let (pre, test) = inherited_scripts_for_request(&cyclic, &at(Some("f3")));
         assert_eq!(pre, "col();\n\nf1();\n\nf2();\n\nf3();");
         assert_eq!(test, "ctest();\n\nf1t();\n\nf3t();");
+    }
+
+    #[test]
+    fn folder_auth_inheritance_resolves_nearest_folder_then_collection() {
+        let folder = |id: &str, parent: Option<&str>, auth: AuthData| FolderData {
+            id: id.into(),
+            name: id.into(),
+            parent_id: parent.map(str::to_string),
+            auth,
+            ..Default::default()
+        };
+        let bearer = |token: &str| AuthData {
+            kind: "bearer".into(),
+            token: token.into(),
+            ..AuthData::default()
+        };
+        let collection = CollectionData {
+            id: "col".into(),
+            name: "集合".into(),
+            auth: bearer("col-token"),
+            folders: vec![
+                folder("outer", None, bearer("outer-token")),
+                folder("child", Some("outer"), AuthData::default()),
+                folder("inner", Some("child"), bearer("inner-token")),
+                folder("plain", None, AuthData::default()),
+            ],
+            requests: Vec::new(),
+            ..Default::default()
+        };
+        let request = |folder_id: Option<&str>, auth_kind: &str| RequestData {
+            folder_id: folder_id.map(str::to_string),
+            auth: AuthData {
+                kind: auth_kind.into(),
+                token: "request-token".into(),
+                ..AuthData::default()
+            },
+            ..Default::default()
+        };
+
+        // Nearest folder override wins, even across intermediate folders.
+        assert_eq!(
+            effective_request_auth(&collection, &request(Some("child"), "inherit")).token,
+            "outer-token"
+        );
+        assert_eq!(
+            effective_request_auth(&collection, &request(Some("inner"), "inherit")).token,
+            "inner-token"
+        );
+        // A folder without auth (`none` / default) falls back to the collection.
+        assert_eq!(
+            effective_request_auth(&collection, &request(Some("plain"), "inherit")).token,
+            "col-token"
+        );
+        // Root-level requests inherit the collection.
+        assert_eq!(
+            effective_request_auth(&collection, &request(None, "inherit")).token,
+            "col-token"
+        );
+        // An explicit request auth overrides every inherited level.
+        assert_eq!(
+            effective_request_auth(&collection, &request(Some("inner"), "bearer")).token,
+            "request-token"
+        );
+        // Unknown folder ids safely fall back to the collection.
+        assert_eq!(
+            effective_request_auth(&collection, &request(Some("missing"), "inherit")).token,
+            "col-token"
+        );
+        // `resolve_inherited_auth` reports the folder source for the UI label.
+        let (auth, source) = resolve_inherited_auth(&collection, Some("child"));
+        assert_eq!(auth.token, "outer-token");
+        assert_eq!(source.map(|f| f.id.as_str()), Some("outer"));
+        let (auth, source) = resolve_inherited_auth(&collection, Some("plain"));
+        assert_eq!(auth.token, "col-token");
+        assert!(source.is_none());
     }
 
     #[test]
@@ -29669,6 +29909,7 @@ mod tests {
                 pre_request_script: String::new(),
                 test_script: String::new(),
                 favorite: false,
+                auth: Default::default(),
             }],
             requests: vec![
                 RequestData {
@@ -30160,6 +30401,7 @@ mod tests {
             pre_request_script: String::new(),
             test_script: String::new(),
             favorite: false,
+            auth: Default::default(),
         });
         users.requests.push(RequestData {
             id: "req-inside".into(),
@@ -33594,6 +33836,7 @@ fn ensure_import_folder(
                 pre_request_script: String::new(),
                 test_script: String::new(),
                 favorite: false,
+                auth: Default::default(),
             });
             folder_paths.push((prefix.to_vec(), id.clone()));
             parent = Some(id);

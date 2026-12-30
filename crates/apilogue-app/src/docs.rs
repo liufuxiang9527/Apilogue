@@ -531,6 +531,7 @@ mod tests {
                     pre_request_script: String::new(),
                     test_script: String::new(),
                     favorite: false,
+                    auth: Default::default(),
                 },
                 FolderData {
                     id: "fld-batch".into(),
@@ -540,6 +541,7 @@ mod tests {
                     pre_request_script: String::new(),
                     test_script: String::new(),
                     favorite: false,
+                    auth: Default::default(),
                 },
             ],
             requests: vec![
