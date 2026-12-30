@@ -570,6 +570,697 @@ pub enum MergeWizardChoice {
     KeepBoth,
 }
 
+/// DAV-24: one field-level local vs remote difference shown in the conflict UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncDiffEntry {
+    /// `字段不同` / `本地独有` / `远端独有`.
+    pub kind: &'static str,
+    /// `集合` / `请求` / `文件夹` / `环境` / `变量` / `工作区设置`.
+    pub category: &'static str,
+    pub path: String,
+    pub local: String,
+    pub remote: String,
+}
+
+/// DAV-24: maximum number of field-level differences rendered / returned.
+pub const SYNC_DIFF_LIMIT: usize = 160;
+
+fn sync_diff_clip(text: &str) -> String {
+    let flat = text.replace("\r\n", " ⏎ ").replace(['\r', '\n'], " ⏎ ");
+    let redacted = crate::diag_log::redact_diag_text(&flat);
+    let clipped: String = redacted.chars().take(96).collect();
+    if redacted.chars().count() > 96 {
+        format!("{clipped}…")
+    } else if redacted.is_empty() {
+        "（空）".to_string()
+    } else {
+        redacted
+    }
+}
+
+fn sync_diff_url(url: &str) -> String {
+    sync_diff_clip(&redact_sensitive_url(url))
+}
+
+fn sync_diff_auth_value(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        "（空）".to_string()
+    } else if trimmed.contains("{{") {
+        sync_diff_clip(trimmed)
+    } else {
+        "***".to_string()
+    }
+}
+
+fn sync_diff_auth_summary(auth: &AuthData) -> String {
+    if auth.kind.trim().is_empty() || auth.kind == "none" {
+        return "无授权".to_string();
+    }
+    if auth.kind == "inherit" {
+        return "继承集合".to_string();
+    }
+    format!(
+        "{} · {} · token={} · 用户名={} · 密码={} · key={} / {}",
+        auth.kind,
+        if auth.api_key_in.trim().is_empty() {
+            "header"
+        } else {
+            auth.api_key_in.as_str()
+        },
+        sync_diff_auth_value(&auth.token),
+        sync_diff_clip(&auth.username),
+        sync_diff_auth_value(&auth.password),
+        sync_diff_clip(&auth.api_key_name),
+        sync_diff_auth_value(&auth.api_key_value),
+    )
+}
+
+fn sync_diff_variable_value(value: &str, secret: bool) -> String {
+    if secret {
+        if value.is_empty() {
+            "（空 Secret）".to_string()
+        } else {
+            "（已设置，Secret 已隐藏）".to_string()
+        }
+    } else {
+        sync_diff_clip(value)
+    }
+}
+
+fn sync_diff_push(
+    diffs: &mut Vec<SyncDiffEntry>,
+    kind: &'static str,
+    category: &'static str,
+    path: impl Into<String>,
+    local: impl Into<String>,
+    remote: impl Into<String>,
+) {
+    if diffs.len() < SYNC_DIFF_LIMIT {
+        diffs.push(SyncDiffEntry {
+            kind,
+            category,
+            path: path.into(),
+            local: local.into(),
+            remote: remote.into(),
+        });
+    }
+}
+
+fn sync_diff_field(
+    diffs: &mut Vec<SyncDiffEntry>,
+    category: &'static str,
+    path: String,
+    local_raw: &str,
+    remote_raw: &str,
+) {
+    if local_raw != remote_raw {
+        sync_diff_push(
+            diffs,
+            "字段不同",
+            category,
+            path,
+            sync_diff_clip(local_raw),
+            sync_diff_clip(remote_raw),
+        );
+    }
+}
+
+/// DAV-24: compare content that may contain arbitrary secrets (request body,
+/// GraphQL text, scripts). Shows a length summary instead of raw content.
+fn sync_diff_content(
+    diffs: &mut Vec<SyncDiffEntry>,
+    category: &'static str,
+    path: String,
+    local_raw: &str,
+    remote_raw: &str,
+) {
+    if local_raw != remote_raw {
+        let summary = |text: &str| -> String {
+            if text.trim().is_empty() {
+                "（空）".to_string()
+            } else {
+                format!("已填写（{} 字符，内容已隐藏）", text.chars().count())
+            }
+        };
+        sync_diff_push(
+            diffs,
+            "字段不同",
+            category,
+            path,
+            summary(local_raw),
+            summary(remote_raw),
+        );
+    }
+}
+
+fn sync_diff_variables(
+    diffs: &mut Vec<SyncDiffEntry>,
+    category: &'static str,
+    prefix: &str,
+    local_vars: &[VariableData],
+    remote_vars: &[VariableData],
+) {
+    let local_map: BTreeMap<&str, &VariableData> = local_vars
+        .iter()
+        .filter(|v| !v.key.trim().is_empty())
+        .map(|v| (v.key.as_str(), v))
+        .collect();
+    let remote_map: BTreeMap<&str, &VariableData> = remote_vars
+        .iter()
+        .filter(|v| !v.key.trim().is_empty())
+        .map(|v| (v.key.as_str(), v))
+        .collect();
+    let keys: BTreeSet<&str> = local_map.keys().chain(remote_map.keys()).copied().collect();
+    for key in keys {
+        let path = format!("{prefix}变量「{key}」");
+        match (local_map.get(key), remote_map.get(key)) {
+            (Some(local), None) => sync_diff_push(
+                diffs,
+                "本地独有",
+                category,
+                path,
+                sync_diff_variable_value(&local.value, local.secret),
+                "不存在",
+            ),
+            (None, Some(remote)) => sync_diff_push(
+                diffs,
+                "远端独有",
+                category,
+                path,
+                "不存在",
+                sync_diff_variable_value(&remote.value, remote.secret),
+            ),
+            (Some(local), Some(remote)) => {
+                if local.value != remote.value || local.enabled != remote.enabled || local.secret != remote.secret {
+                    let secret = local.secret || remote.secret;
+                    let mut l = sync_diff_variable_value(&local.value, secret);
+                    let mut r = sync_diff_variable_value(&remote.value, secret);
+                    if local.enabled != remote.enabled {
+                        l = format!("{} · {}", if local.enabled { "启用" } else { "禁用" }, l);
+                        r = format!("{} · {}", if remote.enabled { "启用" } else { "禁用" }, r);
+                    }
+                    sync_diff_push(diffs, "字段不同", category, path, l, r);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+}
+
+fn sync_diff_auth(
+    diffs: &mut Vec<SyncDiffEntry>,
+    category: &'static str,
+    path: String,
+    local: &AuthData,
+    remote: &AuthData,
+) {
+    if local != remote {
+        sync_diff_push(
+            diffs,
+            "字段不同",
+            category,
+            path,
+            sync_diff_auth_summary(local),
+            sync_diff_auth_summary(remote),
+        );
+    }
+}
+
+fn sync_diff_request_fields(
+    diffs: &mut Vec<SyncDiffEntry>,
+    collection_name: &str,
+    local: &RequestData,
+    remote: &RequestData,
+) {
+    let base = format!("集合「{collection_name}」/ 请求「{}」", remote.name);
+    if local.name != remote.name {
+        sync_diff_push(
+            diffs,
+            "字段不同",
+            "请求",
+            format!("集合「{collection_name}」/ 请求「{}」· 名称", remote.name),
+            sync_diff_clip(&local.name),
+            sync_diff_clip(&remote.name),
+        );
+    }
+    sync_diff_field(diffs, "请求", format!("{base} · 方法"), &local.method, &remote.method);
+    if local.url != remote.url {
+        sync_diff_push(
+            diffs,
+            "字段不同",
+            "请求",
+            format!("{base} · URL"),
+            sync_diff_url(&local.url),
+            sync_diff_url(&remote.url),
+        );
+    }
+    let folder = |id: &Option<String>| id.clone().unwrap_or_else(|| "根级".to_string());
+    sync_diff_field(
+        diffs,
+        "请求",
+        format!("{base} · 所在文件夹"),
+        &folder(&local.folder_id),
+        &folder(&remote.folder_id),
+    );
+    sync_diff_field(diffs, "请求", format!("{base} · 请求体模式"), &local.body_mode, &remote.body_mode);
+    sync_diff_field(diffs, "请求", format!("{base} · 描述"), &local.description, &remote.description);
+    sync_diff_field(diffs, "请求", format!("{base} · Headers"), &local.headers_text, &remote.headers_text);
+    sync_diff_content(diffs, "请求", format!("{base} · Body"), &local.body_text, &remote.body_text);
+    sync_diff_content(diffs, "请求", format!("{base} · GraphQL Query"), &local.graphql_query, &remote.graphql_query);
+    sync_diff_content(diffs, "请求", format!("{base} · GraphQL Variables"), &local.graphql_variables, &remote.graphql_variables);
+    let form_summary = |fields: &[FormFieldData]| -> String {
+        fields
+            .iter()
+            .map(|f| {
+                let value = if f.is_file {
+                    if f.value.is_empty() {
+                        "（未选择文件）".to_string()
+                    } else {
+                        format!("@{}", f.value)
+                    }
+                } else if f.value.is_empty() {
+                    "（空）".to_string()
+                } else {
+                    "***".to_string()
+                };
+                format!(
+                    "{}{}={}{}",
+                    if f.is_file { "[file] " } else { "" },
+                    f.key,
+                    value,
+                    if f.enabled { "" } else { "（禁用）" }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" & ")
+    };
+    let local_form = form_summary(&local.form_fields);
+    let remote_form = form_summary(&remote.form_fields);
+    if local_form != remote_form || local.form_fields.len() != remote.form_fields.len() {
+        sync_diff_push(
+            diffs,
+            "字段不同",
+            "请求",
+            format!("{base} · 表单字段"),
+            if local_form.is_empty() { "（空）".to_string() } else { local_form },
+            if remote_form.is_empty() { "（空）".to_string() } else { remote_form },
+        );
+    }
+    sync_diff_field(diffs, "请求", format!("{base} · 文件路径"), &local.binary_path, &remote.binary_path);
+    let path_vars = |vars: &[PathVarData]| -> String {
+        vars.iter()
+            .map(|v| format!("{}={}", v.name, sync_diff_clip(&v.value)))
+            .collect::<Vec<_>>()
+            .join(" & ")
+    };
+    let local_path_vars = path_vars(&local.path_vars);
+    let remote_path_vars = path_vars(&remote.path_vars);
+    if local_path_vars != remote_path_vars {
+        sync_diff_push(
+            diffs,
+            "字段不同",
+            "请求",
+            format!("{base} · 路径变量"),
+            if local_path_vars.is_empty() { "（空）".to_string() } else { local_path_vars },
+            if remote_path_vars.is_empty() { "（空）".to_string() } else { remote_path_vars },
+        );
+    }
+    sync_diff_content(diffs, "请求", format!("{base} · Pre-request 脚本"), &local.pre_request_script, &remote.pre_request_script);
+    sync_diff_content(diffs, "请求", format!("{base} · Tests 脚本"), &local.test_script, &remote.test_script);
+    sync_diff_auth(diffs, "请求", format!("{base} · 授权"), &local.auth, &remote.auth);
+    let settings = |r: &RequestData| -> String {
+        format!(
+            "timeout={}ms follow_redirects={} max_redirects={} verify_tls={} proxy={} http_version={} favorite={}",
+            r.timeout_ms,
+            r.follow_redirects,
+            r.max_redirects,
+            r.verify_tls,
+            if r.proxy.trim().is_empty() { "（空）".to_string() } else { sync_diff_url(&r.proxy) },
+            r.http_version,
+            r.favorite
+        )
+    };
+    let local_settings = settings(local);
+    let remote_settings = settings(remote);
+    if local_settings != remote_settings {
+        sync_diff_push(
+            diffs,
+            "字段不同",
+            "请求",
+            format!("{base} · 请求设置"),
+            local_settings,
+            remote_settings,
+        );
+    }
+    if local.examples.len() != remote.examples.len() {
+        sync_diff_push(
+            diffs,
+            "字段不同",
+            "请求",
+            format!("{base} · 响应示例数"),
+            local.examples.len().to_string(),
+            remote.examples.len().to_string(),
+        );
+    }
+}
+
+/// DAV-24: compute field-level differences between local and remote sync
+/// snapshots within the selected sync scope. Sensitive values (auth secrets,
+/// secret variables, sensitive headers / query values) are masked before
+/// being exposed to the conflict UI.
+pub fn diff_sync_snapshots(
+    local: &apilogue_sync::SyncSnapshot,
+    remote: &apilogue_sync::SyncSnapshot,
+    scope: apilogue_sync::SyncScope,
+) -> Vec<SyncDiffEntry> {
+    let mut diffs: Vec<SyncDiffEntry> = Vec::new();
+
+    if scope.collections {
+        let local_map: BTreeMap<&str, &CollectionData> = local
+            .collections
+            .iter()
+            .map(|c| (c.id.as_str(), c))
+            .collect();
+        let remote_map: BTreeMap<&str, &CollectionData> = remote
+            .collections
+            .iter()
+            .map(|c| (c.id.as_str(), c))
+            .collect();
+        let ids: BTreeSet<&str> = local_map.keys().chain(remote_map.keys()).copied().collect();
+        for id in ids {
+            match (local_map.get(id), remote_map.get(id)) {
+                (Some(local_col), None) => sync_diff_push(
+                    &mut diffs,
+                    "本地独有",
+                    "集合",
+                    format!("集合「{}」", local_col.name),
+                    format!("存在（{} 个请求）", local_col.requests.len()),
+                    "不存在",
+                ),
+                (None, Some(remote_col)) => sync_diff_push(
+                    &mut diffs,
+                    "远端独有",
+                    "集合",
+                    format!("集合「{}」", remote_col.name),
+                    "不存在",
+                    format!("存在（{} 个请求）", remote_col.requests.len()),
+                ),
+                (Some(local_col), Some(remote_col)) => {
+                    let base = format!("集合「{}」", remote_col.name);
+                    if local_col.name != remote_col.name {
+                        sync_diff_push(
+                            &mut diffs,
+                            "字段不同",
+                            "集合",
+                            format!("集合「{}」· 名称", remote_col.name),
+                            sync_diff_clip(&local_col.name),
+                            sync_diff_clip(&remote_col.name),
+                        );
+                    }
+                    sync_diff_field(
+                        &mut diffs,
+                        "集合",
+                        format!("{base} · 描述"),
+                        &local_col.description,
+                        &remote_col.description,
+                    );
+                    sync_diff_auth(
+                        &mut diffs,
+                        "集合",
+                        format!("{base} · 授权"),
+                        &local_col.auth,
+                        &remote_col.auth,
+                    );
+                    sync_diff_variables(
+                        &mut diffs,
+                        "集合",
+                        &format!("{base} · 集合"),
+                        &local_col.variables,
+                        &remote_col.variables,
+                    );
+                    sync_diff_field(
+                        &mut diffs,
+                        "集合",
+                        format!("{base} · Pre-request 脚本"),
+                        &local_col.pre_request_script,
+                        &remote_col.pre_request_script,
+                    );
+                    sync_diff_field(
+                        &mut diffs,
+                        "集合",
+                        format!("{base} · Tests 脚本"),
+                        &local_col.test_script,
+                        &remote_col.test_script,
+                    );
+                    // Folders by id.
+                    let local_folders: BTreeMap<&str, &FolderData> = local_col
+                        .folders
+                        .iter()
+                        .map(|f| (f.id.as_str(), f))
+                        .collect();
+                    let remote_folders: BTreeMap<&str, &FolderData> = remote_col
+                        .folders
+                        .iter()
+                        .map(|f| (f.id.as_str(), f))
+                        .collect();
+                    let folder_ids: BTreeSet<&str> = local_folders
+                        .keys()
+                        .chain(remote_folders.keys())
+                        .copied()
+                        .collect();
+                    for fid in folder_ids {
+                        match (local_folders.get(fid), remote_folders.get(fid)) {
+                            (Some(lf), None) => sync_diff_push(
+                                &mut diffs,
+                                "本地独有",
+                                "文件夹",
+                                format!("{base} / 文件夹「{}」", lf.name),
+                                "存在",
+                                "不存在",
+                            ),
+                            (None, Some(rf)) => sync_diff_push(
+                                &mut diffs,
+                                "远端独有",
+                                "文件夹",
+                                format!("{base} / 文件夹「{}」", rf.name),
+                                "不存在",
+                                "存在",
+                            ),
+                            (Some(lf), Some(rf)) => {
+                                let fbase = format!("{base} / 文件夹「{}」", rf.name);
+                                sync_diff_field(&mut diffs, "文件夹", format!("{fbase} · 名称"), &lf.name, &rf.name);
+                                sync_diff_field(
+                                    &mut diffs,
+                                    "文件夹",
+                                    format!("{fbase} · 描述"),
+                                    &lf.description,
+                                    &rf.description,
+                                );
+                                let parent = |p: &Option<String>| p.clone().unwrap_or_else(|| "根级".to_string());
+                                sync_diff_field(
+                                    &mut diffs,
+                                    "文件夹",
+                                    format!("{fbase} · 父文件夹"),
+                                    &parent(&lf.parent_id),
+                                    &parent(&rf.parent_id),
+                                );
+                                sync_diff_field(
+                                    &mut diffs,
+                                    "文件夹",
+                                    format!("{fbase} · Pre-request 脚本"),
+                                    &lf.pre_request_script,
+                                    &rf.pre_request_script,
+                                );
+                                sync_diff_field(
+                                    &mut diffs,
+                                    "文件夹",
+                                    format!("{fbase} · Tests 脚本"),
+                                    &lf.test_script,
+                                    &rf.test_script,
+                                );
+                            }
+                            (None, None) => {}
+                        }
+                    }
+                    // Requests by id.
+                    let local_reqs: BTreeMap<&str, &RequestData> = local_col
+                        .requests
+                        .iter()
+                        .map(|r| (r.id.as_str(), r))
+                        .collect();
+                    let remote_reqs: BTreeMap<&str, &RequestData> = remote_col
+                        .requests
+                        .iter()
+                        .map(|r| (r.id.as_str(), r))
+                        .collect();
+                    let req_ids: BTreeSet<&str> = local_reqs
+                        .keys()
+                        .chain(remote_reqs.keys())
+                        .copied()
+                        .collect();
+                    for rid in req_ids {
+                        match (local_reqs.get(rid), remote_reqs.get(rid)) {
+                            (Some(lr), None) => sync_diff_push(
+                                &mut diffs,
+                                "本地独有",
+                                "请求",
+                                format!("{base} / 请求「{}」", lr.name),
+                                "存在",
+                                "不存在",
+                            ),
+                            (None, Some(rr)) => sync_diff_push(
+                                &mut diffs,
+                                "远端独有",
+                                "请求",
+                                format!("{base} / 请求「{}」", rr.name),
+                                "不存在",
+                                "存在",
+                            ),
+                            (Some(lr), Some(rr)) => {
+                                sync_diff_request_fields(&mut diffs, &remote_col.name, lr, rr)
+                            }
+                            (None, None) => {}
+                        }
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+    }
+
+    if scope.environments {
+        let local_envs: BTreeMap<&str, &EnvironmentData> = local
+            .environments
+            .iter()
+            .map(|e| (e.id.as_str(), e))
+            .collect();
+        let remote_envs: BTreeMap<&str, &EnvironmentData> = remote
+            .environments
+            .iter()
+            .map(|e| (e.id.as_str(), e))
+            .collect();
+        let ids: BTreeSet<&str> = local_envs.keys().chain(remote_envs.keys()).copied().collect();
+        for id in ids {
+            match (local_envs.get(id), remote_envs.get(id)) {
+                (Some(le), None) => sync_diff_push(
+                    &mut diffs,
+                    "本地独有",
+                    "环境",
+                    format!("环境「{}」", le.name),
+                    "存在",
+                    "不存在",
+                ),
+                (None, Some(re)) => sync_diff_push(
+                    &mut diffs,
+                    "远端独有",
+                    "环境",
+                    format!("环境「{}」", re.name),
+                    "不存在",
+                    "存在",
+                ),
+                (Some(le), Some(re)) => {
+                    let base = format!("环境「{}」", re.name);
+                    sync_diff_field(&mut diffs, "环境", format!("{base} · 名称"), &le.name, &re.name);
+                    sync_diff_variables(
+                        &mut diffs,
+                        "变量",
+                        &format!("{base} · "),
+                        &le.variables,
+                        &re.variables,
+                    );
+                }
+                (None, None) => {}
+            }
+        }
+    }
+
+    if scope.globals {
+        sync_diff_variables(
+            &mut diffs,
+            "变量",
+            "全局",
+            &local.globals,
+            &remote.globals,
+        );
+    }
+
+    if scope.settings {
+        let cat = "工作区设置";
+        if local.url != remote.url {
+            sync_diff_push(
+                &mut diffs,
+                "字段不同",
+                cat,
+                "当前请求 · URL",
+                sync_diff_url(&local.url),
+                sync_diff_url(&remote.url),
+            );
+        }
+        sync_diff_field(&mut diffs, cat, "当前请求 · 方法".into(), &local.method, &remote.method);
+        sync_diff_field(&mut diffs, cat, "当前请求 · Headers".into(), &local.headers_text, &remote.headers_text);
+        sync_diff_content(&mut diffs, cat, "当前请求 · Body".into(), &local.body_text, &remote.body_text);
+        sync_diff_field(&mut diffs, cat, "当前请求 · 请求体模式".into(), &local.body_mode, &remote.body_mode);
+        sync_diff_content(&mut diffs, cat, "当前请求 · GraphQL Query".into(), &local.graphql_query, &remote.graphql_query);
+        sync_diff_content(&mut diffs, cat, "当前请求 · GraphQL Variables".into(), &local.graphql_variables, &remote.graphql_variables);
+        sync_diff_field(&mut diffs, cat, "当前请求 · 文件路径".into(), &local.binary_path, &remote.binary_path);
+        sync_diff_content(&mut diffs, cat, "当前请求 · Pre-request 脚本".into(), &local.pre_request_script, &remote.pre_request_script);
+        sync_diff_content(&mut diffs, cat, "当前请求 · Tests 脚本".into(), &local.test_script, &remote.test_script);
+        sync_diff_auth(&mut diffs, cat, "当前请求 · 授权".into(), &local.auth, &remote.auth);
+        sync_diff_field(
+            &mut diffs,
+            cat,
+            "当前请求 · 设置".into(),
+            &format!(
+                "timeout={}ms follow_redirects={} max_redirects={} verify_tls={} proxy={} http_version={}",
+                local.timeout_ms,
+                local.follow_redirects,
+                local.max_redirects,
+                local.verify_tls,
+                if local.proxy.trim().is_empty() { String::new() } else { sync_diff_url(&local.proxy) },
+                local.http_version
+            ),
+            &format!(
+                "timeout={}ms follow_redirects={} max_redirects={} verify_tls={} proxy={} http_version={}",
+                remote.timeout_ms,
+                remote.follow_redirects,
+                remote.max_redirects,
+                remote.verify_tls,
+                if remote.proxy.trim().is_empty() { String::new() } else { sync_diff_url(&remote.proxy) },
+                remote.http_version
+            ),
+        );
+        sync_diff_field(
+            &mut diffs,
+            cat,
+            "当前环境".into(),
+            &local.active_environment,
+            &remote.active_environment,
+        );
+        sync_diff_field(
+            &mut diffs,
+            cat,
+            "脚本约束".into(),
+            &format!(
+                "timeout={}ms memory={}MB scripts_enabled={} stop_on_error={}",
+                local.script_timeout_ms,
+                local.script_memory_limit_mb,
+                local.scripts_enabled,
+                local.runner_stop_on_script_error
+            ),
+            &format!(
+                "timeout={}ms memory={}MB scripts_enabled={} stop_on_error={}",
+                remote.script_timeout_ms,
+                remote.script_memory_limit_mb,
+                remote.scripts_enabled,
+                remote.runner_stop_on_script_error
+            ),
+        );
+    }
+
+    diffs
+}
+
 /// Result of a bidirectional WebDAV sync task.
 enum SyncRunOutcome {
     Done(
@@ -2526,6 +3217,9 @@ pub struct ApilogueApp {
     pub show_merge_wizard: bool,
     /// Remote bundle waiting for the user's merge-strategy choice.
     pub pending_remote_sync: Option<apilogue_sync::RemoteBundle>,
+    /// DAV-24: field-level local vs remote differences for the open first-sync
+    /// conflict wizard (session only, sensitive values masked).
+    pub merge_wizard_diff: Vec<SyncDiffEntry>,
     pub sync_status: SyncStatus,
     pub sync_logs: Vec<SyncLogEntry>,
     /// DAV-20: structured WebDAV sync audit (newest first, local only).
@@ -4628,6 +5322,7 @@ impl ApilogueApp {
             sync_connection_info: None,
             show_merge_wizard: false,
             pending_remote_sync: None,
+            merge_wizard_diff: Vec::new(),
             sync_status: SyncStatus::Idle,
             sync_logs: Vec::new(),
             sync_audit: {
@@ -7137,6 +7832,7 @@ impl ApilogueApp {
         self.show_snippets = false;
         self.show_merge_wizard = false;
         self.pending_remote_sync = None;
+        self.merge_wizard_diff.clear();
         self.show_find_replace = false;
         self.show_search = false;
         self.confirm_dialog = None;
@@ -10341,6 +11037,7 @@ impl ApilogueApp {
         self.request_preview = None;
         self.show_merge_wizard = false;
         self.pending_remote_sync = None;
+        self.merge_wizard_diff.clear();
         self.show_cookies = false;
         self.show_snippets = false;
         self.show_collection_docs = false;
@@ -13622,6 +14319,7 @@ impl ApilogueApp {
     ) {
         let pending = self.pending_remote_sync.take();
         self.show_merge_wizard = false;
+        self.merge_wizard_diff.clear();
         match choice {
             MergeWizardChoice::Newer => {
                 self.mark_initial_sync_confirmed();
@@ -13683,6 +14381,7 @@ impl ApilogueApp {
     pub fn cancel_merge_wizard(&mut self, cx: &mut Context<Self>) {
         self.show_merge_wizard = false;
         self.pending_remote_sync = None;
+        self.merge_wizard_diff.clear();
         self.sync_status = SyncStatus::Idle;
         self.push_sync_log(
             SyncLogLevel::Info,
@@ -14079,6 +14778,7 @@ impl ApilogueApp {
         let policy = self.conflict_policy;
         let confirmed = self.webdav_initial_sync_confirmed;
         let snapshot = self.build_sync_snapshot(cx);
+        let local_snapshot_for_diff = snapshot.clone();
         let local_mtime =
             apilogue_sync::file_modified_millis(&apilogue_storage::state_path(&self.data_dir));
         if let Some(trigger) = auto_trigger {
@@ -14140,6 +14840,11 @@ impl ApilogueApp {
                 };
                 match result {
                     Ok(SyncRunOutcome::NeedsMergeWizard(bundle)) => {
+                        this.merge_wizard_diff = diff_sync_snapshots(
+                            &local_snapshot_for_diff,
+                            &bundle.snapshot,
+                            this.current_sync_scope(),
+                        );
                         this.pending_remote_sync = Some(bundle);
                         this.show_merge_wizard = true;
                         this.sync_status = SyncStatus::Idle;
@@ -18053,6 +18758,7 @@ impl ApilogueApp {
         self.request_preview = None;
         self.show_merge_wizard = false;
         self.pending_remote_sync = None;
+        self.merge_wizard_diff.clear();
         self.show_charset_menu = false;
         self.show_snapshots = false;
         self.show_compare = false;
@@ -19338,6 +20044,7 @@ impl ApilogueApp {
         self.request_preview = None;
         self.show_merge_wizard = false;
         self.pending_remote_sync = None;
+        self.merge_wizard_diff.clear();
         self.show_collection_docs = false;
         self.docs_collection_id = None;
         self.docs_feedback = None;
@@ -32560,6 +33267,146 @@ function FindProxyForURL(url, host) {
             ..SyncAuditEntry::default()
         };
         assert!(bare.files.is_empty());
+    }
+
+    #[test]
+    fn sync_diff_snapshots_reports_field_level_changes_without_leaking_secrets() {
+        use super::diff_sync_snapshots;
+        use apilogue_sync::{SyncScope, SyncSnapshot};
+        let local = SyncSnapshot {
+            collections: vec![CollectionData {
+                id: "col-1".into(),
+                name: "本地集合".into(),
+                description: "本地描述".into(),
+                auth: AuthData {
+                    kind: "bearer".into(),
+                    token: "local-secret-token".into(),
+                    ..AuthData::default()
+                },
+                requests: vec![RequestData {
+                    id: "req-1".into(),
+                    name: "请求一".into(),
+                    method: "GET".into(),
+                    url: "https://api.example.com/users?token=local-url-secret".into(),
+                    headers_text: "Authorization: Bearer local-header-secret".into(),
+                    body_text: "{\"secret\":\"body-secret\"}".into(),
+                    timeout_ms: 30_000,
+                    ..RequestData::default()
+                }],
+                ..CollectionData::default()
+            }],
+            environments: vec![EnvironmentData {
+                id: "env-1".into(),
+                name: "开发".into(),
+                variables: vec![
+                    VariableData {
+                        key: "api_key".into(),
+                        value: "local-variable-secret".into(),
+                        secret: true,
+                        enabled: true,
+                        ..VariableData::default()
+                    },
+                    VariableData {
+                        key: "shared".into(),
+                        value: "same".into(),
+                        enabled: true,
+                        ..VariableData::default()
+                    },
+                ],
+            }],
+            globals: vec![VariableData {
+                key: "region".into(),
+                value: "cn".into(),
+                enabled: true,
+                ..VariableData::default()
+            }],
+            ..SyncSnapshot::default()
+        };
+        let mut remote = local.clone();
+        // Same snapshot => no diff.
+        assert!(diff_sync_snapshots(&local, &local, SyncScope::ALL).is_empty());
+
+        remote.collections[0].name = "远端集合".into();
+        remote.collections[0].requests[0].method = "POST".into();
+        remote.collections[0].requests[0].url =
+            "https://api.example.com/users?token=remote-url-secret".into();
+        remote.collections[0].requests[0].headers_text =
+            "Authorization: Bearer remote-header-secret".into();
+        remote.collections[0].requests[0].timeout_ms = 12_000;
+        remote.collections[0].auth.token = "remote-collection-secret".into();
+        remote.collections.push(CollectionData {
+            id: "col-remote".into(),
+            name: "远端新增集合".into(),
+            ..CollectionData::default()
+        });
+        remote.environments[0].name = "预发布".into();
+        remote.environments[0].variables[0].value = "remote-variable-secret".into();
+        remote.environments[0].variables.push(VariableData {
+            key: "remote_only".into(),
+            value: "rv".into(),
+            enabled: true,
+            ..VariableData::default()
+        });
+        remote.globals[0].value = "us".into();
+
+        let diffs = diff_sync_snapshots(&local, &remote, SyncScope::ALL);
+        assert!(!diffs.is_empty());
+        let joined = format!("{diffs:?}");
+        for secret in [
+            "local-secret-token",
+            "remote-collection-secret",
+            "local-header-secret",
+            "remote-header-secret",
+            "local-variable-secret",
+            "remote-variable-secret",
+            "local-url-secret",
+            "remote-url-secret",
+            "local-body-secret",
+            "remote-body-secret",
+            "body-secret",
+        ] {
+            assert!(!joined.contains(secret), "leaked {secret}: {joined}");
+        }
+        assert!(diffs
+            .iter()
+            .any(|d| d.category == "集合" && d.path.contains("名称") && d.kind == "字段不同"));
+        assert!(diffs
+            .iter()
+            .any(|d| d.category == "集合" && d.path.contains("授权")));
+        assert!(diffs
+            .iter()
+            .any(|d| d.category == "请求" && d.path.contains("方法") && d.local == "GET" && d.remote == "POST"));
+        assert!(diffs
+            .iter()
+            .any(|d| d.category == "请求" && d.path.contains("URL") && d.local.contains("token=***")));
+        assert!(diffs
+            .iter()
+            .any(|d| d.category == "请求" && d.path.contains("请求设置") && d.local.contains("timeout=30000ms")));
+        assert!(diffs.iter().any(|d| d.kind == "远端独有" && d.category == "集合"));
+        assert!(diffs
+            .iter()
+            .any(|d| d.category == "环境" && d.path.contains("名称")));
+        assert!(diffs
+            .iter()
+            .any(|d| d.category == "变量" && d.path.contains("api_key") && d.local.contains("Secret 已隐藏")));
+        assert!(diffs
+            .iter()
+            .any(|d| d.kind == "远端独有" && d.category == "变量" && d.path.contains("remote_only")));
+        assert!(diffs
+            .iter()
+            .any(|d| d.category == "变量" && d.path.contains("region")));
+
+        // Scope filtering hides unselected modules.
+        let only_globals = SyncScope {
+            collections: false,
+            environments: false,
+            globals: true,
+            settings: false,
+            history: false,
+        };
+        let global_diffs = diff_sync_snapshots(&local, &remote, only_globals);
+        assert!(global_diffs.iter().all(|d| d.category == "变量"));
+        assert!(global_diffs.iter().any(|d| d.path.contains("region")));
     }
 }
 

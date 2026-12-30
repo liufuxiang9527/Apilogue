@@ -1680,6 +1680,104 @@ pub fn merge_wizard_modal(
                 ),
         );
 
+    let diff_section = {
+        let diff_count = app.merge_wizard_diff.len();
+        let mut diff_list = col()
+            .id("merge-wizard-diff-scroll")
+            .w_full()
+            .max_h(px(156.))
+            .overflow_y_scroll()
+            .gap(px(6.));
+        if app.merge_wizard_diff.is_empty() {
+            diff_list = diff_list.child(normal(
+                "本地与远端在已勾选同步范围内没有字段级差异。",
+                11.,
+                t.text_faint,
+            ));
+        } else {
+            for entry in app.merge_wizard_diff.iter().take(80) {
+                let (kind_color, kind_bg) = match entry.kind {
+                    "本地独有" => (t.accent_text, t.accent_soft),
+                    "远端独有" => (t.warn_text, t.warn_soft),
+                    _ => (t.text_2, t.panel_2),
+                };
+                diff_list = diff_list.child(
+                    col()
+                        .gap(px(2.))
+                        .child(
+                            row()
+                                .gap(px(6.))
+                                .items_center()
+                                .child(tag(&t, kind_color, kind_bg, entry.kind))
+                                .child(mono(
+                                    format!("[{}] {}", entry.category, entry.path),
+                                    10.,
+                                    t.text_muted,
+                                    FontWeight::NORMAL,
+                                )),
+                        )
+                        .child(
+                            row()
+                                .items_start()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .child(paragraph(format!("本地：{}", entry.local), 10.5, t.text_2)),
+                                )
+                                .child(icon(Ic::Swap, t.text_faint, 11.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .child(paragraph(format!("远端：{}", entry.remote), 10.5, t.text_2)),
+                                ),
+                        ),
+                );
+            }
+            if diff_count > 80 {
+                diff_list = diff_list.child(normal(
+                    format!("仅展示前 80 处，共 {diff_count} 处字段级差异…"),
+                    10.,
+                    t.text_faint,
+                ));
+            }
+        }
+        col()
+            .mx(px(16.))
+            .mt(px(10.))
+            .gap(px(6.))
+            .p(px(10.))
+            .rounded(px(9.))
+            .bg(t.bg_2)
+            .border_1()
+            .border_color(t.line)
+            .child(
+                row()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(icon(Ic::Swap, t.accent_text, 12.))
+                            .child(semibold(
+                                format!("字段级差异预览（{diff_count} 处）"),
+                                11.,
+                                t.text,
+                            )),
+                    )
+                    .child(normal(
+                        format!("范围：{} · 凭据 / 敏感值已隐藏", app.current_sync_scope().label()),
+                        10.,
+                        t.text_faint,
+                    )),
+            )
+            .child(diff_list)
+    };
+
     let options = col()
         .mx(px(16.))
         .mt(px(12.))
@@ -1779,6 +1877,7 @@ pub fn merge_wizard_modal(
                 )
                 .child(header)
                 .child(summary_card)
+                .child(diff_section)
                 .child(options)
                 .child(footer),
         )
