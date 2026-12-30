@@ -40,6 +40,7 @@ fn var(key: &str, value: &str) -> VariableData {
         description: String::new(),
         secret: false,
         enabled: true,
+        initial_value: None,
     }
 }
 

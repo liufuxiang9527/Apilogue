@@ -691,7 +691,8 @@ fn variables_card(
         .border_color(t.line)
         .child(div().w(px(15.)).child(normal("启用", 11., t.text_faint)))
         .child(div().w(px(164.)).child(normal("变量名", 11., t.text_faint)))
-        .child(div().w(px(266.)).child(normal("值", 11., t.text_faint)))
+        .child(div().w(px(140.)).child(normal("初始值（持久化）", 11., t.text_faint)))
+        .child(div().w(px(140.)).child(normal("当前值（本地）", 11., t.text_faint)))
         .child(div().w(px(76.)).child(normal("类型", 11., t.text_faint)))
         .child(div().flex_1().child(normal("说明", 11., t.text_faint)))
         .child(div().w(px(24.)));
@@ -774,17 +775,30 @@ fn variables_card(
         };
 
         if hidden_secret {
+            row_el = row_el.child(
+                row()
+                    .w(px(140.))
+                    .child(mono("••••••", 13., t.text_2, FontWeight::NORMAL)),
+            );
+        } else {
+            row_el = row_el.child(
+                div()
+                    .w(px(140.))
+                    .child(var_input(&row_data.initial, &t, true, t.text_2)),
+            );
+        }
+        if hidden_secret {
             let mut v = row()
-                .w(px(266.))
+                .w(px(140.))
                 .gap(px(6.))
-                .child(mono("••••••••••••••••", 13., t.text_2, FontWeight::NORMAL));
+                .child(mono("••••••", 13., t.text_2, FontWeight::NORMAL));
             v = v.child(div().flex_1());
             if let Some(eye) = eye_btn {
                 v = v.child(eye);
             }
             row_el = row_el.child(v);
         } else {
-            let mut v = row().w(px(266.)).gap(px(6.)).child(
+            let mut v = row().w(px(140.)).gap(px(6.)).child(
                 div()
                     .flex_1()
                     .min_w(px(0.))
@@ -890,7 +904,7 @@ fn variables_card(
         .gap(px(8.))
         .child(icon(Ic::Info, t.text_faint, 13.))
         .child(normal(
-            "变量名区分大小写，在 URL、Headers、Body 与脚本中使用 {{变量名}} 引用；点击类型可切换 Secret",
+            "变量名区分大小写，在 URL、Headers、Body 与脚本中使用 {{变量名}} 引用；初始值用于导出与持久化镜像，当前值在本机发送 / 预览 / 运行器运行时生效；点击类型可切换 Secret",
             11.5,
             t.text_faint,
         ))

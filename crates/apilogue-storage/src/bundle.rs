@@ -296,6 +296,26 @@ pub fn bundle_from_state(state: &AppStateData, options: BundleExportOptions) -> 
     bundle.version = BUNDLE_VERSION;
     bundle.format = BUNDLE_FORMAT.into();
     bundle.schema_version = BUNDLE_SCHEMA_VERSION;
+    // ENV-10: persisted bundles use the initial value (not the local current override).
+    for collection in &mut bundle.collections {
+        for var in &mut collection.variables {
+            if let Some(initial) = &var.initial_value {
+                var.value = initial.clone();
+            }
+        }
+    }
+    for env in &mut bundle.environments {
+        for var in &mut env.variables {
+            if let Some(initial) = &var.initial_value {
+                var.value = initial.clone();
+            }
+        }
+    }
+    for var in &mut bundle.globals {
+        if let Some(initial) = &var.initial_value {
+            var.value = initial.clone();
+        }
+    }
     if !options.include_credentials {
         scrub_bundle_credentials(&mut bundle);
     }
@@ -329,6 +349,7 @@ fn scrub_bundle_credentials(bundle: &mut BundleData) {
         for var in &mut collection.variables {
             if var.secret {
                 var.value.clear();
+                var.initial_value = None;
             }
         }
         for request in &mut collection.requests {
@@ -340,12 +361,14 @@ fn scrub_bundle_credentials(bundle: &mut BundleData) {
         for var in &mut env.variables {
             if var.secret {
                 var.value.clear();
+                var.initial_value = None;
             }
         }
     }
     for var in &mut bundle.globals {
         if var.secret {
             var.value.clear();
+            var.initial_value = None;
         }
     }
 }
@@ -769,6 +792,7 @@ mod tests {
                         description: String::new(),
                         secret: false,
                         enabled: true,
+                        initial_value: None,
                     },
                     VariableData {
                         key: "token".into(),
@@ -776,6 +800,7 @@ mod tests {
                         description: String::new(),
                         secret: true,
                         enabled: true,
+                        initial_value: None,
                     },
                 ],
             }],
@@ -785,6 +810,7 @@ mod tests {
                 description: String::new(),
                 secret: true,
                 enabled: true,
+                initial_value: None,
             }],
             active_environment: "dev".into(),
             collections: vec![CollectionData {
@@ -803,6 +829,7 @@ mod tests {
                         description: "区域".into(),
                         secret: false,
                         enabled: true,
+                        initial_value: None,
                     },
                     VariableData {
                         key: "collection_secret".into(),
@@ -810,6 +837,7 @@ mod tests {
                         description: String::new(),
                         secret: true,
                         enabled: true,
+                        initial_value: None,
                     },
                 ],
                 pre_request_script: "cpre();".into(),
@@ -1069,6 +1097,7 @@ mod tests {
             description: String::new(),
             secret: false,
             enabled: true,
+            initial_value: None,
         });
         bundle.history.push(HistoryEntry {
             method: "GET".into(),
@@ -1282,6 +1311,7 @@ mod tests {
             description: String::new(),
             secret: false,
             enabled: true,
+            initial_value: None,
         });
 
         let partial = BundleSelection {
@@ -1411,6 +1441,7 @@ mod tests {
             description: String::new(),
             secret: false,
             enabled: true,
+            initial_value: None,
         });
         assert!(BundleSelection::default().has_importable_selection(&globals_only));
         assert!(BundleSelection::default().selects_all(&globals_only));

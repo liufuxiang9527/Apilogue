@@ -277,6 +277,9 @@ fn protect_collection(
     for var in &mut collection.variables {
         if var.secret {
             protect_value(&mut var.value, vault)?;
+            if let Some(initial) = &mut var.initial_value {
+                protect_value(initial, vault)?;
+            }
         }
     }
     for request in &mut collection.requests {
@@ -290,6 +293,9 @@ fn unprotect_collection(collection: &mut crate::CollectionData, vault: &platform
     for var in &mut collection.variables {
         if var.secret {
             unprotect_value(&mut var.value, vault);
+            if let Some(initial) = &mut var.initial_value {
+                unprotect_value(initial, vault);
+            }
         }
     }
     for request in &mut collection.requests {
@@ -323,12 +329,18 @@ pub(crate) fn protect_state(state: &mut AppStateData, dir: &Path) -> Result<(), 
         for var in &mut env.variables {
             if var.secret {
                 protect_value(&mut var.value, &vault)?;
+                if let Some(initial) = &mut var.initial_value {
+                    protect_value(initial, &vault)?;
+                }
             }
         }
     }
     for var in &mut state.globals {
         if var.secret {
             protect_value(&mut var.value, &vault)?;
+            if let Some(initial) = &mut var.initial_value {
+                protect_value(initial, &vault)?;
+            }
         }
     }
     for collection in &mut state.collections {
@@ -377,12 +389,18 @@ pub(crate) fn unprotect_state(state: &mut AppStateData, dir: &Path) {
         for var in &mut env.variables {
             if var.secret {
                 unprotect_value(&mut var.value, &vault);
+                if let Some(initial) = &mut var.initial_value {
+                    unprotect_value(initial, &vault);
+                }
             }
         }
     }
     for var in &mut state.globals {
         if var.secret {
             unprotect_value(&mut var.value, &vault);
+            if let Some(initial) = &mut var.initial_value {
+                unprotect_value(initial, &vault);
+            }
         }
     }
     for collection in &mut state.collections {

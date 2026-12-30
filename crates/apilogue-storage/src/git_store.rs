@@ -75,6 +75,10 @@ fn scrub_variables(variables: &mut [VariableData]) {
     for variable in variables {
         if variable.secret {
             variable.value.clear();
+            variable.initial_value = None;
+        } else if let Some(initial) = &variable.initial_value {
+            // ENV-10: Git mirrors persist the initial value, not local overrides.
+            variable.value = initial.clone();
         }
     }
 }

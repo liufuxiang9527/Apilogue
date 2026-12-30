@@ -1488,6 +1488,7 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
                     description: String::new(),
                     secret: false,
                     enabled: true,
+                    initial_value: None,
                 }],
             }],
             globals: vec![VariableData {
@@ -1496,6 +1497,7 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
                 description: String::new(),
                 secret: false,
                 enabled: true,
+                initial_value: None,
             }],
             collections: vec![apilogue_storage::CollectionData {
                 id: "col-users".into(),
@@ -1508,6 +1510,7 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
                     description: String::new(),
                     secret: false,
                     enabled: true,
+                    initial_value: None,
                 }],
                 pre_request_script: String::new(),
                 test_script: String::new(),
@@ -2036,6 +2039,7 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
             description: String::new(),
             secret: false,
             enabled: true,
+            initial_value: None,
         });
         old.environments.push(EnvironmentData {
             id: "staging".into(),
@@ -2053,6 +2057,7 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
             description: String::new(),
             secret: false,
             enabled: true,
+            initial_value: None,
         });
         old.history = Some(vec![]);
 
@@ -2080,6 +2085,7 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
             description: String::new(),
             secret: false,
             enabled: true,
+            initial_value: None,
         });
         // Environments: prod removed (+1), test added (+1), dev variable
         // updated (+1) and extra added (+1).
@@ -2101,6 +2107,7 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
             description: String::new(),
             secret: false,
             enabled: true,
+            initial_value: None,
         });
         // Globals: old_global removed (+1), user_agent updated (+1), new added (+1).
         new.globals.retain(|v| v.key != "old_global");
@@ -2113,6 +2120,7 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
             description: String::new(),
             secret: false,
             enabled: true,
+            initial_value: None,
         });
         // History: two entries added.
         new.history = Some(vec![

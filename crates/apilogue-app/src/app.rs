@@ -2008,6 +2008,9 @@ pub struct EnvVarRow {
     pub enabled: bool,
     pub secret: bool,
     pub key: Entity<InputState>,
+    /// ENV-10: persisted initial value (used by exports / persisted mirrors).
+    pub initial: Entity<InputState>,
+    /// ENV-10: local current runtime value (used for `{{variable}}` resolution).
     pub value: Entity<InputState>,
     pub desc: Entity<InputState>,
 }
@@ -2114,6 +2117,7 @@ fn var(
         description: description.to_string(),
         secret,
         enabled,
+        initial_value: None,
     }
 }
 
@@ -8061,10 +8065,11 @@ impl ApilogueApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = cx.new(|cx| InputState::new(window, cx).default_value(v.key));
+        let key = cx.new(|cx| InputState::new(window, cx).default_value(v.key.clone()));
+        let initial = cx.new(|cx| InputState::new(window, cx).default_value(v.initial().to_string()));
         let value = cx.new(|cx| InputState::new(window, cx).default_value(v.value));
         let desc = cx.new(|cx| InputState::new(window, cx).default_value(v.description));
-        for input in [&key, &value, &desc] {
+        for input in [&key, &initial, &value, &desc] {
             let sub = cx.subscribe_in(
                 input,
                 window,
@@ -8080,6 +8085,7 @@ impl ApilogueApp {
             enabled: v.enabled,
             secret: v.secret,
             key,
+            initial,
             value,
             desc,
         });
@@ -8122,6 +8128,7 @@ impl ApilogueApp {
                 description: row.desc.read(cx).value().to_string(),
                 secret: row.secret,
                 enabled: row.enabled,
+                initial_value: Some(row.initial.read(cx).value().to_string()),
             })
             .collect()
     }
@@ -10486,6 +10493,7 @@ impl ApilogueApp {
                 description: "Postman 集合变量".into(),
                 secret: false,
                 enabled: true,
+                initial_value: None,
             })
             .collect();
         let variable_count = variables.len();
@@ -10591,6 +10599,7 @@ impl ApilogueApp {
                     description: "从 Postman 备份导入".into(),
                     secret: v.secret,
                     enabled: v.enabled,
+                    initial_value: None,
                 })
                 .collect();
             total_variables += variables.len();
@@ -10632,6 +10641,7 @@ impl ApilogueApp {
                         description: "从 Postman 备份导入".into(),
                         secret: value.secret,
                         enabled: value.enabled,
+                        initial_value: None,
                     });
                 }
             }
@@ -16041,6 +16051,7 @@ impl ApilogueApp {
                 description: row.desc.read(cx).value().to_string(),
                 secret: row.secret,
                 enabled: row.enabled,
+                initial_value: Some(row.initial.read(cx).value().to_string()),
             })
             .collect()
     }
@@ -16074,10 +16085,19 @@ impl ApilogueApp {
         };
         for v in vars {
             let key = cx.new(|cx| InputState::new(window, cx).default_value(v.key.clone()));
-            let value = cx.new(|cx| InputState::new(window, cx).default_value(v.value.clone()));
+            let initial = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(v.initial().to_string())
+                    .placeholder("持久化初始值（用于导出 / 持久化镜像）")
+            });
+            let value = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(v.value.clone())
+                    .placeholder("本地当前值（运行时生效）")
+            });
             let desc =
                 cx.new(|cx| InputState::new(window, cx).default_value(v.description.clone()));
-            for input in [&key, &value, &desc] {
+            for input in [&key, &initial, &value, &desc] {
                 let sub = cx.subscribe_in(
                     input,
                     window,
@@ -16093,6 +16113,7 @@ impl ApilogueApp {
                 enabled: v.enabled,
                 secret: v.secret,
                 key,
+                initial,
                 value,
                 desc,
             });
@@ -17017,6 +17038,7 @@ impl ApilogueApp {
                                             description: "从 Postman 环境导入".into(),
                                             secret: v.secret,
                                             enabled: v.enabled,
+                                            initial_value: None,
                                         })
                                         .collect();
                                     this.sync_viewed_scope(cx);
@@ -25759,24 +25781,33 @@ pub fn apply_env_batch_text(
             } else {
                 parsed_value
             };
-            if value != old.value {
+            let value_unchanged = value == old.value;
+            if !value_unchanged {
                 updated += 1;
             }
+            let initial_value = if value_unchanged {
+                old.initial_value.clone()
+            } else {
+                Some(value.clone())
+            };
             out.push(VariableData {
                 key: old.key.clone(),
                 value,
                 description: old.description.clone(),
                 secret: old.secret,
                 enabled: old.enabled,
+                initial_value,
             });
         } else {
             added += 1;
+            let initial_value = Some(parsed_value.clone());
             out.push(VariableData {
                 key,
                 value: parsed_value,
                 description: "批量编辑添加".to_string(),
                 secret: false,
                 enabled: true,
+                initial_value,
             });
         }
     }
@@ -27373,7 +27404,7 @@ fn variable_key_is_sensitive(key: &str) -> bool {
 /// Whether exporting `v` should mask its value (IO-15): Secret variables and
 /// sensitive-named variables whose value contains literal text.
 pub fn export_variable_is_masked(v: &VariableData) -> bool {
-    let value = v.value.as_str();
+    let value = v.initial();
     if value.trim().is_empty() {
         return false;
     }
@@ -27383,16 +27414,17 @@ pub fn export_variable_is_masked(v: &VariableData) -> bool {
     export_text_has_literal(value)
 }
 
-/// Value of `v` for an export (IO-15): literal secrets become `***` unless
-/// `include_secrets` is on; templates, empty values and ordinary variables are
-/// exported as-is.
+/// Value of `v` for an export (IO-15 / ENV-10): uses the persisted initial
+/// value (falling back to the local current value for legacy rows); literal
+/// secrets become `***` unless `include_secrets` is on.
 pub fn export_variable_value(v: &VariableData, include_secrets: bool) -> String {
+    let raw = v.initial();
     if include_secrets {
-        v.value.clone()
+        raw.to_string()
     } else if export_variable_is_masked(v) {
         EXPORT_SECRET_MASK.to_string()
     } else {
-        v.value.clone()
+        raw.to_string()
     }
 }
 
@@ -28757,6 +28789,7 @@ mod tests {
                 description: String::new(),
                 secret: true,
                 enabled: true,
+                initial_value: None,
             },
             apilogue_storage::VariableData {
                 key: "db_password".into(),
@@ -28764,6 +28797,7 @@ mod tests {
                 description: String::new(),
                 secret: false,
                 enabled: true,
+                initial_value: None,
             },
             apilogue_storage::VariableData {
                 key: "api_token".into(),
@@ -28771,6 +28805,7 @@ mod tests {
                 description: String::new(),
                 secret: false,
                 enabled: true,
+                initial_value: None,
             },
             apilogue_storage::VariableData {
                 key: "base_url".into(),
@@ -28778,6 +28813,7 @@ mod tests {
                 description: String::new(),
                 secret: false,
                 enabled: true,
+                initial_value: None,
             },
         ];
         let req = collection.requests.first_mut().unwrap();
@@ -28836,6 +28872,7 @@ mod tests {
             description: String::new(),
             secret,
             enabled: true,
+            initial_value: None,
         };
         let secret = mk("plain", "s3cr3t", true);
         let sensitive_key = mk("db_password", "hunter2", false);
@@ -29168,6 +29205,7 @@ mod tests {
             description: String::new(),
             secret: true,
             enabled: true,
+            initial_value: None,
         });
         assert!(collection_contains_credentials(&collection));
     }
@@ -29231,6 +29269,7 @@ mod tests {
             description: String::new(),
             secret: false,
             enabled: true,
+            initial_value: None,
         };
         let mut envs = vec![EnvironmentData {
             id: "e1".into(),
@@ -29286,6 +29325,7 @@ mod tests {
             description: "old".into(),
             secret: false,
             enabled,
+            initial_value: None,
         };
         let mut vars = vec![
             existing("base_url", "https://old.example.com", true),
@@ -29336,6 +29376,7 @@ mod tests {
                     description: "用户 ID".into(),
                     secret: false,
                     enabled: true,
+                    initial_value: None,
                 },
                 VariableData {
                     key: "disabled_var".into(),
@@ -29343,6 +29384,7 @@ mod tests {
                     description: String::new(),
                     secret: false,
                     enabled: false,
+                    initial_value: None,
                 },
             ],
             pre_request_script: "console.log('collection pre');".into(),
@@ -29658,6 +29700,7 @@ mod tests {
                     description: "访问令牌".into(),
                     secret: true,
                     enabled: true,
+                    initial_value: None,
                 },
                 VariableData {
                     key: "base_url".into(),
@@ -29665,6 +29708,7 @@ mod tests {
                     description: "基础地址".into(),
                     secret: false,
                     enabled: true,
+                    initial_value: None,
                 },
             ],
         }];
@@ -29674,6 +29718,7 @@ mod tests {
             description: String::new(),
             secret: true,
             enabled: true,
+            initial_value: None,
         }];
 
         // Empty query shows every built-in command.
@@ -30533,6 +30578,7 @@ mod tests {
             description: String::new(),
             secret: false,
             enabled: true,
+            initial_value: None,
         });
         collection.variables.push(VariableData {
             key: "vault_entry".into(),
@@ -30540,6 +30586,7 @@ mod tests {
             description: String::new(),
             secret: true,
             enabled: true,
+            initial_value: None,
         });
         let environments = vec![EnvironmentData {
             id: "env-dev".into(),
@@ -30550,6 +30597,7 @@ mod tests {
                 description: String::new(),
                 secret: false,
                 enabled: true,
+                initial_value: None,
             }],
         }];
         let globals = vec![VariableData {
@@ -30558,6 +30606,7 @@ mod tests {
             description: String::new(),
             secret: false,
             enabled: true,
+            initial_value: None,
         }];
 
         let matches = find_replace_matches(
@@ -30648,6 +30697,7 @@ mod tests {
             description: String::new(),
             secret: false,
             enabled: true,
+            initial_value: None,
         });
         collection.variables.push(VariableData {
             key: "vault_entry".into(),
@@ -30655,6 +30705,7 @@ mod tests {
             description: String::new(),
             secret: true,
             enabled: true,
+            initial_value: None,
         });
         let mut collections = vec![collection];
         let mut environments = vec![EnvironmentData {
@@ -30666,6 +30717,7 @@ mod tests {
                 description: String::new(),
                 secret: false,
                 enabled: true,
+                initial_value: None,
             }],
         }];
         let mut globals = vec![VariableData {
@@ -30674,6 +30726,7 @@ mod tests {
             description: String::new(),
             secret: false,
             enabled: true,
+            initial_value: None,
         }];
 
         // Case-sensitive lookup only touches upper-case occurrences (names, header, test name).
@@ -32089,6 +32142,7 @@ mod tests {
                 description: "基础地址".into(),
                 secret: false,
                 enabled: true,
+                initial_value: None,
             },
             VariableData {
                 key: "token".into(),
@@ -32096,6 +32150,7 @@ mod tests {
                 description: "访问令牌".into(),
                 secret: true,
                 enabled: true,
+                initial_value: None,
             },
             VariableData {
                 key: "old".into(),
@@ -32103,6 +32158,7 @@ mod tests {
                 description: "旧变量".into(),
                 secret: false,
                 enabled: false,
+                initial_value: None,
             },
             VariableData {
                 key: "   ".into(),
@@ -32110,6 +32166,7 @@ mod tests {
                 description: String::new(),
                 secret: false,
                 enabled: true,
+                initial_value: None,
             },
         ];
         let masked = format_env_batch_text(&vars, true);
@@ -32584,6 +32641,7 @@ mod tests {
                 description: String::new(),
                 secret: true,
                 enabled: true,
+                initial_value: None,
             }],
         }];
         state.auth = AuthData {
@@ -33449,6 +33507,69 @@ function FindProxyForURL(url, host) {
         assert!(global_diffs.iter().all(|d| d.category == "变量"));
         assert!(global_diffs.iter().any(|d| d.path.contains("region")));
     }
+
+    #[test]
+    fn env10_initial_value_is_used_for_exports_and_batch_edit_updates_it() {
+        use super::{
+            apply_env_batch_text, build_export_dotenv_text, build_export_postman_environment,
+            export_variable_value, ENV_BATCH_SECRET_MASK,
+        };
+        use apilogue_storage::VariableData;
+        let make = |key: &str, value: &str, initial: Option<&str>, secret: bool| VariableData {
+            key: key.into(),
+            value: value.into(),
+            initial_value: initial.map(str::to_string),
+            description: String::new(),
+            secret,
+            enabled: true,
+        };
+        let current = make(
+            "base_url",
+            "http://localhost:3000",
+            Some("https://api.example.com"),
+            false,
+        );
+        let secret = make("api_key", "current-secret", Some("initial-secret"), true);
+        assert_eq!(export_variable_value(&current, true), "https://api.example.com");
+        assert_eq!(export_variable_value(&secret, true), "initial-secret");
+        assert_eq!(export_variable_value(&secret, false), "***");
+        let legacy = make("legacy", "legacy-value", None, false);
+        assert_eq!(export_variable_value(&legacy, true), "legacy-value");
+        assert_eq!(secret.initial(), "initial-secret");
+        assert!(current.has_local_override());
+        assert!(!legacy.has_local_override());
+        let overridden = make("x", "local", Some("initial"), false);
+        assert!(overridden.has_local_override());
+
+        let env = build_export_postman_environment(
+            "开发环境",
+            false,
+            &[current.clone(), secret.clone()],
+            true,
+        );
+        assert_eq!(env.values[0].value, "https://api.example.com");
+        assert_eq!(env.values[1].value, "initial-secret");
+        let env_masked =
+            build_export_postman_environment("开发环境", false, &[secret.clone()], false);
+        assert_eq!(env_masked.values[0].value, "***");
+        let (dotenv, exported, skipped, masked) =
+            build_export_dotenv_text("开发环境", &[current.clone(), secret.clone()], true);
+        assert_eq!((exported, skipped, masked), (2, 0, 0));
+        assert!(dotenv.contains("https://api.example.com"), "{dotenv}");
+        assert!(dotenv.contains("initial-secret"), "{dotenv}");
+        assert!(!dotenv.contains("localhost") && !dotenv.contains("current-secret"));
+
+        let batch_text = format!(
+            "base_url=https://new.example.com\napi_key={ENV_BATCH_SECRET_MASK}"
+        );
+        let (vars, added, updated, removed) =
+            apply_env_batch_text(&[current, secret], &batch_text, true).unwrap();
+        assert_eq!((added, updated, removed), (0, 1, 0));
+        assert_eq!(vars[0].value, "https://new.example.com");
+        assert_eq!(vars[0].initial(), "https://new.example.com");
+        assert_eq!(vars[1].value, "current-secret");
+        assert_eq!(vars[1].initial_value.as_deref(), Some("initial-secret"));
+    }
 }
 
 /// Lazily create nested folders for an imported Postman folder path and return
@@ -33571,7 +33692,7 @@ fn collection_to_postman(collection: &CollectionData) -> PostmanCollection {
             .filter(|v| v.enabled && !v.key.trim().is_empty())
             .map(|v| PostmanVariable {
                 key: v.key.trim().to_string(),
-                value: v.value.clone(),
+                value: v.initial().to_string(),
             })
             .collect(),
         auth: auth_data_to_postman(&collection.auth, false),

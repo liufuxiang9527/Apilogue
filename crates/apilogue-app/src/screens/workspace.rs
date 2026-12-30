@@ -9483,7 +9483,8 @@ fn collection_variables_pane(
         .border_color(t.line)
         .child(div().w(px(16.)).child(normal("启用", 10.5, t.text_faint)))
         .child(div().w(px(150.)).child(normal("变量名", 10.5, t.text_faint)))
-        .child(div().w(px(210.)).child(normal("值", 10.5, t.text_faint)))
+        .child(div().w(px(110.)).child(normal("初始值（持久化）", 10.5, t.text_faint)))
+        .child(div().w(px(110.)).child(normal("当前值（本地）", 10.5, t.text_faint)))
         .child(div().w(px(58.)).child(normal("类型", 10.5, t.text_faint)))
         .child(div().flex_1().child(normal("说明", 10.5, t.text_faint)))
         .child(div().w(px(24.)));
@@ -9564,17 +9565,30 @@ fn collection_variables_pane(
             None
         };
         if hidden_secret {
+            line = line.child(
+                row()
+                    .w(px(110.))
+                    .child(mono("••••••", 12., t.text_2, FontWeight::NORMAL)),
+            );
+        } else {
+            line = line.child(
+                div()
+                    .w(px(110.))
+                    .child(modal_input(&row_data.initial, &t, true, t.text_2)),
+            );
+        }
+        if hidden_secret {
             let mut v = row()
-                .w(px(210.))
+                .w(px(110.))
                 .gap(px(6.))
-                .child(mono("••••••••••••", 12., t.text_2, FontWeight::NORMAL));
+                .child(mono("••••••", 12., t.text_2, FontWeight::NORMAL));
             v = v.child(div().flex_1());
             if let Some(eye) = eye_btn {
                 v = v.child(eye);
             }
             line = line.child(v);
         } else {
-            let mut v = row().w(px(210.)).gap(px(6.)).child(
+            let mut v = row().w(px(110.)).gap(px(6.)).child(
                 div()
                     .flex_1()
                     .min_w(px(0.))

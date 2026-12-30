@@ -79,10 +79,30 @@ pub struct HistoryEntry {
 #[serde(default)]
 pub struct VariableData {
     pub key: String,
+    /// Current local runtime value (used for `{{variable}}` resolution).
     pub value: String,
+    /// ENV-10: persisted initial value. `None` = legacy / same as `value`.
+    /// Exports and persisted mirrors use this value; runtime uses `value`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_value: Option<String>,
     pub description: String,
     pub secret: bool,
     pub enabled: bool,
+}
+
+impl VariableData {
+    /// ENV-10: persisted initial value (falls back to current `value`).
+    pub fn initial(&self) -> &str {
+        self.initial_value.as_deref().unwrap_or(&self.value)
+    }
+
+    /// ENV-10: whether the local current value differs from the initial value.
+    pub fn has_local_override(&self) -> bool {
+        self.initial_value
+            .as_deref()
+            .map(|initial| initial != self.value)
+            .unwrap_or(false)
+    }
 }
 
 /// A named environment ("开发环境" / "预发布环境" / "生产环境" ...).
@@ -2146,6 +2166,7 @@ mod tests {
                         description: "API 基础地址".into(),
                         secret: false,
                         enabled: true,
+                        initial_value: None,
                     },
                     VariableData {
                         key: "token".into(),
@@ -2153,6 +2174,7 @@ mod tests {
                         description: "访问令牌".into(),
                         secret: true,
                         enabled: true,
+                        initial_value: None,
                     },
                 ],
             }],
@@ -2162,6 +2184,7 @@ mod tests {
                 description: String::new(),
                 secret: false,
                 enabled: true,
+                initial_value: None,
             }],
             auth: AuthData {
                 kind: "bearer".into(),
@@ -2204,6 +2227,7 @@ mod tests {
                     description: String::new(),
                     secret: false,
                     enabled: true,
+                    initial_value: None,
                 }],
                 pre_request_script: "pm.environment.set('collection_pre', '1');".into(),
                 test_script: "pm.test('collection test', () => {});".into(),
@@ -2850,6 +2874,7 @@ mod tests {
             description: String::new(),
             secret: true,
             enabled: true,
+            initial_value: None,
         });
         state.globals.push(VariableData {
             key: "public".into(),
@@ -2857,6 +2882,7 @@ mod tests {
             description: String::new(),
             secret: false,
             enabled: true,
+            initial_value: None,
         });
         state.collections[0].auth = AuthData {
             kind: "basic".into(),
@@ -2871,6 +2897,7 @@ mod tests {
                 description: String::new(),
                 secret: true,
                 enabled: true,
+                initial_value: None,
             },
             VariableData {
                 key: "col_public".into(),
@@ -2878,6 +2905,7 @@ mod tests {
                 description: String::new(),
                 secret: false,
                 enabled: true,
+                initial_value: None,
             },
         ];
         state.collections[0].requests[0].auth = AuthData {
@@ -3064,6 +3092,7 @@ mod tests {
             description: String::new(),
             secret: true,
             enabled: true,
+            initial_value: None,
         });
         let request = &mut state.collections[0].requests[0];
         request.url =
@@ -3085,6 +3114,7 @@ mod tests {
                 description: String::new(),
                 secret: true,
                 enabled: true,
+                initial_value: None,
             }],
         });
         state.globals.push(VariableData {
@@ -3093,6 +3123,7 @@ mod tests {
             description: String::new(),
             secret: true,
             enabled: true,
+            initial_value: None,
         });
 
         let summary = write_git_friendly_store(&dir, &state).unwrap();
@@ -3414,6 +3445,7 @@ mod tests {
             description: String::new(),
             secret: true,
             enabled: true,
+            initial_value: None,
         });
         state.trash.push(TrashEntry {
             id: "trash-req".into(),
@@ -3743,6 +3775,57 @@ mod tests {
         let legacy: AppStateData = serde_json::from_str(r#"{"theme":"warm"}"#).unwrap();
         assert!(legacy.custom_themes.is_empty());
         assert_eq!(legacy.theme, "warm");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn variable_initial_and_current_values_roundtrip_and_secret_initial_is_encrypted() {
+        let dir = temp_dir("variable-initial-current");
+        let mut state = sample_state();
+        state.environments = vec![EnvironmentData {
+            id: "dev".into(),
+            name: "开发".into(),
+            variables: vec![
+                VariableData {
+                    key: "api_key".into(),
+                    value: "current-secret-value".into(),
+                    initial_value: Some("initial-secret-value".into()),
+                    description: String::new(),
+                    secret: true,
+                    enabled: true,
+                },
+                VariableData {
+                    key: "base_url".into(),
+                    value: "http://localhost:3000".into(),
+                    initial_value: Some("https://api.example.com".into()),
+                    description: String::new(),
+                    secret: false,
+                    enabled: true,
+                },
+            ],
+        }];
+        save_state(&dir, &state).expect("save state");
+        let raw = fs::read_to_string(state_path(&dir)).unwrap();
+        assert!(!raw.contains("current-secret-value"), "raw={raw}");
+        assert!(!raw.contains("initial-secret-value"), "raw={raw}");
+        assert!(raw.contains("enc:v1:"), "raw={raw}");
+        let loaded = load_state(&dir).expect("load state");
+        let vars = &loaded.environments[0].variables;
+        assert_eq!(vars[0].value, "current-secret-value");
+        assert_eq!(vars[0].initial_value.as_deref(), Some("initial-secret-value"));
+        assert!(vars[0].initial() == "initial-secret-value");
+        assert!(vars[0].has_local_override());
+        assert_eq!(vars[1].value, "http://localhost:3000");
+        assert_eq!(
+            vars[1].initial_value.as_deref(),
+            Some("https://api.example.com")
+        );
+        // Legacy row without initial_value falls back to value.
+        let legacy: VariableData =
+            serde_json::from_str(r#"{"key":"k","value":"v"}"#).unwrap();
+        assert!(legacy.initial_value.is_none());
+        assert_eq!(legacy.initial(), "v");
+        assert!(!legacy.has_local_override());
         let _ = fs::remove_dir_all(&dir);
     }
 }
