@@ -1947,11 +1947,21 @@ pub enum CompletionTarget {
     TestScript,
 }
 
+/// SCR-15: kind of candidates shown in the autocomplete popup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompletionMode {
+    /// ENV-06 `{{variable}}` completion.
+    Variable,
+    /// SCR-15 `pm.*` API completion inside Pre-request / Tests scripts.
+    ScriptApi,
+}
+
 /// Active variable autocomplete state (ENV-06, session only).
 #[derive(Clone, Debug)]
 pub struct VariableCompletionState {
     pub target: CompletionTarget,
-    /// Byte offset of the triggering `{{`.
+    pub mode: CompletionMode,
+    /// Byte offset of the triggering `{{` (variable mode) or `pm.` (API mode).
     pub trigger_start: usize,
     /// Byte offset of the cursor when the state was last refreshed.
     pub cursor: usize,
@@ -15548,11 +15558,33 @@ impl ApilogueApp {
                 return;
             }
         }
-        if let Some((trigger_start, query)) = detect_variable_completion(value, cursor) {
-            let candidates = self.completion_variables(cx);
-            let items = filter_variable_completions(&candidates, &query);
+        let detection = if let Some((start, query)) =
+            detect_variable_completion(value, cursor)
+        {
+            Some((CompletionMode::Variable, start, query))
+        } else if matches!(
+            target,
+            CompletionTarget::PreScript | CompletionTarget::TestScript
+        ) {
+            detect_script_api_completion(value, cursor)
+                .map(|(start, query)| (CompletionMode::ScriptApi, start, query))
+        } else {
+            None
+        };
+        if let Some((mode, trigger_start, query)) = detection {
+            let items = match mode {
+                CompletionMode::Variable => {
+                    let candidates = self.completion_variables(cx);
+                    filter_variable_completions(&candidates, &query)
+                }
+                CompletionMode::ScriptApi => {
+                    let candidates = script_api_completion_items();
+                    filter_variable_completions(&candidates, &query)
+                }
+            };
             self.var_completion = Some(VariableCompletionState {
                 target,
+                mode,
                 trigger_start,
                 cursor,
                 query,
@@ -15786,7 +15818,10 @@ impl ApilogueApp {
         let Some(item) = state.items.get(state.selected).cloned() else {
             return;
         };
-        let insertion = format!("{{{{{}}}}}", item.name);
+        let insertion = match state.mode {
+            CompletionMode::Variable => format!("{{{{{}}}}}", item.name),
+            CompletionMode::ScriptApi => item.name.clone(),
+        };
         let target = state.target;
         let applied = self.apply_completion_to_target(target, &state, &insertion, window, cx);
         self.var_completion = None;
@@ -24383,6 +24418,64 @@ pub fn apply_env_batch_text(
     Ok((out, added, updated, removed))
 }
 
+/// SCR-15: built-in `pm.*` API completion items offered in Pre-request / Tests
+/// script editors. Name is the inserted text; value is the short description.
+pub const SCRIPT_API_COMPLETIONS: [(&str, &str); 14] = [
+    ("pm.test", "断言测试：pm.test(name, fn)"),
+    ("pm.expect", "Chai 风格断言：pm.expect(value).to..."),
+    ("pm.sendRequest", "发送辅助 HTTP 请求（回调或 Promise）"),
+    ("pm.response", "当前响应：code / json() / text() / headers"),
+    ("pm.request", "当前请求：method / url / headers / body"),
+    ("pm.environment", "环境变量：get / set / unset / replaceIn"),
+    ("pm.collectionVariables", "集合变量：get / set / unset / replaceIn"),
+    ("pm.globals", "全局变量：get / set / unset / replaceIn"),
+    ("pm.variables", "运行时变量（local 优先，不持久化）"),
+    ("pm.iterationData", "数据文件当前行：get / has / toObject"),
+    ("pm.cookies", "响应 Cookie：get / has / toObject"),
+    ("pm.execution", "流程控制：setNextRequest / skipRequest"),
+    ("pm.info", "脚本信息：iteration / requestName / eventName"),
+    ("pm.visualizer", "可视化模板（pm.visualizer.set）"),
+];
+
+/// SCR-15: convert the built-in pm API table into completion candidates.
+pub fn script_api_completion_items() -> Vec<VariableCompletionItem> {
+    SCRIPT_API_COMPLETIONS
+        .iter()
+        .map(|(name, desc)| VariableCompletionItem {
+            name: (*name).to_string(),
+            value: (*desc).to_string(),
+            source: "API",
+            secret: false,
+        })
+        .collect()
+}
+
+/// SCR-15: detect a `pm.<partial>` API prefix immediately before `cursor`.
+/// Returns the byte offset of `pm.` and the typed identifier tail.
+pub fn detect_script_api_completion(value: &str, cursor: usize) -> Option<(usize, String)> {
+    if cursor > value.len() || !value.is_char_boundary(cursor) {
+        return None;
+    }
+    let before = &value[..cursor];
+    let start = before.rfind("pm.")?;
+    if let Some(prev) = before[..start].chars().next_back() {
+        if prev.is_ascii_alphanumeric() || prev == '_' || prev == '$' {
+            return None;
+        }
+    }
+    let tail = &before[start + 3..];
+    if tail.chars().count() > 48 {
+        return None;
+    }
+    if !tail
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    Some((start, tail.to_string()))
+}
+
 /// Detect an open `{{partial` immediately before `cursor` (ENV-06). Returns the
 /// byte offset of `{{` and the trimmed query. Closed placeholders later on the
 /// line, newlines and very long tails suppress completion.
@@ -26331,7 +26424,8 @@ mod tests {
         collection_variable_references, diff_response_bodies, effective_request_auth,
         ensure_import_folder, env_viewer_value, environment_variable_counts,
         execute_runner_request, expand_variable_references, favorite_first_order,
-        detect_variable_completion, filter_variable_completions, format_request_preview_text,
+        detect_script_api_completion, detect_variable_completion, filter_variable_completions,
+        format_request_preview_text, script_api_completion_items,
         apply_runner_var_baseline, build_diagnostics_report, collection_contains_credentials,
         curl_request_contains_credentials, parse_script_memory_limit_mb, parse_script_timeout_ms,
         postman_script_compat, redact_sensitive_url, request_variable_names, resolve_runner_next,
@@ -30588,6 +30682,49 @@ mod tests {
         let guid: Vec<&str> = guid_hits.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(guid, vec!["$guid"]);
         assert!(filter_variable_completions(&items, "zzz").is_empty());
+    }
+
+    #[test]
+    fn script_api_completion_detects_pm_prefix_and_filters_candidates() {
+        let s = "const res = pm.te";
+        assert_eq!(
+            detect_script_api_completion(s, s.len()),
+            Some((s.find("pm.").unwrap(), "te".to_string()))
+        );
+        assert_eq!(
+            detect_script_api_completion("pm.", 3),
+            Some((0, String::new()))
+        );
+        assert_eq!(
+            detect_script_api_completion("  pm.response", 13),
+            Some((2, "response".to_string()))
+        );
+        // Does not fire inside identifiers or after a completed call / dot.
+        assert!(detect_script_api_completion("xpm.test", 8).is_none());
+        assert!(detect_script_api_completion("pm.response.j", 14).is_none());
+        assert!(detect_script_api_completion("pm.test(", 8).is_none());
+        assert!(detect_script_api_completion("pm.test\n", 8).is_none());
+        assert!(detect_script_api_completion("no prefix here", 14).is_none());
+
+        let items = script_api_completion_items();
+        assert_eq!(items.len(), 14);
+        assert!(items
+            .iter()
+            .any(|i| i.name == "pm.sendRequest" && i.source == "API" && !i.secret));
+        assert!(items.iter().any(|i| i.name == "pm.test"));
+        let filtered = filter_variable_completions(&items, "te");
+        assert!(filtered.iter().any(|i| i.name == "pm.test"));
+        assert!(!filtered.iter().any(|i| i.name == "pm.expect"));
+        let send_hits = filter_variable_completions(&items, "send");
+        let send: Vec<&str> = send_hits.iter().map(|i| i.name.as_str()).collect();
+        assert!(send.contains(&"pm.sendRequest"));
+        let all = filter_variable_completions(&items, "");
+        assert_eq!(all.len(), 14);
+        // Variable placeholder trigger still takes precedence in script targets.
+        assert_eq!(
+            detect_variable_completion("{{base", 6),
+            Some((0, "base".to_string()))
+        );
     }
 
     #[test]

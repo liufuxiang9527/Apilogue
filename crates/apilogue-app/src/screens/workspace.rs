@@ -309,6 +309,7 @@ pub fn variable_completion_overlay(
     let Some(state) = &app.var_completion else {
         return div().into_any_element();
     };
+    let api_mode = state.mode == crate::app::CompletionMode::ScriptApi;
     let selected = if state.items.is_empty() {
         0
     } else {
@@ -354,12 +355,16 @@ pub fn variable_completion_overlay(
                 }),
             )
             .child(icon(
-                Ic::Braces,
+                if api_mode { Ic::Code } else { Ic::Braces },
                 if active { t.accent_text } else { t.text_muted },
                 11.,
             ))
             .child(mono(
-                format!("{{{{{}}}}}", item.name),
+                if api_mode {
+                    item.name.clone()
+                } else {
+                    format!("{{{{{}}}}}", item.name)
+                },
                 11.,
                 if active { t.accent_text } else { t.text },
                 FontWeight::SEMIBOLD,
@@ -376,14 +381,14 @@ pub fn variable_completion_overlay(
         }
         row_el = row_el.child(tag(
             &t,
-            if item.source == "动态" {
+            if item.source == "动态" || item.source == "API" {
                 t.accent_text
             } else if item.secret {
                 t.warn_text
             } else {
                 t.text_muted
             },
-            if item.source == "动态" {
+            if item.source == "动态" || item.source == "API" {
                 t.accent_soft
             } else if item.secret {
                 t.warn_soft
@@ -404,7 +409,11 @@ pub fn variable_completion_overlay(
                 .py(px(14.))
                 .justify_center()
                 .child(normal(
-                    format!("没有匹配「{}」的变量", state.query),
+                    if api_mode {
+                        format!("没有匹配「pm.{}」的 API", state.query)
+                    } else {
+                        format!("没有匹配「{}」的变量", state.query)
+                    },
                     11.,
                     t.text_faint,
                 )),
@@ -422,11 +431,25 @@ pub fn variable_completion_overlay(
             row()
                 .gap(px(5.))
                 .items_center()
-                .child(icon(Ic::Braces, t.accent_text, 12.))
-                .child(semibold("变量补全", 11., t.text_2)),
+                .child(icon(
+                    if api_mode { Ic::Code } else { Ic::Braces },
+                    t.accent_text,
+                    12.,
+                ))
+                .child(semibold(
+                    if api_mode { "脚本 API 补全" } else { "变量补全" },
+                    11.,
+                    t.text_2,
+                )),
         )
         .child(normal(
-            if state.query.is_empty() {
+            if api_mode {
+                if state.query.is_empty() {
+                    format!("{} 个 pm API", state.items.len())
+                } else {
+                    format!("「pm.{}」· {} 个匹配", state.query, state.items.len())
+                }
+            } else if state.query.is_empty() {
                 format!("{} 个可用变量", state.items.len())
             } else {
                 format!("「{}」· {} 个匹配", state.query, state.items.len())
