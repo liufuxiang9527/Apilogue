@@ -2510,6 +2510,9 @@ mod tests {
                     }
                 };
                 stream
+                    .set_nonblocking(false)
+                    .unwrap();
+                stream
                     .set_read_timeout(Some(std::time::Duration::from_secs(8)))
                     .unwrap();
                 let mut buf: Vec<u8> = Vec::new();

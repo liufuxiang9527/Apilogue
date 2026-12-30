@@ -1,5 +1,6 @@
 //! Application state + shared chrome (titlebar, status bar, overlay host).
 
+use crate::diag_log::{self, log_diag, DiagEntry, DiagLevel};
 use crate::fonts::MonoFont;
 use crate::icons::{icon, Ic};
 use crate::launch::LaunchRequest;
@@ -2645,7 +2646,25 @@ impl ApilogueApp {
                 }
             };
         let writable_at_startup = instance_lock.is_some();
+        diag_log::init_diag_log(&data_dir, writable_at_startup);
+        log_diag(
+            DiagLevel::Info,
+            "app",
+            format!(
+                "应用启动 · v{} · 数据目录 {} · {}",
+                APP_VERSION,
+                data_dir.display(),
+                if writable_at_startup {
+                    "可写模式"
+                } else {
+                    "只读模式"
+                }
+            ),
+        );
         let pending_crash_notice = apilogue_storage::take_crash_notice(&data_dir);
+        if let Some(notice) = &pending_crash_notice {
+            log_diag(DiagLevel::Warn, "crash", notice);
+        }
         let saved = apilogue_storage::load_state(&data_dir).unwrap_or_default();
         // DATA-02 / UPD-19: one-shot migration result notice (backup path / failure).
         let pending_migration_notice = apilogue_storage::take_migration_notice(&data_dir);
@@ -6397,6 +6416,11 @@ impl ApilogueApp {
         }
         self.upload_control = None;
         self.upload_run_id = 0;
+        log_diag(
+            DiagLevel::Info,
+            "http",
+            format!("取消在途请求 · 标签 {}", self.tab_response_key()),
+        );
         let key = self.tab_response_key();
         if let Some(run_id) = self.active_request_runs.remove(&key) {
             self.cancelled_request_runs.insert(run_id);
@@ -18594,6 +18618,15 @@ impl ApilogueApp {
         self.script_error = None;
 
         let raw_url = self.url_input.read(cx).value().to_string();
+        log_diag(
+            DiagLevel::Info,
+            "http",
+            format!(
+                "发送请求 {} {}",
+                self.method.as_str(),
+                redact_sensitive_url(&raw_url)
+            ),
+        );
         let history_request = self.editor_request_snapshot(cx);
         let active_cid = self.active_collection().map(|c| c.id.clone());
         let (collection_pre_script, collection_test_script) = self.active_inherited_scripts();
@@ -18655,6 +18688,11 @@ impl ApilogueApp {
             if let Some(err) = outcome.error {
                 let first_line = err.lines().next().unwrap_or(&err).to_string();
                 let message = format!("Pre-request 脚本执行失败：{first_line}");
+                log_diag(
+                    DiagLevel::Error,
+                    "script",
+                    format!("{} · {}", message, redact_sensitive_url(&raw_url)),
+                );
                 self.script_error = Some(format!("Pre-request 脚本错误：{err}"));
                 let method_str = self.method.as_str().to_string();
                 self.push_history(
@@ -18939,6 +18977,30 @@ impl ApilogueApp {
                         if disposition == SendResultDisposition::Ignore {
                             return;
                         }
+                        match &result {
+                            Ok(data) => log_diag(
+                                DiagLevel::Info,
+                                "http",
+                                format!(
+                                    "响应 {} {} · {} {} · {} ms",
+                                    method_str,
+                                    redact_sensitive_url(&raw_url),
+                                    data.status,
+                                    data.status_text,
+                                    data.elapsed_ms
+                                ),
+                            ),
+                            Err(err) => log_diag(
+                                DiagLevel::Warn,
+                                "http",
+                                format!(
+                                    "请求失败 {} {} · {}",
+                                    method_str,
+                                    redact_sensitive_url(&raw_url),
+                                    err
+                                ),
+                            ),
+                        }
                         if is_latest {
                             this.active_request_runs.remove(&send_tab_key_bg);
                         }
@@ -19073,6 +19135,11 @@ impl ApilogueApp {
                 .detach();
             }
             Err(err) => {
+                log_diag(
+                    DiagLevel::Error,
+                    "http",
+                    format!("请求准备失败：{err}"),
+                );
                 self.warnings = pre_warnings;
                 let method_str = self.method.as_str().to_string();
                 self.push_history(
@@ -19539,6 +19606,49 @@ impl ApilogueApp {
                         Err(err) => this.push_toast(
                             ToastTone::Error,
                             format!("导出诊断报告失败：{err}"),
+                            cx,
+                        ),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// DATA-07: export the structured diagnostic package (JSON) with redacted
+    /// logs, crash log and state summary counts.
+    pub fn export_diagnostics_package(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entries = diag_log::collect_diag_entries(&self.data_dir);
+        let crash_log = std::fs::read_to_string(apilogue_storage::crash_log_path(&self.data_dir)).ok();
+        let state = self.current_state_data(cx);
+        let timestamp_ms = now_unix_ms() as u64;
+        let package = build_diagnostics_package(
+            &self.data_dir,
+            &state,
+            &entries,
+            crash_log.as_deref(),
+            timestamp_ms,
+        );
+        log_diag(
+            DiagLevel::Info,
+            "diagnostics",
+            format!("导出诊断包 · {} 条日志", entries.len()),
+        );
+        let directory = std::env::current_dir().unwrap_or_else(|_| self.data_dir.clone());
+        let rx = cx.prompt_for_new_path(&directory, Some("apilogue-diagnostics-package.json"));
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    match std::fs::write(&path, package.as_bytes()) {
+                        Ok(_) => this.push_toast(
+                            ToastTone::Success,
+                            format!("已导出诊断包到 {}", path.display()),
+                            cx,
+                        ),
+                        Err(err) => this.push_toast(
+                            ToastTone::Error,
+                            format!("导出诊断包失败：{err}"),
                             cx,
                         ),
                     }
@@ -26408,6 +26518,72 @@ pub fn build_diagnostics_report(data_dir: &std::path::Path) -> String {
     )
 }
 
+/// DATA-07: build the structured diagnostic package (JSON) with build info,
+/// state summary counts (no secrets), redacted crash log and diagnostic logs.
+pub fn build_diagnostics_package(
+    data_dir: &std::path::Path,
+    state: &AppStateData,
+    entries: &[DiagEntry],
+    crash_log: Option<&str>,
+    timestamp_ms: u64,
+) -> String {
+    let requests: usize = state.collections.iter().map(|c| c.requests.len()).sum();
+    let logs: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|entry| {
+            serde_json::json!({
+                "timestamp_ms": entry.timestamp_ms,
+                "level": entry.level.as_str(),
+                "target": entry.target,
+                "message": entry.message,
+            })
+        })
+        .collect();
+    let package = serde_json::json!({
+        "format": "apilogue-diagnostics",
+        "version": 1,
+        "generated_at_ms": timestamp_ms,
+        "app": {
+            "version": APP_VERSION,
+            "build_number": APP_BUILD_NUMBER,
+            "commit": APP_COMMIT,
+            "branch": APP_BRANCH,
+            "platform": format!("{} / {} ({} 位)", std::env::consts::OS, std::env::consts::ARCH, usize::BITS),
+        },
+        "data_dir": data_dir.display().to_string(),
+        "log_file": diag_log::diag_log_path(data_dir).display().to_string(),
+        "crash_log": crash_log.map(diag_log::redact_diag_text),
+        "logs": logs,
+        "state_summary": {
+            "collections": state.collections.len(),
+            "requests": requests,
+            "environments": state.environments.len(),
+            "global_variables": state.globals.len(),
+            "history": state.history.len(),
+            "snapshots": state.snapshots.len(),
+            "trash": state.trash.len(),
+            "open_tabs": state.open_tabs.len(),
+            "theme": state.theme,
+            "ui_scale": state.ui_scale,
+            "code_font_size": state.code_font_size,
+            "mono_font": state.mono_font,
+            "update_channel": state.update_channel,
+            "history_redact_sensitive": state.history_redact_sensitive,
+            "cookie_jar_enabled": state.cookie_jar_enabled,
+            "cookies": state.cookies.len(),
+            "scripts_enabled": state.scripts_enabled,
+            "proxy_mode": state.network.proxy_mode,
+            "verify_tls": state.network.verify_tls,
+            "allow_dangerous_protocols": state.network.allow_dangerous_protocols,
+            "pac_configured": !state.network.pac_url.trim().is_empty(),
+        },
+        "notes": "本诊断包不包含令牌、密码、Cookie 值、请求体或完整环境变量；日志消息在写入前已脱敏。",
+    });
+    let mut text = serde_json::to_string_pretty(&package).unwrap_or_default();
+    text.push('\n');
+    text
+}
+
 #[cfg(test)]
 mod tests {
     // Import explicitly: `use super::*` would pull gpui's `test` macro into scope
@@ -26426,7 +26602,8 @@ mod tests {
         execute_runner_request, expand_variable_references, favorite_first_order,
         detect_script_api_completion, detect_variable_completion, filter_variable_completions,
         format_request_preview_text, script_api_completion_items,
-        apply_runner_var_baseline, build_diagnostics_report, collection_contains_credentials,
+        apply_runner_var_baseline, build_diagnostics_package, build_diagnostics_report,
+        collection_contains_credentials,
         curl_request_contains_credentials, parse_script_memory_limit_mb, parse_script_timeout_ms,
         postman_script_compat, redact_sensitive_url, request_variable_names, resolve_runner_next,
         resolve_scope_precedence, runner_script_error, saved_runner_response,
@@ -27592,6 +27769,62 @@ mod tests {
         assert!(report.contains("crash.log"), "{report}");
         assert!(report.contains("--- 崩溃日志 ---"), "{report}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnostic_package_contains_sanitized_logs_and_state_summary() {
+        use crate::diag_log::{DiagEntry, DiagLevel};
+        let mut state = apilogue_storage::AppStateData::default();
+        state.theme = "warm".into();
+        state.ui_scale = 125;
+        state.update_channel = "beta".into();
+        state.collections = vec![apilogue_storage::CollectionData {
+            id: "col-diag".into(),
+            name: "Diag".into(),
+            ..Default::default()
+        }];
+        let entries = vec![
+            DiagEntry {
+                timestamp_ms: 1000,
+                level: DiagLevel::Info,
+                target: "app".into(),
+                message: "应用启动 · v0.0.0".into(),
+            },
+            DiagEntry::new(
+                DiagLevel::Warn,
+                "http",
+                "请求失败 https://alice:pw123@api.example.com/x?token=secret-token Authorization: Bearer abcdef",
+            ),
+        ];
+        let package = build_diagnostics_package(
+            std::path::Path::new("C:/tmp/apilogue-data"),
+            &state,
+            &entries,
+            Some("panic: token=crash-secret"),
+            4242,
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&package).unwrap();
+        assert_eq!(parsed["format"], "apilogue-diagnostics");
+        assert_eq!(parsed["version"], 1);
+        assert_eq!(parsed["generated_at_ms"], 4242);
+        assert_eq!(parsed["app"]["version"], APP_VERSION);
+        assert_eq!(parsed["logs"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed["logs"][0]["level"], "info");
+        assert_eq!(parsed["logs"][1]["level"], "warn");
+        assert!(parsed["logs"][1]["message"]
+            .as_str()
+            .unwrap()
+            .contains("alice:***@api.example.com/x?token=***"));
+        assert!(parsed["crash_log"].as_str().unwrap().contains("token=***"));
+        assert_eq!(parsed["state_summary"]["collections"], 1);
+        assert_eq!(parsed["state_summary"]["theme"], "warm");
+        assert_eq!(parsed["state_summary"]["ui_scale"], 125);
+        assert_eq!(parsed["state_summary"]["update_channel"], "beta");
+        assert!(parsed["state_summary"].get("token").is_none());
+        for leaked in ["pw123", "secret-token", "abcdef", "crash-secret"] {
+            assert!(!package.contains(leaked), "package leaked {leaked}: {package}");
+        }
+        assert!(package.ends_with('\n'));
     }
 
     #[test]
@@ -31464,6 +31697,7 @@ function FindProxyForURL(url, host) {
             "backups/apilogue-backup-YYYYMMDD-HHMMSS[-N].apilogue",
             "git/collections/<sanitized-id>.json",
             "sync-conflict-<unix_ms>.json",
+            "logs/apilogue.log",
             "原子写入",
             "enc:v1:",
             "DPAPI",
@@ -32616,6 +32850,7 @@ backups/state-pre-migration-v{{from}}-to-v{{to}}-<unix_ms>.json  旧版本 state
 credentials.key                         仅非 Windows：AES-256-GCM 凭据密钥\n\
 response-preview.<ext>                  图片响应临时预览（png/jpg/gif/webp）\n\
 sync-conflict-<unix_ms>.json            WebDAV 冲突保留副本\n\
+logs/apilogue.log                       诊断日志（JSON lines，分级 + 脱敏，最多回读 2000 行）\n\
 backups/apilogue-backup-YYYYMMDD-HHMMSS[-N].apilogue   自动/手动配置备份（UTC 时间戳，同秒追加 -2/-3，按保留数清理最旧）\n\
 git/collections/<sanitized-id>.json     集合镜像（脱敏，id 小写白名单 [a-z0-9._-]）\n\
 git/environments/<sanitized-id>.json    环境镜像（Secret 值清空）\n\

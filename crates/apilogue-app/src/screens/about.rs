@@ -622,6 +622,8 @@ fn diagnostics_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
         ),
         None => ("暂无崩溃日志".to_string(), Ic::Check, t.ok),
     };
+    let log_path = crate::diag_log::diag_log_path(&app.data_dir);
+    let log_count = crate::diag_log::recent_diag_count();
     card(t)
         .flex_none()
         .px(px(16.))
@@ -640,6 +642,16 @@ fn diagnostics_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
                 .child(normal(status, 11.5, t.text_2)),
         )
         .child(
+            row()
+                .gap(px(6.))
+                .child(icon(Ic::Layers, t.text_muted, 12.))
+                .child(normal(
+                    format!("诊断日志 · {log_count} 条（logs/apilogue.log，分级 + 脱敏）"),
+                    11.5,
+                    t.text_2,
+                )),
+        )
+        .child(
             div()
                 .w_full()
                 .min_w(px(0.))
@@ -655,16 +667,30 @@ fn diagnostics_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
                 ),
         )
         .child(paragraph(
-            "未捕获异常会写入 crash.log 并在下次启动时弹出提示（自动草稿同时恢复）；诊断报告仅包含版本、平台、数据目录与崩溃日志，不含令牌 / 密码 / Cookie 值 / 请求体。",
+            format!(
+                "未捕获异常会写入 crash.log 并在下次启动时弹出提示（自动草稿同时恢复）；诊断日志写入 {}，消息在落盘前脱敏（Authorization / Cookie / URL 凭据 / Query 敏感参数）。诊断报告与诊断包仅包含版本、平台、数据目录、日志、崩溃日志与状态计数，不含令牌 / 密码 / Cookie 值 / 请求体。",
+                log_path.display()
+            ),
             10.5,
             t.text_faint,
         ))
         .child(
-            button(&t, BtnKind::Secondary, Some(Ic::Download), "导出诊断报告", 30., true)
-                .id("about-export-diagnostics")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.export_diagnostics_file(window, cx)
-                })),
+            col()
+                .gap(px(6.))
+                .child(
+                    button(&t, BtnKind::Secondary, Some(Ic::Download), "导出诊断报告", 30., true)
+                        .id("about-export-diagnostics")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.export_diagnostics_file(window, cx)
+                        })),
+                )
+                .child(
+                    button(&t, BtnKind::Secondary, Some(Ic::Package), "导出诊断包（JSON）", 30., true)
+                        .id("about-export-diag-package")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.export_diagnostics_package(window, cx)
+                        })),
+                ),
         )
         .into_any_element()
 }

@@ -1,4 +1,5 @@
 mod app;
+mod diag_log;
 mod docs;
 mod fonts;
 mod icons;

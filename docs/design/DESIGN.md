@@ -414,7 +414,7 @@ docs/design/
 
 ---
 
-- 关于页 · 崩溃与诊断卡（DATA-08）：右列本地数据卡下方增加「崩溃与诊断」卡——标题行 Shield 图标 + 标题、状态行（有日志时琥珀 Alert +「已记录崩溃日志（N 字节）」，无日志时绿色 Check +「暂无崩溃日志」）、`bg_2` 等宽自动换行日志路径、`paragraph` 说明与 Secondary「导出诊断报告」按钮；启动时存在 `crash.pending` 则右上角显示错误 Toast「检测到上次运行异常退出，已写入崩溃日志（草稿已恢复）」。
+- 关于页 · 崩溃与诊断卡（DATA-08 / DATA-07）：右列本地数据卡下方增加「崩溃与诊断」卡——标题行 Shield 图标 + 标题、状态行（有日志时琥珀 Alert +「已记录崩溃日志（N 字节）」，无日志时绿色 Check +「暂无崩溃日志」）、诊断日志行（Layers 图标 +「诊断日志 · N 条（logs/apilogue.log，分级 + 脱敏）」）、`bg_2` 等宽自动换行日志路径、`paragraph` 说明（日志路径与脱敏规则）与两个全宽 Secondary 按钮「导出诊断报告」「导出诊断包（JSON）」（`about-export-diag-package`）；启动时存在 `crash.pending` 则右上角显示错误 Toast「检测到上次运行异常退出，已写入崩溃日志（草稿已恢复）」。
 - WebDAV 同步范围（DAV-04）：WebDAV 页「同步范围与策略」卡的五个范围开关改用可点击 chips（沿用原 30px 圆角 chip 样式：激活 `accent_soft` 底 + `accent_line` 描边 + 主色 Check + 数量/「已开启」，未激活 `input` 底 + `line` 描边 + 空心 Check + 数量 + 10px「默认不同步」提示；id `sync-scope-{collections|environments|globals|settings|history}`）；卡片右侧标题动态显示「当前范围：…」；说明条与目录布局注释同步更新。
 - WebDAV 冲突策略（DAV-09）：「冲突时（双向同步内容不同）」列用 4 个 26px 高小 chips（`conflict-policy-{newer|local|remote|both}`：保留较新版本 / 本地优先 / 远端优先 / 保留双方副本；激活 `accent_soft` 底 + `accent_line` 描边 + 半粗文字，未激活 `input` 底 + `line` 描边 + `text_muted` 文字），下方以 10px `paragraph` 显示当前策略说明；点击即切换并持久化。
 - WebDAV 连接能力探测（DAV-02）：「同步客户端能力」卡在能力胶囊下方新增检测行（Cloud 图标 + 10px `paragraph`「最近检测（HTTP N）：…」，`text_muted`）；尚未测试连接时为 Info 图标 + 浅色提示「尚未检测服务器能力：点击「测试连接」获取服务器类型、DAV 类、允许方法、锁定与 ETag 支持。」。

@@ -34,6 +34,7 @@ Apilogue/
 ├── credentials.key                    # 仅非 Windows 平台：ring AES-256-GCM 凭据密钥（Unix 0600）
 ├── response-preview.<ext>             # 图片响应预览临时文件（png / jpg / gif / webp，按需生成）
 ├── sync-conflict-<unix_ms>.json       # WebDAV 冲突保留副本（保留较新冲突 / 首次同步选择保留双方时写出）
+├── logs/apilogue.log                  # DATA-07 诊断日志（JSON lines：时间戳 / 级别 / 目标 / 脱敏消息；仅追加）
 ├── backups/                           # 自动 / 手动备份与迁移前备份目录（DATA-05 / UPD-19）
 │   ├── apilogue-backup-YYYYMMDD-HHMMSS[-N].apilogue
 │   └── state-pre-migration-v1-to-v2-<unix_ms>.json   # 旧版本 state.json 原始备份
@@ -68,6 +69,7 @@ Apilogue/
 | `backups/apilogue-backup-<stamp>[-N].apilogue` | 开启自动备份后按间隔触发、点击「立即备份」；每次写入后按保留数量清理最旧文件 | UTC 时间戳 `YYYYMMDD-HHMMSS`；同一秒重复备份追加 `-2`、`-3`…；文件为 `.apilogue` 配置数据包（稳定 JSON，`schema_version: 2`，含 `checksum` SHA-256 载荷校验和） | 默认包含历史、不包含凭据；开启「包含凭据」才写入明文凭据；可用导入页「配置数据包」恢复；IO-12 导入时校验 schema 与 checksum，旧版 v1 无校验和数据包按兼容规则读取 |
 | `git/collections/<id>.json` 等 | 开启「Git 友好存储」后每次保存 | 文件名按集合 / 环境 id 转小写白名单 `[a-z0-9._-]`、非法或空回退 `unnamed`、截断 80 字符、大小写冲突追加 `-2`；全部 2 空格缩进 + `\n` | 仅单向生成（不回写），凭据 / Secret / 敏感头 / URL 敏感参数已脱敏；不进入 `.apilogue` 或 WebDAV 同步 |
 | `crash.log` | 全局 panic hook | 纯文本：时间戳（Unix ms）/ Message / Location / Backtrace | 只保留最近一次；关于页可查看大小并导出诊断报告 |
+| `logs/apilogue.log` | 启动、发送请求 / 响应 / 取消、请求准备失败、Pre-request 脚本错误、导出诊断包等事件（只读实例仅内存记录不落盘） | JSON lines：`{"timestamp_ms":…,"level":"trace|debug|info|warn|error","target":"app|http|script|diagnostics","message":"已脱敏文本"}`；单文件仅追加，读取上限 2000 行，内存环形缓冲 500 条 | 消息落盘前脱敏 Authorization / Cookie / API Key 头、URL userinfo 密码、Query / 表单敏感参数与 Bearer / Basic / Token 凭据（`{{变量}}` 模板保留）；不记录请求头 / 请求体；诊断包同样不含凭据 |
 | `sync-conflict-<unix_ms>.json` | WebDAV 冲突策略为「保留较新」遇到冲突且内容不同，或首次同步向导选择「保留双方副本」 | Unix 毫秒时间戳 + `.json`，内容为远端快照 pretty JSON | 不自动清理，可手动删除或作为参考合并 |
 | `credentials.key` | 非 Windows 首次加密凭据时生成 | 32 字节随机密钥 | 与 `state.json` 必须一起迁移，否则加密凭据无法解密（Windows 使用当前用户 DPAPI，无需该文件） |
 
