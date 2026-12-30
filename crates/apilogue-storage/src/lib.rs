@@ -1750,6 +1750,146 @@ pub fn state_path(dir: &Path) -> PathBuf {
     dir.join(STATE_FILE)
 }
 
+/// DATA-09: last known-good copy of `state.json`, rotated before every save.
+pub const STATE_BACKUP_FILE: &str = "state.json.bak";
+/// DATA-09: SHA-256 sidecar for `state.json` (`<hex>  state.json`).
+pub const STATE_CHECKSUM_FILE: &str = "state.json.sha256";
+/// DATA-09: SHA-256 sidecar for `state.json.bak`.
+pub const STATE_BACKUP_CHECKSUM_FILE: &str = "state.json.bak.sha256";
+/// DATA-09: one-shot notice written after a corrupted `state.json` is restored
+/// from its backup.
+pub const RECOVERY_NOTICE_FILE: &str = "recovery-notice.json";
+
+/// DATA-09: details about an automatic recovery from `state.json.bak`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct StateRecoveryNotice {
+    pub timestamp_ms: u64,
+    pub reason: String,
+    pub restored_from: String,
+}
+
+/// DATA-09: read (and consume) the one-shot state recovery notice.
+pub fn take_state_recovery_notice(dir: &Path) -> Option<StateRecoveryNotice> {
+    let path = dir.join(RECOVERY_NOTICE_FILE);
+    let raw = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    serde_json::from_str::<StateRecoveryNotice>(&raw).ok()
+}
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn write_state_checksum(path: &Path, data_name: &str, hex: &str) -> io::Result<()> {
+    atomic_write(path, format!("{hex}  {data_name}\n").as_bytes())
+}
+
+fn commit_main_state(dir: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_write(path, bytes)?;
+    write_state_checksum(
+        &dir.join(STATE_CHECKSUM_FILE),
+        STATE_FILE,
+        &sha256_hex_bytes(bytes),
+    )
+}
+
+fn commit_backup_state(dir: &Path, bytes: &[u8]) -> io::Result<()> {
+    let backup_path = dir.join(STATE_BACKUP_FILE);
+    atomic_write(&backup_path, bytes)?;
+    write_state_checksum(
+        &dir.join(STATE_BACKUP_CHECKSUM_FILE),
+        STATE_BACKUP_FILE,
+        &sha256_hex_bytes(bytes),
+    )
+}
+
+/// Read a state file and validate its SHA-256 sidecar when present. Missing
+/// sidecars are accepted for backwards compatibility with older / hand-edited
+/// state files (they gain a checksum on the next save).
+fn try_read_state_text(data_path: &Path, checksum_path: &Path) -> Result<String, String> {
+    let name = data_path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| STATE_FILE.to_string());
+    let bytes = fs::read(data_path).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            format!("{name} 不存在")
+        } else {
+            format!("读取 {name} 失败：{err}")
+        }
+    })?;
+    if checksum_path.exists() {
+        let raw = fs::read_to_string(checksum_path)
+            .map_err(|err| format!("读取校验和文件失败：{err}"))?;
+        let expected = raw.split_whitespace().next().map(str::to_ascii_lowercase);
+        let actual = sha256_hex_bytes(&bytes);
+        match expected {
+            Some(hex)
+                if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                if hex != actual {
+                    return Err(format!(
+                        "SHA-256 校验和不匹配（文件中为 {}…，实际为 {}…）",
+                        &hex[..12],
+                        &actual[..12]
+                    ));
+                }
+            }
+            _ => return Err("校验和文件内容无效".into()),
+        }
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{name} 不是有效的 UTF-8 文本"))
+}
+
+/// DATA-09: restore the last known-good backup over a corrupted `state.json`.
+fn try_recover_state(dir: &Path, main_path: &Path, reason: &str) -> Option<String> {
+    let backup_path = dir.join(STATE_BACKUP_FILE);
+    let backup_checksum = dir.join(STATE_BACKUP_CHECKSUM_FILE);
+    let backup_text = match try_read_state_text(&backup_path, &backup_checksum) {
+        Ok(text) => {
+            if serde_json::from_str::<serde_json::Value>(&text).is_err() {
+                eprintln!(
+                    "apilogue: state backup {} is not valid JSON; cannot recover ({reason})",
+                    backup_path.display()
+                );
+                return None;
+            }
+            text
+        }
+        Err(err) => {
+            eprintln!(
+                "apilogue: state file corrupted ({reason}); backup unavailable: {err}"
+            );
+            return None;
+        }
+    };
+    if let Err(err) = commit_main_state(dir, main_path, backup_text.as_bytes()) {
+        eprintln!("apilogue: failed to restore state backup: {err}");
+    }
+    let notice = StateRecoveryNotice {
+        timestamp_ms: current_unix_ms(),
+        reason: reason.to_string(),
+        restored_from: STATE_BACKUP_FILE.to_string(),
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&notice) {
+        if let Err(err) = atomic_write(&dir.join(RECOVERY_NOTICE_FILE), json.as_bytes()) {
+            eprintln!("apilogue: failed to write recovery notice: {err}");
+        }
+    }
+    eprintln!(
+        "apilogue: state file corrupted ({reason}); recovered from {}",
+        backup_path.display()
+    );
+    Some(backup_text)
+}
+
 fn finalize_loaded_state(mut state: AppStateData, dir: &Path) -> AppStateData {
     enforce_retention(&mut state, current_unix_ms());
     if state.cookies.len() > MAX_COOKIES {
@@ -1779,8 +1919,20 @@ fn parse_state_text_for_fallback(text: &str, dir: &Path, path: &Path) -> Option<
 /// inspect onboarding state). Never migrates or writes any file.
 pub fn load_state_readonly(dir: &Path) -> Option<AppStateData> {
     let path = state_path(dir);
-    let text = fs::read_to_string(&path).ok()?;
-    parse_state_text_for_fallback(&text, dir, &path)
+    if let Ok(text) = try_read_state_text(&path, &dir.join(STATE_CHECKSUM_FILE)) {
+        if serde_json::from_str::<serde_json::Value>(&text).is_ok() {
+            return parse_state_text_for_fallback(&text, dir, &path);
+        }
+    }
+    // DATA-09: read-only startup can still read the last known-good backup
+    // without writing anything to disk.
+    let backup = dir.join(STATE_BACKUP_FILE);
+    if let Ok(text) = try_read_state_text(&backup, &dir.join(STATE_BACKUP_CHECKSUM_FILE)) {
+        if serde_json::from_str::<serde_json::Value>(&text).is_ok() {
+            return parse_state_text_for_fallback(&text, dir, &path);
+        }
+    }
+    None
 }
 
 /// Load state; returns `None` when the file is missing, unreadable or corrupted
@@ -1793,7 +1945,28 @@ pub fn load_state_readonly(dir: &Path) -> Option<AppStateData> {
 /// rejected without touching the file.
 pub fn load_state(dir: &Path) -> Option<AppStateData> {
     let path = state_path(dir);
-    let text = fs::read_to_string(&path).ok()?;
+    let main_checksum = dir.join(STATE_CHECKSUM_FILE);
+    let mut recovery_reason: Option<String> = None;
+    let mut main_text: Option<String> = None;
+    match try_read_state_text(&path, &main_checksum) {
+        Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(_) => main_text = Some(text),
+            Err(err) => recovery_reason = Some(format!("state.json 解析失败：{err}")),
+        },
+        Err(reason) => recovery_reason = Some(reason),
+    }
+    let text = if let Some(text) = main_text {
+        text
+    } else {
+        let reason = recovery_reason.unwrap_or_else(|| "state.json 不可用".to_string());
+        if !path.exists() && !dir.join(STATE_BACKUP_FILE).exists() {
+            return None;
+        }
+        match try_recover_state(dir, &path, &reason) {
+            Some(text) => text,
+            None => return None,
+        }
+    };
     let parsed_value: serde_json::Value = match serde_json::from_str(&text) {
         Ok(value) => value,
         Err(err) => {
@@ -1860,7 +2033,7 @@ pub fn load_state(dir: &Path) -> Option<AppStateData> {
             Ok((to_version, notes)) => {
                 match serde_json::from_value::<AppStateData>(migrated.clone()) {
                     Ok(state) => match stable_pretty_json(&migrated) {
-                        Ok(bytes) => match atomic_write(&path, bytes.as_bytes()) {
+                        Ok(bytes) => match commit_main_state(dir, &path, bytes.as_bytes()) {
                             Ok(()) => Ok((notes, state)),
                             Err(err) => Err(format!("写入迁移结果失败：{err}")),
                         },
@@ -1935,7 +2108,25 @@ pub fn save_state(dir: &Path, state: &AppStateData) -> io::Result<()> {
     // SEC-01 / DAV-03: never write literal credentials in plaintext.
     secrets::protect_state(&mut data, dir).map_err(io::Error::other)?;
     let bytes = stable_pretty_json(&data).map_err(io::Error::other)?;
-    atomic_write(&state_path(dir), bytes.as_bytes())
+    let main_path = state_path(dir);
+    // DATA-09: rotate a valid current state into `state.json.bak` before
+    // replacing it, so checksum / parse failures can recover automatically.
+    if let Ok(current) = fs::read(&main_path) {
+        if try_read_state_text(&main_path, &dir.join(STATE_CHECKSUM_FILE)).is_ok()
+            && serde_json::from_slice::<serde_json::Value>(&current).is_ok()
+        {
+            if let Err(err) = commit_backup_state(dir, &current) {
+                eprintln!("apilogue: failed to rotate state backup: {err}");
+            }
+        }
+    }
+    commit_main_state(dir, &main_path, bytes.as_bytes())?;
+    // First save: seed the backup with the same content so even a single
+    // corrupted state file can be recovered.
+    if !dir.join(STATE_BACKUP_FILE).exists() {
+        commit_backup_state(dir, bytes.as_bytes()).map_err(io::Error::other)?;
+    }
+    Ok(())
 }
 
 /// Auto-saved draft of a dirty request editor (COL-08).
@@ -3866,6 +4057,104 @@ mod tests {
         // Legacy folder JSON without `auth` defaults to "no override".
         let legacy: FolderData = serde_json::from_str(r#"{"id":"f","name":"旧"}"#).unwrap();
         assert_eq!(legacy.auth.kind, "none");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_checksum_backup_and_automatic_recovery() {
+        let dir = temp_dir("data09-recovery");
+        let mut state = sample_state();
+        state.theme = "daylight".into();
+        save_state(&dir, &state).unwrap();
+        // First save seeds both checksum sidecars and the backup.
+        for name in [
+            STATE_CHECKSUM_FILE,
+            STATE_BACKUP_FILE,
+            STATE_BACKUP_CHECKSUM_FILE,
+        ] {
+            assert!(dir.join(name).exists(), "missing {name}");
+        }
+        let checksum = fs::read_to_string(dir.join(STATE_CHECKSUM_FILE)).unwrap();
+        assert!(checksum.starts_with(&sha256_hex_bytes(
+            &fs::read(state_path(&dir)).unwrap()
+        )));
+        assert!(load_state(&dir).is_some());
+        assert!(take_state_recovery_notice(&dir).is_none());
+
+        // Second save rotates the previous state into state.json.bak.
+        state.theme = "warm".into();
+        save_state(&dir, &state).unwrap();
+        let main_raw = fs::read_to_string(state_path(&dir)).unwrap();
+        let backup_raw = fs::read_to_string(dir.join(STATE_BACKUP_FILE)).unwrap();
+        assert!(main_raw.contains("\"warm\""));
+        assert!(backup_raw.contains("\"daylight\""));
+
+        // Valid JSON with a changed field → checksum mismatch → recover backup.
+        let tampered = main_raw.replace("\"warm\"", "\"oled\"");
+        assert_ne!(tampered, main_raw);
+        fs::write(state_path(&dir), &tampered).unwrap();
+        let recovered = load_state(&dir).expect("recover from backup");
+        assert_eq!(recovered.theme, "daylight");
+        let notice = take_state_recovery_notice(&dir).expect("recovery notice");
+        assert!(notice.reason.contains("校验和不匹配"), "{notice:?}");
+        assert_eq!(notice.restored_from, STATE_BACKUP_FILE);
+        assert!(take_state_recovery_notice(&dir).is_none());
+        // Main file and its checksum were restored.
+        let restored_raw = fs::read_to_string(state_path(&dir)).unwrap();
+        assert!(restored_raw.contains("\"daylight\""));
+        assert_eq!(load_state(&dir).unwrap().theme, "daylight");
+
+        // Invalid JSON with a matching checksum → backup recovery as well.
+        fs::write(state_path(&dir), b"{ not json").unwrap();
+        fs::write(
+            dir.join(STATE_CHECKSUM_FILE),
+            format!("{}  state.json\n", sha256_hex_bytes(b"{ not json")),
+        )
+        .unwrap();
+        assert_eq!(load_state(&dir).unwrap().theme, "daylight");
+        let notice = take_state_recovery_notice(&dir).expect("parse recovery notice");
+        assert!(notice.reason.contains("解析失败"), "{notice:?}");
+
+        // Corrupt both main and backup → None (never panic).
+        fs::write(state_path(&dir), b"{ broken").unwrap();
+        fs::write(dir.join(STATE_BACKUP_FILE), b"{ also broken").unwrap();
+        fs::write(dir.join(STATE_BACKUP_CHECKSUM_FILE), b"deadbeef").unwrap();
+        assert!(load_state(&dir).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_state_without_checksum_loads_and_gains_backup_on_save() {
+        let dir = temp_dir("data09-legacy");
+        fs::create_dir_all(&dir).unwrap();
+        let mut state = sample_state();
+        state.theme = "daylight".into();
+        fs::write(state_path(&dir), serde_json::to_string_pretty(&state).unwrap()).unwrap();
+        assert!(!dir.join(STATE_CHECKSUM_FILE).exists());
+        let loaded = load_state(&dir).expect("legacy state without checksum");
+        assert_eq!(loaded.theme, "daylight");
+        save_state(&dir, &loaded).unwrap();
+        assert!(dir.join(STATE_CHECKSUM_FILE).exists());
+        assert!(dir.join(STATE_BACKUP_FILE).exists());
+        // Corrupting the saved file now recovers automatically.
+        fs::write(state_path(&dir), b"corrupt").unwrap();
+        assert_eq!(load_state(&dir).unwrap().theme, "daylight");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn readonly_load_uses_backup_without_restoring_or_notice() {
+        let dir = temp_dir("data09-readonly");
+        let mut state = sample_state();
+        state.theme = "daylight".into();
+        save_state(&dir, &state).unwrap();
+        save_state(&dir, &state).unwrap();
+        fs::write(state_path(&dir), b"{ corrupt").unwrap();
+        let loaded = load_state_readonly(&dir).expect("readonly backup fallback");
+        assert_eq!(loaded.theme, "daylight");
+        // Readonly load did not modify main or create a recovery notice.
+        assert_eq!(fs::read(state_path(&dir)).unwrap(), b"{ corrupt");
+        assert!(!dir.join(RECOVERY_NOTICE_FILE).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

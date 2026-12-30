@@ -22,6 +22,10 @@
 ```text
 Apilogue/
 ├── state.json                         # 主状态（集合/请求/环境/全局变量/历史/快照/回收站/Cookie/设置）
+├── state.json.sha256                  # DATA-09：state.json 的 SHA-256 校验和（`<hex>  state.json`）
+├── state.json.bak                     # DATA-09：最近一次有效 state.json 的自动回滚备份（保存前轮转）
+├── state.json.bak.sha256              # DATA-09：回滚备份的 SHA-256 校验和
+├── recovery-notice.json               # DATA-09：一次性损坏恢复提示（启动时读取并删除）
 ├── draft.json                         # 当前未保存请求的自动草稿（保存成功后自动删除；Auth 字段加密）
 ├── layout.json                        # 工作区布局（侧栏宽度、折叠状态、侧栏页签、窗口位置与大小；与请求编辑解耦）
 ├── instance.lock                      # 单实例独占写锁文件（进程退出后保留空文件）
@@ -57,7 +61,10 @@ Apilogue/
 
 | 文件 / 目录 | 写入方与写入时机 | 命名与格式 | 说明 |
 |---|---|---|---|
-| `state.json` | 每次保存（Ctrl+S、发送请求、修改环境 / 设置、切换清理策略等） | 稳定 pretty JSON：2 空格缩进、结构体固定字段顺序、`\n` 换行、单个结尾换行 | 写入前按清理策略裁剪历史 / 快照 / 回收站；凭据字段加密为 `enc:v1:<base64>`；`schema_version` 当前为 `2`，旧版本启动时自动备份并迁移（见下节），旧字段同时由 `serde(default)` 兼容；`sync_audit`（DAV-20 同步审计）仅本机保存、加载时截断到 50 条，不进入数据包 / WebDAV 同步 |
+| `state.json` | 每次保存（Ctrl+S、发送请求、修改环境 / 设置、切换清理策略等） | 稳定 pretty JSON：2 空格缩进、结构体固定字段顺序、`\n` 换行、单个结尾换行 | 写入前按清理策略裁剪历史 / 快照 / 回收站；凭据字段加密为 `enc:v1:<base64>`；`schema_version` 当前为 `2`，旧版本启动时自动备份并迁移（见下节），旧字段同时由 `serde(default)` 兼容；`sync_audit`（DAV-20 同步审计）仅本机保存、加载时截断到 50 条，不进入数据包 / WebDAV 同步；保存时同步写 `state.json.sha256`，替换前把当前有效主文件轮转至 `state.json.bak` |
+| `state.json.sha256` / `state.json.bak.sha256` | 每次保存 / 轮转备份时原子写入 | 文本 `<64 位 SHA-256 hex>  <文件名>\n` | DATA-09：加载时若存在校验和则先校验原始字节；不匹配视为损坏。缺失校验和的旧文件 / 手写文件按兼容规则读取，下次保存补齐 |
+| `state.json.bak` | 每次成功保存前：若当前 `state.json` 校验通过且为有效 JSON，则复制为备份；首次保存时同时写入一份与主文件相同的备份 | 与 `state.json` 相同的稳定 JSON（加密字段保持密文） | DATA-09：保存后若主文件校验失败 / JSON 损坏，自动恢复该备份并写回主文件与校验和；启动 Toast「检测到 state.json 损坏（原因），已从最近一次备份 state.json.bak 自动恢复」，诊断日志记录 WARN（target `storage`） |
+| `recovery-notice.json` | 自动从 `state.json.bak` 恢复后写入 | `StateRecoveryNotice` JSON（`timestamp_ms`、`reason`、`restored_from`） | 启动时由 `take_state_recovery_notice` 读取并立即删除（一次性提示）；只读启动只读取备份不写回、不生成提示 |
 | `backups/state-pre-migration-v{from}-to-v{to}-<unix_ms>[-N].json` | 启动加载旧版本 `state.json` 时、迁移之前 | 原始 `state.json` 文本逐字节备份；Unix 毫秒时间戳，同毫秒重复追加 `-2`… | 备份失败则中止迁移并回退旧状态；不会被自动备份保留策略清理 |
 | `migration-notice.json` | 迁移成功 / 失败 / 拒绝未来版本时写入 | `MigrationNotice` JSON（`from_version`、`to_version`、`status`、`backup_path`、`notes`、`error`、`timestamp_ms`） | 启动时由 `take_migration_notice` 读取并立即删除（一次性提示），随后在右上角显示 Info / Error Toast |
 | `migration.log` | 每次迁移 / 失败 / 未来版本拒绝时追加一行 | 文本：`<timestamp_ms> v<from> -> v<to> <migrated|failed|future> <备份路径或错误>` | 仅追加，用于排查历史版本迁移问题 |
@@ -76,7 +83,7 @@ Apilogue/
 ### 写入安全
 
 - 所有 JSON 文件通过 `atomic_write` 写入：同目录隐藏临时文件 `.<文件名>.tmp` → `fsync` → 原子 rename；写入失败会清理临时文件，不会留下半截 JSON。
-- `state.json` 损坏时应用启动仍可继续（忽略损坏文件并按默认状态启动，不覆盖原文件直到下次保存）。
+- `state.json` 损坏（无法读取 / 非法 UTF-8 / SHA-256 校验和不匹配 / JSON 解析失败）时，若 `state.json.bak` 通过校验且为有效 JSON，则自动恢复主文件与 `state.json.sha256` 并写 `recovery-notice.json`，启动后以 Toast 提示一次；若备份同样无效则忽略损坏文件按默认状态启动（不覆盖原文件直到下次保存）。只读模式启动（`load_state_readonly`）可读取有效备份但不写回、不生成 `recovery-notice.json`。`state.json.bak` 始终保留最近一次有效状态（首次保存即为同内容备份），不会被自动清理。
 - 清理策略（DATA-12）只裁剪 `state.json` 内列表与会话日志；除 `backups/apilogue-backup-*.apilogue` 自动按保留数量轮转外，不会自动删除 `draft.json` / `layout.json` / `git/` / `crash.log` / `sync-conflict-*.json` / `state-pre-migration-*.json`。
 
 ### 数据版本迁移（DATA-02 / UPD-19）

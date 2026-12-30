@@ -3628,6 +3628,19 @@ impl ApilogueApp {
         let saved = apilogue_storage::load_state(&data_dir).unwrap_or_default();
         // DATA-02 / UPD-19: one-shot migration result notice (backup path / failure).
         let pending_migration_notice = apilogue_storage::take_migration_notice(&data_dir);
+        // DATA-09: one-shot notice when a corrupted state.json was restored
+        // automatically from state.json.bak.
+        let pending_recovery_notice = apilogue_storage::take_state_recovery_notice(&data_dir);
+        if let Some(notice) = &pending_recovery_notice {
+            log_diag(
+                DiagLevel::Warn,
+                "storage",
+                format!(
+                    "检测到 state.json 损坏（{}），已从 {} 恢复",
+                    notice.reason, notice.restored_from
+                ),
+            );
+        }
         let saved_layout = apilogue_storage::load_layout(&data_dir);
         let ui_scale = normalize_ui_scale(saved.ui_scale);
         let code_font_size = normalize_code_font_size(saved.code_font_size);
@@ -5695,6 +5708,16 @@ impl ApilogueApp {
                 ),
                 _ => {}
             }
+        }
+        if let Some(notice) = pending_recovery_notice {
+            app.push_toast(
+                ToastTone::Error,
+                format!(
+                    "检测到 state.json 损坏（{}），已从最近一次备份 {} 自动恢复",
+                    notice.reason, notice.restored_from
+                ),
+                cx,
+            );
         }
         if app.instance_lock.is_none() {
             let message = if let Some(holder) = &app.instance_lock_holder {
@@ -35744,6 +35767,9 @@ pub fn data_directory_structure_markdown(data_dir: &Path) -> String {
 当前数据目录：`{}`\n\n\
 ```text\n\
 state.json                              主状态（集合/请求/环境/历史/快照/回收站/Cookie/设置）\n\
+state.json.sha256                       主状态 SHA-256 校验和（<hex>  state.json）\n\
+state.json.bak / state.json.bak.sha256  最近一次有效状态的自动回滚备份与校验和\n\
+recovery-notice.json                    一次性 state.json 损坏恢复提示（读取后删除）\n\
 draft.json                              未保存请求草稿（保存后删除，Auth 加密）\n\
 layout.json                             侧栏宽度/折叠状态/页签（布局独立落盘）\n\
 instance.lock / instance.json           单实例独占写锁与持有者 PID 元数据\n\
@@ -35760,7 +35786,7 @@ git/collections/<sanitized-id>.json     集合镜像（脱敏，id 小写白名�
 git/environments/<sanitized-id>.json    环境镜像（Secret 值清空）\n\
 git/globals.json / manifest.json / README.md              全局变量、无时间戳清单与说明\n\
 ```\n\n\
-写入约定：UTF-8、`\\n` 换行、2 空格缩进 + 单个结尾换行；所有 JSON 通过同目录 `.临时文件` + fsync + rename 原子写入；凭据加密为 `enc:v1:<base64>`。\n\n\
+写入约定：UTF-8、`\\n` 换行、2 空格缩进 + 单个结尾换行；所有 JSON 通过同目录 `.临时文件` + fsync + rename 原子写入；凭据加密为 `enc:v1:<base64>`；每次保存把当前有效 state.json 轮转至 state.json.bak 并写入 SHA-256 校验和；加载时校验和不匹配或解析失败会自动从 state.json.bak 恢复并提示。\n\n\
 数据版本：`state.json` 当前 `schema_version = 2`；启动时旧版本先备份到 `backups/` 再迁移，失败自动回退旧文件并提示；高于当前版本的数据文件拒绝加载且不修改原文件。\n\n\
 备份方式：配置数据包 `.apilogue`（默认剔除凭据）、自动备份 `backups/`（默认含历史、不含凭据，可切换）、迁移前备份、Git 友好镜像（单向脱敏）、关闭应用后整目录复制。\n\n\
 整目录迁移：退出应用后复制整个数据目录到新机器；Windows DPAPI 加密的凭据跨系统无法解密需重新填写；非 Windows 需同时复制 `credentials.key`；可通过「更改数据目录…」、平台默认目录、便携模式（`apilogue.portable` + `data/`）或 `APILOGUE_DATA_DIR` 指向复制目录。\n\n\
