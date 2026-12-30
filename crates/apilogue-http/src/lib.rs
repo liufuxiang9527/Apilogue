@@ -1171,6 +1171,9 @@ fn send_internal(
     let mut redirects: Vec<RedirectHop> = Vec::new();
     let mut redirect_security_note: Option<String> = None;
     let mut set_cookies: Vec<SetCookieRecord> = Vec::new();
+    // SEC/RFC 6265: cookies set on a redirect hop apply to the next hop
+    // immediately (kept only for this request chain; not persisted here).
+    let mut hop_cookies: Vec<apilogue_core::Cookie> = Vec::new();
     let http_client = client_for(req)?;
     let max_redirects = req.max_redirects.max(1);
     // RES-13: probe DNS / TCP / TLS phases once before the timed request. The
@@ -1257,6 +1260,7 @@ fn send_internal(
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("location"))
             .map(|(_, v)| v.clone());
+        absorb_hop_cookies(&mut hop_cookies, &current_url, &response_headers);
 
         if req.follow_redirects && is_redirect_status(status_code) {
             if let Some(location) = location {
@@ -1312,6 +1316,7 @@ fn send_internal(
                     }
                 }
                 method = next_method;
+                apply_hop_cookies(&mut headers, &hop_cookies, &target_url);
                 current_url = target_url;
                 continue;
             }
@@ -1423,6 +1428,83 @@ fn send_internal(
             is_binary,
             charset,
         });
+    }
+}
+
+/// Current Unix time in seconds (for temporary per-request redirect cookies).
+fn hop_now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Absorb `Set-Cookie` headers from one redirect hop into the temporary hop
+/// jar so the next request in the same chain can carry them immediately.
+fn absorb_hop_cookies(
+    jar: &mut Vec<apilogue_core::Cookie>,
+    current_url: &str,
+    response_headers: &[(String, String)],
+) {
+    let now = hop_now_unix();
+    for (name, value) in response_headers {
+        if !name.eq_ignore_ascii_case("set-cookie") {
+            continue;
+        }
+        if let Some(cookie) = apilogue_core::parse_set_cookie(value, current_url, now) {
+            let _ = apilogue_core::store_cookie(jar, cookie, now);
+        }
+    }
+    let _ = apilogue_core::prune_expired_cookies(jar, now);
+}
+
+/// Merge cookies applicable to `url` into a request's `Cookie` header(s) for
+/// the next redirect hop. Existing same-name values are replaced by the hop
+/// jar (server Set-Cookie wins); other manual cookies are preserved.
+fn apply_hop_cookies(
+    headers: &mut HeaderMap,
+    jar: &[apilogue_core::Cookie],
+    url: &str,
+) {
+    let now = hop_now_unix();
+    let applicable = apilogue_core::cookies_for_url(jar, url, now);
+    if applicable.is_empty() {
+        return;
+    }
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for value in headers
+        .get_all(reqwest::header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+    {
+        for part in value.split(';') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            match part.split_once('=') {
+                Some((name, val)) => {
+                    pairs.push((name.trim().to_string(), val.trim().to_string()))
+                }
+                None => pairs.push((part.to_string(), String::new())),
+            }
+        }
+    }
+    for cookie in &applicable {
+        if let Some(existing) = pairs.iter_mut().find(|(name, _)| name == &cookie.name) {
+            existing.1 = cookie.value.clone();
+        } else {
+            pairs.push((cookie.name.clone(), cookie.value.clone()));
+        }
+    }
+    let joined = pairs
+        .into_iter()
+        .map(|(name, val)| format!("{name}={val}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if let Ok(value) = HeaderValue::from_str(&joined) {
+        headers.remove(reqwest::header::COOKIE);
+        headers.insert(reqwest::header::COOKIE, value);
     }
 }
 
@@ -2871,6 +2953,47 @@ mod tests {
         assert!(!looks_binary(br#"{"ok":true}"#, "application/json; charset=utf-8"));
         assert!(!looks_binary("中文文本".as_bytes(), "text/plain; charset=utf-8"));
         assert!(!looks_binary(b"a\tb\r\nc", ""));
+    }
+
+    #[test]
+    fn redirect_hop_set_cookie_is_applied_to_the_next_hop() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let handle = std::thread::spawn(move || {
+            // Hop 1: 302 with Set-Cookie.
+            let (mut first, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = first.read(&mut buf);
+            let response = b"HTTP/1.1 302 Found\r\nLocation: /next\r\nSet-Cookie: sid=hop-cookie; Path=/\r\nSet-Cookie: theme=dark; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = std::io::Write::write_all(&mut first, response);
+            let _ = std::io::Write::flush(&mut first);
+            drop(first);
+            // Hop 2: capture request headers and finish.
+            let (mut second, _) = listener.accept().unwrap();
+            let n = second.read(&mut buf).unwrap_or(0);
+            let captured = String::from_utf8_lossy(&buf[..n]).to_string();
+            let _ = tx.send(captured);
+            let response = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            let _ = std::io::Write::write_all(&mut second, response);
+            let _ = std::io::Write::flush(&mut second);
+        });
+        let mut prepared = base_request(Method::Get, format!("http://{addr}/start"));
+        prepared.headers.push(("Cookie".into(), "manual=keep".into()));
+        let res = send(&prepared).unwrap();
+        assert_eq!(res.status, 200);
+        assert_eq!(res.body_text, "ok");
+        assert_eq!(res.redirects.len(), 1);
+        assert_eq!(res.set_cookies.len(), 2);
+        let captured = rx.recv_timeout(Duration::from_secs(5)).unwrap().to_ascii_lowercase();
+        let cookie_line = captured
+            .lines()
+            .find(|line| line.starts_with("cookie:"))
+            .unwrap_or("");
+        assert!(cookie_line.contains("manual=keep"), "{cookie_line}");
+        assert!(cookie_line.contains("sid=hop-cookie"), "{cookie_line}");
+        assert!(cookie_line.contains("theme=dark"), "{cookie_line}");
+        handle.join().unwrap();
     }
 
     #[test]

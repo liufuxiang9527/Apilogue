@@ -555,6 +555,80 @@ fn absorb_response_set_cookies(
     }
 }
 
+fn script_redirect_method(method: &reqwest::Method, status: u16) -> reqwest::Method {
+    let get = reqwest::Method::GET;
+    match status {
+        303 => {
+            if method == &reqwest::Method::HEAD {
+                method.clone()
+            } else {
+                get
+            }
+        }
+        301 | 302 => {
+            if method == &reqwest::Method::POST {
+                get
+            } else {
+                method.clone()
+            }
+        }
+        _ => method.clone(),
+    }
+}
+
+/// Refresh the Cookie header for the next redirect hop: jar cookies (including
+/// Set-Cookie just absorbed from the previous hop) replace same-name values
+/// and fill in missing names, while unrelated manual cookies are preserved.
+fn refresh_jar_cookies_after_redirect(
+    headers: &mut Vec<(String, String)>,
+    jar: &[apilogue_core::Cookie],
+    url: &str,
+    now: i64,
+) {
+    let matched = apilogue_core::cookies_for_url(jar, url, now);
+    if matched.is_empty() {
+        return;
+    }
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for (_, value) in headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+    {
+        for part in value.split(';') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            match part.split_once('=') {
+                Some((name, val)) => {
+                    pairs.push((name.trim().to_string(), val.trim().to_string()))
+                }
+                None => pairs.push((part.to_string(), String::new())),
+            }
+        }
+    }
+    for cookie in &matched {
+        if let Some(existing) = pairs.iter_mut().find(|(name, _)| name == &cookie.name) {
+            existing.1 = cookie.value.clone();
+        } else {
+            pairs.push((cookie.name.clone(), cookie.value.clone()));
+        }
+    }
+    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("cookie"));
+    let joined = pairs
+        .into_iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    headers.push(("Cookie".to_string(), joined));
+}
+
+fn same_script_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
 fn native_send_request(
     method: &str,
     url: &str,
@@ -589,43 +663,138 @@ fn native_send_request(
                 }
             }
         }
-        if let Some(jar) = jar.as_deref_mut() {
-            apply_jar_to_send_headers(&mut request_headers, jar, url, now_unix());
+        let manage_jar = jar.is_some();
+        let mut request_jar: Vec<apilogue_core::Cookie> =
+            jar.as_deref().cloned().unwrap_or_default();
+        if manage_jar {
+            apply_jar_to_send_headers(&mut request_headers, &request_jar, url, now_unix());
         }
+        let total_timeout = Duration::from_millis(timeout_ms.max(50));
         let client = reqwest::blocking::Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .timeout(Duration::from_millis(timeout_ms.max(50)))
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(total_timeout)
             .user_agent(concat!("Apilogue/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| e.to_string())?;
-        let mut builder = client.request(method, url);
-        for (name, value) in &request_headers {
-            builder = builder.header(name.as_str(), value.as_str());
-        }
-        if let Some(body) = body {
-            builder = builder.body(body.to_string());
-        }
         let started = Instant::now();
-        let resp = builder.send().map_err(|e| e.to_string())?;
-        let final_url = resp.url().as_str().to_string();
-        let status = resp.status();
-        let response_headers: Vec<(String, String)> = resp
-            .headers()
-            .iter()
-            .filter_map(|(k, v)| {
-                v.to_str()
-                    .ok()
-                    .map(|s| (k.as_str().to_string(), s.to_string()))
-            })
-            .collect();
+        let mut current_url = url.to_string();
+        let mut current_method = method.clone();
+        let mut current_body: Option<String> = body.map(str::to_string);
+        let mut hops = 0usize;
+        let (status, response_headers, bytes, final_url) = loop {
+            let elapsed = started.elapsed();
+            if elapsed >= total_timeout {
+                return Err(format!(
+                    "在 {} ms 内未完成请求",
+                    total_timeout.as_millis()
+                ));
+            }
+            let remaining = total_timeout.saturating_sub(elapsed);
+            let mut builder = client
+                .request(current_method.clone(), &current_url)
+                .timeout(remaining);
+            for (name, value) in &request_headers {
+                builder = builder.header(name.as_str(), value.as_str());
+            }
+            if let Some(body) = &current_body {
+                builder = builder.body(body.clone());
+            }
+            let resp = builder.send().map_err(|e| e.to_string())?;
+            let status = resp.status();
+            let response_headers: Vec<(String, String)> = resp
+                .headers()
+                .iter()
+                .filter_map(|(k, v)| {
+                    v.to_str()
+                        .ok()
+                        .map(|s| (k.as_str().to_string(), s.to_string()))
+                })
+                .collect();
+            let response_url = resp.url().as_str().to_string();
+            let location = response_headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+                .map(|(_, value)| value.clone());
+            if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+                if let Some(location) = location {
+                    if hops >= 10 {
+                        return Err("重定向次数过多（超过 10 次）".to_string());
+                    }
+                    let base = reqwest::Url::parse(&current_url)
+                        .map_err(|e| format!("当前 URL 无法解析：{e}"))?;
+                    let target = base
+                        .join(&location)
+                        .map_err(|e| format!("无效的 Location `{location}`：{e}"))?;
+                    if !matches!(target.scheme(), "http" | "https") {
+                        return Err(format!(
+                            "拒绝重定向到不支持的协议 `{}`（仅允许 http / https）",
+                            target.scheme()
+                        ));
+                    }
+                    // Cookies set on this hop apply to the very next request.
+                    absorb_response_set_cookies(
+                        &mut request_jar,
+                        &response_url,
+                        &response_headers,
+                        now_unix(),
+                    );
+                    let target_url = target.to_string();
+                    let next_method = script_redirect_method(&current_method, status.as_u16());
+                    let switched_to_bodyless = matches!(
+                        next_method,
+                        reqwest::Method::GET | reqwest::Method::HEAD
+                    ) && !matches!(
+                        current_method,
+                        reqwest::Method::GET | reqwest::Method::HEAD
+                    );
+                    if switched_to_bodyless {
+                        current_body = None;
+                        request_headers.retain(|(name, _)| {
+                            !matches!(
+                                name.to_ascii_lowercase().as_str(),
+                                "content-length" | "content-type" | "content-encoding"
+                            )
+                        });
+                    }
+                    if !same_script_origin(&base, &target) {
+                        request_headers.retain(|(name, _)| {
+                            !matches!(
+                                name.to_ascii_lowercase().as_str(),
+                                "authorization"
+                                    | "cookie"
+                                    | "proxy-authorization"
+                                    | "host"
+                            )
+                        });
+                    }
+                    current_method = next_method;
+                    refresh_jar_cookies_after_redirect(
+                        &mut request_headers,
+                        &request_jar,
+                        &target_url,
+                        now_unix(),
+                    );
+                    current_url = target_url;
+                    hops += 1;
+                    continue;
+                }
+            }
+            let bytes = resp.bytes().map_err(|e| e.to_string())?;
+            break (status, response_headers, bytes, response_url);
+        };
+        absorb_response_set_cookies(
+            &mut request_jar,
+            &final_url,
+            &response_headers,
+            now_unix(),
+        );
         if let Some(jar) = jar.as_deref_mut() {
-            absorb_response_set_cookies(jar, &final_url, &response_headers, now_unix());
+            *jar = request_jar;
         }
         let headers: Vec<Vec<String>> = response_headers
             .into_iter()
             .map(|(name, value)| vec![name, value])
             .collect();
-        let bytes = resp.bytes().map_err(|e| e.to_string())?;
         let text = String::from_utf8_lossy(&bytes).to_string();
         Ok(serde_json::json!({
             "code": status.as_u16(),
@@ -2152,6 +2321,57 @@ mod tests {
         assert!(jar
             .iter()
             .any(|cookie| cookie.name == "theme" && cookie.value == "light"));
+    }
+
+    #[test]
+    fn pm_send_request_applies_redirect_hop_set_cookie() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            // Hop 1: 302 with Set-Cookie + Location.
+            let (mut first, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = first.read(&mut buf);
+            let response = b"HTTP/1.1 302 Found\r\nLocation: /next\r\nSet-Cookie: sid=hop-cookie; Path=/\r\nSet-Cookie: theme=dark; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = first.write_all(response);
+            let _ = first.flush();
+            drop(first);
+            // Hop 2: capture headers and return JSON.
+            let (mut second, _) = listener.accept().unwrap();
+            let n = second.read(&mut buf).unwrap_or(0);
+            let seen = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = "{\"ok\":true}";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = second.write_all(response.as_bytes());
+            let _ = second.flush();
+            seen
+        });
+        let script = format!(
+            r#"
+            pm.sendRequest("http://{addr}/start", (err, res) => {{
+                pm.test("redirect hop cookie", () => {{
+                    pm.expect(err).to.be.null;
+                    pm.expect(res.code).to.equal(200);
+                    pm.expect(res.json().ok).to.be.true;
+                }});
+            }});
+            "#,
+            addr = addr
+        );
+        let out = run_tests(&script);
+        let seen = handle.join().unwrap().to_ascii_lowercase();
+        assert!(out.tests[0].passed, "{:?}", out.tests[0].error);
+        let cookie_line = seen
+            .lines()
+            .find(|line| line.starts_with("cookie:"))
+            .unwrap_or("");
+        assert!(cookie_line.contains("sid=hop-cookie"), "{seen}");
+        assert!(cookie_line.contains("theme=dark"), "{seen}");
+        assert!(!seen.contains("authorization:"), "{seen}");
     }
 
     #[test]
