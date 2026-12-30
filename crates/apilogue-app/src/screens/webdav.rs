@@ -1229,6 +1229,7 @@ fn log_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> Any
                 SyncLogLevel::Up => ("↑", t.m_put),
                 SyncLogLevel::Down => ("↓", t.m_patch),
                 SyncLogLevel::Info => ("·", t.text_faint),
+                SyncLogLevel::Warn => ("!", t.warn_text),
                 SyncLogLevel::Error => ("✗", t.danger),
             };
             list = list.child(
