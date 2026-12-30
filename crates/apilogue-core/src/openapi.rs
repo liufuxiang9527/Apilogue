@@ -701,29 +701,45 @@ fn build_request(
             let example = generate_example(root_value, &schema, warnings, 0);
             let content_type = consumes
                 .iter()
-                .find(|c| c.contains("json"))
+                .find(|c| c.to_ascii_lowercase().contains("graphql"))
+                .or_else(|| consumes.iter().find(|c| c.contains("json")))
                 .cloned()
                 .or_else(|| consumes.first().cloned())
                 .unwrap_or_else(|| "application/json".to_string());
-            let content = if content_type.contains("json") {
-                serde_json::to_string_pretty(&example).unwrap_or_else(|_| "{}".into())
+            let graphql_media = content_type.to_ascii_lowercase().contains("graphql");
+            if let Some(graphql) =
+                graphql_body_from_value(&example, graphql_media, &content_type, warnings)
+            {
+                body = graphql;
             } else {
-                match example {
-                    Value::String(s) => s,
-                    other => other.to_string(),
-                }
-            };
-            body = PostmanBody::Raw {
-                content_type,
-                content,
-            };
+                let content = if content_type.contains("json") {
+                    serde_json::to_string_pretty(&example).unwrap_or_else(|_| "{}".into())
+                } else {
+                    match example {
+                        Value::String(s) => s,
+                        other => other.to_string(),
+                    }
+                };
+                body = PostmanBody::Raw {
+                    content_type,
+                    content,
+                };
+            }
         }
     } else if let Some(request_body) = op.get("requestBody") {
         if let Some(rb) = resolve_object(root_value, request_body, warnings) {
             if let Some(content) = rb.get("content").and_then(Value::as_object) {
                 let chosen = content
                     .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("application/json"))
+                    .find(|(k, _)| {
+                        let lower = k.to_ascii_lowercase();
+                        lower.starts_with("application/graphql") && !lower.contains("json")
+                    })
+                    .or_else(|| {
+                        content
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("application/json"))
+                    })
                     .or_else(|| {
                         content
                             .iter()
@@ -733,7 +749,11 @@ fn build_request(
                 if let Some((media_type, media)) = chosen {
                     let mt_lower = media_type.to_ascii_lowercase();
                     let schema = media.get("schema");
-                    if mt_lower.starts_with("multipart/form-data") {
+                    if let Some(graphql) =
+                        graphql_body_from_media(root_value, media_type, media, warnings)
+                    {
+                        body = graphql;
+                    } else if mt_lower.starts_with("multipart/form-data") {
                         let fields = form_fields_from_schema(
                             root_value,
                             schema,
@@ -1643,6 +1663,256 @@ securityDefinitions:
         }
         assert!(!c.warnings.iter().any(|w| w.contains("安全方案")));
     }
+
+    #[test]
+    fn openapi_and_swagger_graphql_request_bodies_are_mapped() {
+        let doc = r#"
+openapi: 3.0.3
+info:
+  title: GraphQL API
+  version: '1.0'
+servers:
+  - url: https://api.example.com
+paths:
+  /graphql:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                query:
+                  type: string
+                  example: '{ viewer { id } }'
+                variables:
+                  type: object
+                  example:
+                    id: '1'
+      responses:
+        '200': { description: ok }
+  /graphql-raw:
+    post:
+      requestBody:
+        content:
+          application/graphql:
+            example: |
+              query Users { users { id name } }
+      responses:
+        '200': { description: ok }
+  /graphql-empty:
+    post:
+      requestBody:
+        content:
+          application/graphql: {}
+      responses:
+        '200': { description: ok }
+  /normal-json:
+    post:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, example: alice }
+      responses:
+        '200': { description: ok }
+"#;
+        let c = parse_openapi_document(doc).unwrap();
+        let request = |path: &str| {
+            c.requests
+                .iter()
+                .find(|r| r.url.ends_with(path))
+                .unwrap_or_else(|| panic!("missing request for {path}"))
+        };
+        let envelope = request("/graphql");
+        match &envelope.body {
+            PostmanBody::Graphql { query, variables } => {
+                assert_eq!(query, "{ viewer { id } }");
+                assert!(variables.contains("\"id\": \"1\""), "{variables}");
+            }
+            other => panic!("expected GraphQL envelope body, got {other:?}"),
+        }
+        let raw = request("/graphql-raw");
+        match &raw.body {
+            PostmanBody::Graphql { query, variables } => {
+                assert!(query.contains("query Users { users { id name } }"), "{query}");
+                assert!(variables.is_empty());
+            }
+            other => panic!("expected raw GraphQL body, got {other:?}"),
+        }
+        let empty = request("/graphql-empty");
+        match &empty.body {
+            PostmanBody::Graphql { query, .. } => {
+                assert!(query.contains("__typename"), "{query}");
+            }
+            other => panic!("expected placeholder GraphQL body, got {other:?}"),
+        }
+        assert!(c
+            .warnings
+            .iter()
+            .any(|w| w.contains("GraphQL 请求体") && w.contains("占位查询")));
+        // Non-GraphQL JSON request bodies stay regular raw JSON.
+        match &request("/normal-json").body {
+            PostmanBody::Raw { content_type, content } => {
+                assert_eq!(content_type, "application/json");
+                assert!(content.contains("alice"));
+            }
+            other => panic!("expected raw JSON body, got {other:?}"),
+        }
+
+        let swagger = r#"
+swagger: '2.0'
+info:
+  title: Swagger GraphQL
+  version: '1.0'
+host: api.example.com
+basePath: /v1
+schemes: [https]
+paths:
+  /gql:
+    post:
+      consumes: [application/graphql]
+      parameters:
+        - in: body
+          name: body
+          schema:
+            type: string
+            example: 'query { ping }'
+      responses:
+        '200': { description: ok }
+"#;
+        let sw = parse_openapi_document(swagger).unwrap();
+        match &sw.requests[0].body {
+            PostmanBody::Graphql { query, variables } => {
+                assert_eq!(query, "query { ping }");
+                assert!(variables.is_empty());
+            }
+            other => panic!("expected Swagger GraphQL body, got {other:?}"),
+        }
+    }
+}
+
+fn normalize_graphql_query(query: String, media_label: &str, warnings: &mut Vec<String>) -> String {
+    if query.trim().is_empty() || query.trim() == "string" {
+        warnings.push(format!(
+            "GraphQL 请求体（{media_label}）缺少有效查询示例，已写入占位查询"
+        ));
+        "query {\n  __typename\n}".to_string()
+    } else {
+        query
+    }
+}
+
+fn graphql_payload_from_value(value: &Value, allow_query_only: bool) -> Option<(String, String)> {
+    let obj = value.as_object()?;
+    let query = obj.get("query")?.as_str()?.to_string();
+    if !allow_query_only && !obj.contains_key("variables") && !obj.contains_key("operationName") {
+        return None;
+    }
+    let variables = match obj.get("variables") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => serde_json::to_string_pretty(other).unwrap_or_default(),
+    };
+    Some((query, variables))
+}
+
+fn graphql_body_from_value(
+    example: &Value,
+    graphql_media: bool,
+    media_label: &str,
+    warnings: &mut Vec<String>,
+) -> Option<PostmanBody> {
+    if graphql_media {
+        if let Value::Object(_) = example {
+            if let Some((query, variables)) =
+                graphql_payload_from_value(example, true)
+            {
+                return Some(PostmanBody::Graphql {
+                    query: normalize_graphql_query(query, media_label, warnings),
+                    variables,
+                });
+            }
+        }
+        let raw_query = match example {
+            Value::String(s) => s.clone(),
+            Value::Null => String::new(),
+            other => other.to_string(),
+        };
+        return Some(PostmanBody::Graphql {
+            query: normalize_graphql_query(raw_query, media_label, warnings),
+            variables: String::new(),
+        });
+    }
+    graphql_payload_from_value(example, false).map(|(query, variables)| PostmanBody::Graphql {
+        query: normalize_graphql_query(query, media_label, warnings),
+        variables,
+    })
+}
+
+fn schema_looks_graphql(root_value: &Value, schema: &Value) -> bool {
+    let mut ignored = Vec::new();
+    let Some(obj) = resolve_object(root_value, schema, &mut ignored) else {
+        return false;
+    };
+    let Some(props) = obj.get("properties").and_then(Value::as_object) else {
+        return false;
+    };
+    props.contains_key("query")
+        && (props.contains_key("variables") || props.contains_key("operationName"))
+}
+
+fn graphql_body_from_media(
+    root_value: &Value,
+    media_type: &str,
+    media: &Value,
+    warnings: &mut Vec<String>,
+) -> Option<PostmanBody> {
+    let lower = media_type.to_ascii_lowercase();
+    let graphql_media = lower.contains("graphql");
+    if !graphql_media {
+        if !lower.contains("json") {
+            return None;
+        }
+        let example_shape = media
+            .get("example")
+            .and_then(|e| e.get("query"))
+            .is_some()
+            || media
+                .get("examples")
+                .and_then(Value::as_object)
+                .and_then(|m| m.values().next())
+                .and_then(|e| e.get("value"))
+                .and_then(|v| v.get("query"))
+                .is_some();
+        let schema_shape = media
+            .get("schema")
+            .map(|s| schema_looks_graphql(root_value, s))
+            .unwrap_or(false);
+        if !example_shape && !schema_shape {
+            return None;
+        }
+    }
+    let example = media
+        .get("example")
+        .cloned()
+        .or_else(|| {
+            media
+                .get("examples")
+                .and_then(Value::as_object)
+                .and_then(|m| m.values().next())
+                .and_then(|e| e.get("value"))
+                .cloned()
+        })
+        .or_else(|| {
+            media
+                .get("schema")
+                .map(|s| generate_example(root_value, s, warnings, 0))
+        })
+        .unwrap_or(Value::Null);
+    graphql_body_from_value(&example, graphql_media, media_type, warnings)
 }
 
 fn response_test_script(op: &Map<String, Value>) -> String {
