@@ -20343,6 +20343,178 @@ impl ApilogueApp {
         .detach();
     }
 
+    /// UPD-14: import a manually downloaded offline update package. The user
+    /// selects `latest.json`; the installer file expected by the manifest is
+    /// read from the same directory and verified with SHA-256 + Ed25519 before
+    /// being copied to `data/updates/` for installation.
+    pub fn import_offline_update_package(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.update_phase.is_busy() {
+            self.push_toast(
+                ToastTone::Info,
+                "请等待当前更新任务结束再导入离线更新包",
+                cx,
+            );
+            return;
+        }
+        let channel = self.update_channel.id().to_string();
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择离线更新清单（latest.json，安装包放在同目录）".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(manifest_path) = paths.into_iter().next() else {
+                return;
+            };
+            let task = cx.background_spawn(async move {
+                let manifest_text = std::fs::read_to_string(&manifest_path).map_err(|e| {
+                    format!("无法读取更新清单 `{}`：{e}", manifest_path.display())
+                })?;
+                let manifest = apilogue_update::parse_manifest(&manifest_text)
+                    .map_err(|e| e.to_string())?;
+                let dir = manifest_path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                let file_name =
+                    apilogue_update::installer_file_name(&manifest, &manifest.url);
+                let installer_path = dir.join(&file_name);
+                if !installer_path.is_file() {
+                    return Err(format!(
+                        "同目录未找到安装包 `{file_name}`（请将下载的安装包与更新清单放在同一目录，文件名与清单中的 url 一致）"
+                    ));
+                }
+                let bytes = std::fs::read(&installer_path).map_err(|e| {
+                    format!("无法读取安装包 `{}`：{e}", installer_path.display())
+                })?;
+                let public_key = apilogue_update::effective_public_key();
+                let check = apilogue_update::verify_offline_update_package(
+                    &manifest_text,
+                    &bytes,
+                    APP_VERSION,
+                    &channel,
+                    &public_key,
+                )
+                .map_err(|e| e.to_string())?;
+                Ok::<_, String>((
+                    check.manifest,
+                    check.sha256,
+                    installer_path,
+                    bytes.len() as u64,
+                ))
+            });
+            let result = task.await;
+            let _ = this.update_in(cx, |this, _window, cx| match result {
+                Ok((manifest, sha256, installer_path, bytes_len)) => {
+                    let copy_result = (|| -> Result<PathBuf, String> {
+                        let updates_dir = this.data_dir.join("updates");
+                        std::fs::create_dir_all(&updates_dir)
+                            .map_err(|e| format!("无法创建更新目录：{e}"))?;
+                        let file_name =
+                            apilogue_update::installer_file_name(&manifest, &manifest.url);
+                        let dest = updates_dir.join(file_name);
+                        let tmp = apilogue_update::part_path(&dest);
+                        let _ = std::fs::remove_file(&tmp);
+                        std::fs::copy(&installer_path, &tmp)
+                            .map_err(|e| format!("无法复制离线更新包：{e}"))?;
+                        if dest.exists() {
+                            let _ = std::fs::remove_file(&dest);
+                        }
+                        std::fs::rename(&tmp, &dest).map_err(|e| {
+                            let _ = std::fs::remove_file(&tmp);
+                            format!("无法保存离线更新包：{e}")
+                        })?;
+                        Ok(dest)
+                    })();
+                    match copy_result {
+                        Ok(dest) => {
+                            let version = manifest.version.clone();
+                            this.update_phase = UpdatePhase::Downloaded {
+                                manifest,
+                                path: dest.clone(),
+                                bytes: bytes_len,
+                                sha256,
+                            };
+                            this.update_feedback = Some((
+                                true,
+                                format!(
+                                    "离线更新包已通过 SHA-256 与 Ed25519 校验：{}",
+                                    dest.display()
+                                ),
+                            ));
+                            this.show_update = true;
+                            this.record_update_log(
+                                "download",
+                                "info",
+                                &version,
+                                format!(
+                                    "已导入离线更新包 v{version}（SHA-256 与 Ed25519 校验通过）→ {}",
+                                    dest.display()
+                                ),
+                                cx,
+                            );
+                            this.push_toast(
+                                ToastTone::Success,
+                                "离线更新包已导入并通过校验",
+                                cx,
+                            );
+                        }
+                        Err(message) => {
+                            this.update_phase = UpdatePhase::Error {
+                                message: message.clone(),
+                                manifest: Some(manifest),
+                            };
+                            this.update_feedback = Some((false, message.clone()));
+                            this.show_update = true;
+                            this.record_update_log(
+                                "download",
+                                "error",
+                                "",
+                                format!("离线更新包保存失败：{message}"),
+                                cx,
+                            );
+                            this.push_toast(
+                                ToastTone::Error,
+                                format!("导入离线更新包失败：{message}"),
+                                cx,
+                            );
+                        }
+                    }
+                    cx.notify();
+                }
+                Err(message) => {
+                    this.update_phase = UpdatePhase::Error {
+                        message: message.clone(),
+                        manifest: None,
+                    };
+                    this.update_feedback = Some((false, message.clone()));
+                    this.show_update = true;
+                    this.record_update_log(
+                        "rollback",
+                        "error",
+                        "",
+                        format!("离线更新包导入失败：{message}"),
+                        cx,
+                    );
+                    this.push_toast(
+                        ToastTone::Error,
+                        format!("导入离线更新包失败：{message}"),
+                        cx,
+                    );
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn cancel_update_download(&mut self, cx: &mut Context<Self>) {
         if let Some(control) = &self.update_download_control {
             control.cancel.store(true, Ordering::Relaxed);

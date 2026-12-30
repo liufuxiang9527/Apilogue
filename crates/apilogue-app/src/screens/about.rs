@@ -233,6 +233,13 @@ fn update_channel_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueA
                 .child(semibold("更新通道与更新源", 12.5, t.text))
                 .child(div().flex_1())
                 .child(
+                    button(t, BtnKind::Secondary, Some(Ic::Upload), "导入离线更新包", 30., true)
+                        .id("about-import-offline-update")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.import_offline_update_package(window, cx);
+                        })),
+                )
+                .child(
                     button(t, BtnKind::Primary, Some(Ic::Refresh), "检查更新", 30., true)
                         .id("about-check-update")
                         .on_click(cx.listener(|this, _, _, cx| {

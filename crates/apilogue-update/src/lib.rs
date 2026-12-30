@@ -485,6 +485,44 @@ pub fn verify_ed25519(
         .map_err(|_| UpdateError::SignatureInvalid("公钥不匹配或安装包已被篡改".into()))
 }
 
+/// UPD-14: result of verifying an offline update package (manifest + installer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfflinePackageCheck {
+    pub manifest: ReleaseManifest,
+    pub sha256: String,
+}
+
+/// UPD-14: verify a manually downloaded offline update package using the same
+/// rules as online updates: manifest parsing, channel / downgrade checks,
+/// size match, SHA-256 and Ed25519 signature validation.
+pub fn verify_offline_update_package(
+    manifest_text: &str,
+    package_bytes: &[u8],
+    current_version: &str,
+    channel: &str,
+    public_key_b64: &str,
+) -> Result<OfflinePackageCheck, UpdateError> {
+    let manifest = parse_manifest(manifest_text)?;
+    let manifest = match evaluate_manifest(manifest.clone(), current_version, channel, "")? {
+        CheckResult::Available { manifest }
+        | CheckResult::Skipped { manifest } => manifest,
+        CheckResult::UpToDate { .. } => manifest,
+    };
+    if manifest.size > 0 && manifest.size != package_bytes.len() as u64 {
+        return Err(UpdateError::InvalidManifest(format!(
+            "离线更新包大小不匹配（清单声明 {} 字节，实际 {} 字节）",
+            manifest.size,
+            package_bytes.len()
+        )));
+    }
+    let actual = verify_sha256_hex(package_bytes, &manifest.sha256)?;
+    verify_ed25519(public_key_b64, package_bytes, &manifest.signature)?;
+    Ok(OfflinePackageCheck {
+        manifest,
+        sha256: actual,
+    })
+}
+
 /// Result of a verified download (UPD-05 / UPD-06 / UPD-07).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadedUpdate {
@@ -916,6 +954,118 @@ mod tests {
             )
             .unwrap_err(),
             UpdateError::Config(_)
+        ));
+    }
+
+    #[test]
+    fn offline_update_package_enforces_checksum_signature_and_version() {
+        use base64::Engine as _;
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let keypair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_b64 = base64::engine::general_purpose::STANDARD
+            .encode(keypair.public_key().as_ref());
+        let payload = b"OFFLINE-UPDATE-PACKAGE-BYTES";
+        let sha = sha256_hex(payload);
+        let sig_b64 = base64::engine::general_purpose::STANDARD
+            .encode(keypair.sign(payload).as_ref());
+        let manifest_text = serde_json::json!({
+            "schema": 1,
+            "channel": "stable",
+            "version": "0.9.0",
+            "release_date": "2026-12-30",
+            "security": false,
+            "notes": "offline package",
+            "url": "https://updates.example/Apilogue-0.9.0.zip",
+            "size": payload.len(),
+            "sha256": sha,
+            "signature": sig_b64,
+        })
+        .to_string();
+
+        let check = verify_offline_update_package(
+            &manifest_text,
+            payload,
+            "0.6.2",
+            "stable",
+            &public_b64,
+        )
+        .unwrap();
+        assert_eq!(check.manifest.version, "0.9.0");
+        assert_eq!(check.sha256, sha);
+        // Same version re-install and skipped-manifest interplay are accepted.
+        assert!(verify_offline_update_package(
+            &manifest_text,
+            payload,
+            "0.9.0",
+            "stable",
+            &public_b64
+        )
+        .is_ok());
+
+        // Tampered bytes -> checksum mismatch.
+        let mut tampered = payload.to_vec();
+        tampered[0] ^= 0xff;
+        assert!(matches!(
+            verify_offline_update_package(
+                &manifest_text,
+                &tampered,
+                "0.6.2",
+                "stable",
+                &public_b64
+            ),
+            Err(UpdateError::ChecksumMismatch { .. })
+        ));
+        // Wrong size -> manifest size mismatch before hashing.
+        assert!(matches!(
+            verify_offline_update_package(
+                &manifest_text,
+                &payload[..5],
+                "0.6.2",
+                "stable",
+                &public_b64
+            ),
+            Err(UpdateError::InvalidManifest(_))
+        ));
+        // Wrong public key -> signature invalid (checksum still passes).
+        let other_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let other = Ed25519KeyPair::from_pkcs8(other_pkcs8.as_ref()).unwrap();
+        let other_pub = base64::engine::general_purpose::STANDARD
+            .encode(other.public_key().as_ref());
+        assert!(matches!(
+            verify_offline_update_package(
+                &manifest_text,
+                payload,
+                "0.6.2",
+                "stable",
+                &other_pub
+            ),
+            Err(UpdateError::SignatureInvalid(_))
+        ));
+        // Downgrade rejected.
+        assert!(matches!(
+            verify_offline_update_package(
+                &manifest_text,
+                payload,
+                "1.0.0",
+                "stable",
+                &public_b64
+            ),
+            Err(UpdateError::Downgrade { .. })
+        ));
+        // Channel mismatch rejected.
+        assert!(matches!(
+            verify_offline_update_package(
+                &manifest_text,
+                payload,
+                "0.6.2",
+                "beta",
+                &public_b64
+            ),
+            Err(UpdateError::InvalidManifest(_))
         ));
     }
 }

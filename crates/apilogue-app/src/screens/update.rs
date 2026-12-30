@@ -196,6 +196,13 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 ),
         )
         .child(
+            button(&t, BtnKind::Secondary, Some(Ic::Upload), "导入离线更新包", 28., false)
+                .id("update-import-offline")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.import_offline_update_package(window, cx);
+                })),
+        )
+        .child(
             icon_btn(Ic::Close, t.text_muted, 13., 28., t.panel_2)
                 .id("update-close")
                 .on_click(cx.listener(close)),
