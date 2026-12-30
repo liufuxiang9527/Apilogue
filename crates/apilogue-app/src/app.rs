@@ -24188,6 +24188,10 @@ impl ApilogueApp {
         } else {
             None
         };
+        let proxy = net
+            .proxy
+            .clone()
+            .or_else(|| (!net.direct).then(|| environment_socks_proxy(&url)).flatten());
         let options = WsConnectOptions {
             url: url.clone(),
             headers,
@@ -24198,7 +24202,7 @@ impl ApilogueApp {
             ca_cert_path: net.ca_cert_path,
             client_cert_path,
             client_cert_password,
-            proxy: net.proxy,
+            proxy,
             direct: net.direct,
             ping_interval_ms: ping_ms,
             auto_reconnect: self.ws_auto_reconnect,
@@ -24648,6 +24652,10 @@ impl ApilogueApp {
         } else {
             None
         };
+        let proxy = net
+            .proxy
+            .clone()
+            .or_else(|| (!net.direct).then(|| environment_socks_proxy(&url)).flatten());
         let options = SseConnectOptions {
             url: url.clone(),
             headers,
@@ -24658,7 +24666,7 @@ impl ApilogueApp {
             ca_cert_path: net.ca_cert_path,
             client_cert_path,
             client_cert_password,
-            proxy: net.proxy,
+            proxy,
             direct: net.direct,
             ..Default::default()
         };
@@ -37691,6 +37699,49 @@ pub fn network_proxy_bypass(network: &NetworkSettingsData) -> Option<String> {
         None
     } else {
         Some(bypass.to_string())
+    }
+}
+
+/// SEC-02: pick a SOCKS5 proxy from environment variables for WebSocket / SSE
+/// connections when no explicit custom proxy or PAC proxy is configured.
+/// Only `socks5://` / `socks5h://` values are used (HTTP proxies are handled by
+/// `update_net_config` / reqwest); `NO_PROXY` is honored via the shared matcher.
+fn environment_socks_proxy(url: &str) -> Option<String> {
+    if apilogue_http::url_bypasses_proxy(url, None) {
+        return None;
+    }
+    fn first_socks(names: &[&str]) -> Option<String> {
+        for name in names {
+            let Ok(value) = std::env::var(name) else {
+                continue;
+            };
+            let value = value.trim();
+            let lower = value.to_ascii_lowercase();
+            if lower.starts_with("socks5://") || lower.starts_with("socks5h://") {
+                return Some(value.to_string());
+            }
+        }
+        None
+    }
+    let https = url.to_ascii_lowercase().starts_with("https://");
+    if https {
+        first_socks(&[
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ])
+    } else {
+        first_socks(&[
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+        ])
     }
 }
 

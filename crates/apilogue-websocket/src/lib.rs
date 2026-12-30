@@ -363,11 +363,16 @@ fn open_proxy_tunnel(
 ) -> Result<TcpStream, WsError> {
     let proxy_url = Url::parse(proxy_raw)
         .map_err(|e| WsError::Proxy(format!("代理地址 `{proxy_raw}` 无效：{e}")))?;
-    if !matches!(proxy_url.scheme(), "http" | "https") {
-        return Err(WsError::Proxy(format!(
-            "仅支持 http:// 代理（收到 `{}`）",
-            proxy_raw
-        )));
+    match proxy_url.scheme() {
+        "http" | "https" => {}
+        "socks5" | "socks5h" => {
+            return open_socks5_tunnel(&proxy_url, target_host, target_port, timeout);
+        }
+        other => {
+            return Err(WsError::Proxy(format!(
+                "仅支持 http:// / https:// / socks5:// 代理（收到 `{other}://`）"
+            )));
+        }
     }
     let proxy_host = proxy_url
         .host_str()
@@ -415,6 +420,175 @@ fn open_proxy_tunnel(
             "代理 CONNECT 返回 HTTP {status}：{detail}"
         )));
     }
+    let _ = stream.set_read_timeout(None);
+    Ok(stream)
+}
+
+fn percent_decode_proxy_part(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// RFC 1928 SOCKS5 CONNECT tunnel (no-auth or username/password auth).
+fn open_socks5_tunnel(
+    proxy_url: &Url,
+    target_host: &str,
+    target_port: u16,
+    timeout: Duration,
+) -> Result<TcpStream, WsError> {
+    let proxy_host = proxy_url
+        .host_str()
+        .ok_or_else(|| WsError::Proxy("SOCKS5 代理缺少主机".into()))?;
+    let proxy_port = proxy_url.port().unwrap_or(1080);
+    let mut stream = connect_tcp(proxy_host, proxy_port, timeout)?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let username = percent_decode_proxy_part(proxy_url.username());
+    let password = percent_decode_proxy_part(proxy_url.password().unwrap_or(""));
+    let has_auth = !username.is_empty() || !password.is_empty();
+    let mut greeting = vec![0x05u8];
+    if has_auth {
+        greeting.extend_from_slice(&[0x02, 0x00, 0x02]);
+    } else {
+        greeting.extend_from_slice(&[0x01, 0x00]);
+    }
+    stream
+        .write_all(&greeting)
+        .map_err(|e| WsError::Proxy(format!("发送 SOCKS5 握手失败：{e}")))?;
+    stream.flush().ok();
+    let mut reply = [0u8; 2];
+    stream
+        .read_exact(&mut reply)
+        .map_err(|e| WsError::Proxy(format!("读取 SOCKS5 握手响应失败：{e}")))?;
+    if reply[0] != 0x05 {
+        return Err(WsError::Proxy(format!(
+            "SOCKS5 代理版本不匹配（收到 0x{:02x}）",
+            reply[0]
+        )));
+    }
+    match reply[1] {
+        0x00 => {}
+        0x02 => {
+            if username.len() > 255 || password.len() > 255 {
+                return Err(WsError::Proxy("SOCKS5 用户名或密码过长".into()));
+            }
+            let mut auth = vec![0x01u8, username.len() as u8];
+            auth.extend_from_slice(username.as_bytes());
+            auth.push(password.len() as u8);
+            auth.extend_from_slice(password.as_bytes());
+            stream
+                .write_all(&auth)
+                .map_err(|e| WsError::Proxy(format!("发送 SOCKS5 认证失败：{e}")))?;
+            let mut auth_reply = [0u8; 2];
+            stream
+                .read_exact(&mut auth_reply)
+                .map_err(|e| WsError::Proxy(format!("读取 SOCKS5 认证响应失败：{e}")))?;
+            if auth_reply[1] != 0x00 {
+                return Err(WsError::Proxy(
+                    "SOCKS5 代理用户名 / 密码认证失败".into(),
+                ));
+            }
+        }
+        0xff => {
+            return Err(WsError::Proxy(
+                "SOCKS5 代理不接受任何提供的认证方式".into(),
+            ));
+        }
+        other => {
+            return Err(WsError::Proxy(format!(
+                "SOCKS5 代理选择了不支持的认证方式 0x{other:02x}"
+            )));
+        }
+    }
+    let mut request = vec![0x05u8, 0x01, 0x00];
+    if let Ok(ip) = target_host.parse::<std::net::IpAddr>() {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                request.push(0x01);
+                request.extend_from_slice(&v4.octets());
+            }
+            std::net::IpAddr::V6(v6) => {
+                request.push(0x04);
+                request.extend_from_slice(&v6.octets());
+            }
+        }
+    } else {
+        let host_bytes = target_host.as_bytes();
+        if host_bytes.is_empty() || host_bytes.len() > 255 {
+            return Err(WsError::Proxy("SOCKS5 目标主机名长度无效".into()));
+        }
+        request.push(0x03);
+        request.push(host_bytes.len() as u8);
+        request.extend_from_slice(host_bytes);
+    }
+    request.extend_from_slice(&target_port.to_be_bytes());
+    stream
+        .write_all(&request)
+        .map_err(|e| WsError::Proxy(format!("发送 SOCKS5 CONNECT 请求失败：{e}")))?;
+    stream.flush().ok();
+    let mut head = [0u8; 4];
+    stream
+        .read_exact(&mut head)
+        .map_err(|e| WsError::Proxy(format!("读取 SOCKS5 CONNECT 响应失败：{e}")))?;
+    if head[0] != 0x05 {
+        return Err(WsError::Proxy("SOCKS5 CONNECT 响应版本无效".into()));
+    }
+    if head[1] != 0x00 {
+        let reason = match head[1] {
+            1 => "一般性失败",
+            2 => "代理规则不允许连接",
+            3 => "网络不可达",
+            4 => "主机不可达",
+            5 => "连接被拒绝",
+            6 => "TTL 过期",
+            7 => "不支持的命令",
+            8 => "不支持的地址类型",
+            _ => "未知错误",
+        };
+        return Err(WsError::Proxy(format!(
+            "SOCKS5 CONNECT 失败（0x{:02x}：{reason}）",
+            head[1]
+        )));
+    }
+    let addr_len = match head[3] {
+        0x01 => 4,
+        0x04 => 16,
+        0x03 => {
+            let mut len = [0u8; 1];
+            stream
+                .read_exact(&mut len)
+                .map_err(|e| WsError::Proxy(format!("读取 SOCKS5 绑定地址失败：{e}")))?;
+            len[0] as usize
+        }
+        other => {
+            return Err(WsError::Proxy(format!(
+                "SOCKS5 响应地址类型无效（0x{other:02x}）"
+            )));
+        }
+    };
+    let mut discard = vec![0u8; addr_len + 2];
+    stream
+        .read_exact(&mut discard)
+        .map_err(|e| WsError::Proxy(format!("读取 SOCKS5 绑定地址失败：{e}")))?;
     let _ = stream.set_read_timeout(None);
     Ok(stream)
 }
@@ -1254,5 +1428,118 @@ mod tests {
             "unexpected: {err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn socks5_proxy_with_auth_tunnels_websocket_connection() {
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let target_thread = thread::spawn(move || {
+            let (stream, _) = target.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut key = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                if let Some(value) = line.strip_prefix("Sec-WebSocket-Key: ") {
+                    key = value.trim().to_string();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let accept = accept_key(&key);
+            let mut out = stream;
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            out.write_all(response.as_bytes()).unwrap();
+            out.flush().unwrap();
+            write_server_frame(&mut out, true, 0x1, b"socks-ws");
+            thread::sleep(Duration::from_millis(200));
+        });
+
+        let socks = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socks_addr = socks.local_addr().unwrap();
+        let socks_thread = thread::spawn(move || {
+            let (mut client, _) = socks.accept().unwrap();
+            let mut greeting = [0u8; 4];
+            client.read_exact(&mut greeting).unwrap();
+            assert_eq!(greeting[0], 0x05);
+            assert_eq!(greeting[1], 2);
+            assert_eq!(greeting[2], 0x00);
+            assert_eq!(greeting[3], 0x02);
+            client.write_all(&[0x05, 0x02]).unwrap();
+            let mut auth_head = [0u8; 2];
+            client.read_exact(&mut auth_head).unwrap();
+            let mut user = vec![0u8; auth_head[1] as usize];
+            client.read_exact(&mut user).unwrap();
+            let mut pass_len = [0u8; 1];
+            client.read_exact(&mut pass_len).unwrap();
+            let mut pass = vec![0u8; pass_len[0] as usize];
+            client.read_exact(&mut pass).unwrap();
+            assert_eq!(user, b"alice");
+            assert_eq!(pass, b"p@ss");
+            client.write_all(&[0x01, 0x00]).unwrap();
+            let mut req = [0u8; 4];
+            client.read_exact(&mut req).unwrap();
+            assert_eq!(req, [0x05, 0x01, 0x00, 0x01]);
+            let mut addr = [0u8; 6];
+            client.read_exact(&mut addr).unwrap();
+            let port = u16::from_be_bytes([addr[4], addr[5]]);
+            assert_eq!(port, target_addr.port());
+            let upstream = TcpStream::connect(target_addr).unwrap();
+            client
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .unwrap();
+            let mut up_read = upstream.try_clone().unwrap();
+            let mut up_write = upstream;
+            let mut client_write = client.try_clone().unwrap();
+            let c2s = thread::spawn(move || {
+                let mut buf = [0u8; 1024];
+                loop {
+                    match client.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if up_write.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            let mut buf = [0u8; 1024];
+            loop {
+                match up_read.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if client_write.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = c2s.join();
+        });
+
+        let options = WsConnectOptions {
+            url: format!("ws://127.0.0.1:{}/via-socks", target_addr.port()),
+            proxy: Some(format!(
+                "socks5://alice:p%40ss@127.0.0.1:{}",
+                socks_addr.port()
+            )),
+            connect_timeout_ms: 3_000,
+            ..Default::default()
+        };
+        let mut ws = connect(&options).unwrap();
+        assert_eq!(
+            ws.read_message().unwrap(),
+            WsMessage::Text("socks-ws".into())
+        );
+        drop(ws);
+        target_thread.join().unwrap();
+        socks_thread.join().unwrap();
     }
 }
