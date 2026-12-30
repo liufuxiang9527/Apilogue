@@ -3,14 +3,15 @@
 use crate::app::{ApilogueApp, SettingsTab};
 use crate::icons::{icon, Ic};
 use crate::screens::settings_common::{page_head, settings_page};
-use crate::theme::{tokens, ThemeMode, Tokens};
+use crate::theme::{tokens, tokens_from_custom, ThemeMode, Tokens};
 use crate::ui::*;
 use gpui_kit::*;
 use crate::scale::px;
 
 pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
     let t = *t;
-    let mode = app.theme;
+    let current_name = app.current_theme_name();
+    let current_mode = app.current_theme_mode_label();
 
     let main = col()
         .flex_1()
@@ -34,11 +35,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                     .bg(t.panel)
                     .child(icon(Ic::Sun, t.text_muted, 12.))
                     .child(normal(
-                        format!(
-                            "当前：{} · {}",
-                            mode.name(),
-                            if mode.is_dark() { "深色" } else { "亮色" }
-                        ),
+                        format!("当前：{} · {}", current_name, current_mode),
                         11.5,
                         t.text_muted,
                     ))
@@ -64,9 +61,9 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                                 .gap(px(12.))
                                 .child(theme_card(app, &t, cx))
                                 .child(display_card(app, &t, cx))
-                                .child(live_preview_card(app, &t, mode)),
+                                .child(live_preview_card(app, &t)),
                         )
-                        .child(right_column(&t)),
+                        .child(right_column(app, &t)),
                 ),
         );
 
@@ -173,8 +170,7 @@ fn mini(p: &Tokens) -> AnyElement {
         .into_any_element()
 }
 
-fn preview_theme(t: &Tokens, mode: ThemeMode) -> AnyElement {
-    let p = tokens(mode);
+fn preview_tokens(t: &Tokens, p: &Tokens) -> AnyElement {
     div()
         .w_full()
         .h(px(138.))
@@ -182,8 +178,12 @@ fn preview_theme(t: &Tokens, mode: ThemeMode) -> AnyElement {
         .overflow_hidden()
         .border_1()
         .border_color(t.line)
-        .child(mini(&p))
+        .child(mini(p))
         .into_any_element()
+}
+
+fn preview_theme(t: &Tokens, mode: ThemeMode) -> AnyElement {
+    preview_tokens(t, &tokens(mode))
 }
 
 fn preview_auto(t: &Tokens) -> AnyElement {
@@ -292,10 +292,11 @@ fn theme_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
     let t = *t;
     let active_theme = app.theme;
     let follow = app.follow_system_theme;
+    let active_custom_present = !follow && app.current_custom_theme().is_some();
 
     let mut cards = row().flex_wrap().items_stretch().gap(px(10.));
     for mode in ThemeMode::ALL {
-        let active = !follow && active_theme == mode;
+        let active = !follow && !active_custom_present && active_theme == mode;
         let id = match mode {
             ThemeMode::Dark => "theme-dark",
             ThemeMode::Light => "theme-light",
@@ -328,7 +329,149 @@ fn theme_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
         .child(tmeta(&t, "跟随系统", &auto_sub, auto_active));
     cards = cards.child(auto_card);
 
-    card(&t)
+    // THM-12: imported custom themes with per-card export / delete.
+    let mut custom_cards = row().flex_wrap().items_stretch().gap(px(10.));
+    for data in &app.custom_themes {
+        let active = !follow
+            && app.active_custom_theme.as_deref() == Some(data.id.as_str())
+            && app.current_custom_theme().is_some();
+        let preview = tokens_from_custom(data).unwrap_or_else(|| tokens(ThemeMode::Dark));
+        let sub = if data.mode.eq_ignore_ascii_case("light") {
+            "自定义 · 亮色"
+        } else {
+            "自定义 · 深色"
+        };
+        let activate_id = data.id.clone();
+        let body = tcard_base(&t, active)
+            .id(SharedString::from(format!("theme-custom-{}", data.id)))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.activate_custom_theme(&activate_id, cx)
+            }))
+            .child(preview_tokens(&t, &preview))
+            .child(tmeta(&t, &data.name_zh, sub, active));
+        let export_arg = data.id.clone();
+        let delete_arg = data.id.clone();
+        let actions = row()
+            .gap(px(6.))
+            .child(
+                button(&t, BtnKind::Secondary, Some(Ic::Download), "导出", 26., false)
+                    .id(SharedString::from(format!("theme-custom-export-{}", data.id)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.export_theme_file(&export_arg, window, cx)
+                    })),
+            )
+            .child(
+                button(&t, BtnKind::DangerSoft, Some(Ic::Trash), "删除", 26., false)
+                    .id(SharedString::from(format!("theme-custom-delete-{}", data.id)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.delete_custom_theme(&delete_arg, cx)
+                    })),
+            );
+        custom_cards = custom_cards.child(
+            col()
+                .flex_none()
+                .w(px(204.))
+                .gap(px(6.))
+                .child(body)
+                .child(actions),
+        );
+    }
+
+    let mut custom_section = col()
+        .px(px(16.))
+        .pt(px(12.))
+        .gap(px(8.))
+        .child(
+            row()
+                .gap(px(6.))
+                .child(icon(Ic::Layers, t.text_faint, 12.))
+                .child(semibold(
+                    format!("自定义主题（{}）", app.custom_themes.len()),
+                    11.5,
+                    t.text_2,
+                ))
+                .child(normal(
+                    "仅保存在本机 · 不随数据包 / WebDAV 同步",
+                    10.5,
+                    t.text_faint,
+                )),
+        );
+    if app.custom_themes.is_empty() {
+        custom_section = custom_section.child(normal(
+            "尚未导入自定义主题；点击上方「导入主题」选择 .apilogue-theme.json 文件，导入后可随时删除恢复默认。",
+            10.5,
+            t.text_faint,
+        ));
+    } else {
+        custom_section = custom_section.child(custom_cards);
+    }
+
+    let feedback = app.theme_feedback.as_ref().map(|(ok, message)| {
+        let (ic, color, bg) = if *ok {
+            (Ic::Check, t.ok_text, t.ok_soft)
+        } else {
+            (Ic::Alert, t.danger_text, t.danger_soft)
+        };
+        row()
+            .items_start()
+            .gap(px(7.))
+            .mx(px(16.))
+            .mt(px(10.))
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(8.))
+            .bg(bg)
+            .child(icon(ic, color, 13.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(paragraph(message.clone(), 11., color)),
+            )
+            .into_any_element()
+    });
+
+    let toolbar = row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .px(px(16.))
+        .pt(px(10.))
+        .child(
+            row()
+                .gap(px(6.))
+                .child(
+                    button(&t, BtnKind::Secondary, Some(Ic::Upload), "导入主题", 28., false)
+                        .id("theme-import-open")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_theme_import(window, cx)
+                        })),
+                )
+                .child(
+                    button(
+                        &t,
+                        BtnKind::Secondary,
+                        Some(Ic::Download),
+                        "导出当前主题",
+                        28.,
+                        false,
+                    )
+                    .id("theme-export-current")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.export_current_theme(window, cx)
+                    })),
+                ),
+        )
+        .child(
+            div().flex_1().min_w(px(0.)).child(paragraph(
+                "主题文件 .apilogue-theme.json · schema v1 · SHA-256 校验；同名自定义主题覆盖前会先提示",
+                10.5,
+                t.text_faint,
+            )),
+        );
+
+    let mut theme_card_el = card(&t)
         .child(
             row()
                 .justify_between()
@@ -341,16 +484,26 @@ fn theme_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                         .child(bold("主题", 12.5, t.text)),
                 )
                 .child(normal(
-                    format!("内置 {} 套 + 跟随系统 · 点击即时生效", ThemeMode::ALL.len()),
+                    format!(
+                        "内置 {} 套 + 跟随系统 + 自定义 {} 套 · 点击即时生效",
+                        ThemeMode::ALL.len(),
+                        app.custom_themes.len()
+                    ),
                     11.,
                     t.text_faint,
                 )),
         )
+        .child(toolbar)
         .child(
             cards
                 .px(px(16.))
                 .pt(px(12.)),
         )
+        .child(custom_section);
+    if let Some(feedback) = feedback {
+        theme_card_el = theme_card_el.child(feedback);
+    }
+    theme_card_el
         .child(
             row()
                 .items_start()
@@ -361,7 +514,7 @@ fn theme_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 .child(icon(Ic::Info, t.text_faint, 13.))
                 .child(
                     div().flex_1().min_w(px(0.)).child(paragraph(
-                        "主题由语义 Token 驱动：新增主题只需添加 themes/<id>.json 资源文件，无需修改业务代码；跟随系统会监听系统深浅色变化并实时切换。",
+                        "主题由语义 Token 驱动：新增内置主题只需添加 themes/<id>.json 资源文件；THM-12 自定义主题可从主题文件导入 / 导出，带 schema 版本与 SHA-256 校验，仅保存在本机。跟随系统会监听系统深浅色变化并实时切换。",
                         11.5,
                         t.text_muted,
                     )),
@@ -613,7 +766,7 @@ fn display_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
 
 /* ----------------------------- live preview ----------------------------- */
 
-fn live_preview_card(app: &ApilogueApp, t: &Tokens, mode: ThemeMode) -> AnyElement {
+fn live_preview_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
     let t = *t;
     let code_size = app.code_font_size as f32;
 
@@ -712,8 +865,8 @@ fn live_preview_card(app: &ApilogueApp, t: &Tokens, mode: ThemeMode) -> AnyEleme
                 .child(normal(
                     format!(
                         "当前主题 · {}（{}）",
-                        mode.name(),
-                        if mode.is_dark() { "深色" } else { "亮色" }
+                        app.current_theme_name(),
+                        app.current_theme_mode_label()
                     ),
                     11.,
                     t.text_faint,
@@ -734,7 +887,23 @@ fn live_preview_card(app: &ApilogueApp, t: &Tokens, mode: ThemeMode) -> AnyEleme
 
 /* ----------------------------- right column ----------------------------- */
 
-fn swatch(t: &Tokens, label: &'static str, hex: &'static str, color: Rgba) -> AnyElement {
+fn swatch(t: &Tokens, label: &'static str, color: Rgba) -> AnyElement {
+    let hex = if color.a >= 1.0 {
+        format!(
+            "#{:02X}{:02X}{:02X}",
+            ((color.r * 255.0).round() as u8),
+            ((color.g * 255.0).round() as u8),
+            ((color.b * 255.0).round() as u8)
+        )
+    } else {
+        format!(
+            "#{:02X}{:02X}{:02X}{:02X}",
+            ((color.r * 255.0).round() as u8),
+            ((color.g * 255.0).round() as u8),
+            ((color.b * 255.0).round() as u8),
+            ((color.a * 255.0).round() as u8)
+        )
+    };
     row()
         .flex_1()
         .min_w(px(0.))
@@ -754,32 +923,19 @@ fn swatch(t: &Tokens, label: &'static str, hex: &'static str, color: Rgba) -> An
         .into_any_element()
 }
 
-fn right_column(t: &Tokens) -> AnyElement {
+fn right_column(app: &ApilogueApp, t: &Tokens) -> AnyElement {
     let t = *t;
 
-    let swatches: [(&'static str, &'static str, Rgba); 8] = if t.is_dark {
-        [
-            ("背景", "#0B1322", t.bg),
-            ("面板", "#111C30", t.panel),
-            ("文本", "#E8EFF9", t.text),
-            ("次文本", "#8BA0BC", t.text_muted),
-            ("主色", "#34D399", t.accent),
-            ("POST", "#FBBF24", t.m_post),
-            ("危险", "#F87171", t.danger),
-            ("语法 Key", "#93C5FD", t.syn_key),
-        ]
-    } else {
-        [
-            ("背景", "#F4F6FA", t.bg),
-            ("面板", "#FFFFFF", t.panel),
-            ("文本", "#0F172A", t.text),
-            ("次文本", "#5B6B82", t.text_muted),
-            ("主色", "#059669", t.accent),
-            ("POST", "#B45309", t.m_post),
-            ("危险", "#DC2626", t.danger),
-            ("语法 Key", "#1D4ED8", t.syn_key),
-        ]
-    };
+    let swatches: [(&'static str, Rgba); 8] = [
+        ("背景", t.bg),
+        ("面板", t.panel),
+        ("文本", t.text),
+        ("次文本", t.text_muted),
+        ("主色", t.accent),
+        ("POST", t.m_post),
+        ("危险", t.danger),
+        ("语法 Key", t.syn_key),
+    ];
 
     let token_card = card(&t)
         .child(
@@ -794,7 +950,7 @@ fn right_column(t: &Tokens) -> AnyElement {
                         .child(bold("当前主题 Token", 12.5, t.text)),
                 )
                 .child(normal(
-                    format!("{} · 只读", if t.is_dark { "深邃午夜" } else { "晨光白" }),
+                    format!("{} · 只读", app.current_theme_name()),
                     11.,
                     t.text_faint,
                 )),
@@ -807,26 +963,26 @@ fn right_column(t: &Tokens) -> AnyElement {
                 .child(
                     row()
                         .gap(px(6.))
-                        .child(swatch(&t, swatches[0].0, swatches[0].1, swatches[0].2))
-                        .child(swatch(&t, swatches[1].0, swatches[1].1, swatches[1].2)),
+                        .child(swatch(&t, swatches[0].0, swatches[0].1))
+                        .child(swatch(&t, swatches[1].0, swatches[1].1)),
                 )
                 .child(
                     row()
                         .gap(px(6.))
-                        .child(swatch(&t, swatches[2].0, swatches[2].1, swatches[2].2))
-                        .child(swatch(&t, swatches[3].0, swatches[3].1, swatches[3].2)),
+                        .child(swatch(&t, swatches[2].0, swatches[2].1))
+                        .child(swatch(&t, swatches[3].0, swatches[3].1)),
                 )
                 .child(
                     row()
                         .gap(px(6.))
-                        .child(swatch(&t, swatches[4].0, swatches[4].1, swatches[4].2))
-                        .child(swatch(&t, swatches[5].0, swatches[5].1, swatches[5].2)),
+                        .child(swatch(&t, swatches[4].0, swatches[4].1))
+                        .child(swatch(&t, swatches[5].0, swatches[5].1)),
                 )
                 .child(
                     row()
                         .gap(px(6.))
-                        .child(swatch(&t, swatches[6].0, swatches[6].1, swatches[6].2))
-                        .child(swatch(&t, swatches[7].0, swatches[7].1, swatches[7].2)),
+                        .child(swatch(&t, swatches[6].0, swatches[6].1))
+                        .child(swatch(&t, swatches[7].0, swatches[7].1)),
                 ),
         )
         .child(
@@ -952,9 +1108,9 @@ fn right_column(t: &Tokens) -> AnyElement {
         ))
         .child(plan_row(
             [t.panel, t.panel_2, t.panel_3],
-            "自定义主题导入",
-            "P3",
-            false,
+            "自定义主题导入 / 导出",
+            "已支持",
+            true,
         ))
         .child(div().h(px(12.)))
         .into_any_element();

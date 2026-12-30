@@ -966,16 +966,33 @@ pub struct SyncAuditEntry {
     pub files: Vec<SyncAuditFileOp>,
 }
 
+/// THM-12: one user-imported custom theme stored locally in `state.json`.
+/// Tokens / syntax maps keep the original hex strings so the theme can be
+/// re-exported verbatim; validation lives in `apilogue-app`'s theme module.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CustomThemeData {
+    pub id: String,
+    pub name_zh: String,
+    pub name_en: String,
+    /// `"dark"` or `"light"`.
+    pub mode: String,
+    pub tokens: std::collections::BTreeMap<String, String>,
+    pub syntax: std::collections::BTreeMap<String, String>,
+}
+
 /// Everything persisted between launches. All fields use `#[serde(default)]`
 /// so older files stay readable when new fields are added (DATA-02).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppStateData {
     pub schema_version: u32,
-    /// Theme id, e.g. `midnight` / `daylight`.
+    /// Theme id, e.g. `midnight` / `daylight` or an imported custom theme id.
     pub theme: String,
     /// THM-07: follow the operating system light / dark appearance.
     pub follow_system_theme: bool,
+    /// THM-12: user-imported custom themes (local only, never synced).
+    pub custom_themes: Vec<CustomThemeData>,
     pub method: String,
     pub url: String,
     pub headers_text: String,
@@ -1089,6 +1106,7 @@ impl Default for AppStateData {
             schema_version: STATE_SCHEMA_VERSION,
             theme: "midnight".into(),
             follow_system_theme: false,
+            custom_themes: Vec::new(),
             method: "POST".into(),
             url: String::new(),
             headers_text: String::new(),
@@ -3647,5 +3665,31 @@ mod tests {
         let json = serde_json::to_string(&custom).unwrap();
         let parsed: WebDavData = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, custom);
+    }
+
+    #[test]
+    fn custom_themes_default_empty_and_roundtrip_locally() {
+        let dir = temp_dir("custom-themes");
+        let mut state = sample_state();
+        assert!(state.custom_themes.is_empty());
+        state.theme = "ocean".into();
+        state.custom_themes.push(CustomThemeData {
+            id: "ocean".into(),
+            name_zh: "海风".into(),
+            name_en: "Ocean Breeze".into(),
+            mode: "dark".into(),
+            tokens: std::collections::BTreeMap::from([("bg".into(), "#001122".into())]),
+            syntax: std::collections::BTreeMap::from([("key".into(), "#AABBCC".into())]),
+        });
+        save_state(&dir, &state).expect("save state");
+        let loaded = load_state(&dir).expect("load state");
+        assert_eq!(loaded.theme, "ocean");
+        assert_eq!(loaded.custom_themes, state.custom_themes);
+
+        // Older state files without `custom_themes` keep working (serde default).
+        let legacy: AppStateData = serde_json::from_str(r#"{"theme":"warm"}"#).unwrap();
+        assert!(legacy.custom_themes.is_empty());
+        assert_eq!(legacy.theme, "warm");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

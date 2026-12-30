@@ -7523,7 +7523,7 @@ fn response_search_lines(app: &ApilogueApp) -> Option<Vec<CodeLine>> {
         BodyMode::Raw => false,
         _ => return None,
     };
-    let t = crate::theme::tokens(app.theme);
+    let t = app.t();
     let (lines, _) = build_body_lines_full(&data.body_text, &t, data.body_bytes_len, pretty);
     Some(lines)
 }

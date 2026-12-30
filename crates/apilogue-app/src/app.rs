@@ -4,7 +4,7 @@ use crate::fonts::MonoFont;
 use crate::icons::{icon, Ic};
 use crate::launch::LaunchRequest;
 use crate::screens;
-use crate::theme::{tokens, ThemeMode, Tokens};
+use crate::theme::{tokens, ThemeFile, ThemeMode, Tokens};
 use crate::ui::*;
 use apilogue_core::{
     build_url_with_query, detect_pasted_request, export_postman_collection,
@@ -1167,6 +1167,10 @@ pub enum ConfirmAction {
     CleanUnusedVariables,
     PermanentlyDeleteTrash(String),
     EmptyTrash,
+    /// THM-12: overwrite an existing custom theme after import validation.
+    OverwriteCustomTheme,
+    /// THM-12: delete an imported custom theme (THM-12).
+    DeleteCustomTheme(String),
 }
 
 /// State of the destructive-action confirmation modal (UX-11).
@@ -1962,6 +1966,14 @@ pub struct VariableCompletionState {
 pub struct ApilogueApp {
     pub view: View,
     pub theme: ThemeMode,
+    /// THM-12: currently active imported custom theme id (overrides `theme`).
+    pub active_custom_theme: Option<String>,
+    /// THM-12: user-imported custom themes persisted locally in `state.json`.
+    pub custom_themes: Vec<apilogue_storage::CustomThemeData>,
+    /// THM-12: last custom theme import / export / delete feedback message.
+    pub theme_feedback: Option<(bool, String)>,
+    /// THM-12: validated theme file awaiting overwrite confirmation.
+    pub pending_theme_import: Option<ThemeFile>,
     /// THM-07: when true the effective theme follows the OS light / dark mode.
     pub follow_system_theme: bool,
     pub show_update: bool,
@@ -2761,18 +2773,29 @@ impl ApilogueApp {
         );
 
         let system_theme = system_theme_from_window(window);
-        let (theme, follow_system_theme) = match std::env::var("APILOGUE_THEME") {
-            Ok(v) if v.eq_ignore_ascii_case("light") => (ThemeMode::Light, false),
-            Ok(v) if v.eq_ignore_ascii_case("system") => (system_theme, true),
-            Ok(_) => (ThemeMode::Dark, false),
-            Err(_) => {
-                if saved.follow_system_theme {
-                    (system_theme, true)
-                } else {
-                    (ThemeMode::from_id(&saved.theme), false)
+        let custom_themes = saved.custom_themes.clone();
+        let (theme, follow_system_theme, active_custom_theme) =
+            match std::env::var("APILOGUE_THEME") {
+                Ok(v) if v.eq_ignore_ascii_case("light") => (ThemeMode::Light, false, None),
+                Ok(v) if v.eq_ignore_ascii_case("system") => (system_theme, true, None),
+                Ok(_) => (ThemeMode::Dark, false, None),
+                Err(_) => {
+                    if saved.follow_system_theme {
+                        (system_theme, true, None)
+                    } else if let Some(custom) = custom_themes.iter().find(|t| {
+                        t.id == saved.theme && crate::theme::tokens_from_custom(t).is_some()
+                    }) {
+                        let fallback = if custom.mode.eq_ignore_ascii_case("light") {
+                            ThemeMode::Light
+                        } else {
+                            ThemeMode::Dark
+                        };
+                        (fallback, false, Some(custom.id.clone()))
+                    } else {
+                        (ThemeMode::from_id(&saved.theme), false, None)
+                    }
                 }
-            }
-        };
+            };
         let method = match &initial_request {
             Some(req) => Method::from_name(&req.method).unwrap_or(Method::Post),
             None => Method::from_name(&saved.method).unwrap_or(Method::Post),
@@ -4179,6 +4202,10 @@ impl ApilogueApp {
         let mut app = Self {
             view,
             theme,
+            active_custom_theme,
+            custom_themes,
+            theme_feedback: None,
+            pending_theme_import: None,
             follow_system_theme,
             show_update: start == "update",
             show_onboarding: !onboarding_completed
@@ -4741,7 +4768,7 @@ impl ApilogueApp {
                 self.send_request(window, cx);
             }
             MenuCommand::ToggleTheme => {
-                let next = if self.theme.is_dark() {
+                let next = if self.current_theme_is_dark() {
                     ThemeMode::Light
                 } else {
                     ThemeMode::Dark
@@ -10130,6 +10157,7 @@ impl ApilogueApp {
                 let globals_empty = state.globals.is_empty();
                 self.history = state.history.clone();
                 self.theme = ThemeMode::from_id(&state.theme);
+                self.active_custom_theme = None;
                 self.follow_system_theme = false;
                 let webdav = state.webdav.clone();
                 self.webdav_url_input
@@ -10321,7 +10349,7 @@ impl ApilogueApp {
             SearchAction::OpenEnvironmentPage => self.go(View::Main(MainScreen::Environment), cx),
             SearchAction::OpenWebdav => self.go(View::Settings(SettingsTab::WebDav), cx),
             SearchAction::ToggleTheme => {
-                let mode = if self.theme.is_dark() {
+                let mode = if self.current_theme_is_dark() {
                     ThemeMode::Light
                 } else {
                     ThemeMode::Dark
@@ -16479,8 +16507,9 @@ impl ApilogueApp {
         }
         AppStateData {
             schema_version: apilogue_storage::STATE_SCHEMA_VERSION,
-            theme: self.theme.id().to_string(),
+            theme: self.current_theme_id(),
             follow_system_theme: self.follow_system_theme,
+            custom_themes: self.custom_themes.clone(),
             method: self.method.as_str().to_string(),
             url: self.url_input.read(cx).value().to_string(),
             headers_text: self.headers_input.read(cx).value().to_string(),
@@ -17930,7 +17959,10 @@ impl ApilogueApp {
     }
 
     pub fn close_confirm(&mut self, cx: &mut Context<Self>) {
-        if self.confirm_dialog.take().is_some() {
+        if let Some(dialog) = self.confirm_dialog.take() {
+            if matches!(dialog.action, ConfirmAction::OverwriteCustomTheme) {
+                self.pending_theme_import = None;
+            }
             cx.notify();
         }
     }
@@ -17989,6 +18021,8 @@ impl ApilogueApp {
             ConfirmAction::CleanUnusedVariables => "已清理未使用变量",
             ConfirmAction::PermanentlyDeleteTrash(_) => "已永久删除回收站条目",
             ConfirmAction::EmptyTrash => "已清空回收站",
+            ConfirmAction::OverwriteCustomTheme => "已覆盖导入自定义主题",
+            ConfirmAction::DeleteCustomTheme(_) => "已删除自定义主题",
         };
         match dialog.action {
             ConfirmAction::DeleteCollection(id) => {
@@ -18010,6 +18044,8 @@ impl ApilogueApp {
                 self.permanently_delete_trash_entry_now(&id, cx)
             }
             ConfirmAction::EmptyTrash => self.empty_trash_now(cx),
+            ConfirmAction::OverwriteCustomTheme => self.confirm_theme_overwrite(cx),
+            ConfirmAction::DeleteCustomTheme(id) => self.delete_custom_theme_now(&id, cx),
         }
         self.push_toast(ToastTone::Success, toast_message, cx);
         cx.notify();
@@ -18971,7 +19007,7 @@ impl ApilogueApp {
     }
 
     pub fn t(&self) -> Tokens {
-        tokens(self.theme)
+        self.current_tokens()
     }
 
     pub fn go(&mut self, view: View, cx: &mut Context<Self>) {
@@ -19043,9 +19079,57 @@ impl ApilogueApp {
         self.open_curl_import(window, cx);
     }
 
+    /// THM-12: currently active imported custom theme (validated on read).
+    pub fn current_custom_theme(&self) -> Option<&apilogue_storage::CustomThemeData> {
+        let id = self.active_custom_theme.as_deref()?;
+        self.custom_themes
+            .iter()
+            .find(|t| t.id == id && crate::theme::tokens_from_custom(t).is_some())
+    }
+
+    /// THM-12: effective tokens for the active built-in or custom theme.
+    pub fn current_tokens(&self) -> Tokens {
+        if let Some(data) = self.current_custom_theme() {
+            if let Some(tokens) = crate::theme::tokens_from_custom(data) {
+                return tokens;
+            }
+        }
+        tokens(self.theme)
+    }
+
+    pub fn current_theme_is_dark(&self) -> bool {
+        self.current_tokens().is_dark
+    }
+
+    pub fn current_theme_id(&self) -> String {
+        self.current_custom_theme()
+            .map(|t| t.id.clone())
+            .unwrap_or_else(|| self.theme.id().to_string())
+    }
+
+    pub fn current_theme_name(&self) -> String {
+        self.current_custom_theme()
+            .map(|t| t.name_zh.clone())
+            .unwrap_or_else(|| self.theme.name().to_string())
+    }
+
+    pub fn current_theme_mode_label(&self) -> String {
+        if let Some(data) = self.current_custom_theme() {
+            if data.mode.eq_ignore_ascii_case("light") {
+                "自定义 · 亮色".to_string()
+            } else {
+                "自定义 · 深色".to_string()
+            }
+        } else {
+            self.theme.mode_label().to_string()
+        }
+    }
+
     pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         self.theme = mode;
+        self.active_custom_theme = None;
         self.follow_system_theme = false;
+        self.theme_feedback = None;
         self.persist(cx);
         cx.notify();
     }
@@ -19059,10 +19143,271 @@ impl ApilogueApp {
     ) {
         self.follow_system_theme = enabled;
         if enabled {
+            self.active_custom_theme = None;
             self.theme = system_theme_from_window(window);
         }
         self.persist(cx);
         cx.notify();
+    }
+
+    /* --------------------- THM-12 custom theme import / export --------------------- */
+
+    /// Activate a previously imported custom theme.
+    pub fn activate_custom_theme(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(data) = self
+            .custom_themes
+            .iter()
+            .find(|t| t.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        if crate::theme::tokens_from_custom(&data).is_none() {
+            let msg = format!("自定义主题「{}」数据无效，无法应用", data.name_zh);
+            self.theme_feedback = Some((false, msg.clone()));
+            self.push_toast(ToastTone::Error, msg, cx);
+            cx.notify();
+            return;
+        }
+        self.theme = if data.mode.eq_ignore_ascii_case("light") {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        self.active_custom_theme = Some(data.id.clone());
+        self.follow_system_theme = false;
+        self.theme_feedback = Some((true, format!("已应用自定义主题「{}」", data.name_zh)));
+        self.persist(cx);
+        self.push_toast(ToastTone::Info, format!("已切换主题：{}", data.name_zh), cx);
+        cx.notify();
+    }
+
+    /// Open a file picker and import a `.apilogue-theme.json` theme file.
+    pub fn open_theme_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme_feedback = None;
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择主题文件（.apilogue-theme.json）".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let result = (|| -> Result<ThemeFile, String> {
+                    let meta = std::fs::metadata(&path)
+                        .map_err(|err| format!("无法读取主题文件：{err}"))?;
+                    if meta.len() as usize > crate::theme::THEME_FILE_MAX_BYTES {
+                        return Err(format!(
+                            "主题文件过大（{} KB），上限为 {} KB",
+                            (meta.len() as usize) / 1024,
+                            crate::theme::THEME_FILE_MAX_BYTES / 1024
+                        ));
+                    }
+                    let bytes = std::fs::read(&path)
+                        .map_err(|err| format!("无法读取主题文件：{err}"))?;
+                    let text = String::from_utf8(bytes)
+                        .map_err(|_| "主题文件不是有效的 UTF-8 文本".to_string())?;
+                    crate::theme::parse_theme_file(&text)
+                })();
+                let _ = this.update_in(cx, |this, _window, cx| match result {
+                    Ok(file) => {
+                        let existing = this.custom_themes.iter().any(|t| t.id == file.id);
+                        if existing {
+                            let name = file.name_zh.clone();
+                            let id = file.id.clone();
+                            this.pending_theme_import = Some(file);
+                            this.push_toast(
+                                ToastTone::Info,
+                                format!("已读取主题「{name}」，等待确认覆盖"),
+                                cx,
+                            );
+                            this.open_confirm(
+                                ConfirmAction::OverwriteCustomTheme,
+                                "覆盖自定义主题？",
+                                format!(
+                                    "已存在 id 为 `{id}` 的自定义主题「{name}」。继续导入将覆盖原主题配置（不影响内置主题），是否继续？"
+                                ),
+                                "覆盖导入",
+                                cx,
+                            );
+                        } else {
+                            let data = crate::theme::custom_theme_data_from_file(&file);
+                            this.custom_themes.push(data.clone());
+                            this.theme = if data.mode.eq_ignore_ascii_case("light") {
+                                ThemeMode::Light
+                            } else {
+                                ThemeMode::Dark
+                            };
+                            this.active_custom_theme = Some(data.id.clone());
+                            this.follow_system_theme = false;
+                            this.theme_feedback = Some((
+                                true,
+                                format!(
+                                    "已导入并应用自定义主题「{}」（id: {} · schema v{} · SHA-256 校验通过）",
+                                    data.name_zh,
+                                    data.id,
+                                    crate::theme::THEME_SCHEMA_VERSION
+                                ),
+                            ));
+                            this.persist(cx);
+                            this.push_toast(
+                                ToastTone::Success,
+                                format!("已导入自定义主题「{}」", data.name_zh),
+                                cx,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!("导入主题失败：{err}");
+                        this.theme_feedback = Some((false, msg.clone()));
+                        this.push_toast(ToastTone::Error, msg, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn confirm_theme_overwrite(&mut self, cx: &mut Context<Self>) {
+        let Some(file) = self.pending_theme_import.take() else {
+            return;
+        };
+        let data = crate::theme::custom_theme_data_from_file(&file);
+        if let Some(slot) = self.custom_themes.iter_mut().find(|t| t.id == data.id) {
+            *slot = data.clone();
+        } else {
+            self.custom_themes.push(data.clone());
+        }
+        self.theme = if data.mode.eq_ignore_ascii_case("light") {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        self.active_custom_theme = Some(data.id.clone());
+        self.follow_system_theme = false;
+        self.theme_feedback = Some((
+            true,
+            format!(
+                "已覆盖导入自定义主题「{}」（id: {} · schema v{} · SHA-256 校验通过）",
+                data.name_zh,
+                data.id,
+                crate::theme::THEME_SCHEMA_VERSION
+            ),
+        ));
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// THM-12: ask before deleting an imported custom theme.
+    pub fn delete_custom_theme(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(data) = self.custom_themes.iter().find(|t| t.id == id).cloned() else {
+            return;
+        };
+        self.open_confirm(
+            ConfirmAction::DeleteCustomTheme(id.to_string()),
+            "删除自定义主题？",
+            format!(
+                "将删除自定义主题「{}」（id: {}）。删除后无法恢复；如当前正在使用，会恢复默认深色主题。",
+                data.name_zh, data.id
+            ),
+            "删除主题",
+            cx,
+        );
+    }
+
+    fn delete_custom_theme_now(&mut self, id: &str, cx: &mut Context<Self>) {
+        let name = self
+            .custom_themes
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.name_zh.clone())
+            .unwrap_or_else(|| id.to_string());
+        self.custom_themes.retain(|t| t.id != id);
+        if self.active_custom_theme.as_deref() == Some(id) {
+            self.active_custom_theme = None;
+            self.theme = ThemeMode::Dark;
+            self.follow_system_theme = false;
+        }
+        self.theme_feedback = Some((
+            true,
+            format!("已删除自定义主题「{name}」，相关设置已恢复默认"),
+        ));
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// THM-12: export a built-in or custom theme as a signed `.apilogue-theme.json`.
+    pub fn export_theme_file(
+        &mut self,
+        theme_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let file = if let Some(def) = crate::theme::builtin_theme_by_id(theme_id) {
+            Ok(crate::theme::theme_file_from_def(def))
+        } else if let Some(data) = self.custom_themes.iter().find(|t| t.id == theme_id) {
+            crate::theme::theme_file_from_custom(data)
+        } else {
+            Err(format!("未找到主题 `{theme_id}`"))
+        };
+        let file = match file {
+            Ok(file) => file,
+            Err(err) => {
+                let msg = format!("导出主题失败：{err}");
+                self.theme_feedback = Some((false, msg.clone()));
+                self.push_toast(ToastTone::Error, msg, cx);
+                cx.notify();
+                return;
+            }
+        };
+        let text = crate::theme::serialize_theme_file(&file);
+        let file_name = format!("{}.apilogue-theme.json", file.id);
+        let feedback_name = file.name_zh.clone();
+        let schema_version = file.schema_version;
+        let directory = std::env::current_dir().unwrap_or_else(|_| self.data_dir.clone());
+        let rx = cx.prompt_for_new_path(&directory, Some(&file_name));
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(path))) = rx.await {
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    match std::fs::write(&path, text.as_bytes()) {
+                        Ok(_) => {
+                            this.theme_feedback = Some((
+                                true,
+                                format!(
+                                    "已导出主题「{feedback_name}」到 {}（schema v{schema_version} · SHA-256 校验和已写入）",
+                                    path.display()
+                                ),
+                            ));
+                            this.push_toast(
+                                ToastTone::Success,
+                                format!("已导出主题「{feedback_name}」"),
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            let msg = format!("导出主题失败：{err}");
+                            this.theme_feedback = Some((false, msg.clone()));
+                            this.push_toast(ToastTone::Error, msg, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// THM-12: export whichever theme is currently active.
+    pub fn export_current_theme(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.current_theme_id();
+        self.export_theme_file(&id, window, cx);
     }
 
     /// Export the plain-text diagnostics report via a save dialog (DATA-08).
@@ -20866,7 +21211,7 @@ impl ApilogueApp {
                 right = right
                     .child(self.status_item(
                         Some(Ic::Sun),
-                        format!("主题：{}", self.theme.name()),
+                        format!("主题：{}", self.current_theme_name()),
                         faint,
                     ))
                     .child(sync_chip());
