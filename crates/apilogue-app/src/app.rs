@@ -15399,10 +15399,21 @@ impl ApilogueApp {
             );
             let summary = apilogue_sync::summarize_snapshot_diff(&base, &merged, scope);
             let had_remote = remote.is_some();
-            apilogue_sync::upload_tracked(
+            // DAV-14 / DAV-15: guard the manifest PUT with the fetched ETag and
+            // a WebDAV lock when the server supports it.
+            let precondition = match remote.as_ref() {
+                Some(bundle) => bundle
+                    .manifest_etag
+                    .as_deref()
+                    .map(apilogue_sync::ManifestPrecondition::IfMatch)
+                    .unwrap_or(apilogue_sync::ManifestPrecondition::None),
+                None => apilogue_sync::ManifestPrecondition::IfNoneMatch,
+            };
+            apilogue_sync::upload_guarded(
                 &client,
                 &merged,
                 remote.as_ref().map(|b| &b.manifest),
+                precondition,
             )
             .map(|report| (report, summary, had_remote, integrity))
         });

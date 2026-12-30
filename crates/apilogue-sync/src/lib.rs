@@ -635,6 +635,23 @@ pub struct RemoteBundle {
     pub snapshot: SyncSnapshot,
     /// DAV-23 integrity / recovery details for this fetch.
     pub integrity: IntegrityReport,
+    /// DAV-14: `ETag` of `manifest.json` observed while fetching; used as
+    /// `If-Match` precondition on the next manifest upload. `None` when the
+    /// server did not return an ETag (or the remote was empty).
+    pub manifest_etag: Option<String>,
+}
+
+/// DAV-14 / DAV-15: optimistic concurrency precondition for the manifest PUT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManifestPrecondition<'a> {
+    /// No precondition (server gave no ETag; degrade to hash-only checks).
+    None,
+    /// `If-Match: <etag>` — fail with 412 when another device changed the
+    /// manifest since it was fetched.
+    IfMatch(&'a str),
+    /// `If-None-Match: *` — fail with 412 when another device created a
+    /// manifest after an empty-remote fetch.
+    IfNoneMatch,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -722,6 +739,11 @@ pub enum SyncError {
     /// DAV-23: remote files failed integrity checks and recovery copies were
     /// unavailable or corrupt; local data must be kept untouched.
     Integrity(String),
+    /// DAV-14: HTTP 412 Precondition Failed — another device updated the remote
+    /// manifest after we fetched it; abort without overwriting their data.
+    PreconditionFailed,
+    /// DAV-15: HTTP 423 Locked — another client holds a WebDAV lock.
+    Locked,
     NoRemoteData,
     Conflict,
 }
@@ -738,6 +760,14 @@ impl fmt::Display for SyncError {
             SyncError::InvalidManifest(d) => write!(f, "远端数据格式无效：{d}"),
             SyncError::Checksum => write!(f, "远端数据校验失败：SHA-256 与 manifest 不一致"),
             SyncError::Integrity(d) => write!(f, "数据完整性保护：{d}"),
+            SyncError::PreconditionFailed => write!(
+                f,
+                "远端已被其他设备更新（HTTP 412 前置条件失败）：已放弃覆盖以避免覆盖他人修改，请重新同步合并后再试；本地数据未变"
+            ),
+            SyncError::Locked => write!(
+                f,
+                "远端资源已被其他客户端锁定（HTTP 423）：请稍后重试或确认其他设备未在同步"
+            ),
             SyncError::NoRemoteData => write!(f, "远端还没有同步数据，请先上传到远端"),
             SyncError::Conflict => write!(
                 f,
@@ -1173,15 +1203,33 @@ impl WebDavClient {
         }
     }
 
-    fn put(&self, name: &str, bytes: &[u8]) -> Result<(), SyncError> {
+    fn put_with_headers(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        if_match: Option<&str>,
+        if_none_match_star: bool,
+        lock_token: Option<&str>,
+    ) -> Result<(), SyncError> {
         let url = self.url_for(&[name], false)?;
-        let resp = self.send_with_retry(
-            self.request(Method::PUT, url)
-                .header(CONTENT_TYPE, "application/json; charset=utf-8")
-                .body(bytes.to_vec()),
-        )?;
+        let mut req = self
+            .request(Method::PUT, url)
+            .header(CONTENT_TYPE, "application/json; charset=utf-8")
+            .body(bytes.to_vec());
+        if let Some(etag) = if_match {
+            req = req.header("If-Match", etag);
+        }
+        if if_none_match_star {
+            req = req.header("If-None-Match", "*");
+        }
+        if let Some(token) = lock_token {
+            req = req.header("If", format!("(<{token}>)"));
+        }
+        let resp = self.send_with_retry(req)?;
         match resp.status().as_u16() {
             200 | 201 | 204 => Ok(()),
+            412 => Err(SyncError::PreconditionFailed),
+            423 => Err(SyncError::Locked),
             401 | 403 => Err(SyncError::Auth),
             other => Err(SyncError::Status {
                 action: "上传文件",
@@ -1190,14 +1238,26 @@ impl WebDavClient {
         }
     }
 
-    fn get(&self, name: &str) -> Result<Option<Vec<u8>>, SyncError> {
+    fn put(&self, name: &str, bytes: &[u8]) -> Result<(), SyncError> {
+        self.put_with_headers(name, bytes, None, false, None)
+    }
+
+    fn get_with_etag(&self, name: &str) -> Result<Option<(Vec<u8>, Option<String>)>, SyncError> {
         let url = self.url_for(&[name], false)?;
         let resp = self.send_with_retry(self.request(Method::GET, url))?;
         match resp.status().as_u16() {
-            200 => resp
-                .bytes()
-                .map(|b| Some(b.to_vec()))
-                .map_err(map_transport),
+            200 => {
+                let etag = resp
+                    .headers()
+                    .get("etag")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string);
+                resp.bytes()
+                    .map(|b| Some((b.to_vec(), etag)))
+                    .map_err(map_transport)
+            }
             404 => Ok(None),
             401 | 403 => Err(SyncError::Auth),
             other => Err(SyncError::Status {
@@ -1205,6 +1265,66 @@ impl WebDavClient {
                 status: other,
             }),
         }
+    }
+
+    fn get(&self, name: &str) -> Result<Option<Vec<u8>>, SyncError> {
+        Ok(self
+            .get_with_etag(name)?
+            .map(|(bytes, _etag)| bytes))
+    }
+
+    /// DAV-15: try to acquire an exclusive write lock on `manifest.json`.
+    /// Returns `Ok(Some(token))` when the server supports locking, `Ok(None)`
+    /// when locking is unsupported / refused (callers degrade to ETag
+    /// preconditions), and `Err(SyncError::Locked)` when another client holds
+    /// the lock.
+    fn acquire_manifest_lock(&self) -> Result<Option<String>, SyncError> {
+        let url = self.url_for(&[MANIFEST_FILE], false)?;
+        let method = Method::from_bytes(b"LOCK")
+            .map_err(|e| SyncError::Config(format!("无法构造 LOCK：{e}")))?;
+        let body = r#"<?xml version="1.0" encoding="utf-8"?><d:lockinfo xmlns:d="DAV:"><d:lockscope><d:exclusive/></d:lockscope><d:locktype><d:write/></d:locktype><d:owner><d:href>apilogue</d:href></d:owner></d:lockinfo>"#;
+        let resp = self.send_with_retry(
+            self.request(method, url)
+                .header(CONTENT_TYPE, "application/xml; charset=utf-8")
+                .header("Timeout", "Second-60")
+                .body(body),
+        )?;
+        match resp.status().as_u16() {
+            200 | 201 => {
+                let token = resp
+                    .headers()
+                    .get("lock-token")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|raw| {
+                        raw.trim()
+                            .trim_start_matches('<')
+                            .trim_end_matches('>')
+                            .to_string()
+                    })
+                    .filter(|token| !token.is_empty());
+                Ok(token)
+            }
+            // Locking unsupported, forbidden or rejected → degrade to ETag.
+            400 | 403 | 405 | 409 | 501 => Ok(None),
+            423 => Err(SyncError::Locked),
+            401 => Err(SyncError::Auth),
+            other => Err(SyncError::Status {
+                action: "锁定远端清单",
+                status: other,
+            }),
+        }
+    }
+
+    fn release_manifest_lock(&self, token: &str) {
+        let Ok(url) = self.url_for(&[MANIFEST_FILE], false) else {
+            return;
+        };
+        let Ok(method) = Method::from_bytes(b"UNLOCK") else {
+            return;
+        };
+        let _ = self.send_with_retry(
+            self.request(method, url).header("Lock-Token", format!("<{token}>")),
+        );
     }
 }
 
@@ -1293,11 +1413,16 @@ fn split_snapshot_parts(snapshot: &SyncSnapshot) -> Result<BTreeMap<String, Vec<
 /// content-addressed backups and the manifest are uploaded). DAV-23 recovery
 /// copies (`parts/<sha256>.json` + `manifest.backup.json`) are written before
 /// the primary manifest, which remains the commit point.
-pub fn upload_tracked(
+/// Prepare a split upload: compute parts, upload content-addressed backups of
+/// changed parts (`parts/<sha256>.json`) and build the manifest. Friendly part
+/// files are returned as `pending` so callers can write them only after the
+/// manifest commit succeeds (a 412 / 423 must leave the previous snapshot's
+/// friendly part files untouched).
+fn upload_prepare(
     client: &WebDavClient,
     snapshot: &SyncSnapshot,
     previous: Option<&Manifest>,
-) -> Result<UploadReport, SyncError> {
+) -> Result<(Manifest, Vec<u8>, Vec<String>, usize, Vec<(String, Vec<u8>)>), SyncError> {
     client.ensure_remote_dir()?;
     let full_bytes = snapshot_bytes(snapshot)?;
     let part_bytes = split_snapshot_parts(snapshot)?;
@@ -1306,9 +1431,8 @@ pub fn upload_tracked(
 
     let mut parts_meta: BTreeMap<String, PartMeta> = BTreeMap::new();
     let mut uploaded: Vec<String> = Vec::new();
+    let mut pending: Vec<(String, Vec<u8>)> = Vec::new();
     let mut reused = 0usize;
-    let mut ensured_collections_dir = false;
-    let mut ensured_environments_dir = false;
     let mut ensured_parts_dir = false;
     for (key, bytes) in &part_bytes {
         let sha = sha256_hex(bytes);
@@ -1325,19 +1449,10 @@ pub fn upload_tracked(
             reused += 1;
             continue;
         }
-        if key.starts_with("collections/") && !ensured_collections_dir {
-            client.ensure_subdir("collections")?;
-            ensured_collections_dir = true;
-        }
-        if key.starts_with("environments/") && !ensured_environments_dir {
-            client.ensure_subdir("environments")?;
-            ensured_environments_dir = true;
-        }
         if !ensured_parts_dir {
             client.ensure_subdir(PARTS_DIR)?;
             ensured_parts_dir = true;
         }
-        client.put(key, bytes)?;
         let backup_path = format!("{PARTS_DIR}/{sha}.json");
         let backup_exists = prev_parts
             .map(|parts| parts.values().any(|m| m.sha256 == sha))
@@ -1346,6 +1461,7 @@ pub fn upload_tracked(
             client.put(&backup_path, bytes)?;
         }
         uploaded.push(key.clone());
+        pending.push((key.clone(), bytes.clone()));
     }
 
     let manifest = Manifest {
@@ -1360,8 +1476,85 @@ pub fn upload_tracked(
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| SyncError::InvalidManifest(e.to_string()))?;
-    client.put(MANIFEST_BACKUP_FILE, &manifest_bytes)?;
+    Ok((manifest, manifest_bytes, uploaded, reused, pending))
+}
+
+/// Write friendly part files (`collections/…`, `environments/…`, `settings.json` …).
+fn commit_friendly_parts(
+    client: &WebDavClient,
+    pending: &[(String, Vec<u8>)],
+) -> Result<(), SyncError> {
+    let mut ensured_collections_dir = false;
+    let mut ensured_environments_dir = false;
+    for (key, bytes) in pending {
+        if key.starts_with("collections/") && !ensured_collections_dir {
+            client.ensure_subdir("collections")?;
+            ensured_collections_dir = true;
+        }
+        if key.starts_with("environments/") && !ensured_environments_dir {
+            client.ensure_subdir("environments")?;
+            ensured_environments_dir = true;
+        }
+        client.put(key, bytes)?;
+    }
+    Ok(())
+}
+
+/// Upload using DAV-13 split storage without conditional headers (used by
+/// legacy callers and tests; primary manifest is written before its backup).
+pub fn upload_tracked(
+    client: &WebDavClient,
+    snapshot: &SyncSnapshot,
+    previous: Option<&Manifest>,
+) -> Result<UploadReport, SyncError> {
+    let (manifest, manifest_bytes, uploaded, reused, pending) =
+        upload_prepare(client, snapshot, previous)?;
+    commit_friendly_parts(client, &pending)?;
     client.put(MANIFEST_FILE, &manifest_bytes)?;
+    client.put(MANIFEST_BACKUP_FILE, &manifest_bytes)?;
+    Ok(UploadReport {
+        manifest,
+        uploaded,
+        reused,
+    })
+}
+
+/// DAV-14 / DAV-15: upload with optimistic concurrency and lock protection.
+/// Tries to acquire an exclusive WebDAV lock on `manifest.json`; servers that
+/// do not support locking are handled transparently (degrade to the ETag /
+/// `If-Match` / `If-None-Match` precondition). A 412 response aborts without
+/// overwriting another device's manifest or friendly part files
+/// (`SyncError::PreconditionFailed`); a locked resource returns
+/// `SyncError::Locked`.
+pub fn upload_guarded(
+    client: &WebDavClient,
+    snapshot: &SyncSnapshot,
+    previous: Option<&Manifest>,
+    precondition: ManifestPrecondition<'_>,
+) -> Result<UploadReport, SyncError> {
+    let (manifest, manifest_bytes, uploaded, reused, pending) =
+        upload_prepare(client, snapshot, previous)?;
+    let lock_token = client.acquire_manifest_lock()?;
+    let (if_match, if_none_match_star) = match precondition {
+        ManifestPrecondition::IfMatch(etag) => (Some(etag), false),
+        ManifestPrecondition::IfNoneMatch => (None, true),
+        ManifestPrecondition::None => (None, false),
+    };
+    let primary = client.put_with_headers(
+        MANIFEST_FILE,
+        &manifest_bytes,
+        if_match,
+        if_none_match_star,
+        lock_token.as_deref(),
+    );
+    if let Some(token) = &lock_token {
+        client.release_manifest_lock(token);
+    }
+    primary?;
+    // Only after the manifest commit succeeds do we replace the friendly part
+    // files; a failed precondition leaves the previous snapshot fully intact.
+    commit_friendly_parts(client, &pending)?;
+    client.put(MANIFEST_BACKUP_FILE, &manifest_bytes)?;
     Ok(UploadReport {
         manifest,
         uploaded,
@@ -1396,24 +1589,28 @@ fn check_manifest_schema(manifest: &Manifest) -> Result<(), SyncError> {
 }
 
 /// Read the remote manifest, falling back to `manifest.backup.json` when the
-/// primary file is missing or corrupt (DAV-23). Returns the manifest plus
-/// whether the backup copy had to be used.
-fn read_remote_manifest(client: &WebDavClient) -> Result<Option<(Manifest, bool)>, SyncError> {
-    let primary = client.get(MANIFEST_FILE)?;
+/// primary file is missing or corrupt (DAV-23). Returns the manifest, whether
+/// the backup copy had to be used, and the ETag observed on the primary
+/// `manifest.json` GET (used for DAV-14 `If-Match` preconditions).
+fn read_remote_manifest(
+    client: &WebDavClient,
+) -> Result<Option<(Manifest, bool, Option<String>)>, SyncError> {
+    let primary = client.get_with_etag(MANIFEST_FILE)?;
     let mut primary_problem: Option<String> = None;
-    match primary {
-        Some(bytes) => match serde_json::from_slice::<Manifest>(&bytes) {
-            Ok(manifest) => return Ok(Some((manifest, false))),
+    let mut primary_etag: Option<String> = None;
+    if let Some((bytes, etag)) = primary {
+        primary_etag = etag;
+        match serde_json::from_slice::<Manifest>(&bytes) {
+            Ok(manifest) => return Ok(Some((manifest, false, primary_etag))),
             Err(err) => {
                 primary_problem = Some(format!("{MANIFEST_FILE} 解析失败：{err}"));
             }
-        },
-        None => {}
+        }
     }
     let backup = client.get(MANIFEST_BACKUP_FILE)?;
     match backup {
         Some(bytes) => match serde_json::from_slice::<Manifest>(&bytes) {
-            Ok(manifest) => Ok(Some((manifest, true))),
+            Ok(manifest) => Ok(Some((manifest, true, primary_etag))),
             Err(err) => {
                 let backup_problem = format!("{MANIFEST_BACKUP_FILE} 解析失败：{err}");
                 match primary_problem {
@@ -1440,6 +1637,7 @@ fn fetch_split_snapshot(
     client: &WebDavClient,
     manifest: &Manifest,
     manifest_recovered: bool,
+    manifest_etag: Option<String>,
 ) -> Result<RemoteBundle, SyncError> {
     let mut recovered_parts: Vec<String> = Vec::new();
     let get_part = |key: &str, recovered: &mut Vec<String>| -> Result<Vec<u8>, SyncError> {
@@ -1537,6 +1735,7 @@ fn fetch_split_snapshot(
         },
         manifest: manifest.clone(),
         snapshot,
+        manifest_etag,
     })
 }
 
@@ -1549,12 +1748,14 @@ fn fetch_split_snapshot(
 /// again before the snapshot is returned. If no valid copy can be recovered the
 /// call fails with [`SyncError::Integrity`] so callers keep local data untouched.
 pub fn fetch_remote(client: &WebDavClient) -> Result<Option<RemoteBundle>, SyncError> {
-    let Some((manifest, manifest_recovered)) = read_remote_manifest(client)? else {
+    let Some((manifest, manifest_recovered, manifest_etag)) = read_remote_manifest(client)?
+    else {
         return Ok(None);
     };
     check_manifest_schema(&manifest)?;
     if manifest.layout == LAYOUT_SPLIT {
-        return fetch_split_snapshot(client, &manifest, manifest_recovered).map(Some);
+        return fetch_split_snapshot(client, &manifest, manifest_recovered, manifest_etag)
+            .map(Some);
     }
     let sha = manifest.sha256.clone();
     let valid_sha = is_sha256_hex(&sha);
@@ -1577,6 +1778,7 @@ pub fn fetch_remote(client: &WebDavClient) -> Result<Option<RemoteBundle>, SyncE
                         },
                         manifest,
                         snapshot,
+                        manifest_etag,
                     }))
                 }
                 Err(err) => format!("{DATA_FILE} 解析失败：{err}"),
@@ -1610,6 +1812,7 @@ pub fn fetch_remote(client: &WebDavClient) -> Result<Option<RemoteBundle>, SyncE
                     },
                     manifest,
                     snapshot,
+                    manifest_etag,
                 })),
                 Err(err) => Err(SyncError::Integrity(format!(
                     "{problem}；快照副本 {object_path} 解析失败（{err}）；本地数据保持不变"
@@ -1671,13 +1874,19 @@ pub fn sync_auto_with_remote(
     let local_bytes = snapshot_bytes(local)?;
     let local_hash = sha256_hex(&local_bytes);
     let Some(remote) = remote else {
-        return upload(client, local).map(SyncOutcome::Uploaded);
+        return upload_guarded(client, local, None, ManifestPrecondition::IfNoneMatch)
+            .map(|report| SyncOutcome::Uploaded(report.manifest));
     };
     if remote.manifest.sha256 == local_hash {
         return Ok(SyncOutcome::UpToDate(remote.manifest));
     }
+    let precondition = match &remote.manifest_etag {
+        Some(etag) => ManifestPrecondition::IfMatch(etag.as_str()),
+        None => ManifestPrecondition::None,
+    };
     let upload = |client: &WebDavClient| {
-        upload_with_previous(client, local, Some(&remote.manifest)).map(SyncOutcome::Uploaded)
+        upload_guarded(client, local, Some(&remote.manifest), precondition)
+            .map(|report| SyncOutcome::Uploaded(report.manifest))
     };
     match policy {
         ConflictPolicy::KeepNewer => {
@@ -1714,6 +1923,10 @@ mod tests {
         rate_limit: Arc<Mutex<HashMap<String, usize>>>,
         /// Total PUT attempts per path (including throttled ones).
         put_attempts: Arc<Mutex<HashMap<String, usize>>>,
+        /// Active WebDAV locks (path → token) for DAV-15 tests.
+        locks: Arc<Mutex<HashMap<String, String>>>,
+        /// Number of LOCK requests observed.
+        lock_requests: Arc<Mutex<usize>>,
         stop: Arc<AtomicBool>,
     }
 
@@ -1793,6 +2006,10 @@ mod tests {
     }
 
     fn spawn_mock_dav(require_auth: bool) -> MockDav {
+        spawn_mock_dav_locking(require_auth, false)
+    }
+
+    fn spawn_mock_dav_locking(require_auth: bool, support_locks: bool) -> MockDav {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -1801,10 +2018,14 @@ mod tests {
         let rate_limit: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
         let put_attempts: Arc<Mutex<HashMap<String, usize>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let locks: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        let lock_requests: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let state_bg = state.clone();
         let rate_limit_bg = rate_limit.clone();
         let put_attempts_bg = put_attempts.clone();
+        let locks_bg = locks.clone();
+        let lock_requests_bg = lock_requests.clone();
         let stop_bg = stop.clone();
         let expected_auth = format!(
             "Basic {}",
@@ -1885,18 +2106,129 @@ mod tests {
                                         }
                                     }
                                 }
+                                let header = |name: &str| {
+                                    headers
+                                        .iter()
+                                        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                                        .map(|(_, v)| v.as_str())
+                                };
+                                let mut rejected: Option<&'static str> = None;
+                                {
+                                    let state = state_bg.lock().unwrap();
+                                    let existing = state.get(&path);
+                                    let etag_of = |bytes: &[u8]| {
+                                        format!("\"{}\"", &sha256_hex(bytes)[..16])
+                                    };
+                                    if let Some(if_match) = header("if-match") {
+                                        let ok = match existing {
+                                            Some(bytes) => {
+                                                if_match == "*" || if_match == etag_of(bytes)
+                                            }
+                                            None => false,
+                                        };
+                                        if !ok {
+                                            rejected = Some("412 Precondition Failed");
+                                        }
+                                    }
+                                    if rejected.is_none() {
+                                        if let Some(if_none_match) = header("if-none-match") {
+                                            if if_none_match == "*" && existing.is_some() {
+                                                rejected = Some("412 Precondition Failed");
+                                            }
+                                        }
+                                    }
+                                }
+                                if rejected.is_none() && support_locks {
+                                    let locks = locks_bg.lock().unwrap();
+                                    if let Some(token) = locks.get(&path) {
+                                        let if_header = header("if").unwrap_or("");
+                                        if if_header.is_empty() {
+                                            rejected = Some("423 Locked");
+                                        } else if !if_header.contains(&format!("<{token}>")) {
+                                            rejected = Some("412 Precondition Failed");
+                                        }
+                                    }
+                                }
+                                if let Some(status) = rejected {
+                                    respond(&mut stream, status, &[], b"precondition failed");
+                                    continue;
+                                }
                                 state_bg.lock().unwrap().insert(path, body);
                                 respond(&mut stream, "201 Created", &[], b"");
+                            }
+                            "LOCK" => {
+                                *lock_requests_bg.lock().unwrap() += 1;
+                                if !support_locks {
+                                    respond(
+                                        &mut stream,
+                                        "405 Method Not Allowed",
+                                        &[],
+                                        b"locking not supported",
+                                    );
+                                    continue;
+                                }
+                                let mut locks = locks_bg.lock().unwrap();
+                                if locks.contains_key(&path) {
+                                    respond(&mut stream, "423 Locked", &[], b"already locked");
+                                } else {
+                                    let token = "opaquelocktoken:apilogue-test".to_string();
+                                    let token_header = format!("<{token}>");
+                                    locks.insert(path, token);
+                                    respond(
+                                        &mut stream,
+                                        "200 OK",
+                                        &[("Lock-Token", token_header.as_str())],
+                                        b"",
+                                    );
+                                }
+                            }
+                            "UNLOCK" => {
+                                if !support_locks {
+                                    respond(
+                                        &mut stream,
+                                        "405 Method Not Allowed",
+                                        &[],
+                                        b"locking not supported",
+                                    );
+                                    continue;
+                                }
+                                let token = headers
+                                    .iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case("lock-token"))
+                                    .map(|(_, v)| {
+                                        v.trim()
+                                            .trim_start_matches('<')
+                                            .trim_end_matches('>')
+                                            .to_string()
+                                    });
+                                let mut locks = locks_bg.lock().unwrap();
+                                let matches = locks
+                                    .get(&path)
+                                    .map(|active| Some(active) == token.as_ref())
+                                    .unwrap_or(false);
+                                if matches {
+                                    locks.remove(&path);
+                                    respond(&mut stream, "204 No Content", &[], b"");
+                                } else {
+                                    respond(&mut stream, "409 Conflict", &[], b"bad token");
+                                }
                             }
                             "GET" => {
                                 let existing = state_bg.lock().unwrap().get(&path).cloned();
                                 match existing {
-                                    Some(bytes) => respond(
-                                        &mut stream,
-                                        "200 OK",
-                                        &[("Content-Type", "application/json"), ("ETag", "\"v1\"")],
-                                        &bytes,
-                                    ),
+                                    Some(bytes) => {
+                                        let etag =
+                                            format!("\"{}\"", &sha256_hex(&bytes)[..16]);
+                                        respond(
+                                            &mut stream,
+                                            "200 OK",
+                                            &[
+                                                ("Content-Type", "application/json"),
+                                                ("ETag", etag.as_str()),
+                                            ],
+                                            &bytes,
+                                        );
+                                    }
                                     None => respond(&mut stream, "404 Not Found", &[], b""),
                                 }
                             }
@@ -1915,6 +2247,8 @@ mod tests {
             state,
             rate_limit,
             put_attempts,
+            locks,
+            lock_requests,
             stop,
         }
     }
@@ -2639,6 +2973,139 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
         let report5 = upload_tracked(&client, &fifth, Some(&report4.manifest)).unwrap();
         assert!(!report5.manifest.parts.contains_key("history.json"));
         assert_eq!(fetch_remote(&client).unwrap().unwrap().snapshot, fifth);
+    }
+
+    #[test]
+    fn dav14_conditional_manifest_upload_detects_concurrent_device_changes() {
+        let dav = spawn_mock_dav(false);
+        let client = WebDavClient::new(&config(&dav.base_url, "", "")).unwrap();
+        let base = sample_snapshot("base");
+        upload(&client, &base).unwrap();
+        // Device A fetches remote (captures manifest ETag).
+        let a_remote = fetch_remote(&client).unwrap().unwrap();
+        assert!(a_remote.manifest_etag.is_some());
+
+        // Device B uploads a newer snapshot (changes manifest ETag).
+        let mut b_snapshot = base.clone();
+        b_snapshot.body_text = "{\"device\":\"B\"}".into();
+        upload(&client, &b_snapshot).unwrap();
+
+        // Device A tries to overwrite with a stale ETag → 412, B's data remains.
+        let mut a_new = base.clone();
+        a_new.body_text = "{\"device\":\"A\"}".into();
+        let err = upload_guarded(
+            &client,
+            &a_new,
+            Some(&a_remote.manifest),
+            ManifestPrecondition::IfMatch(a_remote.manifest_etag.as_deref().unwrap()),
+        )
+        .unwrap_err();
+        assert_eq!(err, SyncError::PreconditionFailed);
+        assert!(err.to_string().contains("412"));
+        assert!(err.to_string().contains("本地数据未变"));
+        assert_eq!(download(&client).unwrap(), b_snapshot);
+
+        // Device A refetches (fresh ETag) and uploads successfully.
+        let fresh = fetch_remote(&client).unwrap().unwrap();
+        upload_guarded(
+            &client,
+            &a_new,
+            Some(&fresh.manifest),
+            ManifestPrecondition::IfMatch(fresh.manifest_etag.as_deref().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(download(&client).unwrap(), a_new);
+
+        // Empty-remote race: B creates the manifest before A's guarded upload.
+        dav.state.lock().unwrap().clear();
+        upload(&client, &b_snapshot).unwrap();
+        let err = upload_guarded(&client, &a_new, None, ManifestPrecondition::IfNoneMatch)
+            .unwrap_err();
+        assert_eq!(err, SyncError::PreconditionFailed);
+        assert_eq!(download(&client).unwrap(), b_snapshot);
+
+        // Stale sync auto-upload (using a previously fetched bundle) also
+        // aborts instead of clobbering another device's update.
+        let stale = fetch_remote(&client).unwrap().unwrap();
+        let mut c_snapshot = b_snapshot.clone();
+        c_snapshot.body_text = "{\"device\":\"C\"}".into();
+        upload(&client, &c_snapshot).unwrap();
+        let mut local_newer = sample_snapshot("local-a");
+        local_newer.body_text = "{\"device\":\"local\"}".into();
+        let err = sync_auto_with_remote(
+            &client,
+            &local_newer,
+            stale.manifest.updated_at + 10_000_000,
+            Some(stale),
+            ConflictPolicy::KeepNewer,
+        )
+        .unwrap_err();
+        assert_eq!(err, SyncError::PreconditionFailed);
+        assert_eq!(download(&client).unwrap(), c_snapshot);
+    }
+
+    #[test]
+    fn dav15_lock_protocol_and_etag_fallback_protect_manifest() {
+        // Server without LOCK support: LOCK returns 405 → degrade to ETag.
+        let no_lock = spawn_mock_dav(false);
+        let client = WebDavClient::new(&config(&no_lock.base_url, "", "")).unwrap();
+        let snap = sample_snapshot("nolock");
+        upload_guarded(&client, &snap, None, ManifestPrecondition::IfNoneMatch).unwrap();
+        assert_eq!(download(&client).unwrap(), snap);
+        assert!(*no_lock.lock_requests.lock().unwrap() >= 1);
+
+        // Lock-capable server: lock acquired, token sent on PUT, UNLOCK released.
+        let dav = spawn_mock_dav_locking(false, true);
+        let client = WebDavClient::new(&config(&dav.base_url, "", "")).unwrap();
+        let manifest_path = "/dav/Apilogue/manifest.json".to_string();
+        upload_guarded(&client, &snap, None, ManifestPrecondition::IfNoneMatch).unwrap();
+        assert!(*dav.lock_requests.lock().unwrap() >= 1);
+        assert!(
+            dav.locks.lock().unwrap().is_empty(),
+            "lock must be released after upload"
+        );
+        let bundle = fetch_remote(&client).unwrap().unwrap();
+
+        // Another client holds the lock → 423 Locked, remote unchanged.
+        dav.locks
+            .lock()
+            .unwrap()
+            .insert(manifest_path.clone(), "opaquelocktoken:other".into());
+        let mut snap2 = snap.clone();
+        snap2.body_text = "{\"locked\":true}".into();
+        let err = upload_guarded(
+            &client,
+            &snap2,
+            Some(&bundle.manifest),
+            ManifestPrecondition::IfMatch(bundle.manifest_etag.as_deref().unwrap()),
+        )
+        .unwrap_err();
+        assert_eq!(err, SyncError::Locked);
+        assert!(err.to_string().contains("423"));
+        assert_eq!(download(&client).unwrap(), snap);
+        dav.locks.lock().unwrap().clear();
+
+        // Wrong If-Match with lock support → 412.
+        let err = upload_guarded(
+            &client,
+            &snap2,
+            Some(&bundle.manifest),
+            ManifestPrecondition::IfMatch("\"stale-etag\""),
+        )
+        .unwrap_err();
+        assert_eq!(err, SyncError::PreconditionFailed);
+
+        // Fresh fetch + guarded upload succeeds (LOCK + If-Match + UNLOCK).
+        let fresh = fetch_remote(&client).unwrap().unwrap();
+        upload_guarded(
+            &client,
+            &snap2,
+            Some(&fresh.manifest),
+            ManifestPrecondition::IfMatch(fresh.manifest_etag.as_deref().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(download(&client).unwrap(), snap2);
+        assert!(dav.locks.lock().unwrap().is_empty());
     }
 
     #[test]
