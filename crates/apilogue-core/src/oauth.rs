@@ -292,6 +292,26 @@ pub fn build_oauth_authorization_url(
     scope: &str,
     state: &str,
 ) -> Result<String, String> {
+    build_oauth_authorization_url_pkce(
+        authorization_url,
+        client_id,
+        redirect_uri,
+        scope,
+        state,
+        None,
+    )
+}
+
+/// Build the browser authorization URL with an optional PKCE S256 challenge
+/// (`code_challenge` + `code_challenge_method=S256`).
+pub fn build_oauth_authorization_url_pkce(
+    authorization_url: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    scope: &str,
+    state: &str,
+    code_challenge: Option<&str>,
+) -> Result<String, String> {
     let base = validate_oauth_endpoint(authorization_url, "OAuth 授权端点")?;
     let client_id = client_id.trim();
     if client_id.is_empty() {
@@ -305,6 +325,15 @@ pub fn build_oauth_authorization_url(
     if state.is_empty() {
         return Err("OAuth state 不能为空".into());
     }
+    let challenge = match code_challenge.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(value) => Some(validate_pkce_token(
+            "PKCE code_challenge",
+            value,
+            43,
+            128,
+        )?),
+        None => None,
+    };
     let mut url = url::Url::parse(&base)
         .map_err(|err| format!("OAuth 授权端点 URL 无效：{err}"))?;
     {
@@ -316,6 +345,10 @@ pub fn build_oauth_authorization_url(
         let scope = scope.trim();
         if !scope.is_empty() {
             pairs.append_pair("scope", scope);
+        }
+        if let Some(challenge) = challenge {
+            pairs.append_pair("code_challenge", &challenge);
+            pairs.append_pair("code_challenge_method", "S256");
         }
     }
     Ok(url.to_string())
@@ -392,13 +425,72 @@ pub fn parse_oauth_callback_input(
     Ok(raw.to_string())
 }
 
-/// Build the `authorization_code` token request (REQ-29).
-pub fn build_oauth_authorization_code_token_request(
+/* ----------------------- PKCE (RFC 7636) helpers ----------------------- */
+
+/// PKCE verifier + S256 challenge pair for the authorization-code flow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OAuthPkce {
+    /// 43-character base64url verifier (`[A-Za-z0-9_-]`).
+    pub verifier: String,
+    /// `BASE64URL(SHA256(ASCII(verifier)))` without padding.
+    pub challenge: String,
+}
+
+/// Compute the RFC 7636 S256 code challenge for a verifier.
+pub fn oauth_pkce_challenge_s256(verifier: &str) -> String {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(verifier.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+}
+
+/// Generate a cryptographically random PKCE verifier (32 random bytes →
+/// 43 base64url characters) and its S256 challenge.
+pub fn oauth_pkce_pair() -> OAuthPkce {
+    use base64::Engine as _;
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 32];
+    let random = SystemRandom::new();
+    if random.fill(&mut bytes).is_err() {
+        // Extremely unlikely fallback: still produce a valid verifier shape.
+        let fallback = oauth_random_state();
+        bytes[..32].copy_from_slice(fallback.as_bytes());
+    }
+    let verifier = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let challenge = oauth_pkce_challenge_s256(&verifier);
+    OAuthPkce {
+        verifier,
+        challenge,
+    }
+}
+
+fn validate_pkce_token(label: &str, value: &str, min_len: usize, max_len: usize) -> Result<String, String> {
+    let value = value.trim();
+    if value.len() < min_len || value.len() > max_len {
+        return Err(format!(
+            "{label} 长度需在 {min_len}–{max_len} 个字符之间（RFC 7636）"
+        ));
+    }
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+    {
+        return Err(format!(
+            "{label} 只能包含 URL 安全字符 A-Z a-z 0-9 - . _ ~"
+        ));
+    }
+    Ok(value.to_string())
+}
+
+/// Build the `authorization_code` token request (REQ-29), optionally including
+/// the PKCE `code_verifier` (RFC 7636).
+pub fn build_oauth_authorization_code_token_request_pkce(
     token_url: &str,
     client_id: &str,
     client_secret: &str,
     code: &str,
     redirect_uri: &str,
+    code_verifier: Option<&str>,
 ) -> Result<OAuthTokenRequest, String> {
     let client_id = client_id.trim();
     if client_id.is_empty() {
@@ -422,7 +514,29 @@ pub fn build_oauth_authorization_code_token_request(
     if !client_secret.is_empty() {
         form.push(("client_secret".into(), client_secret.to_string()));
     }
+    if let Some(verifier) = code_verifier.map(str::trim).filter(|v| !v.is_empty()) {
+        let verifier = validate_pkce_token("PKCE code_verifier", verifier, 43, 128)?;
+        form.push(("code_verifier".into(), verifier));
+    }
     build_oauth_form_request(token_url, "OAuth2 Token 端点", "authorization_code", form)
+}
+
+/// Build the `authorization_code` token request (REQ-29) without PKCE.
+pub fn build_oauth_authorization_code_token_request(
+    token_url: &str,
+    client_id: &str,
+    client_secret: &str,
+    code: &str,
+    redirect_uri: &str,
+) -> Result<OAuthTokenRequest, String> {
+    build_oauth_authorization_code_token_request_pkce(
+        token_url,
+        client_id,
+        client_secret,
+        code,
+        redirect_uri,
+        None,
+    )
 }
 
 /// Build the RFC 8628 device-authorization request (REQ-29).
@@ -953,5 +1067,104 @@ mod tests {
         assert!(oauth_token_needs_refresh("tok", now + 29_000, now));
         assert!(oauth_token_needs_refresh("tok", now + 31_000, now) == false);
         assert!(oauth_token_needs_refresh("tok", now - 1, now));
+    }
+
+    #[test]
+    fn oauth_pkce_s256_verifier_challenge_and_flow_parameters() {
+        // RFC 7636 Appendix B reference vector.
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        assert_eq!(
+            oauth_pkce_challenge_s256(verifier),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+        let pair = oauth_pkce_pair();
+        assert_eq!(pair.verifier.len(), 43);
+        assert_eq!(pair.challenge, oauth_pkce_challenge_s256(&pair.verifier));
+        assert!(pair
+            .verifier
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')));
+        let pair2 = oauth_pkce_pair();
+        assert_ne!(pair.verifier, pair2.verifier);
+
+        // Authorization URL includes S256 challenge only when requested.
+        let plain = build_oauth_authorization_url(
+            "https://auth.example.com/authorize",
+            "client-1",
+            "http://127.0.0.1:53682/callback",
+            "read",
+            "state-1",
+        )
+        .unwrap();
+        assert!(!plain.contains("code_challenge"));
+        let pkce_url = build_oauth_authorization_url_pkce(
+            "https://auth.example.com/authorize?prompt=consent",
+            "client-1",
+            "http://127.0.0.1:53682/callback",
+            "read",
+            "state-1",
+            Some(&pair.challenge),
+        )
+        .unwrap();
+        assert!(pkce_url.contains("prompt=consent"));
+        assert!(pkce_url.contains(&format!("code_challenge={}", pair.challenge)));
+        assert!(pkce_url.contains("code_challenge_method=S256"));
+        assert!(build_oauth_authorization_url_pkce(
+            "https://auth.example.com/authorize",
+            "client-1",
+            "http://127.0.0.1:53682/callback",
+            "",
+            "s",
+            Some("too-short"),
+        )
+        .unwrap_err()
+        .contains("PKCE code_challenge"));
+        assert!(build_oauth_authorization_url_pkce(
+            "https://auth.example.com/authorize",
+            "client-1",
+            "http://127.0.0.1:53682/callback",
+            "",
+            "s",
+            Some(&"a".repeat(44).replace('a', "!")),
+        )
+        .is_err());
+
+        // Token request carries code_verifier (including public clients without secret).
+        let token_req = build_oauth_authorization_code_token_request_pkce(
+            "https://auth.example.com/token",
+            "client-1",
+            "",
+            "code-1",
+            "http://127.0.0.1:53682/callback",
+            Some(&pair.verifier),
+        )
+        .unwrap();
+        assert!(token_req
+            .form
+            .iter()
+            .any(|(k, v)| k == "code_verifier" && v == &pair.verifier));
+        assert!(!token_req.form.iter().any(|(k, _)| k == "client_secret"));
+        assert!(token_req
+            .body
+            .contains(&format!("code_verifier={}", pair.verifier)));
+        let without_pkce = build_oauth_authorization_code_token_request(
+            "https://auth.example.com/token",
+            "client-1",
+            "secret",
+            "code-1",
+            "http://127.0.0.1:53682/callback",
+        )
+        .unwrap();
+        assert!(!without_pkce.form.iter().any(|(k, _)| k == "code_verifier"));
+        assert!(build_oauth_authorization_code_token_request_pkce(
+            "https://auth.example.com/token",
+            "client-1",
+            "secret",
+            "code-1",
+            "http://127.0.0.1:53682/callback",
+            Some("short"),
+        )
+        .unwrap_err()
+        .contains("PKCE code_verifier"));
     }
 }

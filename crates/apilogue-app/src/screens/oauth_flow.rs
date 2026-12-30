@@ -188,12 +188,22 @@ pub fn oauth_flow_modal(
                             .justify_between()
                             .gap(px(8.))
                             .child(semibold("授权链接", 12., t.text))
-                            .child(tag(
-                                &t,
-                                t.accent_text,
-                                t.accent_soft,
-                                format!("回调端口 {}", app.oauth_flow_redirect_port),
-                            )),
+                            .child(
+                                row()
+                                    .gap(px(6.))
+                                    .child(tag(
+                                        &t,
+                                        t.accent_text,
+                                        t.accent_soft,
+                                        "PKCE · S256",
+                                    ))
+                                    .child(tag(
+                                        &t,
+                                        t.accent_text,
+                                        t.accent_soft,
+                                        format!("回调端口 {}", app.oauth_flow_redirect_port),
+                                    )),
+                            ),
                     )
                     .child(
                         div()

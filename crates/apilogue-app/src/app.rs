@@ -3338,6 +3338,8 @@ pub struct ApilogueApp {
     pub oauth_flow_redirect_port: u16,
     pub oauth_flow_port_note: Option<String>,
     pub oauth_flow_state: String,
+    /// REQ-13: PKCE code_verifier for the active authorization-code flow.
+    pub oauth_flow_pkce_verifier: Option<String>,
     pub oauth_flow_redirect_uri: String,
     pub oauth_flow_code_input: Entity<InputState>,
     pub oauth_flow_cancel: Option<Arc<AtomicBool>>,
@@ -5492,6 +5494,7 @@ impl ApilogueApp {
             oauth_flow_redirect_port: 0,
             oauth_flow_port_note: None,
             oauth_flow_state: String::new(),
+            oauth_flow_pkce_verifier: None,
             oauth_flow_redirect_uri: String::new(),
             oauth_flow_cancel: None,
             oauth_flow_generation: 0,
@@ -6178,6 +6181,7 @@ impl ApilogueApp {
         self.oauth_flow_redirect_port = 0;
         self.oauth_flow_port_note = None;
         self.oauth_flow_state.clear();
+        self.oauth_flow_pkce_verifier = None;
         self.oauth_flow_redirect_uri.clear();
         self.oauth_flow_waiting = false;
         self.oauth_flow_device = None;
@@ -6204,6 +6208,7 @@ impl ApilogueApp {
         self.oauth_flow_device = None;
         self.oauth_flow_device_status = None;
         self.oauth_flow_state.clear();
+        self.oauth_flow_pkce_verifier = None;
         self.oauth_flow_redirect_uri.clear();
         cx.notify();
     }
@@ -6306,6 +6311,7 @@ impl ApilogueApp {
         self.oauth_flow_auth_url.clear();
         self.oauth_flow_port_note = None;
         self.oauth_flow_state.clear();
+        self.oauth_flow_pkce_verifier = None;
         self.oauth_flow_redirect_uri.clear();
         self.oauth_flow_redirect_port = 0;
         let auth = self.oauth_flow_auth_snapshot(cx);
@@ -6340,12 +6346,15 @@ impl ApilogueApp {
         }
         let redirect_uri = apilogue_core::oauth_redirect_uri(port);
         let state = apilogue_core::oauth_random_state();
-        let url = match apilogue_core::build_oauth_authorization_url(
+        // REQ-13: always protect the authorization-code flow with PKCE S256.
+        let pkce = apilogue_core::oauth_pkce_pair();
+        let url = match apilogue_core::build_oauth_authorization_url_pkce(
             &auth_url,
             &client_id,
             &redirect_uri,
             &scope,
             &state,
+            Some(&pkce.challenge),
         ) {
             Ok(url) => url,
             Err(err) => {
@@ -6356,6 +6365,7 @@ impl ApilogueApp {
             }
         };
         self.oauth_flow_state = state.clone();
+        self.oauth_flow_pkce_verifier = Some(pkce.verifier);
         self.oauth_flow_redirect_uri = redirect_uri.clone();
         self.oauth_flow_redirect_port = port;
         self.oauth_flow_auth_url = url;
@@ -6407,12 +6417,14 @@ impl ApilogueApp {
         let client_id = apilogue_core::resolve_template(auth.oauth_client_id.trim(), &vars).text;
         let client_secret =
             apilogue_core::resolve_template(auth.oauth_client_secret.trim(), &vars).text;
-        let result = apilogue_core::build_oauth_authorization_code_token_request(
+        let code_verifier = self.oauth_flow_pkce_verifier.clone();
+        let result = apilogue_core::build_oauth_authorization_code_token_request_pkce(
             &token_url,
             &client_id,
             &client_secret,
             code,
             redirect_uri,
+            code_verifier.as_deref(),
         )
         .and_then(|request| {
             let (status, body) = crate::oauth_flow::post_oauth_form(
@@ -6431,6 +6443,8 @@ impl ApilogueApp {
                 }
                 updated.oauth_expires_at_ms = token.expires_at_ms.unwrap_or(0);
                 self.store_oauth_flow_tokens(&updated, cx);
+                // A code is single-use: drop the verifier after a successful exchange.
+                self.oauth_flow_pkce_verifier = None;
                 let message = format!(
                     "授权成功：{}",
                     oauth_token_status_text(
