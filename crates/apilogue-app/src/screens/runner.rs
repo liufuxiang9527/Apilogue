@@ -243,6 +243,15 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
         .text_size(px(11.5))
         .font_family(mono_family())
         .text_color(t.text);
+    let concurrency_input = Input::new(&app.runner_concurrency_input)
+        .appearance(false)
+        .bordered(false)
+        .focus_bordered(false)
+        .h(px(26.))
+        .w_full()
+        .text_size(px(11.5))
+        .font_family(mono_family())
+        .text_color(t.text);
     let max_failures_input = Input::new(&app.runner_max_failures_input)
         .appearance(false)
         .bordered(false)
@@ -322,6 +331,19 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
                         .child(normal("重试", 11.5, t.text_muted))
                         .child(div().w(px(36.)).child(retries_input))
                         .child(normal("次", 10.5, t.text_faint)),
+                )
+                .child(
+                    row()
+                        .h(px(30.))
+                        .px(px(9.))
+                        .gap(px(6.))
+                        .rounded(px(8.))
+                        .bg(t.panel)
+                        .border_1()
+                        .border_color(t.line)
+                        .child(normal("并发", 11.5, t.text_muted))
+                        .child(div().w(px(36.)).child(concurrency_input))
+                        .child(normal("迭代", 10.5, t.text_faint)),
                 )
                 .child(pill(&t, tone, Some(status_icon), status_text))
                 .child(

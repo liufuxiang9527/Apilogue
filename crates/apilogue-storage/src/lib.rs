@@ -851,6 +851,9 @@ pub struct RunnerConfigData {
     pub max_duration_ms: u64,
     /// Retry count for failed requests (0–10, RUN-08).
     pub retries: u32,
+    /// Number of iterations executed concurrently (1–20, RUN-11; 1 =
+    /// sequential legacy scheduler).
+    pub concurrency: u32,
     /// Continue running after a failed request (RUN-04, default true).
     pub continue_on_error: bool,
     /// Save response headers / body in runner results and reports (RUN-04).
@@ -872,6 +875,7 @@ impl Default for RunnerConfigData {
             max_failures: 0,
             max_duration_ms: 0,
             retries: 0,
+            concurrency: 1,
             continue_on_error: true,
             save_responses: false,
             reset_variables_each_iteration: false,
@@ -2486,6 +2490,7 @@ mod tests {
                 max_failures: 5,
                 max_duration_ms: 120_000,
                 retries: 2,
+                concurrency: 4,
                 continue_on_error: false,
                 save_responses: true,
                 reset_variables_each_iteration: true,

@@ -1974,6 +1974,19 @@ pub struct RunnerDataInfo {
     pub error: Option<String>,
 }
 
+/// RUN-11: one concurrent runner lane executing one iteration at a time.
+#[derive(Clone, Debug)]
+pub struct RunnerLane {
+    pub id: u64,
+    pub iteration: usize,
+    pub index: usize,
+    pub attempt: u32,
+    pub local_vars: BTreeMap<String, String>,
+    pub running_request: Option<String>,
+    /// True while a delayed timer is pending for this lane (RUN-11).
+    pub scheduled: bool,
+}
+
 /// What is currently being renamed inline in the collection tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenameTarget {
@@ -3246,6 +3259,12 @@ pub struct ApilogueApp {
     pub runner_retries_input: Entity<InputState>,
     pub runner_retries: u32,
     pub runner_current_attempt: u32,
+    /// RUN-11: concurrent iteration lanes (1–20; 1 = sequential scheduler).
+    pub runner_concurrency_input: Entity<InputState>,
+    pub runner_concurrency: u32,
+    pub runner_lanes: Vec<RunnerLane>,
+    runner_next_lane_id: u64,
+    runner_next_iteration: usize,
     pub runner_data_path_input: Entity<InputState>,
     pub runner_data: Option<apilogue_core::RunnerData>,
     pub runner_data_info: Option<RunnerDataInfo>,
@@ -4286,6 +4305,9 @@ impl ApilogueApp {
         let saved_runner_max_failures = saved_runner.max_failures.min(10_000);
         let saved_runner_max_duration = saved_runner.max_duration_ms.min(86_400_000);
         let saved_runner_retries = saved_runner.retries.min(10);
+        let saved_runner_concurrency = saved_runner
+            .concurrency
+            .clamp(1, RUNNER_MAX_CONCURRENCY);
         let runner_iterations_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_runner_iterations.to_string())
@@ -4363,6 +4385,20 @@ impl ApilogueApp {
         });
         let runner_retries_sub = cx.subscribe_in(
             &runner_retries_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::Blur => this.persist(cx),
+                _ => {}
+            },
+        );
+        let runner_concurrency_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_runner_concurrency.to_string())
+                .placeholder("1")
+        });
+        let runner_concurrency_sub = cx.subscribe_in(
+            &runner_concurrency_input,
             window,
             |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
                 InputEvent::Change => cx.notify(),
@@ -5351,6 +5387,7 @@ impl ApilogueApp {
             runner_max_failures_sub,
             runner_max_duration_sub,
             runner_retries_sub,
+            runner_concurrency_sub,
             runner_data_sub,
             history_search_sub,
             response_search_sub,
@@ -5513,6 +5550,11 @@ impl ApilogueApp {
             runner_retries_input,
             runner_retries: saved_runner_retries,
             runner_current_attempt: 1,
+            runner_concurrency_input,
+            runner_concurrency: saved_runner_concurrency,
+            runner_lanes: Vec::new(),
+            runner_next_lane_id: 1,
+            runner_next_iteration: 1,
             runner_data_path_input,
             runner_data: None,
             runner_data_info: None,
@@ -12665,6 +12707,12 @@ impl ApilogueApp {
         let max_duration_ms =
             parse_runner_max_duration_ms(&self.runner_max_duration_input.read(cx).value());
         let retries = parse_runner_retries(&self.runner_retries_input.read(cx).value());
+        let concurrency =
+            parse_runner_concurrency(&self.runner_concurrency_input.read(cx).value());
+        self.runner_concurrency = concurrency;
+        self.runner_lanes.clear();
+        self.runner_next_lane_id = 1;
+        self.runner_next_iteration = 1;
         self.runner_delay_ms = delay_ms;
         self.runner_delay_random_max_ms = delay_random_max;
         self.runner_max_failures = max_failures;
@@ -12711,13 +12759,32 @@ impl ApilogueApp {
         if max_duration_ms > 0 {
             start_msg.push_str(&format!(" · 最大时长 {max_duration_ms} ms"));
         }
+        if concurrency > 1 {
+            start_msg.push_str(&format!(" · 并发 {concurrency}"));
+        }
         start_msg.push_str(&format!(" · 环境 {}", self.active_env_name()));
         self.push_runner_log(RunnerLogKind::Info, start_msg);
         if truncated {
             self.push_runner_log(RunnerLogKind::Info, "数据文件超过 200 行，仅运行前 200 行");
         }
+        if concurrency > 1 {
+            self.push_runner_log(
+                RunnerLogKind::Info,
+                format!("并行执行已启用：最多同时运行 {concurrency} 个迭代"),
+            );
+            if self.runner_reset_variables {
+                self.push_runner_log(
+                    RunnerLogKind::Info,
+                    "并行模式下不逐轮重置变量：脚本变量变更在迭代间共享",
+                );
+            }
+        }
         cx.notify();
-        self.run_next_runner_job(window, cx);
+        if concurrency > 1 {
+            self.schedule_parallel_runner_jobs(window, cx);
+        } else {
+            self.run_next_runner_job(window, cx);
+        }
     }
 
     pub fn pause_runner(&mut self, cx: &mut Context<Self>) {
@@ -12743,7 +12810,9 @@ impl ApilogueApp {
         cx.notify();
         // If a request was in flight when paused, its completion callback will
         // schedule the next job; otherwise schedule it now.
-        if self.runner_running_request.is_none() {
+        if self.runner_concurrency > 1 {
+            self.resume_parallel_runner_lanes(window, cx);
+        } else if self.runner_running_request.is_none() {
             self.run_next_runner_job(window, cx);
         }
     }
@@ -12757,6 +12826,7 @@ impl ApilogueApp {
         }
         self.runner_status = RunnerStatus::Stopped;
         self.runner_running_request = None;
+        self.runner_lanes.clear();
         self.runner_current_attempt = 1;
         self.runner_started_at = None;
         self.runner_run_id = self.runner_run_id.wrapping_add(1);
@@ -12846,6 +12916,7 @@ impl ApilogueApp {
     ) {
         self.runner_status = RunnerStatus::Stopped;
         self.runner_running_request = None;
+        self.runner_lanes.clear();
         self.runner_current_attempt = 1;
         self.runner_started_at = None;
         self.runner_run_id = self.runner_run_id.wrapping_add(1);
@@ -13374,6 +13445,627 @@ impl ApilogueApp {
             });
         })
         .detach();
+    }
+
+    /* ----------------------------- RUN-11 parallel runner ----------------------------- */
+
+    fn refresh_runner_running_request(&mut self) {
+        self.runner_running_request = self
+            .runner_lanes
+            .iter()
+            .find_map(|lane| lane.running_request.clone());
+    }
+
+    fn parallel_collection(&self) -> Option<CollectionData> {
+        let cid = self.runner_active_collection_id()?;
+        let collection = self.collections.iter().find(|c| c.id == cid).cloned()?;
+        if self.runner_collection_id.as_deref() != Some(collection.id.as_str()) {
+            return None;
+        }
+        Some(collection)
+    }
+
+    /// Shared result logging for RUN-11 lanes (mirrors the sequential callback
+    /// and redacts credentials / Secret values, SEC-07).
+    fn log_runner_job_result(&mut self, result: &RunResult, log_secrets: &[String]) {
+        let time = now_hms();
+        if result.skipped {
+            self.runner_logs.insert(
+                0,
+                RunnerLog {
+                    time: time.clone(),
+                    kind: RunnerLogKind::Info,
+                    message: redact_log_text(
+                        &format!(
+                            "↷ {} · 迭代 {} · 已跳过（pm.execution.skipRequest）",
+                            result.request_name, result.iteration
+                        ),
+                        log_secrets,
+                    ),
+                },
+            );
+        } else {
+            self.runner_logs.insert(
+                0,
+                RunnerLog {
+                    time: time.clone(),
+                    kind: RunnerLogKind::Request,
+                    message: redact_log_text(
+                        &format!(
+                            "{} {}",
+                            result.method,
+                            redact_sensitive_url(&result.url)
+                        ),
+                        log_secrets,
+                    ),
+                },
+            );
+        }
+        for entry in &result.logs {
+            self.runner_logs.insert(
+                0,
+                RunnerLog {
+                    time: time.clone(),
+                    kind: RunnerLogKind::Script,
+                    message: redact_log_text(
+                        &format!("[{}] {}", entry.level, entry.message),
+                        log_secrets,
+                    ),
+                },
+            );
+        }
+        let limit = self.cleanup_policy.normalized().runner_log_max as usize;
+        self.runner_logs.truncate(limit);
+        if result.skipped {
+            return;
+        }
+        let passed_tests = result.tests.iter().filter(|t| t.passed && !t.skipped).count();
+        let total_tests = result.tests.len();
+        let elapsed_text = result
+            .elapsed_ms
+            .map(|ms| format!("{ms} ms"))
+            .unwrap_or_else(|| "—".to_string());
+        let status_text = result
+            .status
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "—".to_string());
+        if let Some(err) = &result.error {
+            self.push_runner_log(
+                RunnerLogKind::Fail,
+                redact_log_text(
+                    &format!(
+                        "✗ {} · 迭代 {} · {}",
+                        result.request_name,
+                        result.iteration,
+                        err.lines().next().unwrap_or(err)
+                    ),
+                    log_secrets,
+                ),
+            );
+        }
+        if result.passed() {
+            self.push_runner_log(
+                RunnerLogKind::Ok,
+                redact_log_text(
+                    &format!(
+                        "✓ {} · 迭代 {} · HTTP {} · {} · 断言 {}/{}",
+                        result.request_name,
+                        result.iteration,
+                        status_text,
+                        elapsed_text,
+                        passed_tests,
+                        total_tests
+                    ),
+                    log_secrets,
+                ),
+            );
+        } else {
+            self.push_runner_log(
+                RunnerLogKind::Fail,
+                redact_log_text(
+                    &format!(
+                        "✗ {} · 迭代 {} · HTTP {} · 断言 {}/{}",
+                        result.request_name,
+                        result.iteration,
+                        status_text,
+                        passed_tests,
+                        total_tests
+                    ),
+                    log_secrets,
+                ),
+            );
+        }
+    }
+
+    fn schedule_parallel_runner_jobs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.runner_status != RunnerStatus::Running {
+            return;
+        }
+        if let Some(reason) = self.runner_stop_limit_reason_now() {
+            self.stop_runner_with_reason(window, cx, RunnerLogKind::Fail, reason);
+            return;
+        }
+        let Some(collection) = self.parallel_collection() else {
+            self.runner_status = RunnerStatus::Stopped;
+            self.runner_lanes.clear();
+            self.runner_running_request = None;
+            cx.notify();
+            return;
+        };
+        if collection.requests.is_empty() {
+            self.runner_status = RunnerStatus::Finished;
+            self.runner_lanes.clear();
+            self.runner_running_request = None;
+            cx.notify();
+            return;
+        }
+        let limit = self.runner_concurrency.max(1) as usize;
+        while self.runner_lanes.len() < limit
+            && self.runner_next_iteration <= self.runner_iterations
+            && self.runner_done < RUNNER_MAX_JOBS
+        {
+            let iteration = self.runner_next_iteration;
+            self.runner_next_iteration += 1;
+            let lane_id = self.runner_next_lane_id;
+            self.runner_next_lane_id = self.runner_next_lane_id.wrapping_add(1);
+            self.runner_lanes.push(RunnerLane {
+                id: lane_id,
+                iteration,
+                index: 0,
+                attempt: 1,
+                local_vars: BTreeMap::new(),
+                running_request: None,
+                scheduled: false,
+            });
+            self.dispatch_parallel_lane_job(lane_id, collection.clone(), window, cx);
+        }
+        if self.runner_status == RunnerStatus::Running
+            && self.runner_lanes.is_empty()
+            && self.runner_next_iteration > self.runner_iterations
+        {
+            self.runner_status = RunnerStatus::Finished;
+            self.runner_running_request = None;
+            self.runner_started_at = None;
+            self.push_runner_summary_log();
+            self.restore_runner_vars_if_needed(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn resume_parallel_runner_lanes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.runner_status != RunnerStatus::Running {
+            return;
+        }
+        let Some(collection) = self.parallel_collection() else {
+            return;
+        };
+        let waiting: Vec<u64> = self
+            .runner_lanes
+            .iter()
+            .filter(|lane| lane.running_request.is_none() && !lane.scheduled)
+            .map(|lane| lane.id)
+            .collect();
+        for lane_id in waiting {
+            let _ = &collection;
+            self.dispatch_parallel_lane_job(lane_id, collection.clone(), window, cx);
+        }
+        self.schedule_parallel_runner_jobs(window, cx);
+    }
+
+    fn schedule_parallel_lane_after_delay(
+        &mut self,
+        lane_id: u64,
+        delay_ms: u64,
+        run_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if delay_ms == 0 {
+            if self.runner_status == RunnerStatus::Running {
+                if let Some(collection) = self.parallel_collection() {
+                    self.dispatch_parallel_lane_job(lane_id, collection, window, cx);
+                }
+            }
+            return;
+        }
+        if let Some(lane) = self.runner_lanes.iter_mut().find(|lane| lane.id == lane_id) {
+            lane.scheduled = true;
+        }
+        let task = cx.background_spawn(async move {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.runner_run_id != run_id {
+                    return;
+                }
+                {
+                    let Some(lane) = this.runner_lanes.iter_mut().find(|lane| lane.id == lane_id)
+                    else {
+                        return;
+                    };
+                    lane.scheduled = false;
+                }
+                if this.runner_status == RunnerStatus::Running {
+                    if let Some(collection) = this.parallel_collection() {
+                        this.dispatch_parallel_lane_job(lane_id, collection, window, cx);
+                        return;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn dispatch_parallel_lane_job(
+        &mut self,
+        lane_id: u64,
+        collection: CollectionData,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runner_status != RunnerStatus::Running {
+            return;
+        }
+        let Some(lane) = self.runner_lanes.iter().find(|lane| lane.id == lane_id).cloned()
+        else {
+            return;
+        };
+        if lane.running_request.is_some() || lane.scheduled {
+            return;
+        }
+        if collection.requests.is_empty()
+            || lane.index >= collection.requests.len()
+            || lane.iteration == 0
+            || lane.iteration > self.runner_iterations
+            || self.runner_done >= RUNNER_MAX_JOBS
+        {
+            self.runner_lanes.retain(|lane| lane.id != lane_id);
+            self.refresh_runner_running_request();
+            self.schedule_parallel_runner_jobs(window, cx);
+            return;
+        }
+        let req_index = lane.index;
+        let job_iteration = lane.iteration;
+        let mut request = collection.requests[req_index].clone();
+        request.auth = effective_request_auth(&collection, &request);
+        let network = self.network_config(cx);
+        let (effective_proxy, proxy_warning) =
+            effective_proxy_for_request(&network, &request.proxy);
+        request.proxy = effective_proxy.unwrap_or_default();
+        request.verify_tls = request.verify_tls && network.verify_tls;
+        let runner_proxy_bypass = network_proxy_bypass(&network);
+        let (runner_pac_script, runner_pac_warning) = if request.proxy.trim().is_empty() {
+            match resolve_pac_script(&network) {
+                Ok(script) => (script, None),
+                Err(err) => (
+                    None,
+                    Some(format!(
+                        "PAC 加载失败：{err}；本次回退系统 / 环境代理"
+                    )),
+                ),
+            }
+        } else {
+            (None, None)
+        };
+        if let Some(warning) = runner_pac_warning {
+            self.push_runner_log(RunnerLogKind::Info, format!("代理配置提示：{warning}"));
+        }
+        if let Some(warning) = proxy_warning {
+            self.push_runner_log(RunnerLogKind::Info, format!("代理配置提示：{warning}"));
+        }
+        let runner_ca_cert = {
+            let v = network.ca_cert_path.trim();
+            if v.is_empty() { None } else { Some(v.to_string()) }
+        };
+        let runner_client_cert = {
+            let v = network.client_cert_path.trim();
+            if v.is_empty() { None } else { Some(v.to_string()) }
+        };
+        let runner_client_cert_password = {
+            let v = network.client_cert_password.trim();
+            if v.is_empty() { None } else { Some(v.to_string()) }
+        };
+        let runner_allow_dangerous_protocols = network.allow_dangerous_protocols;
+        let request_id = request.id.clone();
+        if let Some(lane) = self.runner_lanes.iter_mut().find(|lane| lane.id == lane_id) {
+            lane.running_request = Some(request_id);
+        }
+        self.refresh_runner_running_request();
+        let run_id = self.runner_run_id;
+        let iteration_data = self
+            .runner_data
+            .as_ref()
+            .and_then(|data| data.rows.get(job_iteration.saturating_sub(1)).cloned())
+            .unwrap_or_default();
+        let lane_local_vars = lane.local_vars.clone();
+        let mut vars = self.variable_map_for(Some(&collection.id), cx);
+        for (key, value) in &iteration_data {
+            vars.insert(key.clone(), value.clone());
+        }
+        for (key, value) in &lane_local_vars {
+            vars.insert(key.clone(), value.clone());
+        }
+        if let Ok(base) = std::env::var("APILOGUE_BASE_URL") {
+            let base = base.trim();
+            if !base.is_empty() {
+                vars.insert("base_url".to_string(), base.to_string());
+            }
+        }
+        let mut script_vars = self.script_variables_for(Some(&collection.id), cx);
+        script_vars.iteration_data = iteration_data;
+        script_vars.local = lane_local_vars;
+        let mutation_cid = collection.id.clone();
+        let (collection_pre_script, collection_test_script) =
+            inherited_scripts_for_request(&collection, &request);
+        let jar_cookies = self.cookies.clone();
+        let cookie_jar_enabled = self.cookie_jar_enabled;
+        let (script_timeout_ms, _) = self.script_timeout_setting(cx);
+        let (script_memory_mb, _) = self.script_memory_limit_setting(cx);
+        let script_memory_bytes = script_memory_mb as usize * 1024 * 1024;
+        let scripts_enabled = self.scripts_enabled;
+        let save_responses = self.runner_save_responses;
+        let collection_for_cb = collection.clone();
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            execute_runner_request(
+                request,
+                collection_pre_script,
+                collection_test_script,
+                job_iteration,
+                vars,
+                script_vars,
+                jar_cookies,
+                cookie_jar_enabled,
+                script_timeout_ms,
+                script_memory_bytes,
+                scripts_enabled,
+                save_responses,
+                runner_proxy_bypass,
+                runner_ca_cert,
+                runner_client_cert,
+                runner_client_cert_password,
+                runner_pac_script,
+                runner_allow_dangerous_protocols,
+            )
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let output = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.handle_parallel_lane_output(
+                    run_id,
+                    lane_id,
+                    req_index,
+                    mutation_cid,
+                    collection_for_cb,
+                    output,
+                    window,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_parallel_lane_output(
+        &mut self,
+        run_id: u64,
+        lane_id: u64,
+        req_index: usize,
+        mutation_cid: String,
+        collection: CollectionData,
+        output: RunnerJobOutput,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.runner_run_id != run_id
+            || !matches!(
+                self.runner_status,
+                RunnerStatus::Running | RunnerStatus::Paused
+            )
+        {
+            return;
+        }
+        let Some(lane_pos) = self.runner_lanes.iter().position(|lane| lane.id == lane_id) else {
+            return;
+        };
+        let job_iteration = self.runner_lanes[lane_pos].iteration;
+        let attempt = self.runner_lanes[lane_pos].attempt;
+        let _ = &mutation_cid;
+
+        if !output.mutations.is_empty() {
+            for m in &output.mutations {
+                if m.scope == "variables" {
+                    let key = m.key.trim().to_string();
+                    if key.is_empty() {
+                        continue;
+                    }
+                    if let Some(lane) =
+                        self.runner_lanes.iter_mut().find(|lane| lane.id == lane_id)
+                    {
+                        match &m.value {
+                            Some(value) => {
+                                lane.local_vars.insert(key, value.clone());
+                            }
+                            None => {
+                                lane.local_vars.remove(&key);
+                            }
+                        }
+                    }
+                }
+            }
+            self.apply_script_mutations(
+                &output.mutations,
+                Some(&collection.id),
+                window,
+                cx,
+            );
+        }
+        if self.cookie_jar_enabled {
+            if let Some(jar) = &output.cookie_jar {
+                self.apply_script_cookie_jar(jar);
+            } else if !output.set_cookies.is_empty() {
+                absorb_set_cookie_records(&mut self.cookies, &output.set_cookies, now_unix());
+            }
+        }
+        self.runner_done += 1;
+        let mut result = output.result;
+        result.attempt = attempt;
+        let log_secrets = self.secret_values_for_redaction(cx);
+        redact_test_results(&mut result.tests, &log_secrets);
+        redact_console_entries(&mut result.logs, &log_secrets);
+        if let Some(err) = &mut result.error {
+            *err = redact_log_text(err, &log_secrets);
+        }
+        let next_request = output.next_request;
+        self.log_runner_job_result(&result, &log_secrets);
+
+        let script_error = runner_script_error(&result);
+        let stop_now = self.runner_stop_on_script_error && script_error && !result.skipped;
+        let request_failed = !result.passed() && !result.skipped;
+        let max_attempts = self.runner_retries.saturating_add(1);
+        let retry_reason = if runner_should_retry(&result, attempt, self.runner_retries) {
+            Some(
+                result
+                    .error
+                    .as_deref()
+                    .and_then(|e| e.lines().next())
+                    .or_else(|| {
+                        result
+                            .tests
+                            .iter()
+                            .find(|t| !t.passed)
+                            .map(|t| t.name.as_str())
+                    })
+                    .unwrap_or("请求失败")
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        let retry_name = result.request_name.clone();
+        self.runner_results.insert(0, result);
+        if let Some(lane) = self.runner_lanes.iter_mut().find(|lane| lane.id == lane_id) {
+            lane.running_request = None;
+        }
+        self.refresh_runner_running_request();
+        self.persist(cx);
+        if let Some(reason) = retry_reason {
+            if let Some(lane) = self.runner_lanes.iter_mut().find(|lane| lane.id == lane_id) {
+                lane.attempt = attempt.saturating_add(1);
+                lane.index = req_index;
+            }
+            self.push_runner_log(
+                RunnerLogKind::Info,
+                redact_log_text(
+                    &format!(
+                        "请求「{retry_name}」第 {attempt}/{max_attempts} 次尝试失败（{reason}），开始重试"
+                    ),
+                    &log_secrets,
+                ),
+            );
+            if self.runner_status == RunnerStatus::Running {
+                cx.notify();
+                let next_delay = self.next_runner_job_delay(run_id);
+                self.schedule_parallel_lane_after_delay(lane_id, next_delay, run_id, window, cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(lane) = self.runner_lanes.iter_mut().find(|lane| lane.id == lane_id) {
+            lane.attempt = 1;
+        }
+        if request_failed {
+            self.runner_failed_count = self.runner_failed_count.saturating_add(1);
+        }
+        if stop_now {
+            self.stop_runner_with_reason(
+                window,
+                cx,
+                RunnerLogKind::Fail,
+                "检测到脚本错误，已按配置停止运行",
+            );
+            return;
+        }
+        if request_failed && !self.runner_continue_on_error {
+            self.stop_runner_with_reason(
+                window,
+                cx,
+                RunnerLogKind::Fail,
+                "检测到请求失败，已按配置停止运行",
+            );
+            return;
+        }
+        if let Some(reason) = self.runner_stop_limit_reason_now() {
+            self.stop_runner_with_reason(window, cx, RunnerLogKind::Fail, reason);
+            return;
+        }
+        if self.runner_done >= RUNNER_MAX_JOBS {
+            self.stop_runner_with_reason(
+                window,
+                cx,
+                RunnerLogKind::Fail,
+                format!("已达到最大执行步数（{RUNNER_MAX_JOBS}），已停止运行"),
+            );
+            return;
+        }
+        match resolve_runner_next(
+            &collection.requests,
+            req_index,
+            job_iteration,
+            self.runner_iterations,
+            next_request.as_ref(),
+        ) {
+            RunnerAdvance::Next { index, iteration }
+                if iteration == job_iteration && index < collection.requests.len() =>
+            {
+                if let Some(lane) = self.runner_lanes.iter_mut().find(|lane| lane.id == lane_id) {
+                    lane.index = index;
+                    lane.running_request = None;
+                }
+                self.refresh_runner_running_request();
+                if self.runner_status == RunnerStatus::Running {
+                    cx.notify();
+                    let next_delay = self.next_runner_job_delay(run_id);
+                    self.schedule_parallel_lane_after_delay(
+                        lane_id, next_delay, run_id, window, cx,
+                    );
+                } else {
+                    cx.notify();
+                }
+            }
+            RunnerAdvance::Next { .. } | RunnerAdvance::Finished => {
+                // This lane finished its iteration; free the slot for a queued
+                // iteration (or finish the run when none remain).
+                self.runner_lanes.retain(|lane| lane.id != lane_id);
+                self.refresh_runner_running_request();
+                if self.runner_status == RunnerStatus::Running {
+                    self.schedule_parallel_runner_jobs(window, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            RunnerAdvance::StopByScript => {
+                self.stop_runner_with_reason(
+                    window,
+                    cx,
+                    RunnerLogKind::Info,
+                    "脚本请求停止运行（setNextRequest(null)）",
+                );
+            }
+            RunnerAdvance::UnknownTarget(target) => {
+                self.stop_runner_with_reason(
+                    window,
+                    cx,
+                    RunnerLogKind::Fail,
+                    format!("setNextRequest 未找到请求「{target}」，已停止运行"),
+                );
+            }
+        }
     }
 
     /* ----------------------------- webdav sync ----------------------------- */
@@ -18893,6 +19585,9 @@ impl ApilogueApp {
                     &self.runner_max_duration_input.read(cx).value(),
                 ),
                 retries: parse_runner_retries(&self.runner_retries_input.read(cx).value()),
+                concurrency: parse_runner_concurrency(
+                    &self.runner_concurrency_input.read(cx).value(),
+                ),
                 continue_on_error: self.runner_continue_on_error,
                 save_responses: self.runner_save_responses,
                 reset_variables_each_iteration: self.runner_reset_variables,
@@ -29526,7 +30221,8 @@ mod tests {
         merge_variable_scopes,
         move_selection_index, next_response_match, next_tab_index, normalized_response_view,
         normalized_sidebar_width, parse_headers_text, parse_runner_delay, parse_runner_retries,
-        parse_runner_max_duration_ms, parse_runner_max_failures, runner_job_delay_ms,
+        parse_runner_max_duration_ms, parse_runner_max_failures, parse_runner_concurrency,
+        RUNNER_MAX_CONCURRENCY, runner_job_delay_ms,
         runner_stop_limit_reason, runner_should_retry,
         postman_auth_to_auth_data, postman_collection_file_name, postman_environment_file_name,
         request_in, request_matches_filter, response_match_ranges, response_search_analysis,
@@ -30136,6 +30832,18 @@ mod tests {
             .iter()
             .any(|w| w.contains("请求一 · Tests") && w.contains("CryptoJS.AES")));
         assert_eq!(report.issues_count(), 2);
+    }
+
+    #[test]
+    fn runner_concurrency_parser_clamps_and_defaults_to_sequential() {
+        assert_eq!(RUNNER_MAX_CONCURRENCY, 20);
+        assert_eq!(parse_runner_concurrency(""), 1);
+        assert_eq!(parse_runner_concurrency("abc"), 1);
+        assert_eq!(parse_runner_concurrency("0"), 1);
+        assert_eq!(parse_runner_concurrency("-3"), 1);
+        assert_eq!(parse_runner_concurrency("3"), 3);
+        assert_eq!(parse_runner_concurrency(" 20 "), 20);
+        assert_eq!(parse_runner_concurrency("99"), 20);
     }
 
     #[test]
@@ -35946,6 +36654,20 @@ pub fn parse_runner_retries(text: &str) -> u32 {
         .ok()
         .map(|n| n.clamp(0, 10) as u32)
         .unwrap_or(0)
+}
+
+/// Maximum concurrent runner iterations (RUN-11).
+pub const RUNNER_MAX_CONCURRENCY: u32 = 20;
+
+/// Parse the runner concurrency input (1–20, RUN-11; invalid / non-positive
+/// values fall back to 1 = sequential mode).
+pub fn parse_runner_concurrency(text: &str) -> u32 {
+    text.trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|n| *n >= 1)
+        .map(|n| n.min(RUNNER_MAX_CONCURRENCY as i64) as u32)
+        .unwrap_or(1)
 }
 
 /// Parse the runner max failure count input (0 = unlimited, clamped to
