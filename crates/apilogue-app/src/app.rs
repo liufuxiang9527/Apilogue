@@ -18502,6 +18502,71 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    /// PRO-11: load a local GraphQL SDL file (`.graphql` / `.gql` /
+    /// `.graphqls`) into the schema browser and field hints.
+    pub fn load_graphql_sdl_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择 GraphQL SDL 文件 (.graphql / .gql / .graphqls)".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let file_name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.to_string_lossy().to_string());
+                let content = std::fs::read_to_string(&path);
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    match content {
+                        Err(err) => {
+                            let message =
+                                format!("读取 SDL 文件 `{file_name}` 失败：{err}");
+                            this.graphql_schema_feedback = Some((false, message.clone()));
+                            this.push_toast(ToastTone::Error, message, cx);
+                        }
+                        Ok(text) => match apilogue_core::parse_graphql_sdl(&text) {
+                            Err(err) => {
+                                let message =
+                                    format!("SDL 解析失败（{file_name}）：{err}");
+                                this.graphql_schema_feedback = Some((false, message.clone()));
+                                this.push_toast(ToastTone::Error, message, cx);
+                            }
+                            Ok(schema) => {
+                                let type_count = schema.types.len();
+                                let field_count: usize =
+                                    schema.types.iter().map(|t| t.fields.len()).sum();
+                                let root = schema
+                                    .query_type
+                                    .clone()
+                                    .unwrap_or_else(|| "—".to_string());
+                                let message = format!(
+                                    "SDL · {file_name} · {type_count} 类型 · {field_count} 字段 · 根 {root}"
+                                );
+                                this.graphql_schema_generation =
+                                    this.graphql_schema_generation.wrapping_add(1);
+                                this.graphql_schema_loading = false;
+                                this.graphql_schema = Some(schema);
+                                this.graphql_schema_feedback = Some((true, message));
+                                this.push_toast(
+                                    ToastTone::Success,
+                                    format!("已加载 GraphQL SDL Schema：{file_name}"),
+                                    cx,
+                                );
+                            }
+                        },
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     /// PRO-11: fetch the GraphQL schema with an introspection query, reusing
     /// the current request URL / Auth / Headers / proxy / TLS / CA settings.
     pub fn fetch_graphql_schema(&mut self, window: &mut Window, cx: &mut Context<Self>) {

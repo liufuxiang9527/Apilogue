@@ -2989,6 +2989,23 @@ fn graphql_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueA
                 t.accent_text
             },
         ));
+    let sdl_btn = row()
+        .id("graphql-load-sdl")
+        .flex_none()
+        .h(px(24.))
+        .px(px(6.))
+        .gap(px(4.))
+        .rounded(px(6.))
+        .bg(t.panel_2)
+        .border_1()
+        .border_color(t.line)
+        .cursor_pointer()
+        .hover(move |s| s.border_color(t.accent_line))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.load_graphql_sdl_file(window, cx);
+        }))
+        .child(icon(Ic::File, t.text_muted, 11.))
+        .child(semibold("加载 SDL", 10., t.text_muted));
     let schema_head = row()
         .flex_none()
         .items_center()
@@ -3017,7 +3034,8 @@ fn graphql_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueA
                         .text_color(t.text),
                 ),
         )
-        .child(fetch_btn);
+        .child(fetch_btn)
+        .child(sdl_btn);
     let mut schema_panel = col().flex_none().w_full().gap(px(4.));
     schema_panel = schema_panel.child(schema_head);
     if let Some((ok, message)) = &app.graphql_schema_feedback {
@@ -3108,7 +3126,7 @@ fn graphql_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueA
                     div()
                         .px(px(10.))
                         .child(paragraph(
-                            "点击「拉取 Schema」复用当前 URL / 授权 / Headers / 代理",
+                            "点击「拉取 Schema」复用当前 URL / 授权 / Headers / 代理，或「加载 SDL」读取本地 .graphql 文件",
                             9.5,
                             t.text_faint,
                         )),

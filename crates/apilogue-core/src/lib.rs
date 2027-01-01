@@ -13,6 +13,7 @@ mod digest;
 mod dotenv;
 mod format;
 mod graphql;
+mod graphql_sdl;
 mod har;
 mod markdown;
 mod model;
@@ -49,6 +50,7 @@ pub use graphql::{
     GraphqlError, GraphqlFieldHint, GraphqlSchema, GraphqlSchemaField, GraphqlSchemaType,
     GRAPHQL_INTROSPECTION_QUERY,
 };
+pub use graphql_sdl::parse_graphql_sdl;
 pub use har::{looks_like_har, parse_har_document};
 pub use markdown::{parse_inline, parse_markdown, InlineSpan, MarkdownBlock, TableAlign};
 pub use model::{
