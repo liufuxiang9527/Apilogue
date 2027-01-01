@@ -53,6 +53,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                                 .child(auto_sync_card(app, &t, cx))
                                 .child(layout_card(&t))
                                 .child(same_format_tip(&t))
+                                .child(remote_snapshots_card(app, &t, cx))
                                 .child(audit_card(app, &t, cx)),
                         ),
                 )
@@ -1301,6 +1302,210 @@ fn log_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> Any
                 .child(clear),
         )
         .child(body)
+        .into_any_element()
+}
+
+/// DAV-18: named remote version snapshots with manual capture and rollback.
+fn remote_snapshots_card(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let head = row()
+        .justify_between()
+        .items_center()
+        .child(
+            row()
+                .gap(px(7.))
+                .items_center()
+                .child(icon(Ic::History, t.accent_text, 13.))
+                .child(bold("远端版本快照", 12.5, t.text))
+                .child(normal(
+                    format!(
+                        "DAV-18 · {} 个 · 每 {} 个自动裁剪 · 同步前自动记录",
+                        app.webdav_snapshots.len(),
+                        apilogue_sync::VERSION_SNAPSHOT_MAX
+                    ),
+                    10.5,
+                    t.text_faint,
+                )),
+        )
+        .child(
+            row()
+                .gap(px(6.))
+                .child(
+                    button(
+                        &t,
+                        BtnKind::Secondary,
+                        Some(Ic::Save),
+                        "创建快照",
+                        28.,
+                        true,
+                    )
+                    .id("webdav-snapshot-create")
+                    .on_click(cx.listener(|this, _, _, cx| this.create_webdav_snapshot(cx))),
+                )
+                .child(
+                    button(
+                        &t,
+                        BtnKind::Secondary,
+                        Some(Ic::Refresh),
+                        if app.webdav_snapshots_loading { "读取中…" } else { "刷新" },
+                        28.,
+                        true,
+                    )
+                    .id("webdav-snapshot-refresh")
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_webdav_snapshots(cx))),
+                ),
+        );
+
+    let mut body = col()
+        .px(px(16.))
+        .pt(px(4.))
+        .pb(px(8.))
+        .gap(px(8.));
+    if let Some((ok, message)) = &app.webdav_snapshot_feedback {
+        let (fg, bg, ic) = if *ok {
+            (t.ok_text, t.ok_soft, Ic::Check)
+        } else {
+            (t.danger_text, t.danger_soft, Ic::Alert)
+        };
+        body = body.child(
+            row()
+                .w_full()
+                .px(px(9.))
+                .py(px(6.))
+                .gap(px(6.))
+                .items_center()
+                .rounded(px(7.))
+                .bg(bg)
+                .child(icon(ic, fg, 11.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(paragraph(message.clone(), 10.5, fg)),
+                ),
+        );
+    }
+    if app.webdav_snapshots.is_empty() {
+        body = body.child(
+            col()
+                .items_center()
+                .py(px(18.))
+                .gap(px(5.))
+                .child(icon(Ic::History, t.text_faint, 18.))
+                .child(normal(
+                    if app.webdav_snapshots_loading {
+                        "正在读取远端版本快照…"
+                    } else {
+                        "尚无远端版本快照"
+                    },
+                    11.5,
+                    t.text_faint,
+                ))
+                .child(normal(
+                    "同步前 / 上传后会自动记录当前远端版本，也可点击「创建快照」手动保留；每 20 个自动裁剪，旧分片内容寻址备份仍可用于回滚。",
+                    10.5,
+                    t.text_faint,
+                )),
+        );
+    } else {
+        let mut list = col()
+            .id("webdav-snapshots-scroll")
+            .w_full()
+            .max_h(px(220.))
+            .overflow_y_scroll()
+            .gap(px(6.));
+        for (idx, entry) in app.webdav_snapshots.iter().enumerate() {
+            let snapshot_id = entry.id.clone();
+            let label = if entry.label.trim().is_empty() {
+                "未命名快照".to_string()
+            } else {
+                entry.label.clone()
+            };
+            let sha: String = entry.manifest_sha256.chars().take(10).collect();
+            let device = if entry.device.trim().is_empty() {
+                "未知设备".to_string()
+            } else {
+                entry.device.trim().to_string()
+            };
+            list = list.child(
+                row()
+                    .id(("webdav-snapshot-row", idx))
+                    .w_full()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .bg(t.bg_2)
+                    .border_1()
+                    .border_color(t.line)
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(3.))
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .flex_wrap()
+                                    .child(semibold(label, 11., t.text))
+                                    .child(tag(
+                                        &t,
+                                        t.accent_text,
+                                        t.accent_soft,
+                                        format!("{sha}…"),
+                                    ))
+                                    .child(tag(
+                                        &t,
+                                        t.text_muted,
+                                        t.panel_2,
+                                        format!("{} 个分片", entry.part_count),
+                                    )),
+                            )
+                            .child(normal(
+                                format!(
+                                    "{} · 设备 {} · {} B",
+                                    format_remote_time(entry.created_at_ms),
+                                    device,
+                                    entry.size
+                                ),
+                                9.8,
+                                t.text_faint,
+                            )),
+                    )
+                    .child(
+                        button(
+                            &t,
+                            BtnKind::Secondary,
+                            Some(Ic::History),
+                            "回滚",
+                            26.,
+                            true,
+                        )
+                        .id(("webdav-snapshot-rollback", idx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.rollback_webdav_snapshot(&snapshot_id, window, cx);
+                        })),
+                    ),
+            );
+        }
+        body = body.child(list);
+    }
+
+    card(&t)
+        .gap(px(8.))
+        .child(head)
+        .child(body)
+        .child(normal(
+            "快照清单保存在远端 snapshots/versions/index.json；历史中尚无当前远端版本时，回滚前会先保存为「回滚前自动快照」，再恢复选定版本并按当前同步范围应用到本地；旧分片从 parts/<sha256>.json 校验读取。",
+            10.,
+            t.text_faint,
+        ))
         .into_any_element()
 }
 

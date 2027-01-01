@@ -49,6 +49,13 @@ pub const PARTS_DIR: &str = "parts";
 pub const LAYOUT_SPLIT: &str = "split";
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 6;
 
+/// DAV-18: remote directory holding named version snapshots (manifest copies).
+pub const VERSION_SNAPSHOT_DIR: &str = "snapshots/versions";
+/// DAV-18: remote index file listing named version snapshots (newest first).
+pub const VERSION_SNAPSHOT_INDEX_FILE: &str = "snapshots/versions/index.json";
+/// DAV-18: maximum number of named version snapshots kept in the remote index.
+pub const VERSION_SNAPSHOT_MAX: usize = 20;
+
 /// DAV-23: remote path of the content-addressed recovery copy for `sha256`.
 pub fn snapshot_object_path(sha256: &str) -> String {
     format!("{SNAPSHOT_DIR}/{sha256}.json")
@@ -501,6 +508,44 @@ pub struct Manifest {
     /// DAV-13: relative remote path → part metadata (split layout only).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parts: BTreeMap<String, PartMeta>,
+}
+
+/// DAV-18: one named version snapshot of the remote configuration. The entry
+/// points to a stored manifest copy; split part payloads remain available
+/// through content-addressed `parts/<sha256>.json` backups.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RemoteSnapshotEntry {
+    pub id: String,
+    pub label: String,
+    pub created_at_ms: u64,
+    pub manifest_sha256: String,
+    pub path: String,
+    pub device: String,
+    pub app_version: String,
+    pub part_count: usize,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+struct RemoteSnapshotIndex {
+    schema_version: u32,
+    entries: Vec<RemoteSnapshotEntry>,
+}
+
+/// DAV-18: result of rolling the remote configuration back to a named snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteRollbackReport {
+    pub target: RemoteSnapshotEntry,
+    pub replaced_manifest: Option<Manifest>,
+    /// Snapshot automatically created for the pre-rollback remote version.
+    pub backup_snapshot: Option<RemoteSnapshotEntry>,
+    pub manifest: Manifest,
+    /// Snapshot payload of the rolled-back state (also downloadable to local).
+    pub snapshot_data: SyncSnapshot,
+    /// New snapshot entry recorded for the rolled-back state.
+    pub snapshot: RemoteSnapshotEntry,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1825,6 +1870,247 @@ pub fn fetch_remote(client: &WebDavClient) -> Result<Option<RemoteBundle>, SyncE
     }
 }
 
+/* ----------------------------- DAV-18 version snapshots ----------------------------- */
+
+fn read_remote_snapshot_index(client: &WebDavClient) -> Result<RemoteSnapshotIndex, SyncError> {
+    match client.get(VERSION_SNAPSHOT_INDEX_FILE)? {
+        Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+            SyncError::InvalidManifest(format!(
+                "远端版本快照索引 {} 解析失败：{e}",
+                VERSION_SNAPSHOT_INDEX_FILE
+            ))
+        }),
+        None => Ok(RemoteSnapshotIndex::default()),
+    }
+}
+
+fn remote_snapshot_id(
+    index: &RemoteSnapshotIndex,
+    manifest: &Manifest,
+    now_ms: u64,
+) -> String {
+    let sha12: String = manifest.sha256.chars().take(12).collect();
+    let base = format!("{now_ms}-{sha12}");
+    if !index.entries.iter().any(|entry| entry.id == base) {
+        return base;
+    }
+    let mut suffix = 2u32;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if !index.entries.iter().any(|entry| entry.id == candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn write_remote_snapshot(
+    client: &WebDavClient,
+    index: &mut RemoteSnapshotIndex,
+    manifest: &Manifest,
+    label: &str,
+    now_ms: u64,
+    max_entries: usize,
+) -> Result<RemoteSnapshotEntry, SyncError> {
+    check_manifest_schema(manifest)?;
+    if manifest.layout != LAYOUT_SPLIT {
+        return Err(SyncError::InvalidManifest(
+            "仅支持为 split 分片布局的远端配置创建版本快照".into(),
+        ));
+    }
+    client.ensure_remote_dir()?;
+    client.ensure_subdir(SNAPSHOT_DIR)?;
+    client.ensure_subdir(VERSION_SNAPSHOT_DIR)?;
+    let id = remote_snapshot_id(index, manifest, now_ms);
+    let path = format!("{VERSION_SNAPSHOT_DIR}/{id}.json");
+    let label = {
+        let trimmed = label.trim();
+        let clipped: String = trimmed.chars().take(80).collect();
+        if clipped.is_empty() {
+            "快照".to_string()
+        } else {
+            clipped
+        }
+    };
+    let entry = RemoteSnapshotEntry {
+        id: id.clone(),
+        label,
+        created_at_ms: now_ms,
+        manifest_sha256: manifest.sha256.clone(),
+        path: path.clone(),
+        device: manifest.device.clone(),
+        app_version: manifest.app_version.clone(),
+        part_count: manifest.parts.len(),
+        size: manifest.size as u64,
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(manifest)
+        .map_err(|e| SyncError::InvalidManifest(format!("序列化版本快照失败：{e}")))?;
+    client.put(&path, &manifest_bytes)?;
+    index.schema_version = 1;
+    index.entries.insert(0, entry.clone());
+    let max_entries = if max_entries == 0 {
+        VERSION_SNAPSHOT_MAX
+    } else {
+        max_entries
+    };
+    index.entries.truncate(max_entries);
+    let index_bytes = serde_json::to_vec_pretty(index)
+        .map_err(|e| SyncError::InvalidManifest(format!("序列化版本快照索引失败：{e}")))?;
+    client.put(VERSION_SNAPSHOT_INDEX_FILE, &index_bytes)?;
+    Ok(entry)
+}
+
+/// List named remote version snapshots (newest first).
+pub fn list_remote_snapshots(
+    client: &WebDavClient,
+) -> Result<Vec<RemoteSnapshotEntry>, SyncError> {
+    Ok(read_remote_snapshot_index(client)?.entries)
+}
+
+/// Create a named remote version snapshot from the current manifest.
+pub fn create_remote_snapshot(
+    client: &WebDavClient,
+    manifest: &Manifest,
+    label: &str,
+    now_ms: u64,
+    max_entries: usize,
+) -> Result<RemoteSnapshotEntry, SyncError> {
+    let mut index = read_remote_snapshot_index(client)?;
+    write_remote_snapshot(client, &mut index, manifest, label, now_ms, max_entries)
+}
+
+/// Create a named remote snapshot unless an entry with the same snapshot
+/// SHA-256 already exists. Returns `None` when it was already recorded.
+pub fn create_remote_snapshot_if_new(
+    client: &WebDavClient,
+    manifest: &Manifest,
+    label: &str,
+    now_ms: u64,
+    max_entries: usize,
+) -> Result<Option<RemoteSnapshotEntry>, SyncError> {
+    let mut index = read_remote_snapshot_index(client)?;
+    if index
+        .entries
+        .iter()
+        .any(|entry| entry.manifest_sha256 == manifest.sha256)
+    {
+        return Ok(None);
+    }
+    write_remote_snapshot(client, &mut index, manifest, label, now_ms, max_entries).map(Some)
+}
+
+/// Fetch and verify a named remote version snapshot (manifest + all parts).
+pub fn fetch_remote_snapshot(
+    client: &WebDavClient,
+    snapshot_id: &str,
+) -> Result<RemoteBundle, SyncError> {
+    let index = read_remote_snapshot_index(client)?;
+    let entry = index
+        .entries
+        .iter()
+        .find(|entry| entry.id == snapshot_id)
+        .cloned()
+        .ok_or_else(|| {
+            SyncError::InvalidManifest(format!("未找到远端版本快照 `{snapshot_id}`"))
+        })?;
+    let bytes = client.get(&entry.path)?.ok_or_else(|| {
+        SyncError::Integrity(format!(
+            "远端版本快照 {} 的清单 {} 缺失；本地数据保持不变",
+            entry.id, entry.path
+        ))
+    })?;
+    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|e| {
+        SyncError::Integrity(format!(
+            "远端版本快照 {} 的清单解析失败（{e}）；本地数据保持不变",
+            entry.id
+        ))
+    })?;
+    check_manifest_schema(&manifest)?;
+    if !entry.manifest_sha256.is_empty() && manifest.sha256 != entry.manifest_sha256 {
+        return Err(SyncError::Integrity(format!(
+            "远端版本快照 {} 的 SHA-256 与索引不一致；本地数据保持不变",
+            entry.id
+        )));
+    }
+    if manifest.layout != LAYOUT_SPLIT {
+        return Err(SyncError::InvalidManifest(
+            "该远端版本快照为旧版 monolith 布局，暂不支持回滚".into(),
+        ));
+    }
+    fetch_split_snapshot(client, &manifest, false, None)
+}
+
+/// Roll the remote configuration back to a named version snapshot. The current
+/// remote version is first preserved as a "回滚前自动快照" when it differs, and
+/// the rolled-back state is recorded as a new snapshot entry so the rollback
+/// itself is reversible. Uses DAV-14/15 conditional upload protection.
+pub fn rollback_remote_snapshot(
+    client: &WebDavClient,
+    snapshot_id: &str,
+    now_ms: u64,
+) -> Result<RemoteRollbackReport, SyncError> {
+    let index = read_remote_snapshot_index(client)?;
+    let target = index
+        .entries
+        .iter()
+        .find(|entry| entry.id == snapshot_id)
+        .cloned()
+        .ok_or_else(|| {
+            SyncError::InvalidManifest(format!("未找到远端版本快照 `{snapshot_id}`"))
+        })?;
+    let target_bundle = fetch_remote_snapshot(client, snapshot_id)?;
+    let current = fetch_remote(client)?;
+    let precondition = match current.as_ref() {
+        Some(bundle) => bundle
+            .manifest_etag
+            .as_deref()
+            .map(ManifestPrecondition::IfMatch)
+            .unwrap_or(ManifestPrecondition::None),
+        None => ManifestPrecondition::IfNoneMatch,
+    };
+    let backup_snapshot = match current.as_ref() {
+        Some(bundle) if bundle.manifest.sha256 != target_bundle.manifest.sha256 => {
+            create_remote_snapshot_if_new(
+                client,
+                &bundle.manifest,
+                "回滚前自动快照",
+                now_ms,
+                VERSION_SNAPSHOT_MAX,
+            )?
+        }
+        _ => None,
+    };
+    let report = upload_guarded(
+        client,
+        &target_bundle.snapshot,
+        current.as_ref().map(|bundle| &bundle.manifest),
+        precondition,
+    )?;
+    let label = format!(
+        "回滚至 {}",
+        if target.label.trim().is_empty() {
+            target.id.as_str()
+        } else {
+            target.label.as_str()
+        }
+    );
+    let snapshot = create_remote_snapshot(
+        client,
+        &report.manifest,
+        &label,
+        now_ms.saturating_add(1),
+        VERSION_SNAPSHOT_MAX,
+    )?;
+    Ok(RemoteRollbackReport {
+        target,
+        replaced_manifest: current.map(|bundle| bundle.manifest),
+        backup_snapshot,
+        manifest: report.manifest,
+        snapshot_data: target_bundle.snapshot,
+        snapshot,
+    })
+}
+
 /// Download the remote snapshot with its integrity report (errors when the
 /// remote is empty).
 pub fn download_bundle(client: &WebDavClient) -> Result<RemoteBundle, SyncError> {
@@ -2973,6 +3259,116 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
         let report5 = upload_tracked(&client, &fifth, Some(&report4.manifest)).unwrap();
         assert!(!report5.manifest.parts.contains_key("history.json"));
         assert_eq!(fetch_remote(&client).unwrap().unwrap().snapshot, fifth);
+    }
+
+    #[test]
+    fn dav18_remote_snapshots_create_list_restore_and_rollback() {
+        let dav = spawn_mock_dav(false);
+        let client = WebDavClient::new(&config(&dav.base_url, "", "")).unwrap();
+        assert!(list_remote_snapshots(&client).unwrap().is_empty());
+
+        let snapshot1 = sample_snapshot("users");
+        let report1 = upload_tracked(&client, &snapshot1, None).unwrap();
+        let entry1 = create_remote_snapshot_if_new(
+            &client,
+            &report1.manifest,
+            "同步前自动快照",
+            1_000,
+            VERSION_SNAPSHOT_MAX,
+        )
+        .unwrap()
+        .expect("first snapshot created");
+        assert_eq!(entry1.label, "同步前自动快照");
+        assert_eq!(entry1.manifest_sha256, report1.manifest.sha256);
+        assert_eq!(entry1.part_count, report1.manifest.parts.len());
+        assert!(entry1.path.starts_with("snapshots/versions/"));
+        // Re-recording the same snapshot content is deduplicated.
+        assert!(create_remote_snapshot_if_new(
+            &client,
+            &report1.manifest,
+            "重复",
+            1_100,
+            VERSION_SNAPSHOT_MAX,
+        )
+        .unwrap()
+        .is_none());
+        let listed = list_remote_snapshots(&client).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, entry1.id);
+        assert_eq!(fetch_remote_snapshot(&client, &entry1.id).unwrap().snapshot, snapshot1);
+
+        let mut snapshot2 = snapshot1.clone();
+        snapshot2.collections[0].name = "用户服务 v2".into();
+        let report2 = upload_tracked(&client, &snapshot2, Some(&report1.manifest)).unwrap();
+        let entry2 = create_remote_snapshot(
+            &client,
+            &report2.manifest,
+            "手动发布",
+            2_000,
+            VERSION_SNAPSHOT_MAX,
+        )
+        .unwrap();
+        let mut snapshot3 = snapshot2.clone();
+        snapshot3.collections[0].name = "用户服务 v3".into();
+        let report3 = upload_tracked(&client, &snapshot3, Some(&report2.manifest)).unwrap();
+
+        let listed = list_remote_snapshots(&client).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, entry2.id);
+        assert_eq!(listed[0].label, "手动发布");
+        assert_eq!(listed[1].id, entry1.id);
+        assert_eq!(fetch_remote_snapshot(&client, &entry2.id).unwrap().snapshot, snapshot2);
+
+        // Roll back the remote to snapshot1; current v3 must be preserved.
+        let rollback = rollback_remote_snapshot(&client, &entry1.id, 3_000).unwrap();
+        assert_eq!(rollback.target.id, entry1.id);
+        assert_eq!(
+            rollback.replaced_manifest.as_ref().unwrap().sha256,
+            report3.manifest.sha256
+        );
+        let backup = rollback.backup_snapshot.as_ref().expect("pre-rollback snapshot");
+        assert_eq!(backup.label, "回滚前自动快照");
+        assert_eq!(backup.manifest_sha256, report3.manifest.sha256);
+        assert_eq!(rollback.manifest.sha256, report1.manifest.sha256);
+        assert_eq!(rollback.snapshot_data, snapshot1);
+        assert!(rollback.snapshot.label.starts_with("回滚至 "));
+        assert_eq!(fetch_remote(&client).unwrap().unwrap().snapshot, snapshot1);
+        assert_eq!(
+            fetch_remote_snapshot(&client, &backup.id).unwrap().snapshot,
+            snapshot3
+        );
+        let listed = list_remote_snapshots(&client).unwrap();
+        assert_eq!(listed.len(), 4);
+        assert_eq!(listed[0].id, rollback.snapshot.id);
+        assert!(listed
+            .iter()
+            .any(|entry| entry.label == "回滚前自动快照" && entry.manifest_sha256 == report3.manifest.sha256));
+
+        // Old snapshot entries remain restorable after newer uploads.
+        assert_eq!(
+            fetch_remote_snapshot(&client, &entry2.id).unwrap().snapshot,
+            snapshot2
+        );
+
+        // Index history is capped at max_entries while newest entries stay first.
+        for i in 0..5u64 {
+            create_remote_snapshot(
+                &client,
+                &report1.manifest,
+                &format!("保留测试 {i}"),
+                4_000 + i,
+                3,
+            )
+            .unwrap();
+        }
+        let listed = list_remote_snapshots(&client).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0].label, "保留测试 4");
+        assert_eq!(listed[2].label, "保留测试 2");
+
+        // Missing snapshot id reports a readable error.
+        let err = fetch_remote_snapshot(&client, "no-such-snapshot").unwrap_err();
+        assert!(err.to_string().contains("未找到远端版本快照"));
     }
 
     #[test]

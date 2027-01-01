@@ -3961,6 +3961,10 @@ pub struct ApilogueApp {
     pub sync_logs: Vec<SyncLogEntry>,
     /// DAV-20: structured WebDAV sync audit (newest first, local only).
     pub sync_audit: Vec<SyncAuditEntry>,
+    /// DAV-18: named remote version snapshots (session view; persisted remotely).
+    pub webdav_snapshots: Vec<apilogue_sync::RemoteSnapshotEntry>,
+    pub webdav_snapshots_loading: bool,
+    pub webdav_snapshot_feedback: Option<(bool, String)>,
     /// Collections + saved requests shown in the sidebar tree (source of truth).
     pub collections: Vec<CollectionData>,
     /// Soft-deleted requests / folders / collections kept for restore (COL-12).
@@ -6391,6 +6395,9 @@ impl ApilogueApp {
                 audit.truncate(SYNC_AUDIT_MAX);
                 audit
             },
+            webdav_snapshots: Vec::new(),
+            webdav_snapshots_loading: false,
+            webdav_snapshot_feedback: None,
             collections,
             trash: saved.trash,
             snapshots: saved.snapshots,
@@ -17608,6 +17615,281 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    /// DAV-18: apply background snapshot task results to the session view and
+    /// sync log (snapshot failures are warnings and never fail the sync).
+    fn apply_remote_snapshot_task_feedback(
+        &mut self,
+        entries: Vec<apilogue_sync::RemoteSnapshotEntry>,
+        warnings: Vec<String>,
+        snapshots: Option<Vec<apilogue_sync::RemoteSnapshotEntry>>,
+    ) {
+        if let Some(list) = snapshots {
+            self.webdav_snapshots = list;
+        }
+        if !entries.is_empty() {
+            let labels: Vec<String> = entries
+                .iter()
+                .map(|entry| format!("「{}」", entry.label))
+                .collect();
+            self.push_sync_log(
+                SyncLogLevel::Info,
+                format!("已记录远端版本快照：{}", labels.join("、")),
+            );
+        }
+        for warning in warnings {
+            self.webdav_snapshot_feedback = Some((false, warning.clone()));
+            self.push_sync_log(SyncLogLevel::Warn, warning);
+        }
+    }
+
+    /// DAV-18: refresh the named remote version snapshot list (session state).
+    pub fn refresh_webdav_snapshots(&mut self, cx: &mut Context<Self>) {
+        let cfg = self.webdav_config(cx);
+        if cfg.base_url.trim().is_empty() {
+            return;
+        }
+        let proxy_cfg = self.webdav_proxy_config(cx, &cfg.base_url);
+        self.webdav_snapshots_loading = true;
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            let client = apilogue_sync::WebDavClient::new_with_proxy(&cfg, proxy_cfg)?;
+            apilogue_sync::list_remote_snapshots(&client)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.webdav_snapshots_loading = false;
+                match result {
+                    Ok(entries) => {
+                        this.webdav_snapshots = entries;
+                        this.webdav_snapshot_feedback = None;
+                    }
+                    Err(err) => {
+                        this.webdav_snapshot_feedback = Some((
+                            false,
+                            format!("读取远端版本快照失败：{err}"),
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// DAV-18: manually capture the current remote manifest as a named snapshot.
+    pub fn create_webdav_snapshot(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.sync_status, SyncStatus::Busy(_)) {
+            self.webdav_snapshot_feedback =
+                Some((false, "正在同步中，请稍候再创建远端版本快照".into()));
+            cx.notify();
+            return;
+        }
+        let cfg = self.webdav_config(cx);
+        let proxy_cfg = self.webdav_proxy_config(cx, &cfg.base_url);
+        let now_ms = now_unix_ms() as u64;
+        self.webdav_snapshots_loading = true;
+        self.webdav_snapshot_feedback = None;
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            let client = apilogue_sync::WebDavClient::new_with_proxy(&cfg, proxy_cfg)?;
+            let bundle = apilogue_sync::fetch_remote(&client)?
+                .ok_or(apilogue_sync::SyncError::NoRemoteData)?;
+            let entry = apilogue_sync::create_remote_snapshot(
+                &client,
+                &bundle.manifest,
+                "手动快照",
+                now_ms,
+                apilogue_sync::VERSION_SNAPSHOT_MAX,
+            )?;
+            let entries = apilogue_sync::list_remote_snapshots(&client)?;
+            Ok::<_, apilogue_sync::SyncError>((entry, entries))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.webdav_snapshots_loading = false;
+                match result {
+                    Ok((entry, entries)) => {
+                        this.webdav_snapshots = entries;
+                        let hash: String =
+                            entry.manifest_sha256.chars().take(10).collect();
+                        let message = format!(
+                            "已创建远端版本快照「{}」（{}…）",
+                            entry.label, hash
+                        );
+                        this.webdav_snapshot_feedback = Some((true, message.clone()));
+                        this.push_sync_log(SyncLogLevel::Info, message.clone());
+                        this.push_toast(ToastTone::Success, message, cx);
+                    }
+                    Err(err) => {
+                        let message = format!("创建远端版本快照失败：{err}");
+                        this.webdav_snapshot_feedback = Some((false, message.clone()));
+                        this.push_sync_log(SyncLogLevel::Error, message.clone());
+                        this.push_toast(ToastTone::Error, message, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// DAV-18: roll the remote configuration back to a named snapshot, then
+    /// apply it locally within the current sync scope.
+    pub fn rollback_webdav_snapshot(
+        &mut self,
+        snapshot_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.sync_status, SyncStatus::Busy(_)) {
+            self.webdav_snapshot_feedback =
+                Some((false, "正在同步中，请稍候再回滚远端版本".into()));
+            cx.notify();
+            return;
+        }
+        let cfg = self.webdav_config(cx);
+        let proxy_cfg = self.webdav_proxy_config(cx, &cfg.base_url);
+        let started = std::time::Instant::now();
+        let remote_url = cfg.base_url.clone();
+        let remote_dir = cfg.remote_dir.clone();
+        let scope = self.current_sync_scope();
+        let scope_label = scope.label().to_string();
+        let snapshot_id = snapshot_id.to_string();
+        let now_ms = now_unix_ms() as u64;
+        self.webdav_snapshots_loading = true;
+        self.webdav_snapshot_feedback = None;
+        self.sync_status = SyncStatus::Busy("正在回滚远端版本…".into());
+        cx.notify();
+        let task = cx.background_spawn(async move {
+            let client = apilogue_sync::WebDavClient::new_with_proxy(&cfg, proxy_cfg)?;
+            let report =
+                apilogue_sync::rollback_remote_snapshot(&client, &snapshot_id, now_ms)?;
+            let entries = apilogue_sync::list_remote_snapshots(&client).unwrap_or_default();
+            Ok::<_, apilogue_sync::SyncError>((report, entries))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.suppress_auto_sync = true;
+                this.webdav_snapshots_loading = false;
+                match result {
+                    Ok((report, entries)) => {
+                        this.webdav_snapshots = entries;
+                        let local = this.build_sync_snapshot(cx);
+                        let summary = apilogue_sync::summarize_snapshot_diff(
+                            &local,
+                            &report.snapshot_data,
+                            scope,
+                        );
+                        let applied = this.apply_sync_snapshot_with_scope(
+                            report.snapshot_data.clone(),
+                            scope,
+                            false,
+                            window,
+                            cx,
+                        );
+                        this.mark_initial_sync_confirmed();
+                        this.sync_summary = Some(summary);
+                        let hash: String =
+                            report.manifest.sha256.chars().take(10).collect();
+                        let target_label = if report.target.label.trim().is_empty() {
+                            report.target.id.clone()
+                        } else {
+                            report.target.label.clone()
+                        };
+                        let backup_note = if report.backup_snapshot.is_some() {
+                            "，回滚前版本已保存为自动快照"
+                        } else {
+                            ""
+                        };
+                        let applied_note = if applied.is_empty() {
+                            "；本地未改（未勾选同步模块）"
+                        } else {
+                            "；本地内容已同步回滚"
+                        };
+                        let message = format!(
+                            "已回滚到远端版本「{target_label}」{backup_note}{applied_note} · SHA-256 {hash}…"
+                        );
+                        let mut files = vec![
+                            SyncAuditFileOp::new(
+                                "GET",
+                                format!("snapshots/versions/{}.json", report.target.id),
+                                0,
+                                "读取目标版本快照清单",
+                            ),
+                            SyncAuditFileOp::new(
+                                "PUT",
+                                "manifest.json",
+                                0,
+                                format!("回滚提交 · 设备 {}", report.manifest.device),
+                            ),
+                        ];
+                        if let Some(backup) = &report.backup_snapshot {
+                            files.push(SyncAuditFileOp::new(
+                                "PUT",
+                                backup.path.clone(),
+                                backup.size,
+                                "保存回滚前自动快照",
+                            ));
+                        }
+                        files.push(SyncAuditFileOp::new(
+                            "PUT",
+                            report.snapshot.path.clone(),
+                            report.snapshot.size,
+                            "记录回滚后版本快照",
+                        ));
+                        let entry = make_sync_audit_entry(
+                            started,
+                            "rollback",
+                            "ok",
+                            &remote_url,
+                            &remote_dir,
+                            &scope_label,
+                            message.clone(),
+                            files,
+                        );
+                        this.record_sync_audit(entry);
+                        this.webdav_snapshot_feedback = Some((true, message.clone()));
+                        this.push_sync_log(SyncLogLevel::Down, message.clone());
+                        this.sync_status = SyncStatus::Ok("已回滚 · 刚刚".into());
+                        this.push_toast(ToastTone::Success, message, cx);
+                    }
+                    Err(err) => {
+                        let reason = err.to_string();
+                        let message = format!("回滚失败：{reason}");
+                        this.webdav_snapshot_feedback = Some((false, message.clone()));
+                        let entry = make_sync_audit_entry(
+                            started,
+                            "rollback",
+                            "error",
+                            &remote_url,
+                            &remote_dir,
+                            &scope_label,
+                            message.clone(),
+                            vec![SyncAuditFileOp::new(
+                                "GET",
+                                "（版本快照）",
+                                0,
+                                "失败",
+                            )],
+                        );
+                        this.record_sync_audit(entry);
+                        this.push_sync_log(SyncLogLevel::Error, message.clone());
+                        this.sync_status = SyncStatus::Error(reason);
+                        this.push_toast(ToastTone::Error, message, cx);
+                    }
+                }
+                this.persist(cx);
+                this.suppress_auto_sync = false;
+                this.complete_sync_callback(started);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn webdav_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cfg = self.webdav_config(cx);
         let proxy_cfg = self.webdav_proxy_config(cx, &cfg.base_url);
@@ -17735,6 +18017,7 @@ impl ApilogueApp {
         let scope = self.current_sync_scope();
         let scope_label = scope.label().to_string();
         let snapshot = self.build_sync_snapshot(cx);
+        let snapshot_now = now_unix_ms() as u64;
         self.sync_status = SyncStatus::Busy("正在上传到远端…".into());
         cx.notify();
         let task = cx.background_spawn(async move {
@@ -17757,6 +18040,23 @@ impl ApilogueApp {
             );
             let summary = apilogue_sync::summarize_snapshot_diff(&base, &merged, scope);
             let had_remote = remote.is_some();
+            // DAV-18: snapshot the remote state before it is overwritten.
+            let mut snapshot_entries = Vec::new();
+            let mut snapshot_warnings = Vec::new();
+            if let Some(bundle) = remote.as_ref() {
+                match apilogue_sync::create_remote_snapshot_if_new(
+                    &client,
+                    &bundle.manifest,
+                    "同步前自动快照",
+                    snapshot_now,
+                    apilogue_sync::VERSION_SNAPSHOT_MAX,
+                ) {
+                    Ok(Some(entry)) => snapshot_entries.push(entry),
+                    Ok(None) => {}
+                    Err(err) => snapshot_warnings
+                        .push(format!("同步前自动快照失败：{err}")),
+                }
+            }
             // DAV-14 / DAV-15: guard the manifest PUT with the fetched ETag and
             // a WebDAV lock when the server supports it.
             let precondition = match remote.as_ref() {
@@ -17767,22 +18067,55 @@ impl ApilogueApp {
                     .unwrap_or(apilogue_sync::ManifestPrecondition::None),
                 None => apilogue_sync::ManifestPrecondition::IfNoneMatch,
             };
-            apilogue_sync::upload_guarded(
+            let report = apilogue_sync::upload_guarded(
                 &client,
                 &merged,
                 remote.as_ref().map(|b| &b.manifest),
                 precondition,
-            )
-            .map(|report| (report, summary, had_remote, integrity))
+            )?;
+            // DAV-18: record the newly uploaded state as a named snapshot too,
+            // so every remote revision remains selectable for rollback.
+            match apilogue_sync::create_remote_snapshot_if_new(
+                &client,
+                &report.manifest,
+                "自动快照",
+                snapshot_now.saturating_add(1),
+                apilogue_sync::VERSION_SNAPSHOT_MAX,
+            ) {
+                Ok(Some(entry)) => snapshot_entries.push(entry),
+                Ok(None) => {}
+                Err(err) => snapshot_warnings.push(format!("上传后自动快照失败：{err}")),
+            }
+            let snapshots = apilogue_sync::list_remote_snapshots(&client).ok();
+            Ok::<_, apilogue_sync::SyncError>((
+                report,
+                summary,
+                had_remote,
+                integrity,
+                snapshot_entries,
+                snapshot_warnings,
+                snapshots,
+            ))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, _window, cx| {
                 this.suppress_auto_sync = true;
                 match result {
-                    Ok((upload_report, summary, had_remote, integrity)) => {
+                    Ok((
+                        upload_report,
+                        summary,
+                        had_remote,
+                        integrity,
+                        snapshot_entries,
+                        snapshot_warnings,
+                        snapshots,
+                    )) => {
                         let manifest = &upload_report.manifest;
                         this.record_integrity_recovery(&integrity);
+                        if let Some(entries) = snapshots {
+                            this.webdav_snapshots = entries;
+                        }
                         let hash: String = manifest.sha256.chars().take(10).collect();
                         let summary_label = summary.label();
                         let manifest_size = serde_json::to_vec_pretty(manifest)
@@ -17842,7 +18175,29 @@ impl ApilogueApp {
                             manifest_size,
                             format!("写入清单 · 设备 {}", manifest.device),
                         ));
+                        for entry in &snapshot_entries {
+                            files.push(SyncAuditFileOp::new(
+                                "PUT",
+                                entry.path.clone(),
+                                entry.size.min(u64::MAX),
+                                format!("远端版本快照 · {}", entry.label),
+                            ));
+                        }
                         files.extend(integrity_audit_ops(&integrity));
+                        if !snapshot_entries.is_empty() {
+                            let labels: Vec<String> = snapshot_entries
+                                .iter()
+                                .map(|entry| format!("「{}」", entry.label))
+                                .collect();
+                            this.push_sync_log(
+                                SyncLogLevel::Info,
+                                format!("已记录远端版本快照：{}", labels.join("、")),
+                            );
+                        }
+                        for warning in &snapshot_warnings {
+                            this.webdav_snapshot_feedback = Some((false, warning.clone()));
+                            this.push_sync_log(SyncLogLevel::Warn, warning.clone());
+                        }
                         let uploaded_count = upload_report.uploaded.len();
                         let reused_count = upload_report.reused;
                         let entry = make_sync_audit_entry(
@@ -18040,6 +18395,7 @@ impl ApilogueApp {
         let confirmed = self.webdav_initial_sync_confirmed;
         let snapshot = self.build_sync_snapshot(cx);
         let local_snapshot_for_diff = snapshot.clone();
+        let snapshot_now = now_unix_ms() as u64;
         let local_mtime =
             apilogue_sync::file_modified_millis(&apilogue_storage::state_path(&self.data_dir));
         if let Some(trigger) = auto_trigger {
@@ -18067,6 +18423,24 @@ impl ApilogueApp {
                 &snapshot,
                 scope,
             );
+            // DAV-18: capture the remote state before any sync attempt may
+            // overwrite it (deduplicated by snapshot SHA-256).
+            let mut snapshot_entries = Vec::new();
+            let mut snapshot_warnings = Vec::new();
+            if let Some(bundle) = remote.as_ref() {
+                match apilogue_sync::create_remote_snapshot_if_new(
+                    &client,
+                    &bundle.manifest,
+                    "同步前自动快照",
+                    snapshot_now,
+                    apilogue_sync::VERSION_SNAPSHOT_MAX,
+                ) {
+                    Ok(Some(entry)) => snapshot_entries.push(entry),
+                    Ok(None) => {}
+                    Err(err) => snapshot_warnings
+                        .push(format!("同步前自动快照失败：{err}")),
+                }
+            }
             // DAV-06: when both sides already hold data and differ, the first
             // bidirectional sync asks the user to pick a merge strategy.
             let remote_present = remote.is_some();
@@ -18076,10 +18450,14 @@ impl ApilogueApp {
                 .unwrap_or(true);
             if merge_wizard_required(confirmed, remote_present, same_content) {
                 let bundle = remote.expect("checked present");
+                let snapshots = apilogue_sync::list_remote_snapshots(&client).ok();
                 return Ok((
                     SyncRunOutcome::NeedsMergeWizard(bundle),
                     integrity,
                     Vec::new(),
+                    snapshot_entries,
+                    snapshot_warnings,
+                    snapshots,
                 ));
             }
             let outcome = apilogue_sync::sync_auto_with_remote(
@@ -18089,6 +18467,20 @@ impl ApilogueApp {
                 remote,
                 policy,
             )?;
+            if let apilogue_sync::SyncOutcome::Uploaded(manifest) = &outcome {
+                match apilogue_sync::create_remote_snapshot_if_new(
+                    &client,
+                    manifest,
+                    "自动快照",
+                    snapshot_now.saturating_add(1),
+                    apilogue_sync::VERSION_SNAPSHOT_MAX,
+                ) {
+                    Ok(Some(entry)) => snapshot_entries.push(entry),
+                    Ok(None) => {}
+                    Err(err) => snapshot_warnings
+                        .push(format!("同步后自动快照失败：{err}")),
+                }
+            }
             let changed_parts: Vec<String> = match (&outcome, &previous_manifest) {
                 (apilogue_sync::SyncOutcome::Uploaded(manifest), Some(prev)) => manifest
                     .parts
@@ -18112,10 +18504,14 @@ impl ApilogueApp {
                 }
                 _ => apilogue_sync::SyncChangeSummary::default(),
             };
+            let snapshots = apilogue_sync::list_remote_snapshots(&client).ok();
             Ok((
                 SyncRunOutcome::Done(outcome, summary, remote_present),
                 integrity,
                 changed_parts,
+                snapshot_entries,
+                snapshot_warnings,
+                snapshots,
             ))
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -18130,7 +18526,19 @@ impl ApilogueApp {
                     _ => false,
                 };
                 match result {
-                    Ok((SyncRunOutcome::NeedsMergeWizard(bundle), integrity, _changed_parts)) => {
+                    Ok((
+                        SyncRunOutcome::NeedsMergeWizard(bundle),
+                        integrity,
+                        _changed_parts,
+                        snapshot_entries,
+                        snapshot_warnings,
+                        snapshots,
+                    )) => {
+                        this.apply_remote_snapshot_task_feedback(
+                            snapshot_entries,
+                            snapshot_warnings,
+                            snapshots,
+                        );
                         this.record_integrity_recovery(&integrity);
                         this.merge_wizard_diff = diff_sync_snapshots(
                             &local_snapshot_for_diff,
@@ -18174,7 +18582,15 @@ impl ApilogueApp {
                         SyncRunOutcome::Done(outcome, summary, had_remote),
                         integrity,
                         changed_parts,
+                        snapshot_entries,
+                        snapshot_warnings,
+                        snapshots,
                     )) => {
+                        this.apply_remote_snapshot_task_feedback(
+                            snapshot_entries,
+                            snapshot_warnings,
+                            snapshots,
+                        );
                         this.record_integrity_recovery(&integrity);
                         match outcome {
                         apilogue_sync::SyncOutcome::UpToDate(_) => {
@@ -23932,6 +24348,11 @@ impl ApilogueApp {
         self.oauth_flow_device = None;
         self.shortcut_recording = None;
         self.shortcut_feedback = None;
+        if matches!(view, View::Settings(SettingsTab::WebDav))
+            && !self.webdav_url_input.read(cx).value().trim().is_empty()
+        {
+            self.refresh_webdav_snapshots(cx);
+        }
         cx.notify();
     }
 
