@@ -490,6 +490,8 @@ pub enum AuthKind {
     ApiKey,
     /// OAuth 2.0 client-credentials / refresh-token token cache (SEC-06).
     OAuth2,
+    /// JWT Bearer token with customizable header prefix (REQ-13).
+    JwtBearer,
     /// OAuth 1.0a HMAC-SHA1 request signing (REQ-13).
     OAuth1,
     /// AWS Signature Version 4 request signing (REQ-13).
@@ -506,6 +508,7 @@ impl AuthKind {
             AuthKind::Basic => "basic",
             AuthKind::ApiKey => "api_key",
             AuthKind::OAuth2 => "oauth2",
+            AuthKind::JwtBearer => "jwt_bearer",
             AuthKind::OAuth1 => "oauth1",
             AuthKind::AwsSigV4 => "aws_sigv4",
             AuthKind::Inherit => "inherit",
@@ -518,6 +521,7 @@ impl AuthKind {
             "basic" => AuthKind::Basic,
             "api_key" => AuthKind::ApiKey,
             "oauth2" | "oauth_2" | "oauth" => AuthKind::OAuth2,
+            "jwt_bearer" | "jwt-bearer" | "jwt" => AuthKind::JwtBearer,
             "oauth1" | "oauth_1" | "oauth-1" => AuthKind::OAuth1,
             "aws_sigv4" | "aws-sigv4" | "sigv4" | "awsv4" => AuthKind::AwsSigV4,
             "inherit" => AuthKind::Inherit,
@@ -532,6 +536,7 @@ impl AuthKind {
             AuthKind::Basic => Some("Basic"),
             AuthKind::ApiKey => Some("API Key"),
             AuthKind::OAuth2 => Some("OAuth2"),
+            AuthKind::JwtBearer => Some("JWT"),
             AuthKind::OAuth1 => Some("OAuth 1.0a"),
             AuthKind::AwsSigV4 => Some("AWS SigV4"),
             AuthKind::Inherit => Some("继承"),
@@ -643,6 +648,15 @@ fn sync_diff_auth_summary(auth: &AuthData) -> String {
             sync_diff_clip(&auth.aws_access_key_id),
             sync_diff_auth_value(&auth.aws_secret_access_key),
             sync_diff_auth_value(&auth.aws_session_token),
+        );
+    }
+    if AuthKind::from_id(&auth.kind) == AuthKind::JwtBearer {
+        let prefix = auth.jwt_prefix.trim();
+        let prefix = if prefix.is_empty() { "Bearer" } else { prefix };
+        return format!(
+            "jwt_bearer · prefix={} · token={}",
+            sync_diff_clip(prefix),
+            sync_diff_auth_value(&auth.token),
         );
     }
     if AuthKind::from_id(&auth.kind) == AuthKind::OAuth1 {
@@ -3298,6 +3312,7 @@ pub struct ApilogueApp {
     pub collection_auth_oauth1_token_input: Entity<InputState>,
     pub collection_auth_oauth1_token_secret_input: Entity<InputState>,
     pub collection_auth_oauth1_realm_input: Entity<InputState>,
+    pub collection_auth_jwt_prefix_input: Entity<InputState>,
     /// Editable collection variable rows inside the config modal (COL-06).
     pub collection_var_rows: Vec<EnvVarRow>,
     /// MOCK-04 / MOCK-05: collection documentation preview modal + feedback.
@@ -3650,6 +3665,8 @@ pub struct ApilogueApp {
     pub auth_oauth1_token_input: Entity<InputState>,
     pub auth_oauth1_token_secret_input: Entity<InputState>,
     pub auth_oauth1_realm_input: Entity<InputState>,
+    /// REQ-13 JWT Bearer header prefix input.
+    pub auth_jwt_prefix_input: Entity<InputState>,
     /// REQ-29 OAuth interactive flow modal state (session only).
     pub show_oauth_flow: bool,
     pub oauth_flow_kind: OAuthFlowKind,
@@ -4349,6 +4366,9 @@ impl ApilogueApp {
         let collection_auth_oauth1_realm_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Realm（可选）")
         });
+        let collection_auth_jwt_prefix_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Header 前缀，默认 Bearer")
+        });
         let mut collection_field_subs = Vec::new();
         collection_field_subs.push(cx.subscribe_in(
             &collection_description_input,
@@ -4382,6 +4402,7 @@ impl ApilogueApp {
             &collection_auth_oauth1_token_input,
             &collection_auth_oauth1_token_secret_input,
             &collection_auth_oauth1_realm_input,
+            &collection_auth_jwt_prefix_input,
         ] {
             collection_field_subs.push(cx.subscribe_in(
                 input,
@@ -4971,6 +4992,11 @@ impl ApilogueApp {
             InputState::new(window, cx)
                 .default_value(saved_auth.oauth1_realm.clone())
                 .placeholder("Realm（可选）")
+        });
+        let auth_jwt_prefix_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_auth.jwt_prefix.clone())
+                .placeholder("Header 前缀，默认 Bearer")
         });
         let oauth_flow_code_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -5793,6 +5819,7 @@ impl ApilogueApp {
             collection_auth_oauth1_token_input,
             collection_auth_oauth1_token_secret_input,
             collection_auth_oauth1_realm_input,
+            collection_auth_jwt_prefix_input,
             collection_oauth_access_token: String::new(),
             collection_oauth_refresh_token: String::new(),
             collection_oauth_expires_at_ms: 0,
@@ -6029,6 +6056,7 @@ impl ApilogueApp {
             auth_oauth1_token_input,
             auth_oauth1_token_secret_input,
             auth_oauth1_realm_input,
+            auth_jwt_prefix_input,
             oauth_flow_code_input,
             oauth_access_token: saved_auth.oauth_access_token.clone(),
             oauth_refresh_token: saved_auth.oauth_refresh_token.clone(),
@@ -7495,6 +7523,7 @@ impl ApilogueApp {
             oauth1_token: self.auth_oauth1_token_input.read(cx).value().to_string(),
             oauth1_token_secret: self.auth_oauth1_token_secret_input.read(cx).value().to_string(),
             oauth1_realm: self.auth_oauth1_realm_input.read(cx).value().to_string(),
+            jwt_prefix: self.auth_jwt_prefix_input.read(cx).value().to_string(),
         }
     }
 
@@ -7575,6 +7604,9 @@ impl ApilogueApp {
         });
         self.auth_oauth1_realm_input.update(cx, |s, cx| {
             s.set_value(auth.oauth1_realm.clone(), window, cx)
+        });
+        self.auth_jwt_prefix_input.update(cx, |s, cx| {
+            s.set_value(auth.jwt_prefix.clone(), window, cx)
         });
         self.oauth_access_token = auth.oauth_access_token.clone();
         self.oauth_refresh_token = auth.oauth_refresh_token.clone();
@@ -8862,6 +8894,9 @@ impl ApilogueApp {
         self.collection_auth_oauth1_realm_input.update(cx, |s, cx| {
             s.set_value(auth.oauth1_realm.clone(), window, cx)
         });
+        self.collection_auth_jwt_prefix_input.update(cx, |s, cx| {
+            s.set_value(auth.jwt_prefix.clone(), window, cx)
+        });
         self.collection_oauth_access_token = auth.oauth_access_token.clone();
         self.collection_oauth_refresh_token = auth.oauth_refresh_token.clone();
         self.collection_oauth_expires_at_ms = auth.oauth_expires_at_ms;
@@ -8973,6 +9008,11 @@ impl ApilogueApp {
                 .to_string(),
             oauth1_realm: self
                 .collection_auth_oauth1_realm_input
+                .read(cx)
+                .value()
+                .to_string(),
+            jwt_prefix: self
+                .collection_auth_jwt_prefix_input
                 .read(cx)
                 .value()
                 .to_string(),
@@ -10630,6 +10670,17 @@ impl ApilogueApp {
                 let token = auth_applied_token(&auth).trim().to_string();
                 if !token.is_empty() && !header_exists(&headers, "authorization") {
                     headers.push(KeyValue::new("Authorization", format!("Bearer {token}")));
+                }
+            }
+            AuthKind::JwtBearer => {
+                let token = auth.token.trim().to_string();
+                let prefix_raw = auth.jwt_prefix.trim();
+                let prefix = if prefix_raw.is_empty() { "Bearer" } else { prefix_raw };
+                if !token.is_empty() && !header_exists(&headers, "authorization") {
+                    headers.push(KeyValue::new(
+                        "Authorization",
+                        format!("{prefix} {token}"),
+                    ));
                 }
             }
             AuthKind::Basic => {
@@ -18440,6 +18491,7 @@ impl ApilogueApp {
         );
         apply_aws_sigv4_config(&mut spec, &effective_auth, &vars, &mut warnings);
         apply_oauth1_config(&mut spec, &effective_auth, &vars, &mut warnings);
+        apply_jwt_bearer_config(&mut spec, &effective_auth, &vars, &mut warnings);
         let mut prepared = match apilogue_core::prepare(&spec, &vars) {
             Ok((prepared, prepare_warnings)) => {
                 warnings.extend(prepare_warnings);
@@ -18626,6 +18678,7 @@ impl ApilogueApp {
         );
         apply_aws_sigv4_config(&mut spec, &effective_auth, &vars, &mut warnings);
         apply_oauth1_config(&mut spec, &effective_auth, &vars, &mut warnings);
+        apply_jwt_bearer_config(&mut spec, &effective_auth, &vars, &mut warnings);
         let mut prepared = match apilogue_core::prepare(&spec, &vars) {
             Ok((prepared, prepare_warnings)) => {
                 warnings.extend(prepare_warnings);
@@ -22402,6 +22455,7 @@ impl ApilogueApp {
         );
         apply_aws_sigv4_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
         apply_oauth1_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
+        apply_jwt_bearer_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
 
         match apilogue_core::prepare(&spec, &vars) {
             Ok((mut prepared, mut warnings)) => {
@@ -22813,6 +22867,7 @@ impl ApilogueApp {
         );
         apply_aws_sigv4_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
         apply_oauth1_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
+        apply_jwt_bearer_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
 
         match apilogue_core::prepare(&spec, &vars) {
             Ok((mut prepared, mut warnings)) => {
@@ -29407,6 +29462,7 @@ fn auth_reference_texts(auth: &AuthData) -> Vec<&str> {
             auth.oauth1_token_secret.as_str(),
             auth.oauth1_realm.as_str(),
         ],
+        AuthKind::JwtBearer => vec![auth.token.as_str(), auth.jwt_prefix.as_str()],
         AuthKind::None | AuthKind::Inherit => Vec::new(),
     }
 }
@@ -29601,6 +29657,11 @@ pub fn describe_auth(auth: &AuthData) -> String {
             }
         }
         AuthKind::OAuth1 => "OAuth 1.0a（HMAC-SHA1）".to_string(),
+        AuthKind::JwtBearer => {
+            let prefix = auth.jwt_prefix.trim();
+            let prefix = if prefix.is_empty() { "Bearer" } else { prefix };
+            format!("JWT Bearer（{prefix}）")
+        }
         AuthKind::None | AuthKind::Inherit => "无授权".to_string(),
     }
 }
@@ -30001,6 +30062,7 @@ fn build_snippet_request(
     );
     apply_aws_sigv4_config(&mut spec, auth, vars, warnings);
     apply_oauth1_config(&mut spec, auth, vars, warnings);
+    apply_jwt_bearer_config(&mut spec, auth, vars, warnings);
     let headers: Vec<(String, String)> = spec
         .headers
         .iter()
@@ -30328,6 +30390,7 @@ fn execute_runner_request(
     );
     apply_aws_sigv4_config(&mut spec, auth, &vars, &mut warnings);
     apply_oauth1_config(&mut spec, auth, &vars, &mut warnings);
+    apply_jwt_bearer_config(&mut spec, auth, &vars, &mut warnings);
     let prepared = match apilogue_core::prepare(&spec, &vars) {
         Ok((mut prepared, _)) => {
             prepared.ca_cert_path = ca_cert_path;
@@ -36734,6 +36797,103 @@ mod tests {
     }
 
     #[test]
+    fn jwt_bearer_auth_uses_custom_prefix_and_resolves_token() {
+        use super::{apply_auth, apply_jwt_bearer_config, AuthKind, AuthLocation};
+        use apilogue_core::{KeyValue, Method, RequestSpec};
+        use apilogue_storage::AuthData;
+        use std::collections::BTreeMap;
+
+        let vars = BTreeMap::from([(
+            "jwt".to_string(),
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.c2ln".to_string(),
+        )]);
+        assert_eq!(AuthKind::from_id("jwt_bearer"), AuthKind::JwtBearer);
+        assert_eq!(AuthKind::from_id("jwt"), AuthKind::JwtBearer);
+        assert_eq!(AuthKind::JwtBearer.id(), "jwt_bearer");
+        assert_eq!(AuthKind::JwtBearer.badge(), Some("JWT"));
+
+        let auth = AuthData {
+            kind: "jwt_bearer".into(),
+            token: "{{jwt}}".into(),
+            jwt_prefix: "JWT".into(),
+            ..AuthData::default()
+        };
+        let mut spec = RequestSpec::new(Method::Get, "https://api.example.com/me");
+        let mut warnings = Vec::new();
+        apply_auth(
+            &mut spec,
+            AuthKind::JwtBearer,
+            AuthLocation::Header,
+            "",
+            "",
+            "",
+            "",
+            "",
+            &vars,
+            &mut warnings,
+        );
+        apply_jwt_bearer_config(&mut spec, &auth, &vars, &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let header = spec
+            .headers
+            .iter()
+            .find(|kv| kv.name.eq_ignore_ascii_case("authorization"))
+            .expect("Authorization header");
+        assert_eq!(
+            header.value,
+            "JWT eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.c2ln"
+        );
+
+        // Empty prefix falls back to Bearer.
+        let default_prefix = AuthData {
+            kind: "jwt_bearer".into(),
+            token: "abc.def.ghi".into(),
+            jwt_prefix: "  ".into(),
+            ..AuthData::default()
+        };
+        let mut spec = RequestSpec::new(Method::Get, "https://api.example.com/me");
+        let mut warnings = Vec::new();
+        apply_jwt_bearer_config(&mut spec, &default_prefix, &vars, &mut warnings);
+        assert!(warnings.is_empty());
+        assert_eq!(spec.headers[0].value, "Bearer abc.def.ghi");
+
+        // Manual Authorization header takes precedence.
+        let mut manual = RequestSpec::new(Method::Get, "https://api.example.com/me");
+        manual
+            .headers
+            .push(KeyValue::new("Authorization", "Token manual"));
+        let mut manual_warnings = Vec::new();
+        apply_jwt_bearer_config(&mut manual, &auth, &vars, &mut manual_warnings);
+        assert_eq!(manual.headers.len(), 1);
+        assert_eq!(manual.headers[0].value, "Token manual");
+        assert!(manual_warnings.iter().any(|w| w.contains("JWT Bearer")));
+
+        // Empty resolved token and missing variables warn without adding headers.
+        let empty = AuthData {
+            kind: "jwt_bearer".into(),
+            token: "  ".into(),
+            jwt_prefix: "Bearer".into(),
+            ..AuthData::default()
+        };
+        let mut empty_spec = RequestSpec::new(Method::Get, "https://api.example.com/me");
+        let mut empty_warnings = Vec::new();
+        apply_jwt_bearer_config(&mut empty_spec, &empty, &vars, &mut empty_warnings);
+        assert!(empty_spec.headers.is_empty());
+        assert!(empty_warnings.iter().any(|w| w.contains("JWT Token 为空")));
+
+        let mut missing_spec = RequestSpec::new(Method::Get, "https://api.example.com/me");
+        let mut missing_warnings = Vec::new();
+        apply_jwt_bearer_config(
+            &mut missing_spec,
+            &auth,
+            &BTreeMap::new(),
+            &mut missing_warnings,
+        );
+        assert!(missing_spec.headers.is_empty());
+        assert!(missing_warnings.iter().any(|w| w.contains("未定义变量")));
+    }
+
+    #[test]
     fn network_tls_settings_copy_onto_prepared_request() {
         use super::apply_network_tls;
         use apilogue_storage::NetworkSettingsData;
@@ -39579,6 +39739,39 @@ fn apply_oauth1_config(
     });
 }
 
+/// REQ-13: apply `JWT Bearer` auth (token from `auth.token`, header prefix from
+/// `auth.jwt_prefix`, default `Bearer`). Manual Authorization headers win.
+fn apply_jwt_bearer_config(
+    spec: &mut RequestSpec,
+    auth: &AuthData,
+    vars: &BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
+) {
+    if AuthKind::from_id(&auth.kind) != AuthKind::JwtBearer {
+        return;
+    }
+    if has_header(&spec.headers, "authorization") {
+        warnings.push("Headers 中已存在 Authorization，本次未应用 JWT Bearer 授权配置".into());
+        return;
+    }
+    let (token, token_ok) = resolve_field(&auth.token, "JWT Token", vars, warnings);
+    let (prefix, prefix_ok) =
+        resolve_field(&auth.jwt_prefix, "JWT Header 前缀", vars, warnings);
+    if !token_ok || !prefix_ok {
+        warnings.push("JWT Bearer 配置存在未定义变量，未应用授权".into());
+        return;
+    }
+    let token = token.trim();
+    if token.is_empty() {
+        warnings.push("JWT Token 为空，未添加 Authorization".into());
+        return;
+    }
+    let prefix = prefix.trim();
+    let prefix = if prefix.is_empty() { "Bearer" } else { prefix };
+    spec.headers
+        .push(KeyValue::new("Authorization", format!("{prefix} {token}")));
+}
+
 /// Apply the Authorization tab configuration onto the request spec.
 /// Existing manual `Authorization` headers take precedence (with a warning).
 #[allow(clippy::too_many_arguments)]
@@ -39595,7 +39788,11 @@ fn apply_auth(
     warnings: &mut Vec<String>,
 ) {
     match kind {
-        AuthKind::None | AuthKind::Inherit | AuthKind::AwsSigV4 | AuthKind::OAuth1 => {}
+        AuthKind::None
+        | AuthKind::Inherit
+        | AuthKind::AwsSigV4
+        | AuthKind::OAuth1
+        | AuthKind::JwtBearer => {}
         AuthKind::Bearer => {
             let (token, complete) = resolve_field(token, "Bearer Token", vars, warnings);
             if !complete {

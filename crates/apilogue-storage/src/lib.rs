@@ -811,6 +811,8 @@ pub struct AuthData {
     pub oauth1_token_secret: String,
     /// REQ-13 OAuth 1.0a optional realm header parameter.
     pub oauth1_realm: String,
+    /// REQ-13 JWT Bearer header prefix (default `Bearer`).
+    pub jwt_prefix: String,
 }
 
 impl Default for AuthData {
@@ -843,6 +845,7 @@ impl Default for AuthData {
             oauth1_token: String::new(),
             oauth1_token_secret: String::new(),
             oauth1_realm: String::new(),
+            jwt_prefix: "Bearer".into(),
         }
     }
 }
@@ -3145,6 +3148,7 @@ mod tests {
     fn credentials_are_encrypted_at_rest_and_decrypted_on_load() {
         let dir = temp_dir("secrets-at-rest");
         let mut state = sample_state();
+        assert_eq!(AuthData::default().jwt_prefix, "Bearer");
         state.auth = AuthData {
             kind: "oauth2".into(),
             token: "literal-bearer-token".into(),

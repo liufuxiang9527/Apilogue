@@ -4634,6 +4634,7 @@ fn auth_kind_chip(
         AuthKind::Basic => "auth-basic",
         AuthKind::ApiKey => "auth-apikey",
         AuthKind::OAuth2 => "auth-oauth2",
+        AuthKind::JwtBearer => "auth-jwt-bearer",
         AuthKind::OAuth1 => "auth-oauth1",
         AuthKind::AwsSigV4 => "auth-aws-sigv4",
         AuthKind::Inherit => "auth-inherit",
@@ -4715,6 +4716,7 @@ fn auth_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::Basic, "Basic Auth"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::ApiKey, "API Key"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::OAuth2, "OAuth 2.0"))
+                .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::JwtBearer, "JWT Bearer"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::OAuth1, "OAuth 1.0a"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::AwsSigV4, "AWS SigV4")),
         );
@@ -4872,6 +4874,33 @@ fn auth_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                 .child(hint_text(
                     &t,
                     "支持 {{变量}}；Header 方式追加到请求头，Query 方式追加到 URL 查询参数；若 Headers 中已存在同名头则跳过并提示。",
+                ));
+        }
+        AuthKind::JwtBearer => {
+            form = form
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "JWT Token"))
+                                .child(form_input(&app.auth_token_input, &t, true)),
+                        )
+                        .child(
+                            col()
+                                .w(px(180.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Header 前缀"))
+                                .child(form_input(&app.auth_jwt_prefix_input, &t, true)),
+                        ),
+                )
+                .child(hint_text(
+                    &t,
+                    "支持 {{变量}}；发送时自动添加 Authorization: <前缀> <JWT Token>（前缀默认 Bearer，可自定义如 JWT / Token）；不生成或校验 JWT 签名，如需动态令牌可用脚本写入环境变量后引用；若 Headers 中已包含 Authorization 则跳过并提示。",
                 ));
         }
         AuthKind::OAuth1 => {
@@ -10414,6 +10443,7 @@ fn collection_auth_pane(
             .child(kind_chip(AuthKind::Basic, "Basic Auth"))
             .child(kind_chip(AuthKind::ApiKey, "API Key"))
             .child(kind_chip(AuthKind::OAuth2, "OAuth 2.0"))
+            .child(kind_chip(AuthKind::JwtBearer, "JWT Bearer"))
             .child(kind_chip(AuthKind::OAuth1, "OAuth 1.0a"))
             .child(kind_chip(AuthKind::AwsSigV4, "AWS SigV4")),
     );
@@ -10506,6 +10536,37 @@ fn collection_auth_pane(
                 .child(hint_text(
                     &t,
                     "支持 {{变量}}；Header 方式追加到请求头，Query 方式追加到 URL 查询参数。",
+                ));
+        }
+        AuthKind::JwtBearer => {
+            form = form
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "JWT Token"))
+                                .child(form_input(&app.collection_auth_token_input, &t, true)),
+                        )
+                        .child(
+                            col()
+                                .w(px(180.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Header 前缀"))
+                                .child(form_input(
+                                    &app.collection_auth_jwt_prefix_input,
+                                    &t,
+                                    true,
+                                )),
+                        ),
+                )
+                .child(hint_text(
+                    &t,
+                    "支持 {{变量}}；发送时自动添加 Authorization: <前缀> <JWT Token>（前缀默认 Bearer）；不生成或校验 JWT 签名，如需动态令牌可用脚本写入变量后引用。",
                 ));
         }
         AuthKind::OAuth1 => {
