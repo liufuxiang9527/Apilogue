@@ -22,12 +22,14 @@ use apilogue_storage::{
     CollectionVersionData, CookieData, EnvironmentData, FolderData, FormFieldData, HistoryEntry, MockRuleData,
     MockSettingsData, NetworkSettingsData,
     PathVarData, RequestData, RequestDraftData, ResponseExampleData, ResponseLayout,
-    ResponseSnapshotData, ResponseViewData, RunnerConfigData, SnapshotResponseData, TrashEntry,
+    ResponseSnapshotData, ResponseViewData, RunnerConfigData, RunnerRunRecord,
+    SnapshotResponseData, TrashEntry,
     SseSavedRequestData, SseSettingsData, SyncAuditEntry, SyncAuditFileOp, TrashKind,
     UpdateLogEntry, UpdateSettingsData, VariableData,
     WebDavData, WebSocketSavedRequestData, WebSocketSettingsData, WorkspaceLayoutData,
     MAX_COOKIES, MAX_COLLECTION_VERSIONS_PER_COLLECTION, MAX_HISTORY,
-    MAX_RESPONSE_EXAMPLES, MAX_SNAPSHOTS, MAX_TRASH, SYNC_AUDIT_MAX, UPDATE_LOG_MAX,
+    MAX_RESPONSE_EXAMPLES, MAX_SNAPSHOTS, MAX_TRASH, RUNNER_RECENT_RUNS_MAX,
+    SYNC_AUDIT_MAX, UPDATE_LOG_MAX,
 };
 use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -1208,6 +1210,17 @@ fn remote_folder_deletion_trash_entry(
         folders,
         requests,
     })
+}
+
+/// RUN-14: compact UTC timestamp for recent runner run rows.
+pub fn format_runner_run_time(now_ms: u64) -> String {
+    let format = time::macros::format_description!(
+        "[month]-[day] [hour]:[minute]:[second] UTC"
+    );
+    time::OffsetDateTime::from_unix_timestamp((now_ms / 1000) as i64)
+        .ok()
+        .and_then(|dt| dt.format(format).ok())
+        .unwrap_or_else(|| format!("{now_ms} ms"))
 }
 
 /// COL-13: UTC display timestamp stored with collection version snapshots.
@@ -3861,6 +3874,10 @@ pub struct ApilogueApp {
     pub runner_retry_mode: bool,
     runner_retry_requests: Vec<RequestData>,
     runner_retry_iterations: Vec<usize>,
+    /// RUN-14: persisted recent run history (newest first, at most
+    /// `RUNNER_RECENT_RUNS_MAX`) and per-run guard.
+    pub runner_recent_runs: Vec<RunnerRunRecord>,
+    runner_recorded_run_id: u64,
     /// Request method, cycled by clicking the method selector.
     pub method: Method,
     pub request_tab: RequestTab,
@@ -6479,6 +6496,13 @@ impl ApilogueApp {
             runner_retry_mode: false,
             runner_retry_requests: Vec::new(),
             runner_retry_iterations: Vec::new(),
+            runner_recent_runs: saved_runner
+                .recent_runs
+                .iter()
+                .take(RUNNER_RECENT_RUNS_MAX)
+                .cloned()
+                .collect(),
+            runner_recorded_run_id: 0,
             method,
             request_tab: RequestTab::Body,
             response_tab: ResponseTab::Body,
@@ -14680,6 +14704,106 @@ impl ApilogueApp {
         self.run_next_runner_job(window, cx);
     }
 
+    /// RUN-14: restore a recent run's configuration (collection, inputs and
+    /// options) into the runner page.
+    pub fn use_runner_run_record(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            self.runner_status,
+            RunnerStatus::Running | RunnerStatus::Paused
+        ) {
+            self.push_runner_log(RunnerLogKind::Info, "运行中无法复用历史运行配置");
+            self.push_toast(ToastTone::Info, "运行中无法复用历史运行配置", cx);
+            cx.notify();
+            return;
+        }
+        let Some(record) = self.runner_recent_runs.get(index).cloned() else {
+            return;
+        };
+        let Some(collection) = self
+            .collections
+            .iter()
+            .find(|c| c.id == record.collection_id)
+            .cloned()
+        else {
+            self.push_runner_log(
+                RunnerLogKind::Info,
+                format!(
+                    "历史记录中的集合「{}」已不存在，无法复用其配置",
+                    record.collection_name
+                ),
+            );
+            self.push_toast(
+                ToastTone::Error,
+                "历史记录中的集合已不存在，无法复用配置",
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+        let iterations = record.iterations.clamp(1, 50);
+        let delay_ms = record.delay_ms.min(60_000);
+        let delay_random_max = record.delay_random_max_ms.min(60_000);
+        let max_failures = record.max_failures.min(10_000);
+        let max_duration = record.max_duration_ms.min(86_400_000);
+        let retries = record.retries.min(10);
+        let concurrency = record.concurrency.clamp(1, RUNNER_MAX_CONCURRENCY);
+        self.runner_collection_id = Some(collection.id.clone());
+        self.runner_retry_mode = false;
+        self.runner_retry_requests.clear();
+        self.runner_retry_iterations.clear();
+        self.runner_continue_on_error = record.continue_on_error;
+        self.runner_save_responses = record.save_responses;
+        self.runner_reset_variables = record.reset_variables_each_iteration;
+        self.runner_keep_session_variables = record.keep_session_variables;
+        self.runner_iterations_input.update(cx, |state, cx| {
+            state.set_value(iterations.to_string(), window, cx)
+        });
+        self.runner_delay_input.update(cx, |state, cx| {
+            state.set_value(delay_ms.to_string(), window, cx)
+        });
+        self.runner_delay_random_input.update(cx, |state, cx| {
+            state.set_value(delay_random_max.to_string(), window, cx)
+        });
+        self.runner_max_failures_input.update(cx, |state, cx| {
+            state.set_value(max_failures.to_string(), window, cx)
+        });
+        self.runner_max_duration_input.update(cx, |state, cx| {
+            state.set_value(max_duration.to_string(), window, cx)
+        });
+        self.runner_retries_input.update(cx, |state, cx| {
+            state.set_value(retries.to_string(), window, cx)
+        });
+        self.runner_concurrency_input.update(cx, |state, cx| {
+            state.set_value(concurrency.to_string(), window, cx)
+        });
+        self.runner_webhook_input.update(cx, |state, cx| {
+            state.set_value(record.webhook_url.clone(), window, cx)
+        });
+        self.runner_data_path_input.update(cx, |state, cx| {
+            state.set_value(record.data_path.clone(), window, cx)
+        });
+        self.load_runner_data_file(&record.data_path);
+        self.push_runner_log(
+            RunnerLogKind::Info,
+            format!(
+                "已复用历史运行配置：{} · 迭代 {} 次 · 延迟 {} ms · 重试 {} 次 · 并发 {}",
+                collection.name, iterations, delay_ms, retries, concurrency
+            ),
+        );
+        self.persist(cx);
+        self.push_toast(
+            ToastTone::Info,
+            format!("已复用「{}」的运行配置", collection.name),
+            cx,
+        );
+        cx.notify();
+    }
+
     pub fn pause_runner(&mut self, cx: &mut Context<Self>) {
         if self.runner_status != RunnerStatus::Running {
             return;
@@ -14717,6 +14841,7 @@ impl ApilogueApp {
         ) {
             return;
         }
+        self.record_runner_run("stopped", cx);
         self.runner_status = RunnerStatus::Stopped;
         self.runner_running_request = None;
         self.runner_lanes.clear();
@@ -14815,9 +14940,74 @@ impl ApilogueApp {
         self.push_runner_log(kind, message);
         self.push_runner_summary_log();
         self.notify_runner_completion("stopped", window, cx);
+        self.record_runner_run("stopped", cx);
         self.runner_started_at = None;
         self.restore_runner_vars_if_needed(window, cx);
         cx.notify();
+    }
+
+    /// RUN-14: persist one completed / stopped run into the recent history
+    /// (idempotent per `runner_run_id`).
+    fn record_runner_run(&mut self, status: &str, cx: &mut Context<Self>) {
+        if self.runner_run_id == 0 || self.runner_recorded_run_id == self.runner_run_id {
+            return;
+        }
+        self.runner_recorded_run_id = self.runner_run_id;
+        let config = self.runner_config_snapshot(cx);
+        let collection_id = self
+            .runner_active_collection_id()
+            .unwrap_or_else(|| config.collection_id.clone());
+        let collection_name = self
+            .collections
+            .iter()
+            .find(|c| c.id == collection_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "（已删除集合）".to_string());
+        let total = self.runner_results.len();
+        let passed = self.runner_results.iter().filter(|r| r.passed()).count();
+        let skipped = self.runner_results.iter().filter(|r| r.skipped).count();
+        let failed = total.saturating_sub(passed + skipped);
+        let assertions_total: usize = self.runner_results.iter().map(|r| r.tests.len()).sum();
+        let assertions_passed: usize = self
+            .runner_results
+            .iter()
+            .map(|r| r.tests.iter().filter(|t| t.passed && !t.skipped).count())
+            .sum();
+        let record = RunnerRunRecord {
+            finished_at_ms: now_unix_ms() as u64,
+            status: status.to_string(),
+            collection_id,
+            collection_name,
+            environment: self.active_env_name(),
+            iterations: if self.runner_retry_mode {
+                1
+            } else {
+                self.runner_iterations
+            },
+            total,
+            passed,
+            failed,
+            skipped,
+            assertions_total,
+            assertions_passed,
+            duration_ms: self.runner_elapsed_ms(),
+            retry_failed: self.runner_retry_mode,
+            data_path: config.data_path,
+            delay_ms: config.delay_ms,
+            delay_random_max_ms: config.delay_random_max_ms,
+            max_failures: config.max_failures,
+            max_duration_ms: config.max_duration_ms,
+            retries: config.retries,
+            concurrency: config.concurrency,
+            webhook_url: config.webhook_url,
+            continue_on_error: config.continue_on_error,
+            save_responses: config.save_responses,
+            reset_variables_each_iteration: config.reset_variables_each_iteration,
+            keep_session_variables: config.keep_session_variables,
+        };
+        self.runner_recent_runs.insert(0, record);
+        self.runner_recent_runs.truncate(RUNNER_RECENT_RUNS_MAX);
+        self.persist(cx);
     }
 
     fn push_runner_summary_log(&mut self) {
@@ -14916,6 +15106,7 @@ impl ApilogueApp {
             if self.runner_retry_mode {
                 self.push_runner_summary_log();
                 self.notify_runner_completion("finished", window, cx);
+                self.record_runner_run("finished", cx);
                 self.runner_started_at = None;
                 self.restore_runner_vars_if_needed(window, cx);
             }
@@ -15357,6 +15548,7 @@ impl ApilogueApp {
                         this.runner_status = RunnerStatus::Finished;
                         this.push_runner_summary_log();
                         this.notify_runner_completion("finished", window, cx);
+                        this.record_runner_run("finished", cx);
                         this.runner_started_at = None;
                         this.restore_runner_vars_if_needed(window, cx);
                         cx.notify();
@@ -15563,6 +15755,7 @@ impl ApilogueApp {
             self.runner_running_request = None;
             self.push_runner_summary_log();
             self.notify_runner_completion("finished", window, cx);
+            self.record_runner_run("finished", cx);
             self.runner_started_at = None;
             self.restore_runner_vars_if_needed(window, cx);
             cx.notify();
@@ -22763,8 +22956,59 @@ impl ApilogueApp {
     /// Save the editable workspace state to the local data directory.
     /// Build the serializable snapshot of all in-memory app state, syncing the
     /// active editor back into the saved request and viewed variable scope.
+    /// RUN-14: current runner configuration parsed from the editor inputs
+    /// (without recent-run history).
+    fn runner_config_snapshot(&self, cx: &App) -> RunnerConfigData {
+        RunnerConfigData {
+            collection_id: self.runner_collection_id.clone().unwrap_or_default(),
+            iterations: self
+                .runner_iterations_input
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n >= 1)
+                .unwrap_or(1)
+                .min(50),
+            data_path: self
+                .runner_data_path_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
+            delay_ms: parse_runner_delay(&self.runner_delay_input.read(cx).value()),
+            delay_random_max_ms: parse_runner_delay(
+                &self.runner_delay_random_input.read(cx).value(),
+            ),
+            max_failures: parse_runner_max_failures(
+                &self.runner_max_failures_input.read(cx).value(),
+            ),
+            max_duration_ms: parse_runner_max_duration_ms(
+                &self.runner_max_duration_input.read(cx).value(),
+            ),
+            retries: parse_runner_retries(&self.runner_retries_input.read(cx).value()),
+            concurrency: parse_runner_concurrency(
+                &self.runner_concurrency_input.read(cx).value(),
+            ),
+            webhook_url: self
+                .runner_webhook_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
+            continue_on_error: self.runner_continue_on_error,
+            save_responses: self.runner_save_responses,
+            reset_variables_each_iteration: self.runner_reset_variables,
+            keep_session_variables: self.runner_keep_session_variables,
+            recent_runs: Vec::new(),
+        }
+    }
+
     fn current_state_data(&mut self, cx: &App) -> AppStateData {
         self.sync_active_request_from_editor(cx);
+        let mut runner_config = self.runner_config_snapshot(cx);
+        runner_config.recent_runs = self.runner_recent_runs.clone();
         self.dirty = false;
         let (cleanup_policy, _) = self.cleanup_policy_setting(cx);
         self.cleanup_policy = cleanup_policy.clone();
@@ -22815,49 +23059,7 @@ impl ApilogueApp {
             collections: self.collections.clone(),
             open_tabs: self.open_tabs.clone(),
             active_request: self.active_request.clone(),
-            runner: RunnerConfigData {
-                collection_id: self.runner_collection_id.clone().unwrap_or_default(),
-                iterations: self
-                    .runner_iterations_input
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|n| *n >= 1)
-                    .unwrap_or(1)
-                    .min(50),
-                data_path: self
-                    .runner_data_path_input
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .to_string(),
-                delay_ms: parse_runner_delay(&self.runner_delay_input.read(cx).value()),
-                delay_random_max_ms: parse_runner_delay(
-                    &self.runner_delay_random_input.read(cx).value(),
-                ),
-                max_failures: parse_runner_max_failures(
-                    &self.runner_max_failures_input.read(cx).value(),
-                ),
-                max_duration_ms: parse_runner_max_duration_ms(
-                    &self.runner_max_duration_input.read(cx).value(),
-                ),
-                retries: parse_runner_retries(&self.runner_retries_input.read(cx).value()),
-                concurrency: parse_runner_concurrency(
-                    &self.runner_concurrency_input.read(cx).value(),
-                ),
-                webhook_url: self
-                    .runner_webhook_input
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .to_string(),
-                continue_on_error: self.runner_continue_on_error,
-                save_responses: self.runner_save_responses,
-                reset_variables_each_iteration: self.runner_reset_variables,
-                keep_session_variables: self.runner_keep_session_variables,
-            },
+            runner: runner_config,
             response_view: normalized_response_view(self.response_view.clone()),
             ui_scale: self.ui_scale,
             code_font_size: self.code_font_size,

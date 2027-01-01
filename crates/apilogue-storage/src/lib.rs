@@ -963,6 +963,46 @@ impl Default for ResponseViewData {
     }
 }
 
+/// Maximum retained recent runner runs (RUN-14).
+pub const RUNNER_RECENT_RUNS_MAX: usize = 20;
+
+/// RUN-14: one completed / stopped collection run shown in the runner's
+/// recent-run history (persisted locally in `state.json`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RunnerRunRecord {
+    /// Unix milliseconds when the run finished or was stopped.
+    pub finished_at_ms: u64,
+    /// `"finished"` or `"stopped"`.
+    pub status: String,
+    pub collection_id: String,
+    pub collection_name: String,
+    pub environment: String,
+    pub iterations: usize,
+    pub total: usize,
+    pub passed: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub assertions_total: usize,
+    pub assertions_passed: usize,
+    pub duration_ms: u64,
+    /// True when this record came from RUN-07 "重跑失败项".
+    pub retry_failed: bool,
+    /// Snapshot of the runner configuration for one-click reuse.
+    pub data_path: String,
+    pub delay_ms: u64,
+    pub delay_random_max_ms: u64,
+    pub max_failures: u32,
+    pub max_duration_ms: u64,
+    pub retries: u32,
+    pub concurrency: u32,
+    pub webhook_url: String,
+    pub continue_on_error: bool,
+    pub save_responses: bool,
+    pub reset_variables_each_iteration: bool,
+    pub keep_session_variables: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct RunnerConfigData {
@@ -995,6 +1035,9 @@ pub struct RunnerConfigData {
     pub reset_variables_each_iteration: bool,
     /// Keep variables modified by scripts after the run ends (RUN-04, default true).
     pub keep_session_variables: bool,
+    /// RUN-14: recent run history (newest first, capped to
+    /// [`RUNNER_RECENT_RUNS_MAX`]).
+    pub recent_runs: Vec<RunnerRunRecord>,
 }
 
 impl Default for RunnerConfigData {
@@ -1014,6 +1057,7 @@ impl Default for RunnerConfigData {
             save_responses: false,
             reset_variables_each_iteration: false,
             keep_session_variables: true,
+            recent_runs: Vec::new(),
         }
     }
 }
@@ -2041,6 +2085,9 @@ fn finalize_loaded_state(mut state: AppStateData, dir: &Path) -> AppStateData {
     if state.sync_audit.len() > SYNC_AUDIT_MAX {
         state.sync_audit.truncate(SYNC_AUDIT_MAX);
     }
+    if state.runner.recent_runs.len() > RUNNER_RECENT_RUNS_MAX {
+        state.runner.recent_runs.truncate(RUNNER_RECENT_RUNS_MAX);
+    }
     secrets::unprotect_state(&mut state, dir);
     state
 }
@@ -2243,6 +2290,10 @@ pub fn save_state(dir: &Path, state: &AppStateData) -> io::Result<()> {
     data.schema_version = STATE_SCHEMA_VERSION;
     // DATA-12: persist only records allowed by the cleanup policy.
     enforce_retention(&mut data, current_unix_ms());
+    // RUN-14: keep the recent runner run history bounded.
+    if data.runner.recent_runs.len() > RUNNER_RECENT_RUNS_MAX {
+        data.runner.recent_runs.truncate(RUNNER_RECENT_RUNS_MAX);
+    }
     // REQ-15: session cookies live in memory only; never write them to disk.
     data.cookies.retain(|cookie| cookie.expires_at.is_some());
     if data.cookies.len() > MAX_COOKIES {
@@ -2637,6 +2688,34 @@ mod tests {
                 save_responses: true,
                 reset_variables_each_iteration: true,
                 keep_session_variables: false,
+                recent_runs: vec![RunnerRunRecord {
+                    finished_at_ms: 1_700_000_100_000,
+                    status: "finished".into(),
+                    collection_id: "col-users".into(),
+                    collection_name: "用户服务".into(),
+                    environment: "开发环境".into(),
+                    iterations: 3,
+                    total: 12,
+                    passed: 11,
+                    failed: 1,
+                    skipped: 0,
+                    assertions_total: 24,
+                    assertions_passed: 23,
+                    duration_ms: 1450,
+                    retry_failed: false,
+                    data_path: "C:\\tmp\\data.csv".into(),
+                    delay_ms: 250,
+                    delay_random_max_ms: 600,
+                    max_failures: 5,
+                    max_duration_ms: 120_000,
+                    retries: 2,
+                    concurrency: 4,
+                    webhook_url: "https://hooks.example.com/apilogue-runner".into(),
+                    continue_on_error: false,
+                    save_responses: true,
+                    reset_variables_each_iteration: true,
+                    keep_session_variables: false,
+                }],
             },
             update_channel: "beta".into(),
             ..Default::default()
@@ -2919,6 +2998,35 @@ mod tests {
         assert_eq!(loaded.runner.iterations, 3);
         assert_eq!(loaded.runner.data_path, "C:\\tmp\\data.csv");
         assert_eq!(loaded.runner.delay_ms, 250);
+        assert_eq!(loaded.runner.recent_runs.len(), 1);
+        assert_eq!(loaded.runner.recent_runs[0], state.runner.recent_runs[0]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runner_recent_runs_truncate_to_limit() {
+        let dir = temp_dir("runner-recent");
+        let mut state = sample_state();
+        state.runner.recent_runs = (0..(RUNNER_RECENT_RUNS_MAX + 7))
+            .map(|i| RunnerRunRecord {
+                finished_at_ms: i as u64,
+                status: if i % 2 == 0 { "finished".into() } else { "stopped".into() },
+                collection_id: "col-users".into(),
+                collection_name: format!("集合 {i}"),
+                ..Default::default()
+            })
+            .collect();
+        save_state(&dir, &state).unwrap();
+        let loaded = load_state(&dir).unwrap();
+        assert_eq!(loaded.runner.recent_runs.len(), RUNNER_RECENT_RUNS_MAX);
+        assert_eq!(loaded.runner.recent_runs[0].finished_at_ms, 0);
+        assert_eq!(loaded.runner.recent_runs[0].collection_name, "集合 0");
+        let raw = fs::read_to_string(state_path(&dir)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            value["runner"]["recent_runs"].as_array().unwrap().len(),
+            RUNNER_RECENT_RUNS_MAX
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

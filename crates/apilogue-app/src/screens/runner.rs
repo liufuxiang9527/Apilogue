@@ -1,7 +1,8 @@
 //! 04 · 集合运行器与测试（顺序执行集合请求 + 脚本/断言 + 实时结果）
 
 use crate::app::{
-    ApilogueApp, MainScreen, RunResult, RunnerLogKind, RunnerResultFilter, RunnerStatus, View,
+    format_runner_run_time, ApilogueApp, MainScreen, RunResult, RunnerLogKind,
+    RunnerResultFilter, RunnerStatus, View,
 };
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
@@ -35,7 +36,15 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                         .min_h(px(0.))
                         .items_start()
                         .gap(px(12.))
-                        .child(queue_card(app, &t))
+                        .child(
+                            col()
+                                .flex_none()
+                                .w(px(372.))
+                                .h_full()
+                                .gap(px(12.))
+                                .child(queue_card(app, &t))
+                                .child(recent_runs_card(app, &t, cx)),
+                        )
                         .child(
                             col()
                                 .flex_1()
@@ -968,9 +977,9 @@ fn queue_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
     };
 
     card(&t)
-        .flex_none()
-        .w(px(372.))
-        .h_full()
+        .flex_1()
+        .min_h(px(0.))
+        .w_full()
         .flex()
         .flex_col()
         .child(
@@ -1084,6 +1093,158 @@ fn queue_footer_text(app: &ApilogueApp, current_iteration: usize, running: bool)
         return format!("数据文件 {} · 共 {} 行", info.file_name, info.rows);
     }
     format!("使用当前环境 · {}", app.active_env_name())
+}
+
+/* ----------------------------- recent runs (RUN-14) ----------------------------- */
+
+fn recent_runs_card(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let records = &app.runner_recent_runs;
+    let body: AnyElement = if records.is_empty() {
+        col()
+            .items_center()
+            .py(px(22.))
+            .gap(px(4.))
+            .child(icon(Ic::History, t.text_faint, 16.))
+            .child(normal("尚无历史运行记录", 11., t.text_muted))
+            .child(normal("完成或停止一次运行后在此记录并复用配置", 10., t.text_faint))
+            .into_any_element()
+    } else {
+        let mut list = col().px(px(8.)).pt(px(4.)).pb(px(6.)).gap(px(3.)).w_full();
+        for (idx, record) in records.iter().enumerate() {
+            let stopped = record.status == "stopped";
+            let status_color = if stopped {
+                t.warn_text
+            } else if record.failed > 0 {
+                t.danger_text
+            } else {
+                t.ok_text
+            };
+            let status_label = if stopped {
+                "已停止"
+            } else if record.failed > 0 {
+                "有失败"
+            } else {
+                "完成"
+            };
+            let retry_suffix = if record.retry_failed {
+                " · 失败重跑"
+            } else {
+                ""
+            };
+            let title = format!("{}{}", record.collection_name, retry_suffix);
+            let meta1 = format!(
+                "{} · 迭代 {} · {}",
+                format_runner_run_time(record.finished_at_ms),
+                record.iterations,
+                if record.environment.trim().is_empty() {
+                    "—"
+                } else {
+                    record.environment.as_str()
+                }
+            );
+            let meta2 = format!(
+                "通过 {} / 失败 {} / 跳过 {} · 断言 {}/{} · {} ms",
+                record.passed,
+                record.failed,
+                record.skipped,
+                record.assertions_passed,
+                record.assertions_total,
+                record.duration_ms
+            );
+            let item = col()
+                .id(("runner-recent", idx))
+                .px(px(8.))
+                .py(px(6.))
+                .gap(px(2.))
+                .rounded(px(7.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(t.panel_2))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.use_runner_run_record(idx, window, cx)
+                }))
+                .child(
+                    row()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .child(bold(title, 11.5, t.text).truncate()),
+                        )
+                        .child(
+                            row()
+                                .flex_none()
+                                .gap(px(4.))
+                                .child(dot(5., status_color))
+                                .child(normal(status_label, 10., status_color)),
+                        ),
+                )
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .child(normal(meta1, 10., t.text_faint).truncate()),
+                )
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .child(mono(meta2, 9.5, t.text_muted, FontWeight::NORMAL).truncate()),
+                );
+            list = list.child(item);
+        }
+        div()
+            .id("runner-recent-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .child(list)
+            .into_any_element()
+    };
+
+    card(&t)
+        .flex_none()
+        .w_full()
+        .h(px(196.))
+        .flex()
+        .flex_col()
+        .child(
+            row()
+                .justify_between()
+                .px(px(14.))
+                .pt(px(11.))
+                .pb(px(8.))
+                .border_b_1()
+                .border_color(t.line)
+                .child(
+                    row()
+                        .gap(px(7.))
+                        .child(icon(Ic::History, t.text_muted, 13.))
+                        .child(bold("最近运行", 12., t.text)),
+                )
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .child(mono(
+                            format!(
+                                "{} / {}",
+                                records.len(),
+                                apilogue_storage::RUNNER_RECENT_RUNS_MAX
+                            ),
+                            10.,
+                            t.text_faint,
+                            FontWeight::MEDIUM,
+                        ))
+                        .child(normal("点击复用配置", 10., t.text_faint)),
+                ),
+        )
+        .child(body)
+        .into_any_element()
 }
 
 /* ----------------------------- results ----------------------------- */
