@@ -6,6 +6,7 @@
 //! hints and the schema browser work without a live endpoint.
 
 use crate::graphql::{GraphqlSchema, GraphqlSchemaField, GraphqlSchemaType};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq)]
 enum TokenKind {
@@ -231,9 +232,51 @@ fn lex(source: &str) -> Result<Vec<Token>, String> {
     Ok(tokens)
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum DirectiveValue {
+    String(String),
+    Int(String),
+    Float(String),
+    Bool(bool),
+    Null,
+    Enum(String),
+    List(Vec<DirectiveValue>),
+    Object(Vec<(String, DirectiveValue)>),
+}
+
+#[derive(Clone, Debug)]
+struct DirectiveArgDef {
+    name: String,
+    type_text: String,
+    has_default: bool,
+}
+
+#[derive(Clone, Debug)]
+struct DirectiveDef {
+    name: String,
+    args: Vec<DirectiveArgDef>,
+    repeatable: bool,
+    locations: Vec<String>,
+    line: usize,
+    col: usize,
+}
+
+#[derive(Clone, Debug)]
+struct DirectiveUse {
+    name: String,
+    args: Vec<(String, DirectiveValue)>,
+    location: &'static str,
+    node_id: usize,
+    line: usize,
+    col: usize,
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    directive_defs: Vec<DirectiveDef>,
+    directive_uses: Vec<DirectiveUse>,
+    next_directive_node: usize,
 }
 
 impl Parser {
@@ -310,28 +353,96 @@ impl Parser {
         }
     }
 
-    fn skip_balanced_parens(&mut self) -> Result<(), String> {
-        self.expect_punct('(')?;
-        let mut depth = 1usize;
-        while depth > 0 {
-            if self.is_eof() {
-                return Err(self.error("括号未闭合"));
-            }
-            match self.advance().kind {
-                TokenKind::Punct('(') => depth += 1,
-                TokenKind::Punct(')') => depth -= 1,
-                _ => {}
-            }
-        }
-        Ok(())
+    fn error_at(&self, line: usize, col: usize, message: impl Into<String>) -> String {
+        format!(
+            "GraphQL SDL 解析错误：第 {line} 行第 {col} 列（{}）",
+            message.into()
+        )
     }
 
-    fn skip_directives(&mut self) -> Result<(), String> {
-        while self.consume_punct('@') {
-            self.expect_name()?;
-            if self.peek_punct('(') {
-                self.skip_balanced_parens()?;
+    fn parse_directive_value(&mut self) -> Result<DirectiveValue, String> {
+        match self.peek().kind.clone() {
+            TokenKind::String(text) => {
+                self.advance();
+                Ok(DirectiveValue::String(text))
             }
+            TokenKind::Number(raw) => {
+                self.advance();
+                if raw.contains('.') || raw.contains('e') || raw.contains('E') {
+                    Ok(DirectiveValue::Float(raw))
+                } else {
+                    Ok(DirectiveValue::Int(raw))
+                }
+            }
+            TokenKind::Name(name) => {
+                self.advance();
+                match name.as_str() {
+                    "true" => Ok(DirectiveValue::Bool(true)),
+                    "false" => Ok(DirectiveValue::Bool(false)),
+                    "null" => Ok(DirectiveValue::Null),
+                    _ => Ok(DirectiveValue::Enum(name)),
+                }
+            }
+            TokenKind::Punct('[') => {
+                self.advance();
+                let mut items = Vec::new();
+                while !self.consume_punct(']') {
+                    if self.is_eof() {
+                        return Err(self.error("指令参数列表值未闭合"));
+                    }
+                    items.push(self.parse_directive_value()?);
+                }
+                Ok(DirectiveValue::List(items))
+            }
+            TokenKind::Punct('{') => {
+                self.advance();
+                let mut fields = Vec::new();
+                while !self.consume_punct('}') {
+                    if self.is_eof() {
+                        return Err(self.error("指令参数对象值未闭合"));
+                    }
+                    let name = self.expect_name()?;
+                    self.expect_punct(':')?;
+                    let value = self.parse_directive_value()?;
+                    fields.push((name, value));
+                }
+                Ok(DirectiveValue::Object(fields))
+            }
+            TokenKind::Punct('$') => {
+                Err(self.error("SDL 指令参数中不允许使用变量 `$`"))
+            }
+            _ => Err(self.error("期望指令参数值")),
+        }
+    }
+
+    /// Parse zero or more `@directive(args)` usages at `location`, recording
+    /// them for post-parse validation against directive definitions.
+    fn parse_directives(&mut self, location: &'static str) -> Result<(), String> {
+        let node_id = self.next_directive_node;
+        self.next_directive_node += 1;
+        while self.peek_punct('@') {
+            let at = self.advance();
+            let name = self.expect_name()?;
+            let mut args = Vec::new();
+            if self.consume_punct('(') {
+                while !self.consume_punct(')') {
+                    if self.is_eof() {
+                        return Err(self.error("指令参数列表未闭合"));
+                    }
+                    let arg_name = self.expect_name()?;
+                    self.expect_punct(':')?;
+                    let value = self.parse_directive_value()?;
+                    args.push((arg_name, value));
+                }
+            }
+            self.directive_uses.push(DirectiveUse {
+                name,
+                args,
+                location,
+                node_id,
+                line: at.line,
+                col: at.col,
+            });
         }
         Ok(())
     }
@@ -402,7 +513,7 @@ impl Parser {
             if self.consume_punct('=') {
                 self.skip_value()?;
             }
-            self.skip_directives()?;
+            self.parse_directives("ARGUMENT_DEFINITION")?;
             args.push(format!("{name}: {type_text}"));
         }
         Ok(args.join(", "))
@@ -424,7 +535,7 @@ impl Parser {
             };
             self.expect_punct(':')?;
             let type_text = self.parse_type_ref()?;
-            self.skip_directives()?;
+            self.parse_directives("FIELD_DEFINITION")?;
             fields.push(GraphqlSchemaField {
                 name,
                 description,
@@ -449,7 +560,7 @@ impl Parser {
             if self.consume_punct('=') {
                 self.skip_value()?;
             }
-            self.skip_directives()?;
+            self.parse_directives("INPUT_FIELD_DEFINITION")?;
             fields.push(GraphqlSchemaField {
                 name,
                 description,
@@ -469,7 +580,7 @@ impl Parser {
             }
             let description = self.parse_description();
             let name = self.expect_name()?;
-            self.skip_directives()?;
+            self.parse_directives("ENUM_VALUE")?;
             values.push(GraphqlSchemaField {
                 name,
                 description,
@@ -492,22 +603,412 @@ impl Parser {
         Ok(())
     }
 
+    fn parse_directive_arg_defs(&mut self) -> Result<Vec<DirectiveArgDef>, String> {
+        self.expect_punct('(')?;
+        let mut args = Vec::new();
+        while !self.consume_punct(')') {
+            if self.is_eof() {
+                return Err(self.error("指令参数定义列表未闭合"));
+            }
+            let _description = self.parse_description();
+            let name = self.expect_name()?;
+            self.expect_punct(':')?;
+            let type_text = self.parse_type_ref()?;
+            let has_default = if self.consume_punct('=') {
+                self.skip_value()?;
+                true
+            } else {
+                false
+            };
+            self.parse_directives("ARGUMENT_DEFINITION")?;
+            args.push(DirectiveArgDef {
+                name,
+                type_text,
+                has_default,
+            });
+        }
+        Ok(args)
+    }
+
     fn parse_directive_definition(&mut self) -> Result<(), String> {
+        let at = self.peek().clone();
         self.expect_punct('@')?;
-        self.expect_name()?;
-        if self.peek_punct('(') {
-            self.skip_balanced_parens()?;
-        }
-        if self.peek_name() == Some("repeatable") {
+        let name = self.expect_name()?;
+        let args = if self.peek_punct('(') {
+            self.parse_directive_arg_defs()?
+        } else {
+            Vec::new()
+        };
+        let repeatable = if self.peek_name() == Some("repeatable") {
             self.advance();
-        }
+            true
+        } else {
+            false
+        };
         let on = self.expect_name()?;
         if on != "on" {
             return Err(self.error("directive 定义缺少 `on`"));
         }
-        self.expect_name()?;
+        let mut locations = vec![self.expect_name()?];
         while self.consume_punct('|') {
-            self.expect_name()?;
+            locations.push(self.expect_name()?);
+        }
+        self.directive_defs.push(DirectiveDef {
+            name,
+            args,
+            repeatable,
+            locations,
+            line: at.line,
+            col: at.col,
+        });
+        Ok(())
+    }
+
+    fn builtin_directives() -> Vec<DirectiveDef> {
+        let def = |name: &str, args: Vec<(&str, &str, bool)>, repeatable: bool, locations: &[&str]| {
+            DirectiveDef {
+                name: name.to_string(),
+                args: args
+                    .into_iter()
+                    .map(|(name, type_text, has_default)| DirectiveArgDef {
+                        name: name.to_string(),
+                        type_text: type_text.to_string(),
+                        has_default,
+                    })
+                    .collect(),
+                repeatable,
+                locations: locations.iter().map(|s| s.to_string()).collect(),
+                line: 0,
+                col: 0,
+            }
+        };
+        vec![
+            def(
+                "skip",
+                vec![("if", "Boolean!", false)],
+                false,
+                &["FIELD", "FRAGMENT_SPREAD", "INLINE_FRAGMENT"],
+            ),
+            def(
+                "include",
+                vec![("if", "Boolean!", false)],
+                false,
+                &["FIELD", "FRAGMENT_SPREAD", "INLINE_FRAGMENT"],
+            ),
+            def(
+                "deprecated",
+                vec![("reason", "String", true)],
+                false,
+                &[
+                    "FIELD_DEFINITION",
+                    "ARGUMENT_DEFINITION",
+                    "INPUT_FIELD_DEFINITION",
+                    "ENUM_VALUE",
+                ],
+            ),
+            def(
+                "specifiedBy",
+                vec![("url", "String!", false)],
+                false,
+                &["SCALAR"],
+            ),
+            def("oneOf", vec![], false, &["INPUT_OBJECT"]),
+        ]
+    }
+
+    fn named_type_of(type_text: &str) -> &str {
+        let mut ty = type_text.trim();
+        loop {
+            if let Some(inner) = ty.strip_suffix('!') {
+                ty = inner.trim();
+            } else if let Some(inner) = ty.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                ty = inner.trim();
+            } else {
+                return ty;
+            }
+        }
+    }
+
+    fn type_known(schema: &GraphqlSchema, type_text: &str) -> bool {
+        let name = Self::named_type_of(type_text);
+        matches!(name, "Int" | "Float" | "String" | "Boolean" | "ID")
+            || schema.types.iter().any(|t| t.name == name)
+    }
+
+    fn input_type_known(schema: &GraphqlSchema, type_text: &str) -> bool {
+        let name = Self::named_type_of(type_text);
+        if matches!(name, "Int" | "Float" | "String" | "Boolean" | "ID") {
+            return true;
+        }
+        schema.types.iter().any(|ty| {
+            ty.name == name
+                && matches!(ty.kind.as_str(), "SCALAR" | "ENUM" | "INPUT_OBJECT")
+        })
+    }
+
+    fn validate_directive_value(
+        &self,
+        type_text: &str,
+        value: &DirectiveValue,
+        schema: &GraphqlSchema,
+    ) -> Result<(), String> {
+        let ty = type_text.trim();
+        if let Some(inner) = ty.strip_suffix('!') {
+            if matches!(value, DirectiveValue::Null) {
+                return Err(format!("类型 `{ty}` 非空，不能为 null"));
+            }
+            return self.validate_directive_value(inner, value, schema);
+        }
+        if matches!(value, DirectiveValue::Null) {
+            return Ok(());
+        }
+        if let Some(inner) = ty.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            return match value {
+                DirectiveValue::List(items) => {
+                    for (index, item) in items.iter().enumerate() {
+                        self.validate_directive_value(inner, item, schema)
+                            .map_err(|err| format!("第 {} 项：{err}", index + 1))?;
+                    }
+                    Ok(())
+                }
+                _ => Err(format!("期望 `{ty}` 列表值")),
+            };
+        }
+        match ty {
+            "Int" => match value {
+                DirectiveValue::Int(raw) if raw.parse::<i64>().is_ok() => Ok(()),
+                DirectiveValue::Int(raw) => Err(format!("`{raw}` 不是合法 Int")),
+                _ => Err("期望 Int 整数字面量".into()),
+            },
+            "Float" => match value {
+                DirectiveValue::Int(raw) | DirectiveValue::Float(raw)
+                    if raw.parse::<f64>().is_ok() =>
+                {
+                    Ok(())
+                }
+                DirectiveValue::Int(raw) | DirectiveValue::Float(raw) => {
+                    Err(format!("`{raw}` 不是合法 Float"))
+                }
+                _ => Err("期望 Float 数值字面量".into()),
+            },
+            "String" => match value {
+                DirectiveValue::String(_) => Ok(()),
+                _ => Err("期望字符串字面量".into()),
+            },
+            "Boolean" => match value {
+                DirectiveValue::Bool(_) => Ok(()),
+                _ => Err("期望布尔值 true / false".into()),
+            },
+            "ID" => match value {
+                DirectiveValue::String(_) | DirectiveValue::Int(_) => Ok(()),
+                _ => Err("期望 ID（字符串或整数）字面量".into()),
+            },
+            other => {
+                let Some(schema_type) = schema.types.iter().find(|t| t.name == other) else {
+                    return Err(format!("未知输入类型 `{other}`"));
+                };
+                match schema_type.kind.as_str() {
+                    "ENUM" => match value {
+                        DirectiveValue::Enum(name) => {
+                            if schema_type.fields.iter().any(|field| field.name == *name) {
+                                Ok(())
+                            } else {
+                                Err(format!("枚举 `{other}` 不存在值 `{name}`"))
+                            }
+                        }
+                        _ => Err(format!("期望枚举 `{other}` 的值")),
+                    },
+                    "INPUT_OBJECT" => match value {
+                        DirectiveValue::Object(fields) => {
+                            let mut seen: Vec<&str> = Vec::new();
+                            for (field_name, field_value) in fields {
+                                if seen.contains(&field_name.as_str()) {
+                                    return Err(format!("输入对象 `{other}` 字段 `{field_name}` 重复"));
+                                }
+                                seen.push(field_name);
+                                let Some(field_def) = schema_type
+                                    .fields
+                                    .iter()
+                                    .find(|field| field.name == *field_name)
+                                else {
+                                    return Err(format!(
+                                        "输入对象 `{other}` 不存在字段 `{field_name}`"
+                                    ));
+                                };
+                                self.validate_directive_value(
+                                    &field_def.type_text,
+                                    field_value,
+                                    schema,
+                                )
+                                .map_err(|err| {
+                                    format!("字段 `{field_name}`：{err}")
+                                })?;
+                            }
+                            Ok(())
+                        }
+                        _ => Err(format!("期望输入对象 `{other}` 值 {{ ... }}")),
+                    },
+                    "SCALAR" => Ok(()),
+                    _ => Err(format!("类型 `{other}` 不能作为指令参数类型")),
+                }
+            }
+        }
+    }
+
+    fn validate_directives(&self, schema: &GraphqlSchema) -> Result<(), String> {
+        const KNOWN_LOCATIONS: &[&str] = &[
+            "QUERY",
+            "MUTATION",
+            "SUBSCRIPTION",
+            "FIELD",
+            "FRAGMENT_DEFINITION",
+            "FRAGMENT_SPREAD",
+            "INLINE_FRAGMENT",
+            "VARIABLE_DEFINITION",
+            "SCHEMA",
+            "SCALAR",
+            "OBJECT",
+            "FIELD_DEFINITION",
+            "ARGUMENT_DEFINITION",
+            "INTERFACE",
+            "UNION",
+            "ENUM",
+            "ENUM_VALUE",
+            "INPUT_OBJECT",
+            "INPUT_FIELD_DEFINITION",
+        ];
+        let mut defs = Self::builtin_directives();
+        for def in &self.directive_defs {
+            if defs.iter().any(|existing| existing.name == def.name) {
+                return Err(self.error_at(
+                    def.line,
+                    def.col,
+                    format!("重复定义指令 `@{}`", def.name),
+                ));
+            }
+            let mut seen_args: Vec<&str> = Vec::new();
+            for arg in &def.args {
+                if seen_args.contains(&arg.name.as_str()) {
+                    return Err(self.error_at(
+                        def.line,
+                        def.col,
+                        format!("指令 `@{}` 参数 `{}` 重复定义", def.name, arg.name),
+                    ));
+                }
+                seen_args.push(&arg.name);
+                if !Self::type_known(schema, &arg.type_text) {
+                    return Err(self.error_at(
+                        def.line,
+                        def.col,
+                        format!(
+                            "指令 `@{}` 参数 `{}` 引用了未知类型 `{}`",
+                            def.name,
+                            arg.name,
+                            Self::named_type_of(&arg.type_text)
+                        ),
+                    ));
+                }
+                if !Self::input_type_known(schema, &arg.type_text) {
+                    return Err(self.error_at(
+                        def.line,
+                        def.col,
+                        format!(
+                            "指令 `@{}` 参数 `{}` 的类型 `{}` 不能作为指令参数类型",
+                            def.name,
+                            arg.name,
+                            Self::named_type_of(&arg.type_text)
+                        ),
+                    ));
+                }
+            }
+            for location in &def.locations {
+                if !KNOWN_LOCATIONS.contains(&location.as_str()) {
+                    return Err(self.error_at(
+                        def.line,
+                        def.col,
+                        format!("指令 `@{}` 使用了未知位置 `{location}`", def.name),
+                    ));
+                }
+            }
+            defs.push(def.clone());
+        }
+
+        let mut non_repeatable_seen: BTreeMap<(usize, String), usize> = BTreeMap::new();
+        for usage in &self.directive_uses {
+            let Some(def) = defs.iter().find(|def| def.name == usage.name) else {
+                return Err(self.error_at(
+                    usage.line,
+                    usage.col,
+                    format!("未知指令 `@{}`（未定义 directive）", usage.name),
+                ));
+            };
+            if !def.locations.iter().any(|loc| loc == usage.location) {
+                return Err(self.error_at(
+                    usage.line,
+                    usage.col,
+                    format!(
+                        "指令 `@{}` 不能用于 `{}`（允许位置：{}）",
+                        usage.name,
+                        usage.location,
+                        def.locations.join(" | ")
+                    ),
+                ));
+            }
+            if !def.repeatable {
+                let count = non_repeatable_seen
+                    .entry((usage.node_id, usage.name.clone()))
+                    .or_insert(0);
+                if *count > 0 {
+                    return Err(self.error_at(
+                        usage.line,
+                        usage.col,
+                        format!("指令 `@{}` 未声明 repeatable，同一位置不可重复使用", usage.name),
+                    ));
+                }
+                *count += 1;
+            }
+            let mut seen_args: Vec<&str> = Vec::new();
+            for (arg_name, value) in &usage.args {
+                if seen_args.contains(&arg_name.as_str()) {
+                    return Err(self.error_at(
+                        usage.line,
+                        usage.col,
+                        format!("指令 `@{}` 参数 `{arg_name}` 重复", usage.name),
+                    ));
+                }
+                seen_args.push(arg_name);
+                let Some(arg_def) = def.args.iter().find(|arg| arg.name == *arg_name) else {
+                    return Err(self.error_at(
+                        usage.line,
+                        usage.col,
+                        format!("指令 `@{}` 不支持参数 `{arg_name}`", usage.name),
+                    ));
+                };
+                self.validate_directive_value(&arg_def.type_text, value, schema)
+                    .map_err(|err| {
+                        self.error_at(
+                            usage.line,
+                            usage.col,
+                            format!(
+                                "指令 `@{}` 参数 `{arg_name}` 类型不匹配（期望 {}）：{err}",
+                                usage.name, arg_def.type_text
+                            ),
+                        )
+                    })?;
+            }
+            for arg_def in &def.args {
+                let required = arg_def.type_text.trim().ends_with('!') && !arg_def.has_default;
+                if required && !usage.args.iter().any(|(name, _)| name == &arg_def.name) {
+                    return Err(self.error_at(
+                        usage.line,
+                        usage.col,
+                        format!(
+                            "指令 `@{}` 缺少必填参数 `{}`（类型 {}）",
+                            usage.name, arg_def.name, arg_def.type_text
+                        ),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -552,7 +1053,7 @@ impl Parser {
             })?;
             match keyword.as_str() {
                 "schema" => {
-                    self.skip_directives()?;
+                    self.parse_directives("SCHEMA")?;
                     self.expect_punct('{')?;
                     while !self.consume_punct('}') {
                         if self.is_eof() {
@@ -581,7 +1082,7 @@ impl Parser {
                     };
                     let name = self.expect_name()?;
                     self.parse_implements()?;
-                    self.skip_directives()?;
+                    self.parse_directives(kind)?;
                     let fields = self.parse_fields()?;
                     self.upsert_type(
                         &mut schema,
@@ -596,7 +1097,7 @@ impl Parser {
                 }
                 "input" => {
                     let name = self.expect_name()?;
-                    self.skip_directives()?;
+                    self.parse_directives("INPUT_OBJECT")?;
                     let fields = self.parse_input_fields()?;
                     self.upsert_type(
                         &mut schema,
@@ -611,7 +1112,7 @@ impl Parser {
                 }
                 "enum" => {
                     let name = self.expect_name()?;
-                    self.skip_directives()?;
+                    self.parse_directives("ENUM")?;
                     let fields = self.parse_enum_values()?;
                     self.upsert_type(
                         &mut schema,
@@ -626,7 +1127,7 @@ impl Parser {
                 }
                 "union" => {
                     let name = self.expect_name()?;
-                    self.skip_directives()?;
+                    self.parse_directives("UNION")?;
                     if self.consume_punct('=') {
                         self.consume_punct('|');
                         self.expect_name()?;
@@ -647,7 +1148,7 @@ impl Parser {
                 }
                 "scalar" => {
                     let name = self.expect_name()?;
-                    self.skip_directives()?;
+                    self.parse_directives("SCALAR")?;
                     self.upsert_type(
                         &mut schema,
                         extend,
@@ -679,6 +1180,7 @@ impl Parser {
             explicit_mutation.or_else(|| has_type("Mutation").then(|| "Mutation".into()));
         schema.subscription_type = explicit_subscription
             .or_else(|| has_type("Subscription").then(|| "Subscription".into()));
+        self.validate_directives(&schema)?;
         schema.types.sort_by(|a, b| {
             a.name
                 .to_lowercase()
@@ -692,7 +1194,13 @@ impl Parser {
 /// Parse a GraphQL SDL document into the introspection schema model.
 pub fn parse_graphql_sdl(source: &str) -> Result<GraphqlSchema, String> {
     let tokens = lex(source)?;
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        directive_defs: Vec::new(),
+        directive_uses: Vec::new(),
+        next_directive_node: 0,
+    };
     parser.parse_document()
 }
 
@@ -836,5 +1344,143 @@ type RootMutation {
 
         let schema = parse_graphql_sdl("type Query { ok: Boolean }").unwrap();
         assert_eq!(schema.query_type.as_deref(), Some("Query"));
+    }
+
+    #[test]
+    fn sdl_validates_directive_definitions_arguments_locations_and_repetition() {
+        // Valid custom directives, repeatable usage, defaults, enum / input
+        // object literals and built-in directives.
+        let valid = r#"
+directive @auth(role: Role = USER, filter: Filter, tags: [String!]) repeatable on FIELD_DEFINITION | OBJECT
+directive @optional(id: ID! = "default") on FIELD_DEFINITION | ARGUMENT_DEFINITION
+enum Role { ADMIN USER }
+input Filter { term: String! limit: Int }
+scalar DateTime @specifiedBy(url: "https://example.com/date")
+type Query {
+  users(
+    id: ID! @optional
+  ): [String!]! @auth(role: ADMIN, filter: { term: "x", limit: 2 }, tags: ["a", "b"]) @auth @deprecated(reason: "old")
+  createdAt: DateTime
+}
+"#;
+        let schema = parse_graphql_sdl(valid).expect("valid SDL directives");
+        assert_eq!(schema.query_type.as_deref(), Some("Query"));
+
+        let cases: Vec<(&str, &str, &str)> = vec![
+            (
+                "unknown directive",
+                "type Query { ok: Boolean @missing }",
+                "未知指令 `@missing`",
+            ),
+            (
+                "wrong location",
+                "directive @onlyField(flag: Boolean) on FIELD_DEFINITION\ntype Query @onlyField(flag: true) { ok: Boolean }",
+                "不能用于 `OBJECT`",
+            ),
+            (
+                "missing required arg",
+                "directive @req(id: ID!) on FIELD_DEFINITION\ntype Query { ok: Boolean @req }",
+                "缺少必填参数 `id`",
+            ),
+            (
+                "unknown arg",
+                "directive @only(flag: Boolean) on FIELD_DEFINITION\ntype Query { ok: Boolean @only(nope: true) }",
+                "不支持参数 `nope`",
+            ),
+            (
+                "duplicate arg",
+                "directive @only(flag: Boolean) on FIELD_DEFINITION\ntype Query { ok: Boolean @only(flag: true, flag: false) }",
+                "参数 `flag` 重复",
+            ),
+            (
+                "wrong scalar type",
+                "directive @only(flag: Boolean) on FIELD_DEFINITION\ntype Query { ok: Boolean @only(flag: \"yes\") }",
+                "期望 Boolean",
+            ),
+            (
+                "non-null null",
+                "directive @only(id: ID!) on FIELD_DEFINITION\ntype Query { ok: Boolean @only(id: null) }",
+                "非空，不能为 null",
+            ),
+            (
+                "unknown enum value",
+                "directive @choice(role: Role) on FIELD_DEFINITION\nenum Role { ADMIN }\ntype Query { ok: Boolean @choice(role: BAD) }",
+                "枚举 `Role` 不存在值 `BAD`",
+            ),
+            (
+                "wrong input field type",
+                "directive @f(filter: Filter) on FIELD_DEFINITION\ninput Filter { term: String! }\ntype Query { ok: Boolean @f(filter: { term: 1 }) }",
+                "期望字符串字面量",
+            ),
+            (
+                "unknown input field",
+                "directive @f(filter: Filter) on FIELD_DEFINITION\ninput Filter { term: String }\ntype Query { ok: Boolean @f(filter: { nope: \"x\" }) }",
+                "不存在字段 `nope`",
+            ),
+            (
+                "list expected",
+                "directive @tags(tags: [String!]!) on FIELD_DEFINITION\ntype Query { ok: Boolean @tags(tags: \"a\") }",
+                "列表值",
+            ),
+            (
+                "non-repeatable duplicate",
+                "directive @once on FIELD_DEFINITION\ntype Query { ok: Boolean @once @once }",
+                "未声明 repeatable",
+            ),
+            (
+                "builtin deprecated arg type",
+                "type Query { ok: Boolean @deprecated(reason: 123) }",
+                "期望字符串字面量",
+            ),
+            (
+                "builtin deprecated wrong location",
+                "type Query @deprecated(reason: \"x\") { ok: Boolean }",
+                "不能用于 `OBJECT`",
+            ),
+            (
+                "builtin specifiedBy missing url",
+                "scalar DateTime @specifiedBy",
+                "缺少必填参数 `url`",
+            ),
+            (
+                "unknown directive arg type",
+                "directive @bad(a: Missing) on FIELD_DEFINITION\ntype Query { ok: Boolean }",
+                "未知类型 `Missing`",
+            ),
+            (
+                "duplicate directive definition",
+                "directive @dup on FIELD_DEFINITION\ndirective @dup on FIELD_DEFINITION\ntype Query { ok: Boolean }",
+                "重复定义指令 `@dup`",
+            ),
+            (
+                "duplicate builtin definition",
+                "directive @deprecated(reason: String) on FIELD_DEFINITION\ntype Query { ok: Boolean }",
+                "重复定义指令 `@deprecated`",
+            ),
+            (
+                "unknown directive location",
+                "directive @badLoc on NOPE\ntype Query { ok: Boolean }",
+                "未知位置 `NOPE`",
+            ),
+            (
+                "directive definition arg type must be input type",
+                "directive @badObj(obj: Query) on FIELD_DEFINITION\ntype Query { ok: Boolean }",
+                "不能作为指令参数类型",
+            ),
+        ];
+        for (label, sdl, expected) in cases {
+            let err = match parse_graphql_sdl(sdl) {
+                Ok(_) => panic!("expected `{label}` to fail"),
+                Err(err) => err,
+            };
+            assert!(
+                err.contains(expected),
+                "{label}: expected `{expected}` in `{err}`"
+            );
+            assert!(
+                err.contains("GraphQL SDL 解析错误：第 "),
+                "{label}: missing line/column prefix: {err}"
+            );
+        }
     }
 }
