@@ -1174,6 +1174,7 @@ fn send_internal(
     // SEC/RFC 6265: cookies set on a redirect hop apply to the next hop
     // immediately (kept only for this request chain; not persisted here).
     let mut hop_cookies: Vec<apilogue_core::Cookie> = Vec::new();
+    let manual_auth_header = headers.contains_key(reqwest::header::AUTHORIZATION);
     let http_client = client_for(req)?;
     let max_redirects = req.max_redirects.max(1);
     // RES-13: probe DNS / TCP / TLS phases once before the timed request. The
@@ -1204,36 +1205,103 @@ fn send_internal(
                 req.timeout.as_millis()
             )));
         }
-        let remaining = req.timeout.saturating_sub(elapsed);
-        let mut builder = http_client
-            .request(method.clone(), &current_url)
-            .headers(headers.clone())
-            .timeout(remaining);
-        if let Some(bytes) = &body {
-            builder = builder.body(bytes.clone());
-        } else if let Some(stream) = &stream_body {
-            if let Some(control) = &control {
-                if control.is_cancelled() {
-                    return Err(HttpError::Cancelled);
-                }
-                control.reset();
-            }
-            let reader = UploadReader::new(stream.clone(), control.clone());
-            builder = builder.body(reqwest::blocking::Body::sized(reader, stream.total_len));
-        }
-
         let hop_start = Instant::now();
-        let response = builder.send().map_err(|e| {
-            if control
-                .as_ref()
-                .map(|control| control.is_cancelled())
-                .unwrap_or(false)
-            {
-                HttpError::Cancelled
-            } else {
-                map_reqwest_error(e)
+        // REQ-13: send the request; on a `401 Digest` challenge retry with a
+        // freshly computed `Authorization: Digest ...` header (up to 2 retries).
+        let mut digest_attempts: u32 = 0;
+        let mut digest_nc: u32 = 0;
+        let response = loop {
+            let elapsed = started.elapsed();
+            if elapsed >= req.timeout {
+                return Err(HttpError::Timeout(format!(
+                    "在 {} ms 内未完成请求",
+                    req.timeout.as_millis()
+                )));
             }
-        })?;
+            let remaining = req.timeout.saturating_sub(elapsed);
+            let mut builder = http_client
+                .request(method.clone(), &current_url)
+                .headers(headers.clone())
+                .timeout(remaining);
+            if let Some(bytes) = &body {
+                builder = builder.body(bytes.clone());
+            } else if let Some(stream) = &stream_body {
+                if let Some(control) = &control {
+                    if control.is_cancelled() {
+                        return Err(HttpError::Cancelled);
+                    }
+                    control.reset();
+                }
+                let reader = UploadReader::new(stream.clone(), control.clone());
+                builder =
+                    builder.body(reqwest::blocking::Body::sized(reader, stream.total_len));
+            }
+            let response = builder.send().map_err(|e| {
+                if control
+                    .as_ref()
+                    .map(|control| control.is_cancelled())
+                    .unwrap_or(false)
+                {
+                    HttpError::Cancelled
+                } else {
+                    map_reqwest_error(e)
+                }
+            })?;
+            if response.status().as_u16() == 401
+                && digest_attempts < 2
+                && !manual_auth_header
+                && stream_body.is_none()
+                && req.digest_auth.is_some()
+            {
+                let challenge_header = response
+                    .headers()
+                    .get_all(reqwest::header::WWW_AUTHENTICATE)
+                    .iter()
+                    .filter_map(|value| value.to_str().ok())
+                    .find(|value| {
+                        value
+                            .trim_start()
+                            .to_ascii_lowercase()
+                            .starts_with("digest")
+                    })
+                    .map(str::to_string);
+                if let Some(header_text) = challenge_header {
+                    if let Ok(challenge) =
+                        apilogue_core::parse_digest_challenge(&header_text)
+                    {
+                        if let Some(credentials) = &req.digest_auth {
+                            digest_nc = digest_nc.saturating_add(1);
+                            let cnonce = apilogue_core::digest_cnonce();
+                            let authorization = apilogue_core::build_digest_authorization(
+                                method.as_str(),
+                                &current_url,
+                                body.as_deref().unwrap_or(&[]),
+                                &challenge,
+                                credentials,
+                                &cnonce,
+                                digest_nc,
+                            )
+                            .map_err(|err| {
+                                HttpError::RequestBuild(format!(
+                                    "Digest 认证失败：{err}"
+                                ))
+                            })?;
+                            let value =
+                                HeaderValue::from_str(&authorization).map_err(|err| {
+                                    HttpError::RequestBuild(format!(
+                                        "Digest Authorization 头无效：{err}"
+                                    ))
+                                })?;
+                            headers.insert(reqwest::header::AUTHORIZATION, value);
+                            digest_attempts += 1;
+                            drop(response);
+                            continue;
+                        }
+                    }
+                }
+            }
+            break response;
+        };
         let status = response.status();
         let status_code = status.as_u16();
         let status_text = status.canonical_reason().unwrap_or("").to_string();
@@ -1869,6 +1937,7 @@ mod tests {
             ca_cert_path: None,
             client_cert_path: None,
             client_cert_password: None,
+            digest_auth: None,
         }
     }
 
@@ -1910,6 +1979,69 @@ mod tests {
         assert!(res.set_cookies.is_empty());
         assert!(res.headers_bytes_len > 0);
         assert!(res.ttfb_ms + res.download_ms <= res.elapsed_ms as u64 + 1);
+    }
+
+    #[test]
+    fn digest_challenge_retries_once_with_valid_authorization() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let mut captured = Vec::new();
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                captured.push(read_request(&mut stream));
+                let response = raw_response(
+                    "HTTP/1.1 401 Unauthorized",
+                    &[(
+                        "WWW-Authenticate",
+                        "Digest realm=\"apilogue\", qop=\"auth\", nonce=\"nonce-1\", algorithm=SHA-256, opaque=\"op-1\"",
+                    )],
+                    b"auth required",
+                );
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                let authorized = request
+                    .header("authorization")
+                    .map(|value| value.starts_with("Digest "))
+                    .unwrap_or(false);
+                captured.push(request);
+                let response = raw_response(
+                    "HTTP/1.1 200 OK",
+                    &[("Content-Type", "text/plain")],
+                    if authorized { b"digest-ok" } else { b"missing" },
+                );
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+            captured
+        });
+
+        let mut req = base_request(Method::Get, format!("http://{addr}/secret?a=1"));
+        req.digest_auth = Some(apilogue_core::DigestCredentials {
+            username: "alice".into(),
+            password: "s3cret".into(),
+        });
+        let res = send(&req).unwrap();
+        let captured = handle.join().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert!(captured[0].header("authorization").is_none());
+        let auth = captured[1].header("authorization").expect("digest Authorization");
+        assert!(auth.starts_with("Digest username=\"alice\""), "{auth}");
+        assert!(auth.contains("realm=\"apilogue\""), "{auth}");
+        assert!(auth.contains("nonce=\"nonce-1\""), "{auth}");
+        assert!(auth.contains("uri=\"/secret?a=1\""), "{auth}");
+        assert!(auth.contains("algorithm=SHA-256"), "{auth}");
+        assert!(auth.contains("qop=auth"), "{auth}");
+        assert!(auth.contains("nc=00000001"), "{auth}");
+        assert!(auth.contains("cnonce=\""), "{auth}");
+        assert!(auth.contains("opaque=\"op-1\""), "{auth}");
+        assert!(auth.contains("response=\""), "{auth}");
+        assert_eq!(res.status, 200);
+        assert_eq!(res.body_text, "digest-ok");
     }
 
     #[test]

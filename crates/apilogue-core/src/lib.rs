@@ -9,6 +9,7 @@ use std::time::Duration;
 
 mod cookie;
 mod curl;
+mod digest;
 mod dotenv;
 mod format;
 mod graphql;
@@ -34,6 +35,10 @@ pub use cookie::{
     parse_set_cookie, prune_expired_cookies, store_cookie, Cookie,
 };
 pub use curl::{export_curl, parse_curl, CurlFormField, CurlRequest};
+pub use digest::{
+    build_digest_authorization, digest_cnonce, digest_uri, parse_digest_challenge,
+    DigestAlgorithm, DigestChallenge, DigestCredentials,
+};
 pub use dotenv::{format_dotenv, parse_dotenv, DotEnvFile};
 pub use format::{
     format_json, format_request_body, format_xml, minify_json, FormatError,
@@ -123,6 +128,8 @@ pub struct PreparedRequest {
     pub client_cert_path: Option<String>,
     /// Password for the PKCS#12 client certificate (SEC-04).
     pub client_cert_password: Option<String>,
+    /// REQ-13: credentials for HTTP Digest 401 challenge retry.
+    pub digest_auth: Option<DigestCredentials>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -518,6 +525,7 @@ pub fn prepare(
             ca_cert_path: None,
             client_cert_path: None,
             client_cert_password: None,
+            digest_auth: request.digest_auth.clone(),
         },
         warnings,
     ))

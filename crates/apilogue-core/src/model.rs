@@ -181,6 +181,8 @@ pub struct RequestSpec {
     pub aws_sigv4: Option<crate::sigv4::AwsSigV4Config>,
     /// REQ-13: optional OAuth 1.0a HMAC-SHA1 credentials applied by `prepare`.
     pub oauth1: Option<crate::oauth1::OAuth1Config>,
+    /// REQ-13: optional HTTP Digest credentials handled by the HTTP transport.
+    pub digest_auth: Option<crate::digest::DigestCredentials>,
 }
 
 impl RequestSpec {
@@ -201,6 +203,7 @@ impl RequestSpec {
             stream_files: false,
             aws_sigv4: None,
             oauth1: None,
+            digest_auth: None,
         }
     }
 

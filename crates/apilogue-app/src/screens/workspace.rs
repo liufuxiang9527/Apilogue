@@ -4634,6 +4634,7 @@ fn auth_kind_chip(
         AuthKind::Basic => "auth-basic",
         AuthKind::ApiKey => "auth-apikey",
         AuthKind::OAuth2 => "auth-oauth2",
+        AuthKind::Digest => "auth-digest",
         AuthKind::JwtBearer => "auth-jwt-bearer",
         AuthKind::OAuth1 => "auth-oauth1",
         AuthKind::AwsSigV4 => "auth-aws-sigv4",
@@ -4716,6 +4717,7 @@ fn auth_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::Basic, "Basic Auth"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::ApiKey, "API Key"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::OAuth2, "OAuth 2.0"))
+                .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::Digest, "Digest Auth"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::JwtBearer, "JWT Bearer"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::OAuth1, "OAuth 1.0a"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::AwsSigV4, "AWS SigV4")),
@@ -4874,6 +4876,34 @@ fn auth_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                 .child(hint_text(
                     &t,
                     "支持 {{变量}}；Header 方式追加到请求头，Query 方式追加到 URL 查询参数；若 Headers 中已存在同名头则跳过并提示。",
+                ));
+        }
+        AuthKind::Digest => {
+            form = form
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "用户名"))
+                                .child(form_input(&app.auth_user_input, &t, true)),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "密码"))
+                                .child(form_input(&app.auth_pass_input, &t, true)),
+                        ),
+                )
+                .child(hint_text(
+                    &t,
+                    "支持 {{变量}}；首个请求收到 401 Digest 质询后自动按 RFC 7616 计算 Authorization: Digest … 并重试（MD5 / MD5-sess / SHA-256 / SHA-256-sess，qop auth / auth-int，最多重试 2 次）；若 Headers 中已存在 Authorization 则跳过；流式文件上传暂不支持 Digest 重试。",
                 ));
         }
         AuthKind::JwtBearer => {
@@ -10443,6 +10473,7 @@ fn collection_auth_pane(
             .child(kind_chip(AuthKind::Basic, "Basic Auth"))
             .child(kind_chip(AuthKind::ApiKey, "API Key"))
             .child(kind_chip(AuthKind::OAuth2, "OAuth 2.0"))
+            .child(kind_chip(AuthKind::Digest, "Digest Auth"))
             .child(kind_chip(AuthKind::JwtBearer, "JWT Bearer"))
             .child(kind_chip(AuthKind::OAuth1, "OAuth 1.0a"))
             .child(kind_chip(AuthKind::AwsSigV4, "AWS SigV4")),
@@ -10536,6 +10567,34 @@ fn collection_auth_pane(
                 .child(hint_text(
                     &t,
                     "支持 {{变量}}；Header 方式追加到请求头，Query 方式追加到 URL 查询参数。",
+                ));
+        }
+        AuthKind::Digest => {
+            form = form
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "用户名"))
+                                .child(form_input(&app.collection_auth_user_input, &t, true)),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "密码"))
+                                .child(form_input(&app.collection_auth_pass_input, &t, true)),
+                        ),
+                )
+                .child(hint_text(
+                    &t,
+                    "支持 {{变量}}；收到 401 Digest 质询后自动计算 RFC 7616 Authorization: Digest … 重试（MD5 / MD5-sess / SHA-256 / SHA-256-sess，qop auth / auth-int，最多重试 2 次）；流式文件上传暂不支持 Digest 重试。",
                 ));
         }
         AuthKind::JwtBearer => {

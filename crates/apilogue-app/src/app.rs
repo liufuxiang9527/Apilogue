@@ -490,6 +490,8 @@ pub enum AuthKind {
     ApiKey,
     /// OAuth 2.0 client-credentials / refresh-token token cache (SEC-06).
     OAuth2,
+    /// HTTP Digest Access Authentication with 401 challenge retry (REQ-13).
+    Digest,
     /// JWT Bearer token with customizable header prefix (REQ-13).
     JwtBearer,
     /// OAuth 1.0a HMAC-SHA1 request signing (REQ-13).
@@ -508,6 +510,7 @@ impl AuthKind {
             AuthKind::Basic => "basic",
             AuthKind::ApiKey => "api_key",
             AuthKind::OAuth2 => "oauth2",
+            AuthKind::Digest => "digest",
             AuthKind::JwtBearer => "jwt_bearer",
             AuthKind::OAuth1 => "oauth1",
             AuthKind::AwsSigV4 => "aws_sigv4",
@@ -521,6 +524,7 @@ impl AuthKind {
             "basic" => AuthKind::Basic,
             "api_key" => AuthKind::ApiKey,
             "oauth2" | "oauth_2" | "oauth" => AuthKind::OAuth2,
+            "digest" | "digest_auth" | "digest-auth" => AuthKind::Digest,
             "jwt_bearer" | "jwt-bearer" | "jwt" => AuthKind::JwtBearer,
             "oauth1" | "oauth_1" | "oauth-1" => AuthKind::OAuth1,
             "aws_sigv4" | "aws-sigv4" | "sigv4" | "awsv4" => AuthKind::AwsSigV4,
@@ -536,6 +540,7 @@ impl AuthKind {
             AuthKind::Basic => Some("Basic"),
             AuthKind::ApiKey => Some("API Key"),
             AuthKind::OAuth2 => Some("OAuth2"),
+            AuthKind::Digest => Some("Digest"),
             AuthKind::JwtBearer => Some("JWT"),
             AuthKind::OAuth1 => Some("OAuth 1.0a"),
             AuthKind::AwsSigV4 => Some("AWS SigV4"),
@@ -10708,10 +10713,10 @@ impl ApilogueApp {
                     }
                 }
             }
-            // AWS SigV4 / OAuth 1.0a are applied at send / preview time by
-            // `prepare` (they need the final method / URL / body / timestamp);
-            // cURL preview omits their dynamic Authorization headers.
-            AuthKind::AwsSigV4 | AuthKind::OAuth1 => {}
+            // AWS SigV4 / OAuth 1.0a / Digest are applied at send / preview
+            // time (they need the final method / URL / body / timestamp or a
+            // 401 challenge); cURL preview omits their dynamic Authorization.
+            AuthKind::AwsSigV4 | AuthKind::OAuth1 | AuthKind::Digest => {}
         }
         let timeout_ms = self.timeout_setting(cx).0;
         apilogue_core::CurlRequest {
@@ -18565,6 +18570,7 @@ impl ApilogueApp {
         apply_aws_sigv4_config(&mut spec, &effective_auth, &vars, &mut warnings);
         apply_oauth1_config(&mut spec, &effective_auth, &vars, &mut warnings);
         apply_jwt_bearer_config(&mut spec, &effective_auth, &vars, &mut warnings);
+        apply_digest_config(&mut spec, &effective_auth, &vars, &mut warnings);
         let mut prepared = match apilogue_core::prepare(&spec, &vars) {
             Ok((prepared, prepare_warnings)) => {
                 warnings.extend(prepare_warnings);
@@ -18752,6 +18758,7 @@ impl ApilogueApp {
         apply_aws_sigv4_config(&mut spec, &effective_auth, &vars, &mut warnings);
         apply_oauth1_config(&mut spec, &effective_auth, &vars, &mut warnings);
         apply_jwt_bearer_config(&mut spec, &effective_auth, &vars, &mut warnings);
+        apply_digest_config(&mut spec, &effective_auth, &vars, &mut warnings);
         let mut prepared = match apilogue_core::prepare(&spec, &vars) {
             Ok((prepared, prepare_warnings)) => {
                 warnings.extend(prepare_warnings);
@@ -22529,6 +22536,7 @@ impl ApilogueApp {
         apply_aws_sigv4_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
         apply_oauth1_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
         apply_jwt_bearer_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
+        apply_digest_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
 
         match apilogue_core::prepare(&spec, &vars) {
             Ok((mut prepared, mut warnings)) => {
@@ -22941,6 +22949,7 @@ impl ApilogueApp {
         apply_aws_sigv4_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
         apply_oauth1_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
         apply_jwt_bearer_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
+        apply_digest_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
 
         match apilogue_core::prepare(&spec, &vars) {
             Ok((mut prepared, mut warnings)) => {
@@ -29536,6 +29545,7 @@ fn auth_reference_texts(auth: &AuthData) -> Vec<&str> {
             auth.oauth1_realm.as_str(),
         ],
         AuthKind::JwtBearer => vec![auth.token.as_str(), auth.jwt_prefix.as_str()],
+        AuthKind::Digest => vec![auth.username.as_str(), auth.password.as_str()],
         AuthKind::None | AuthKind::Inherit => Vec::new(),
     }
 }
@@ -29730,6 +29740,7 @@ pub fn describe_auth(auth: &AuthData) -> String {
             }
         }
         AuthKind::OAuth1 => "OAuth 1.0a（HMAC-SHA1）".to_string(),
+        AuthKind::Digest => "Digest Auth".to_string(),
         AuthKind::JwtBearer => {
             let prefix = auth.jwt_prefix.trim();
             let prefix = if prefix.is_empty() { "Bearer" } else { prefix };
@@ -30136,6 +30147,7 @@ fn build_snippet_request(
     apply_aws_sigv4_config(&mut spec, auth, vars, warnings);
     apply_oauth1_config(&mut spec, auth, vars, warnings);
     apply_jwt_bearer_config(&mut spec, auth, vars, warnings);
+    apply_digest_config(&mut spec, auth, vars, warnings);
     let headers: Vec<(String, String)> = spec
         .headers
         .iter()
@@ -30464,6 +30476,7 @@ fn execute_runner_request(
     apply_aws_sigv4_config(&mut spec, auth, &vars, &mut warnings);
     apply_oauth1_config(&mut spec, auth, &vars, &mut warnings);
     apply_jwt_bearer_config(&mut spec, auth, &vars, &mut warnings);
+    apply_digest_config(&mut spec, auth, &vars, &mut warnings);
     let prepared = match apilogue_core::prepare(&spec, &vars) {
         Ok((mut prepared, _)) => {
             prepared.ca_cert_path = ca_cert_path;
@@ -36967,6 +36980,93 @@ mod tests {
     }
 
     #[test]
+    fn digest_auth_resolves_credentials_and_populates_prepared_request() {
+        use super::{apply_auth, apply_digest_config, AuthKind, AuthLocation};
+        use apilogue_core::{KeyValue, Method, RequestSpec};
+        use apilogue_storage::AuthData;
+        use std::collections::BTreeMap;
+
+        let vars = BTreeMap::from([
+            ("user".to_string(), "alice".to_string()),
+            ("pass".to_string(), "s3cret".to_string()),
+        ]);
+        assert_eq!(AuthKind::from_id("digest"), AuthKind::Digest);
+        assert_eq!(AuthKind::from_id("digest_auth"), AuthKind::Digest);
+        assert_eq!(AuthKind::Digest.id(), "digest");
+        assert_eq!(AuthKind::Digest.badge(), Some("Digest"));
+
+        let auth = AuthData {
+            kind: "digest".into(),
+            username: "{{user}}".into(),
+            password: "{{pass}}".into(),
+            ..AuthData::default()
+        };
+        let mut spec = RequestSpec::new(Method::Get, "https://api.example.com/secret?a=1");
+        let mut warnings = Vec::new();
+        apply_auth(
+            &mut spec,
+            AuthKind::Digest,
+            AuthLocation::Header,
+            "",
+            "",
+            "",
+            "",
+            "",
+            &vars,
+            &mut warnings,
+        );
+        apply_digest_config(&mut spec, &auth, &vars, &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let creds = spec.digest_auth.as_ref().expect("digest config");
+        assert_eq!(creds.username, "alice");
+        assert_eq!(creds.password, "s3cret");
+        let (prepared, prepare_warnings) =
+            apilogue_core::prepare(&spec, &vars).expect("prepare");
+        assert!(prepare_warnings.is_empty(), "{prepare_warnings:?}");
+        let prepared_creds = prepared.digest_auth.as_ref().expect("prepared digest");
+        assert_eq!(prepared_creds.username, "alice");
+        assert_eq!(prepared_creds.password, "s3cret");
+        assert!(prepared
+            .headers
+            .iter()
+            .all(|(name, _)| !name.eq_ignore_ascii_case("authorization")));
+
+        // Manual Authorization headers take precedence over Digest.
+        let mut manual = RequestSpec::new(Method::Get, "https://api.example.com/secret");
+        manual
+            .headers
+            .push(KeyValue::new("Authorization", "Basic manual"));
+        let mut manual_warnings = Vec::new();
+        apply_digest_config(&mut manual, &auth, &vars, &mut manual_warnings);
+        assert!(manual.digest_auth.is_none());
+        assert!(manual_warnings.iter().any(|w| w.contains("Digest")));
+
+        // Missing template variables / empty username skip with a warning.
+        let mut missing_spec = RequestSpec::new(Method::Get, "https://api.example.com/secret");
+        let mut missing_warnings = Vec::new();
+        apply_digest_config(
+            &mut missing_spec,
+            &auth,
+            &BTreeMap::new(),
+            &mut missing_warnings,
+        );
+        assert!(missing_spec.digest_auth.is_none());
+        assert!(missing_warnings.iter().any(|w| w.contains("未定义变量")));
+
+        let empty_user = AuthData {
+            kind: "digest".into(),
+            username: "  ".into(),
+            password: "p".into(),
+            ..AuthData::default()
+        };
+        let mut empty_spec = RequestSpec::new(Method::Get, "https://api.example.com/secret");
+        let mut empty_warnings = Vec::new();
+        apply_digest_config(&mut empty_spec, &empty_user, &vars, &mut empty_warnings);
+        assert!(empty_spec.digest_auth.is_none());
+        assert!(empty_warnings.iter().any(|w| w.contains("用户名为空")));
+    }
+
+    #[test]
     fn network_tls_settings_copy_onto_prepared_request() {
         use super::apply_network_tls;
         use apilogue_storage::NetworkSettingsData;
@@ -39845,6 +39945,39 @@ fn apply_jwt_bearer_config(
         .push(KeyValue::new("Authorization", format!("{prefix} {token}")));
 }
 
+/// REQ-13: attach HTTP Digest credentials for the transport's 401 challenge
+/// retry when the resolved auth kind is `digest`. Manual Authorization wins.
+fn apply_digest_config(
+    spec: &mut RequestSpec,
+    auth: &AuthData,
+    vars: &BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
+) {
+    if AuthKind::from_id(&auth.kind) != AuthKind::Digest {
+        return;
+    }
+    if has_header(&spec.headers, "authorization") {
+        warnings.push("Headers 中已存在 Authorization，本次未应用 Digest 授权配置".into());
+        return;
+    }
+    let (username, user_ok) =
+        resolve_field(&auth.username, "Digest 用户名", vars, warnings);
+    let (password, pass_ok) =
+        resolve_field(&auth.password, "Digest 密码", vars, warnings);
+    if !user_ok || !pass_ok {
+        warnings.push("Digest 凭据存在未定义变量，未应用认证".into());
+        return;
+    }
+    if username.trim().is_empty() {
+        warnings.push("Digest 用户名为空，未应用认证".into());
+        return;
+    }
+    spec.digest_auth = Some(apilogue_core::DigestCredentials {
+        username: username.trim().to_string(),
+        password,
+    });
+}
+
 /// Apply the Authorization tab configuration onto the request spec.
 /// Existing manual `Authorization` headers take precedence (with a warning).
 #[allow(clippy::too_many_arguments)]
@@ -39865,7 +39998,8 @@ fn apply_auth(
         | AuthKind::Inherit
         | AuthKind::AwsSigV4
         | AuthKind::OAuth1
-        | AuthKind::JwtBearer => {}
+        | AuthKind::JwtBearer
+        | AuthKind::Digest => {}
         AuthKind::Bearer => {
             let (token, complete) = resolve_field(token, "Bearer Token", vars, warnings);
             if !complete {
