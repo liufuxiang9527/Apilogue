@@ -137,6 +137,53 @@ pub fn sse_logs_from_history(events: &[SseEventData], max: usize) -> Vec<SseLogE
         .collect()
 }
 
+/// PRO-12: byte ranges of case-insensitive `query` occurrences in `text` for
+/// search highlighting. Ranges always fall on valid UTF-8 char boundaries.
+pub fn match_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let query = query.trim();
+    if query.is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+    let lower_query = query.to_lowercase();
+    if lower_query.is_empty() {
+        return Vec::new();
+    }
+    let mut lower_text = String::with_capacity(text.len());
+    let mut boundaries: Vec<(usize, usize)> = vec![(0, 0)];
+    for (orig_idx, ch) in text.char_indices() {
+        for lowered in ch.to_lowercase() {
+            lower_text.push(lowered);
+        }
+        boundaries.push((orig_idx + ch.len_utf8(), lower_text.len()));
+    }
+    let mut ranges = Vec::new();
+    let mut search_from = 0;
+    while let Some(rel) = lower_text[search_from..].find(&lower_query) {
+        let start_lower = search_from + rel;
+        let end_lower = start_lower + lower_query.len();
+        let to_orig = |lower: usize| {
+            boundaries
+                .iter()
+                .find(|(_, lower_bound)| *lower_bound == lower)
+                .map(|(orig, _)| *orig)
+        };
+        if let (Some(start), Some(end)) = (to_orig(start_lower), to_orig(end_lower)) {
+            if start < end {
+                ranges.push(start..end);
+            }
+        }
+        search_from = end_lower;
+        if search_from >= lower_text.len() {
+            break;
+        }
+        // Advance on a char boundary.
+        while search_from < lower_text.len() && !lower_text.is_char_boundary(search_from) {
+            search_from += 1;
+        }
+    }
+    ranges
+}
+
 /// Filter event log entries by event type / id / data (case-insensitive).
 pub fn filter_sse_events<'a>(events: &'a [SseLogEntry], query: &str) -> Vec<&'a SseLogEntry> {
     let q = query.trim().to_lowercase();
@@ -349,5 +396,19 @@ mod tests {
         assert_eq!(restored, logs);
         assert_eq!(sse_history_from_logs(&logs, 1).len(), 1);
         assert_eq!(sse_logs_from_history(&history, 1).len(), 1);
+    }
+
+    #[test]
+    fn sse_highlight_match_ranges_are_case_insensitive_and_unicode_safe() {
+        assert_eq!(match_ranges("Hello world, hello!", "HELLO"), vec![0..5, 13..18]);
+        assert_eq!(match_ranges("abc", ""), Vec::<std::ops::Range<usize>>::new());
+        assert_eq!(match_ranges("", "abc"), Vec::<std::ops::Range<usize>>::new());
+        assert_eq!(match_ranges("no match", "xyz"), Vec::<std::ops::Range<usize>>::new());
+        assert_eq!(match_ranges("Äpfel und äpfel", "äpfel"), vec![0..6, 11..17]);
+        let text = "{\"msg\":\"needle\",\"Needle\":2}";
+        let ranges = match_ranges(text, "needle");
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&text[ranges[0].clone()], "needle");
+        assert_eq!(&text[ranges[1].clone()], "Needle");
     }
 }

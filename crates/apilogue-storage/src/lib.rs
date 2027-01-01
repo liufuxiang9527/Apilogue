@@ -637,6 +637,8 @@ pub struct SseSettingsData {
     pub url: String,
     pub headers_text: String,
     pub auto_reconnect: bool,
+    /// PRO-12: automatically scroll the event list to the newest event.
+    pub auto_scroll: bool,
     /// 0 = use server `retry:` field or default 3000 ms.
     pub retry_ms: u64,
     pub max_event_bytes: usize,
@@ -651,6 +653,7 @@ impl Default for SseSettingsData {
             url: String::new(),
             headers_text: String::new(),
             auto_reconnect: true,
+            auto_scroll: true,
             retry_ms: 0,
             max_event_bytes: 1024 * 1024,
             saved: Vec::new(),
@@ -665,6 +668,7 @@ impl SseSettingsData {
             url: self.url.trim().to_string(),
             headers_text: self.headers_text.trim_end().to_string(),
             auto_reconnect: self.auto_reconnect,
+            auto_scroll: self.auto_scroll,
             retry_ms: self.retry_ms.min(600_000),
             max_event_bytes: self.max_event_bytes.clamp(1024, 16 * 1024 * 1024),
             saved: self.saved.into_iter().take(50).collect(),
@@ -2685,6 +2689,7 @@ mod tests {
         assert!(ws_default.saved.is_empty());
         let sse_default = SseSettingsData::default();
         assert!(sse_default.auto_reconnect);
+        assert!(sse_default.auto_scroll);
         assert_eq!(sse_default.retry_ms, 0);
         assert_eq!(sse_default.max_event_bytes, 1024 * 1024);
         assert!(sse_default.saved.is_empty());
@@ -2699,6 +2704,7 @@ mod tests {
             url: "http://127.0.0.1:9002/events".into(),
             headers_text: "Authorization: Bearer demo".into(),
             auto_reconnect: false,
+            auto_scroll: false,
             retry_ms: 2000,
             max_event_bytes: 8192,
             saved: vec![SseSavedRequestData {

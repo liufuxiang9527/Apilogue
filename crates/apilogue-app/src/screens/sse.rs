@@ -2,7 +2,7 @@
 
 use crate::app::ApilogueApp;
 use crate::icons::{icon, Ic};
-use crate::sse::filter_sse_events;
+use crate::sse::{filter_sse_events, match_ranges};
 use crate::theme::Tokens;
 use crate::ui::*;
 use crate::sse::SseStatus;
@@ -54,6 +54,37 @@ fn sse_textarea(entity: &Entity<TextareaState>, t: &Tokens, height: f32) -> Div 
                 .font_family(mono_family())
                 .text_color(t.text),
         )
+}
+
+fn sse_data_text(text: String, query: &str, t: &Tokens) -> AnyElement {
+    let ranges = match_ranges(&text, query);
+    if ranges.is_empty() {
+        return paragraph(text, 11.5, t.text)
+            .font_family(mono_family())
+            .line_height(relative(1.45))
+            .into_any_element();
+    }
+    let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = ranges
+        .into_iter()
+        .map(|range| {
+            (
+                range,
+                HighlightStyle {
+                    color: Some(t.accent_text.into()),
+                    background_color: Some(t.accent_soft.into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    div()
+        .w_full()
+        .text_size(px(11.5))
+        .line_height(relative(1.45))
+        .font_family(mono_family())
+        .text_color(t.text)
+        .child(StyledText::new(SharedString::from(text)).with_highlights(highlights))
+        .into_any_element()
 }
 
 pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
@@ -207,11 +238,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 .border_1()
                 .border_color(t.line)
                 .child(meta)
-                .child(
-                    paragraph(entry.data.clone(), 11.5, t.text)
-                        .font_family(mono_family())
-                        .line_height(relative(1.45)),
-                ),
+                .child(sse_data_text(entry.data.clone(), &filter_text, &t)),
         );
     }
     let events_content: AnyElement = if app.sse_events.is_empty() {
@@ -311,6 +338,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 .min_h(px(0.))
                 .w_full()
                 .overflow_y_scroll()
+                .track_scroll(&app.sse_scroll_handle)
                 .px(px(12.))
                 .pb(px(12.))
                 .child(events_content),
@@ -319,6 +347,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
     /* ----------------------------- right column ----------------------------- */
 
     let auto_reconnect = app.sse_auto_reconnect;
+    let auto_scroll = app.sse_auto_scroll;
     let settings_card = card(&t)
         .flex_none()
         .px(px(14.))
@@ -389,6 +418,41 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                         ))
                         .child(paragraph(
                             "服务器关闭或网络中断后按重连间隔重试，并自动携带最近一次事件 id 作为 Last-Event-ID；retry: 字段更新间隔。",
+                            10.,
+                            t.text_muted,
+                        )),
+                ),
+        )
+        .child(
+            row()
+                .id("sse-auto-scroll-toggle")
+                .items_start()
+                .gap(px(9.))
+                .p(px(8.))
+                .rounded(px(8.))
+                .bg(if auto_scroll { t.accent_soft } else { t.panel_2 })
+                .border_1()
+                .border_color(if auto_scroll { t.accent_line } else { t.line })
+                .cursor_pointer()
+                .hover(move |s| s.border_color(t.accent_line))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_sse_auto_scroll(cx)))
+                .child(checkbox_box(auto_scroll, &t))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(2.))
+                        .child(semibold(
+                            if auto_scroll {
+                                "自动滚动（已开启）"
+                            } else {
+                                "自动滚动（已关闭）"
+                            },
+                            11.5,
+                            if auto_scroll { t.accent_text } else { t.text },
+                        ))
+                        .child(paragraph(
+                            "新事件到达时自动滚动到列表顶部的最新事件；关闭后保持当前滚动位置。",
                             10.,
                             t.text_muted,
                         )),

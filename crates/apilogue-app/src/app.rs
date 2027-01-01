@@ -3609,6 +3609,10 @@ pub struct ApilogueApp {
     pub sse_retry_input: Entity<InputState>,
     pub sse_max_event_input: Entity<InputState>,
     pub sse_auto_reconnect: bool,
+    /// PRO-12: automatically scroll to the newest event when one arrives.
+    pub sse_auto_scroll: bool,
+    /// Scroll handle for the SSE event list (`sse-events-scroll`).
+    pub sse_scroll_handle: ScrollHandle,
     /// PRO-12: pause appending incoming events to the list (connection stays open).
     pub sse_paused: bool,
     pub sse_filter_input: Entity<InputState>,
@@ -6018,6 +6022,8 @@ impl ApilogueApp {
             sse_retry_input,
             sse_max_event_input,
             sse_auto_reconnect: saved_sse.auto_reconnect,
+            sse_auto_scroll: saved_sse.auto_scroll,
+            sse_scroll_handle: ScrollHandle::new(),
             sse_paused: false,
             sse_filter_input,
             sse_status: SseStatus::Disconnected,
@@ -25301,6 +25307,7 @@ impl ApilogueApp {
             url: self.sse_url_input.read(cx).value().trim().to_string(),
             headers_text: self.sse_headers_input.read(cx).value().trim_end().to_string(),
             auto_reconnect: self.sse_auto_reconnect,
+            auto_scroll: self.sse_auto_scroll,
             retry_ms,
             max_event_bytes: max_bytes,
             saved: self.sse_saved.clone(),
@@ -25322,6 +25329,21 @@ impl ApilogueApp {
         }
         self.sse_last_history_persist_ms = now_unix_ms();
         self.sse_history_dirty = false;
+    }
+
+    pub fn toggle_sse_auto_scroll(&mut self, cx: &mut Context<Self>) {
+        self.sse_auto_scroll = !self.sse_auto_scroll;
+        self.persist_sse_fields(cx);
+        self.push_toast(
+            ToastTone::Info,
+            if self.sse_auto_scroll {
+                "已开启 SSE 自动滚动（新事件到达时滚动到最新）"
+            } else {
+                "已关闭 SSE 自动滚动"
+            },
+            cx,
+        );
+        cx.notify();
     }
 
     /// PRO-12: pause / resume appending incoming events to the list without
@@ -25589,6 +25611,9 @@ impl ApilogueApp {
                     },
                 );
                 self.sse_events.truncate(SSE_MAX_EVENTS);
+                if self.sse_auto_scroll {
+                    self.sse_scroll_handle.scroll_to_top_of_item(0);
+                }
                 self.sse_history_dirty = true;
                 self.sse_feedback =
                     Some((true, format!("已接收事件「{event_name}」· {bytes} 字节")));

@@ -376,8 +376,8 @@
 ### 06c SSE 事件流调试页（PRO-05 / PRO-12）
 
 - 入口：标题栏 RSS 图标 `tb-sse`（新增自绘 `i-rss`）、命令面板「打开 SSE 事件流调试」、原生菜单「视图 → SSE 事件流调试」、`APILOGUE_START=sse`；布局复用 WebSocket 调试页：标题「SSE 事件流调试」+ 说明 + 状态胶囊（未监听 / 连接中… / 监听中 / 重连中（第 N 次，X ms））+ 暂停 / 继续接收按钮 `sse-pause-toggle`（未暂停为 Secondary + Pause 图标「暂停」，暂停时为 Primary + Play 图标「继续接收」）+ 清空事件按钮。
-- 左列：**连接卡**（RSS 图标、URL 输入、开始监听 / 停止监听按钮 `sse-connect`、反馈条、`Last-Event-ID` 标签）、**事件记录卡**（`flex_1`：计数、暂停时显示琥珀色「已暂停」tag 否则显示「本地历史」tag、筛选输入、清空；事件行显示时间、事件类型 tag、`id:` tag、`retry:` tag、字节数与等宽多行 data；空态「尚未监听或收到事件」；事件历史持久化并重启恢复，按最新在前排列）。
-- 右列（328px）：**连接设置卡**（Headers 多行输入、重连间隔 144px 与单条事件上限并排输入、自动重连开关 `sse-auto-reconnect-toggle`、代理 / TLS 说明）、**已保存的请求卡**（`sse-save-request`、载入 / 删除行与空态、`N / 50` 计数）。
+- 左列：**连接卡**（RSS 图标、URL 输入、开始监听 / 停止监听按钮 `sse-connect`、反馈条、`Last-Event-ID` 标签）、**事件记录卡**（`flex_1`：计数、暂停时显示琥珀色「已暂停」tag 否则显示「本地历史」tag、筛选输入、清空；事件行显示时间、事件类型 tag、`id:` tag、`retry:` tag、字节数与等宽多行 data；筛选词在 data 中以 `StyledText` 高亮 `accent_soft` 底 + `accent_text` 色；滚动容器 `sse-events-scroll` 绑定 `track_scroll`；空态「尚未监听或收到事件」；事件历史持久化并重启恢复，按最新在前排列）。
+- 右列（328px）：**连接设置卡**（Headers 多行输入、重连间隔 144px 与单条事件上限并排输入、自动重连开关 `sse-auto-reconnect-toggle`、自动滚动开关 `sse-auto-scroll-toggle`「自动滚动（已开启 / 已关闭）」+ 说明、代理 / TLS 说明）、**已保存的请求卡**（`sse-save-request`、载入 / 删除行与空态、`N / 50` 计数）。
 - 状态栏 SSE 分支：左侧 RSS 图标 +「SSE · 监听中/重连中…/未监听」，右侧「SSE · text/event-stream」+ WebDAV 同步状态。
 
 ### 07 外观与语言（主题设置）
