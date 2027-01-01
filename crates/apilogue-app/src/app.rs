@@ -1002,6 +1002,21 @@ fn sync_diff_request_fields(
     }
 }
 
+/// PRO-11: short host label for a GraphQL SDL endpoint (`https://host/path` →
+/// `host`), used in the schema feedback / toast.
+pub fn graphql_sdl_endpoint_host(url: &str) -> String {
+    let rest = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url);
+    let host = rest.split('/').next().unwrap_or(rest).trim();
+    if host.is_empty() {
+        "remote".to_string()
+    } else {
+        host.to_string()
+    }
+}
+
 /// REQ-22: default name for "另存为请求" — `"<name> 副本"`, appending a numeric
 /// suffix when that name is already taken in the target collection.
 pub fn unique_save_as_request_name(
@@ -3530,6 +3545,10 @@ pub struct ApilogueApp {
     pub graphql_schema_feedback: Option<(bool, String)>,
     pub graphql_schema_loading: bool,
     pub graphql_schema_search_input: Entity<InputState>,
+    /// PRO-11: remote SDL URL modal state (session only).
+    pub show_graphql_sdl_url: bool,
+    pub graphql_sdl_url_input: Entity<InputState>,
+    pub graphql_sdl_url_error: Option<String>,
     graphql_schema_generation: u64,
     /// PRO-11 GraphQL subscription session state (WebSocket worker).
     pub graphql_sub_running: bool,
@@ -4578,6 +4597,19 @@ impl ApilogueApp {
         let graphql_schema_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索类型 / 字段…")
         });
+        let graphql_sdl_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("https://api.example.com/schema.graphql")
+        });
+        let graphql_sdl_url_sub = cx.subscribe_in(
+            &graphql_sdl_url_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.graphql_sdl_url_error = None;
+                    cx.notify();
+                }
+            },
+        );
         let binary_path_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_binary_path)
@@ -5174,6 +5206,7 @@ impl ApilogueApp {
             },
         );
         graphql_subs.push(graphql_search_sub);
+        graphql_subs.push(graphql_sdl_url_sub);
         let body_comp = body_input.clone();
         let body_sub = cx.subscribe_in(
             &body_input,
@@ -6161,6 +6194,9 @@ impl ApilogueApp {
             graphql_schema_feedback: None,
             graphql_schema_loading: false,
             graphql_schema_search_input,
+            show_graphql_sdl_url: false,
+            graphql_sdl_url_input,
+            graphql_sdl_url_error: None,
             graphql_schema_generation: 0,
             graphql_sub_running: false,
             graphql_sub_auto_reconnect: true,
@@ -20079,6 +20115,200 @@ impl ApilogueApp {
         .detach();
     }
 
+    /// PRO-11: open the "从 URL 加载 SDL" modal.
+    pub fn open_graphql_sdl_url_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.show_graphql_sdl_url = true;
+        self.graphql_sdl_url_error = None;
+        self.graphql_sdl_url_input.update(cx, |state, cx| {
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn close_graphql_sdl_url_modal(&mut self, cx: &mut Context<Self>) {
+        self.show_graphql_sdl_url = false;
+        self.graphql_sdl_url_error = None;
+        cx.notify();
+    }
+
+    /// PRO-11: fetch GraphQL SDL from an HTTP(S) URL with GET, reusing the
+    /// current request Headers / Auth / variables / proxy / TLS / CA / cookies.
+    pub fn submit_graphql_sdl_url(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.graphql_schema_loading {
+            return;
+        }
+        let raw_url = self
+            .graphql_sdl_url_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if raw_url.is_empty() {
+            self.graphql_sdl_url_error = Some("请输入 GraphQL SDL 的 HTTP(S) URL".into());
+            cx.notify();
+            return;
+        }
+        let headers_text = self.headers_input.read(cx).value().to_string();
+        let (mut headers, mut warnings) = parse_headers_text(&headers_text);
+        headers.retain(|h| !h.name.eq_ignore_ascii_case("content-type"));
+        let network = self.network_config(cx);
+        let (timeout_ms, timeout_warning) = self.timeout_setting(cx);
+        let (max_redirects, max_redirects_warning) = self.max_redirects_setting(cx);
+        let mut spec = RequestSpec::new(Method::Get, raw_url.clone());
+        spec.headers = headers;
+        spec.timeout_ms = Some(timeout_ms);
+        spec.follow_redirects = self.follow_redirects;
+        spec.max_redirects = max_redirects as usize;
+        let (effective_proxy, proxy_warning) =
+            effective_proxy_for_request(&network, &self.proxy_input.read(cx).value());
+        spec.verify_tls = self.verify_tls && network.verify_tls;
+        spec.proxy = effective_proxy;
+        spec.proxy_bypass = network_proxy_bypass(&network);
+        spec.http_version = self.http_version.id().to_string();
+        let active_cid = self.active_collection().map(|c| c.id.clone());
+        let mut vars = self.variable_map_for(active_cid.as_deref(), cx);
+        if let Ok(base) = std::env::var("APILOGUE_BASE_URL") {
+            let base = base.trim();
+            if !base.is_empty() {
+                vars.insert("base_url".to_string(), base.to_string());
+            }
+        }
+        for warning in [timeout_warning, max_redirects_warning, proxy_warning]
+            .into_iter()
+            .flatten()
+        {
+            warnings.push(warning);
+        }
+        let path_values = self.current_path_values(cx);
+        spec.url = substitute_request_path_vars(&raw_url, &path_values, &vars, &mut warnings);
+        let effective_auth = self.effective_editor_auth(cx);
+        apply_auth(
+            &mut spec,
+            AuthKind::from_id(&effective_auth.kind),
+            AuthLocation::from_id(&effective_auth.api_key_in),
+            auth_applied_token(&effective_auth),
+            &effective_auth.username,
+            &effective_auth.password,
+            &effective_auth.api_key_name,
+            &effective_auth.api_key_value,
+            &vars,
+            &mut warnings,
+        );
+        apply_aws_sigv4_config(&mut spec, &effective_auth, &vars, &mut warnings);
+        apply_oauth1_config(&mut spec, &effective_auth, &vars, &mut warnings);
+        apply_jwt_bearer_config(&mut spec, &effective_auth, &vars, &mut warnings);
+        apply_digest_config(&mut spec, &effective_auth, &vars, &mut warnings);
+        apply_hawk_config(&mut spec, &effective_auth, &vars, &mut warnings);
+        apply_ntlm_config(&mut spec, &effective_auth, &vars, &mut warnings);
+        let mut prepared = match apilogue_core::prepare(&spec, &vars) {
+            Ok((prepared, prepare_warnings)) => {
+                warnings.extend(prepare_warnings);
+                prepared
+            }
+            Err(err) => {
+                self.graphql_sdl_url_error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        apply_network_tls(&mut prepared, &network);
+        if let Some(warning) = apply_network_pac(&network, &mut prepared) {
+            warnings.push(warning);
+        }
+        if self.cookie_jar_enabled {
+            apply_cookie_jar_to_headers(
+                &mut prepared.headers,
+                &self.cookies,
+                &prepared.url,
+                now_unix(),
+            );
+        }
+        let endpoint = prepared.url.clone();
+        self.graphql_schema_loading = true;
+        self.graphql_sdl_url_error = None;
+        self.graphql_schema_generation = self.graphql_schema_generation.wrapping_add(1);
+        let generation = self.graphql_schema_generation;
+        cx.notify();
+        let background = cx.background_spawn(async move { apilogue_http::send(&prepared) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = background.await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this.graphql_schema_generation != generation {
+                    return;
+                }
+                this.graphql_schema_loading = false;
+                match result {
+                    Ok(data) if (200..300).contains(&data.status) => {
+                        match apilogue_core::parse_graphql_sdl(&data.body_text) {
+                            Ok(schema) => {
+                                let type_count = schema.types.len();
+                                let field_count: usize =
+                                    schema.types.iter().map(|t| t.fields.len()).sum();
+                                let root = schema
+                                    .query_type
+                                    .clone()
+                                    .unwrap_or_else(|| "Query".to_string());
+                                let host = graphql_sdl_endpoint_host(&endpoint);
+                                let message = format!(
+                                    "URL · {host} · {type_count} 类型 · {field_count} 字段 · 根 {root}"
+                                );
+                                this.graphql_schema = Some(schema);
+                                this.graphql_schema_feedback = Some((true, message));
+                                this.show_graphql_sdl_url = false;
+                                this.graphql_sdl_url_error = None;
+                                this.push_toast(
+                                    ToastTone::Success,
+                                    format!("已从 URL 加载 GraphQL SDL Schema：{host}"),
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                let message = format!("SDL 解析失败（{endpoint}）：{err}");
+                                this.graphql_sdl_url_error = Some(message.clone());
+                                this.graphql_schema_feedback = Some((false, message));
+                            }
+                        }
+                    }
+                    Ok(data) => {
+                        let preview: String = data
+                            .body_text
+                            .trim()
+                            .chars()
+                            .take(120)
+                            .collect();
+                        let detail = if preview.is_empty() {
+                            String::new()
+                        } else {
+                            format!("：{preview}")
+                        };
+                        let message = format!(
+                            "SDL URL 拉取失败（HTTP {} {}）{detail}",
+                            data.status, data.status_text
+                        );
+                        this.graphql_sdl_url_error = Some(message.clone());
+                        this.graphql_schema_feedback = Some((false, message));
+                    }
+                    Err(err) => {
+                        let message = format!("SDL URL 拉取失败：{err}");
+                        this.graphql_sdl_url_error = Some(message.clone());
+                        this.graphql_schema_feedback = Some((false, message));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// PRO-11: fetch the GraphQL schema with an introspection query, reusing
     /// the current request URL / Auth / Headers / proxy / TLS / CA settings.
     pub fn fetch_graphql_schema(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -23660,6 +23890,7 @@ impl ApilogueApp {
             || self.show_examples
             || self.show_curl_import
             || self.show_save_as_request
+            || self.show_graphql_sdl_url
             || self.show_oauth_flow
             || self.show_search
             || self.show_find_replace
@@ -24953,6 +25184,8 @@ impl ApilogueApp {
         self.show_save_as_request = false;
         self.save_as_source_request_id = None;
         self.save_as_feedback = None;
+        self.show_graphql_sdl_url = false;
+        self.graphql_sdl_url_error = None;
         self.show_examples = false;
         self.selected_example = None;
         self.show_onboarding = false;
@@ -27845,6 +28078,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let graphql_sdl_url_modal = if self.show_graphql_sdl_url {
+            Some(screens::workspace::graphql_sdl_url_modal(self, &t, cx))
+        } else {
+            None
+        };
         let collection_scripts = if self.show_collection_scripts {
             Some(screens::workspace::collection_scripts_modal(self, &t, cx))
         } else {
@@ -28132,6 +28370,9 @@ impl Render for ApilogueApp {
                         } else if this.show_save_as_request {
                             cx.stop_propagation();
                             this.close_save_as_request(cx);
+                        } else if this.show_graphql_sdl_url {
+                            cx.stop_propagation();
+                            this.close_graphql_sdl_url_modal(cx);
                         } else if this.show_batch_export {
                             cx.stop_propagation();
                             this.close_batch_export(cx);
@@ -28236,6 +28477,9 @@ impl Render for ApilogueApp {
             root = root.child(modal);
         }
         if let Some(modal) = save_as_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = graphql_sdl_url_modal {
             root = root.child(modal);
         }
         if let Some(modal) = collection_scripts {
@@ -39709,6 +39953,22 @@ function FindProxyForURL(url, host) {
             ..SyncAuditEntry::default()
         };
         assert!(bare.files.is_empty());
+    }
+
+    #[test]
+    fn graphql_sdl_endpoint_host_extracts_host_from_urls() {
+        use super::graphql_sdl_endpoint_host;
+        assert_eq!(
+            graphql_sdl_endpoint_host("https://api.example.com/schema.graphql"),
+            "api.example.com"
+        );
+        assert_eq!(
+            graphql_sdl_endpoint_host("http://127.0.0.1:18980/graphql/sdl?x=1"),
+            "127.0.0.1:18980"
+        );
+        assert_eq!(graphql_sdl_endpoint_host("https://example.com"), "example.com");
+        assert_eq!(graphql_sdl_endpoint_host(""), "remote");
+        assert_eq!(graphql_sdl_endpoint_host("https://"), "remote");
     }
 
     #[test]

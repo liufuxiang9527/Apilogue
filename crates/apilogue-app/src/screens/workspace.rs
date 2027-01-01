@@ -3006,6 +3006,23 @@ fn graphql_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueA
         }))
         .child(icon(Ic::File, t.text_muted, 11.))
         .child(semibold("加载 SDL", 10., t.text_muted));
+    let sdl_url_btn = row()
+        .id("graphql-load-sdl-url")
+        .flex_none()
+        .h(px(24.))
+        .px(px(6.))
+        .gap(px(4.))
+        .rounded(px(6.))
+        .bg(t.panel_2)
+        .border_1()
+        .border_color(t.line)
+        .cursor_pointer()
+        .hover(move |s| s.border_color(t.accent_line))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.open_graphql_sdl_url_modal(window, cx);
+        }))
+        .child(icon(Ic::Globe, t.text_muted, 11.))
+        .child(semibold("URL", 10., t.text_muted));
     let schema_head = row()
         .flex_none()
         .items_center()
@@ -3035,7 +3052,8 @@ fn graphql_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueA
                 ),
         )
         .child(fetch_btn)
-        .child(sdl_btn);
+        .child(sdl_btn)
+        .child(sdl_url_btn);
     let mut schema_panel = col().flex_none().w_full().gap(px(4.));
     schema_panel = schema_panel.child(schema_head);
     if let Some((ok, message)) = &app.graphql_schema_feedback {
@@ -9980,6 +9998,157 @@ pub fn curl_import_modal(
                 .child(header)
                 .child(editor)
                 .child(feedback)
+                .child(footer),
+        )
+        .into_any_element()
+}
+
+/// PRO-11: load GraphQL SDL from an HTTP(S) URL using the current request's
+/// headers / auth / variables / proxy / TLS / cookie settings.
+pub fn graphql_sdl_url_modal(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let header = row()
+        .justify_between()
+        .px(px(16.))
+        .pt(px(14.))
+        .pb(px(10.))
+        .child(
+            row()
+                .gap(px(10.))
+                .child(icon_box(Ic::Globe, t.accent_text, 16., 32., 9., t.accent_soft))
+                .child(
+                    col()
+                        .gap(px(2.))
+                        .child(bold("从 URL 加载 SDL", 14., t.text))
+                        .child(normal(
+                            "使用 HTTP(S) GET 拉取 GraphQL SDL，复用当前请求的 Headers / 授权 / 变量 / 代理 / TLS / Cookie",
+                            11.,
+                            t.text_muted,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .id("graphql-sdl-url-close-x")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.close_graphql_sdl_url_modal(cx)))
+                .child(icon_btn(Ic::Close, t.text_muted, 12., 24., t.panel_2)),
+        );
+
+    let input = row()
+        .h(px(34.))
+        .px(px(9.))
+        .rounded(px(8.))
+        .bg(t.input)
+        .border_1()
+        .border_color(t.line)
+        .child(
+            div().flex_1().min_w(px(0.)).child(
+                Input::new(&app.graphql_sdl_url_input)
+                    .appearance(false)
+                    .bordered(false)
+                    .focus_bordered(false)
+                    .h(px(24.))
+                    .w_full()
+                    .text_size(px(12.))
+                    .font_family(mono_family())
+                    .text_color(t.text),
+            ),
+        );
+
+    let mut body = col()
+        .px(px(16.))
+        .gap(px(10.))
+        .child(
+            col()
+                .gap(px(5.))
+                .child(normal("SDL URL（支持 {{变量}}）", 11., t.text_muted))
+                .child(input),
+        )
+        .child(
+            row()
+                .items_start()
+                .gap(px(6.))
+                .child(icon(Ic::Info, t.text_faint, 11.))
+                .child(
+                    div().flex_1().min_w(px(0.)).child(paragraph(
+                        "仅支持 http:// 与 https://；响应体需为 GraphQL SDL 文本。加载成功后会替换当前 Schema，并使在途的 introspection 结果失效；失败时保留原有 Schema。",
+                        10.5,
+                        t.text_faint,
+                    )),
+                ),
+        );
+    if let Some(error) = &app.graphql_sdl_url_error {
+        body = body.child(
+            row()
+                .w_full()
+                .px(px(9.))
+                .py(px(6.))
+                .gap(px(6.))
+                .items_center()
+                .rounded(px(7.))
+                .bg(t.danger_soft)
+                .child(icon(Ic::Alert, t.danger_text, 11.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(paragraph(error.clone(), 10.5, t.danger_text)),
+                ),
+        );
+    }
+
+    let submitting = app.graphql_schema_loading;
+    let footer = row()
+        .justify_end()
+        .gap(px(8.))
+        .px(px(16.))
+        .pt(px(14.))
+        .pb(px(14.))
+        .child(
+            button(&t, BtnKind::Secondary, None, "取消", 32., false)
+                .id("graphql-sdl-url-cancel")
+                .on_click(cx.listener(|this, _, _, cx| this.close_graphql_sdl_url_modal(cx))),
+        )
+        .child(
+            button(
+                &t,
+                BtnKind::Primary,
+                Some(Ic::Refresh),
+                if submitting { "拉取中…" } else { "拉取并加载" },
+                32.,
+                false,
+            )
+            .id("graphql-sdl-url-submit")
+            .on_click(
+                cx.listener(|this, _, window, cx| this.submit_graphql_sdl_url(window, cx)),
+            ),
+        );
+
+    div()
+        .id("graphql-sdl-url-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x040912a6))
+        .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, _| {}))
+        .on_mouse_down(MouseButton::Right, cx.listener(|_, _, _, _| {}))
+        .child(
+            col()
+                .w(px(580.))
+                .rounded(px(14.))
+                .bg(t.panel)
+                .border_1()
+                .border_color(t.line)
+                .overflow_hidden()
+                .child(header)
+                .child(body)
                 .child(footer),
         )
         .into_any_element()
