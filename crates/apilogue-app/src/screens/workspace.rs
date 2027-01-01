@@ -4675,6 +4675,7 @@ fn auth_kind_chip(
         AuthKind::ApiKey => "auth-apikey",
         AuthKind::OAuth2 => "auth-oauth2",
         AuthKind::Digest => "auth-digest",
+        AuthKind::Hawk => "auth-hawk",
         AuthKind::JwtBearer => "auth-jwt-bearer",
         AuthKind::OAuth1 => "auth-oauth1",
         AuthKind::AwsSigV4 => "auth-aws-sigv4",
@@ -4744,6 +4745,7 @@ fn auth_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
         .gap(px(12.))
         .child(
             row()
+                .flex_wrap()
                 .gap(px(8.))
                 .child(auth_kind_chip(
                     &t,
@@ -4758,6 +4760,7 @@ fn auth_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::ApiKey, "API Key"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::OAuth2, "OAuth 2.0"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::Digest, "Digest Auth"))
+                .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::Hawk, "Hawk"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::JwtBearer, "JWT Bearer"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::OAuth1, "OAuth 1.0a"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::AwsSigV4, "AWS SigV4")),
@@ -4916,6 +4919,54 @@ fn auth_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                 .child(hint_text(
                     &t,
                     "支持 {{变量}}；Header 方式追加到请求头，Query 方式追加到 URL 查询参数；若 Headers 中已存在同名头则跳过并提示。",
+                ));
+        }
+        AuthKind::Hawk => {
+            form = form
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Auth ID"))
+                                .child(form_input(&app.auth_hawk_id_input, &t, true)),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Auth Key"))
+                                .child(form_input(&app.auth_hawk_key_input, &t, true)),
+                        ),
+                )
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .w(px(180.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Algorithm"))
+                                .child(form_input(&app.auth_hawk_algorithm_input, &t, true)),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "ext（可选）"))
+                                .child(form_input(&app.auth_hawk_ext_input, &t, true)),
+                        ),
+                )
+                .child(hint_text(
+                    &t,
+                    "支持 {{变量}}；按 Hawk 1.0（@hapi/hawk）对 method / resource(query) / host / port / ts / nonce / ext 与请求体载荷哈希（sha256 / sha1）签名，自动添加 Authorization: Hawk …；POST 等带请求体时包含 hash 属性，无请求体时不包含；若 Headers 中已存在 Authorization 则跳过并提示；流式文件上传暂不支持 Hawk。",
                 ));
         }
         AuthKind::Digest => {
@@ -10501,7 +10552,7 @@ fn collection_auth_pane(
     } else {
         OAuthFlowTarget::Collection
     };
-    let mut kind_row = row().gap(px(8.));
+    let mut kind_row = row().flex_wrap().gap(px(8.));
     if is_folder {
         kind_row = kind_row.child(kind_chip(AuthKind::Inherit, "继承上级"));
     } else {
@@ -10514,6 +10565,7 @@ fn collection_auth_pane(
             .child(kind_chip(AuthKind::ApiKey, "API Key"))
             .child(kind_chip(AuthKind::OAuth2, "OAuth 2.0"))
             .child(kind_chip(AuthKind::Digest, "Digest Auth"))
+            .child(kind_chip(AuthKind::Hawk, "Hawk"))
             .child(kind_chip(AuthKind::JwtBearer, "JWT Bearer"))
             .child(kind_chip(AuthKind::OAuth1, "OAuth 1.0a"))
             .child(kind_chip(AuthKind::AwsSigV4, "AWS SigV4")),
@@ -10607,6 +10659,62 @@ fn collection_auth_pane(
                 .child(hint_text(
                     &t,
                     "支持 {{变量}}；Header 方式追加到请求头，Query 方式追加到 URL 查询参数。",
+                ));
+        }
+        AuthKind::Hawk => {
+            form = form
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Auth ID"))
+                                .child(form_input(&app.collection_auth_hawk_id_input, &t, true)),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Auth Key"))
+                                .child(form_input(&app.collection_auth_hawk_key_input, &t, true)),
+                        ),
+                )
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .w(px(180.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Algorithm"))
+                                .child(form_input(
+                                    &app.collection_auth_hawk_algorithm_input,
+                                    &t,
+                                    true,
+                                )),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "ext（可选）"))
+                                .child(form_input(
+                                    &app.collection_auth_hawk_ext_input,
+                                    &t,
+                                    true,
+                                )),
+                        ),
+                )
+                .child(hint_text(
+                    &t,
+                    "支持 {{变量}}；按 Hawk 1.0（sha256 / sha1）签名并添加 Authorization: Hawk …，带请求体时自动包含 hash 属性；流式文件上传暂不支持 Hawk。",
                 ));
         }
         AuthKind::Digest => {

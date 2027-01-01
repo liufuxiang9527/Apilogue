@@ -15,6 +15,7 @@ mod format;
 mod graphql;
 mod graphql_sdl;
 mod har;
+mod hawk;
 mod markdown;
 mod model;
 mod oauth;
@@ -52,6 +53,10 @@ pub use graphql::{
 };
 pub use graphql_sdl::parse_graphql_sdl;
 pub use har::{looks_like_har, parse_har_document};
+pub use hawk::{
+    hawk_nonce, hawk_normalized_string, hawk_payload_hash, hawk_timestamp_now, sign_hawk,
+    HawkCredentials,
+};
 pub use markdown::{parse_inline, parse_markdown, InlineSpan, MarkdownBlock, TableAlign};
 pub use model::{
     guess_content_type, human_size, Body, FormField, KeyValue, Method, RequestSpec, StreamBody,
@@ -151,6 +156,8 @@ pub enum PrepareError {
     InvalidAwsSigV4 { message: String },
     /// OAuth 1.0a signing failed (REQ-13).
     InvalidOAuth1 { message: String },
+    /// Hawk authentication signing failed (REQ-13).
+    InvalidHawk { message: String },
 }
 
 impl fmt::Display for PrepareError {
@@ -182,6 +189,9 @@ impl fmt::Display for PrepareError {
             }
             PrepareError::InvalidOAuth1 { message } => {
                 write!(f, "OAuth 1.0a 签名错误：{message}")
+            }
+            PrepareError::InvalidHawk { message } => {
+                write!(f, "Hawk 认证错误：{message}")
             }
         }
     }
@@ -493,6 +503,25 @@ pub fn prepare(
             &nonce,
         )
         .map_err(|message| PrepareError::InvalidOAuth1 { message })?;
+    }
+    if let Some(config) = &request.hawk_auth {
+        if stream_body.is_some() {
+            return Err(PrepareError::InvalidHawk {
+                message: "流式上传请求体暂不支持 Hawk 认证".into(),
+            });
+        }
+        let timestamp = hawk_timestamp_now();
+        let nonce = hawk_nonce();
+        sign_hawk(
+            request.method.as_str(),
+            parsed.as_str(),
+            &mut headers,
+            body.as_deref(),
+            config,
+            &timestamp,
+            &nonce,
+        )
+        .map_err(|message| PrepareError::InvalidHawk { message })?;
     }
 
     Ok((

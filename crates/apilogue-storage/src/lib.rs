@@ -821,6 +821,14 @@ pub struct AuthData {
     pub oauth1_realm: String,
     /// REQ-13 JWT Bearer header prefix (default `Bearer`).
     pub jwt_prefix: String,
+    /// REQ-13 Hawk Auth ID.
+    pub hawk_id: String,
+    /// REQ-13 Hawk Auth Key (encrypted at rest).
+    pub hawk_key: String,
+    /// REQ-13 Hawk algorithm (`sha256` default or `sha1`).
+    pub hawk_algorithm: String,
+    /// REQ-13 Hawk optional `ext` attribute.
+    pub hawk_ext: String,
 }
 
 impl Default for AuthData {
@@ -854,6 +862,10 @@ impl Default for AuthData {
             oauth1_token_secret: String::new(),
             oauth1_realm: String::new(),
             jwt_prefix: "Bearer".into(),
+            hawk_id: String::new(),
+            hawk_key: String::new(),
+            hawk_algorithm: "sha256".into(),
+            hawk_ext: String::new(),
         }
     }
 }
@@ -3179,6 +3191,10 @@ mod tests {
             oauth1_token: "oauth1-access-token".into(),
             oauth1_token_secret: "oauth1-token-secret".into(),
             oauth1_realm: "Example".into(),
+            hawk_id: "hawk-id-1".into(),
+            hawk_key: "hawk-secret-key-value".into(),
+            hawk_algorithm: "sha256".into(),
+            hawk_ext: "hawk-ext".into(),
             ..AuthData::default()
         };
         state.webdav.password = "webdav-plain-password".into();
@@ -3256,6 +3272,7 @@ mod tests {
             "oauth1-consumer-secret",
             "oauth1-access-token",
             "oauth1-token-secret",
+            "hawk-secret-key-value",
         ] {
             assert!(!raw.contains(secret), "plaintext secret leaked: {secret}");
         }

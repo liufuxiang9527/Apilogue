@@ -255,6 +255,7 @@ fn protect_auth(auth: &mut crate::AuthData, vault: &platform::Vault) -> Result<(
         &mut auth.oauth1_consumer_secret,
         &mut auth.oauth1_token,
         &mut auth.oauth1_token_secret,
+        &mut auth.hawk_key,
     ] {
         protect_value(field, vault)?;
     }
@@ -274,6 +275,7 @@ fn unprotect_auth(auth: &mut crate::AuthData, vault: &platform::Vault) {
         &mut auth.oauth1_consumer_secret,
         &mut auth.oauth1_token,
         &mut auth.oauth1_token_secret,
+        &mut auth.hawk_key,
     ] {
         unprotect_value(field, vault);
     }
