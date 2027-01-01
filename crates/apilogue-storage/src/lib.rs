@@ -1039,6 +1039,8 @@ pub struct TrashEntry {
     pub origin: String,
     /// Timestamp string shown in the recycle bin.
     pub deleted_at: String,
+    /// DAV-11: Unix milliseconds when the item was deleted (tombstone time).
+    pub deleted_at_ms: u64,
     /// Id of the source collection (request / folder restores).
     pub collection_id: String,
     /// Full deleted collection snapshot (`kind == Collection`).
@@ -3630,6 +3632,7 @@ mod tests {
             name: id.into(),
             origin: "集合".into(),
             deleted_at: "now".into(),
+            deleted_at_ms: 1_700_000_000_000,
             collection_id: "col-users".into(),
             collection: None,
             folders: Vec::new(),
@@ -3845,6 +3848,7 @@ mod tests {
             name: trashed_request.name.clone(),
             origin: "用户服务".into(),
             deleted_at: "2026-12-27 10:00".into(),
+            deleted_at_ms: 1_798_000_000_000,
             collection_id: "col-users".into(),
             collection: None,
             folders: Vec::new(),
@@ -3856,6 +3860,7 @@ mod tests {
             name: trashed_collection.name.clone(),
             origin: String::new(),
             deleted_at: "2026-12-27 10:01".into(),
+            deleted_at_ms: 1_798_000_060_000,
             collection_id: trashed_collection.id.clone(),
             collection: Some(trashed_collection),
             folders: Vec::new(),

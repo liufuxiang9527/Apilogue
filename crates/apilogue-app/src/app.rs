@@ -1002,6 +1002,121 @@ fn sync_diff_request_fields(
     }
 }
 
+/// DAV-11: derive compact deletion tombstones from the local recycle bin for
+/// the WebDAV sync snapshot (newest first, bounded by `SYNC_TOMBSTONE_LIMIT`).
+pub fn sync_tombstones_from_trash(
+    trash: &[TrashEntry],
+) -> Vec<apilogue_sync::SyncTombstone> {
+    let mut out: Vec<apilogue_sync::SyncTombstone> = Vec::new();
+    for entry in trash {
+        let t = match entry.kind {
+            TrashKind::Collection => {
+                let id = if !entry.collection_id.is_empty() {
+                    entry.collection_id.clone()
+                } else {
+                    entry
+                        .collection
+                        .as_ref()
+                        .map(|c| c.id.clone())
+                        .unwrap_or_default()
+                };
+                (!id.is_empty()).then(|| apilogue_sync::SyncTombstone {
+                    id,
+                    kind: "collection".into(),
+                    name: entry.name.clone(),
+                    deleted_at_ms: entry.deleted_at_ms,
+                })
+            }
+            TrashKind::Folder => entry.folders.first().map(|root| {
+                apilogue_sync::SyncTombstone {
+                    id: root.id.clone(),
+                    kind: "folder".into(),
+                    name: entry.name.clone(),
+                    deleted_at_ms: entry.deleted_at_ms,
+                }
+            }),
+            TrashKind::Request => entry.requests.first().map(|req| {
+                apilogue_sync::SyncTombstone {
+                    id: req.id.clone(),
+                    kind: "request".into(),
+                    name: entry.name.clone(),
+                    deleted_at_ms: entry.deleted_at_ms,
+                }
+            }),
+        };
+        if let Some(t) = t {
+            out.push(t);
+        }
+    }
+    out.sort_by(|a, b| {
+        b.deleted_at_ms
+            .cmp(&a.deleted_at_ms)
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out.dedup_by(|a, b| a.id == b.id && a.kind == b.kind);
+    out.truncate(apilogue_sync::SYNC_TOMBSTONE_LIMIT);
+    out
+}
+
+fn remote_folder_deletion_trash_entry(
+    collection: &CollectionData,
+    folder_id: &str,
+    deleted_at_ms: u64,
+) -> Option<TrashEntry> {
+    let root = collection
+        .folders
+        .iter()
+        .find(|folder| folder.id == folder_id)?
+        .clone();
+    let mut folder_ids = vec![folder_id.to_string()];
+    let mut idx = 0;
+    while idx < folder_ids.len() {
+        let current = folder_ids[idx].clone();
+        for folder in &collection.folders {
+            if folder.parent_id.as_deref() == Some(current.as_str())
+                && !folder_ids.contains(&folder.id)
+            {
+                folder_ids.push(folder.id.clone());
+            }
+        }
+        idx += 1;
+    }
+    let folders: Vec<FolderData> = folder_ids
+        .iter()
+        .filter_map(|fid| collection.folders.iter().find(|f| &f.id == fid).cloned())
+        .collect();
+    let requests: Vec<RequestData> = collection
+        .requests
+        .iter()
+        .filter(|request| {
+            request
+                .folder_id
+                .as_deref()
+                .is_some_and(|fid| folder_ids.iter().any(|id| id == fid))
+        })
+        .cloned()
+        .collect();
+    let parent_path = folder_path_names(&collection.folders, root.parent_id.as_deref());
+    let origin = if parent_path.is_empty() {
+        collection.name.clone()
+    } else {
+        format!("{} / {}", collection.name, parent_path.join(" / "))
+    };
+    Some(TrashEntry {
+        id: new_id("trash"),
+        kind: TrashKind::Folder,
+        name: root.name,
+        origin,
+        deleted_at: now_display(),
+        deleted_at_ms,
+        collection_id: collection.id.clone(),
+        collection: None,
+        folders,
+        requests,
+    })
+}
+
 /// COL-13: UTC display timestamp stored with collection version snapshots.
 pub fn format_collection_version_time(now_ms: u64) -> String {
     let format = time::macros::format_description!(
@@ -8918,6 +9033,7 @@ impl ApilogueApp {
                 name: collection.name.clone(),
                 origin: String::new(),
                 deleted_at: now_display(),
+                deleted_at_ms: now_unix_ms() as u64,
                 collection_id: collection.id.clone(),
                 collection: Some(collection),
                 folders: Vec::new(),
@@ -10141,6 +10257,7 @@ impl ApilogueApp {
                     name: root.name.clone(),
                     origin,
                     deleted_at: now_display(),
+                    deleted_at_ms: now_unix_ms() as u64,
                     collection_id: collection.id.clone(),
                     collection: None,
                     folders,
@@ -10529,6 +10646,7 @@ impl ApilogueApp {
                 name: req.name.clone(),
                 origin,
                 deleted_at: now_display(),
+                deleted_at_ms: now_unix_ms() as u64,
                 collection_id: collection.id.clone(),
                 collection: None,
                 folders: Vec::new(),
@@ -13442,6 +13560,7 @@ impl ApilogueApp {
                     runner_stop_on_script_error: state.runner_stop_on_script_error,
                     includes_settings: true,
                     history: None,
+                    tombstones: sync_tombstones_from_trash(&state.trash),
                 };
                 self.apply_sync_snapshot(snapshot, window, cx);
                 if globals_empty {
@@ -17170,6 +17289,7 @@ impl ApilogueApp {
             runner_stop_on_script_error: self.runner_stop_on_script_error,
             includes_settings: true,
             history: Some(self.history.clone()),
+            tombstones: sync_tombstones_from_trash(&self.trash),
         }
     }
 
@@ -17308,7 +17428,11 @@ impl ApilogueApp {
             };
         }
         if plan.collections {
-            self.collections = if snapshot.collections.is_empty() {
+            // DAV-11: move local items deleted on another device into the local
+            // recycle bin before applying the remote snapshot, so they remain
+            // recoverable through the recycle bin.
+            self.capture_remote_deleted_items_to_trash(&snapshot.tombstones);
+            self.collections = if snapshot.collections.is_empty() && fallback_empty {
                 default_collections()
             } else {
                 snapshot.collections.clone()
@@ -17433,6 +17557,121 @@ impl ApilogueApp {
         }
         self.suppress_auto_sync = previous_suppress;
         labels
+    }
+
+    /// DAV-11: soft-delete local copies of items that another device removed
+    /// (identified by remote tombstones) into the local recycle bin before the
+    /// remote collection tree replaces `self.collections`.
+    fn capture_remote_deleted_items_to_trash(
+        &mut self,
+        tombstones: &[apilogue_sync::SyncTombstone],
+    ) {
+        if tombstones.is_empty() {
+            return;
+        }
+        let mut entries: Vec<TrashEntry> = Vec::new();
+        for tombstone in tombstones {
+            match tombstone.kind.as_str() {
+                "collection" => {
+                    let already = self.trash.iter().any(|entry| {
+                        entry.kind == TrashKind::Collection
+                            && entry.collection_id == tombstone.id
+                    });
+                    if already {
+                        continue;
+                    }
+                    if let Some(collection) = self
+                        .collections
+                        .iter()
+                        .find(|c| c.id == tombstone.id)
+                        .cloned()
+                    {
+                        entries.push(TrashEntry {
+                            id: new_id("trash"),
+                            kind: TrashKind::Collection,
+                            name: collection.name.clone(),
+                            origin: String::new(),
+                            deleted_at: now_display(),
+                            deleted_at_ms: tombstone.deleted_at_ms,
+                            collection_id: collection.id.clone(),
+                            collection: Some(collection),
+                            folders: Vec::new(),
+                            requests: Vec::new(),
+                        });
+                    }
+                }
+                "folder" => {
+                    let already = self.trash.iter().any(|entry| {
+                        entry.kind == TrashKind::Folder
+                            && entry
+                                .folders
+                                .first()
+                                .is_some_and(|folder| folder.id == tombstone.id)
+                    });
+                    if already {
+                        continue;
+                    }
+                    if let Some(entry) = self.collections.iter().find_map(|collection| {
+                        remote_folder_deletion_trash_entry(
+                            collection,
+                            &tombstone.id,
+                            tombstone.deleted_at_ms,
+                        )
+                    }) {
+                        entries.push(entry);
+                    }
+                }
+                "request" => {
+                    let already = self.trash.iter().any(|entry| {
+                        entry.kind == TrashKind::Request
+                            && entry
+                                .requests
+                                .first()
+                                .is_some_and(|request| request.id == tombstone.id)
+                    });
+                    if already {
+                        continue;
+                    }
+                    let mut trashed = None;
+                    for collection in &self.collections {
+                        if let Some(req) = collection
+                            .requests
+                            .iter()
+                            .find(|request| request.id == tombstone.id)
+                            .cloned()
+                        {
+                            let folder_path =
+                                folder_path_names(&collection.folders, req.folder_id.as_deref());
+                            let origin = if folder_path.is_empty() {
+                                collection.name.clone()
+                            } else {
+                                format!("{} / {}", collection.name, folder_path.join(" / "))
+                            };
+                            trashed = Some(TrashEntry {
+                                id: new_id("trash"),
+                                kind: TrashKind::Request,
+                                name: req.name.clone(),
+                                origin,
+                                deleted_at: now_display(),
+                                deleted_at_ms: tombstone.deleted_at_ms,
+                                collection_id: collection.id.clone(),
+                                collection: None,
+                                folders: Vec::new(),
+                                requests: vec![req],
+                            });
+                            break;
+                        }
+                    }
+                    if let Some(entry) = trashed {
+                        entries.push(entry);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for entry in entries {
+            self.push_trash(entry);
+        }
     }
 
     /// DAV-21: after a WebDAV sync was applied, restore unsaved editor edits
@@ -39197,6 +39436,113 @@ function FindProxyForURL(url, host) {
             ..SyncAuditEntry::default()
         };
         assert!(bare.files.is_empty());
+    }
+
+    #[test]
+    fn sync_tombstones_from_trash_maps_items_captures_folders_and_caps() {
+        use super::{remote_folder_deletion_trash_entry, sync_tombstones_from_trash};
+        use apilogue_storage::{FolderData, TrashEntry, TrashKind};
+        let collection = CollectionData {
+            id: "col-t".into(),
+            name: "集合 T".into(),
+            folders: vec![
+                FolderData {
+                    id: "fld-root".into(),
+                    name: "根文件夹".into(),
+                    ..FolderData::default()
+                },
+                FolderData {
+                    id: "fld-child".into(),
+                    name: "子文件夹".into(),
+                    parent_id: Some("fld-root".into()),
+                    ..FolderData::default()
+                },
+            ],
+            requests: vec![RequestData {
+                id: "req-in-folder".into(),
+                name: "文件夹内请求".into(),
+                folder_id: Some("fld-child".into()),
+                ..RequestData::default()
+            }],
+            ..CollectionData::default()
+        };
+        let trash = vec![
+            TrashEntry {
+                id: "t-req".into(),
+                kind: TrashKind::Request,
+                name: "请求".into(),
+                deleted_at_ms: 300,
+                requests: vec![RequestData {
+                    id: "req-1".into(),
+                    name: "请求".into(),
+                    ..RequestData::default()
+                }],
+                ..TrashEntry::default()
+            },
+            TrashEntry {
+                id: "t-folder".into(),
+                kind: TrashKind::Folder,
+                name: "文件夹".into(),
+                deleted_at_ms: 200,
+                folders: vec![FolderData {
+                    id: "fld-1".into(),
+                    name: "文件夹".into(),
+                    ..FolderData::default()
+                }],
+                ..TrashEntry::default()
+            },
+            TrashEntry {
+                id: "t-col".into(),
+                kind: TrashKind::Collection,
+                name: "集合".into(),
+                deleted_at_ms: 100,
+                collection_id: "col-t".into(),
+                ..TrashEntry::default()
+            },
+        ];
+        let tombstones = sync_tombstones_from_trash(&trash);
+        assert_eq!(tombstones.len(), 3);
+        assert_eq!(tombstones[0].kind, "request");
+        assert_eq!(tombstones[0].id, "req-1");
+        assert_eq!(tombstones[1].kind, "folder");
+        assert_eq!(tombstones[1].id, "fld-1");
+        assert_eq!(tombstones[2].kind, "collection");
+        assert_eq!(tombstones[2].id, "col-t");
+        assert_eq!(tombstones[2].deleted_at_ms, 100);
+
+        let remote_entry =
+            remote_folder_deletion_trash_entry(&collection, "fld-root", 7_777).unwrap();
+        assert_eq!(remote_entry.kind, TrashKind::Folder);
+        assert_eq!(remote_entry.deleted_at_ms, 7_777);
+        assert_eq!(remote_entry.folders.len(), 2);
+        assert_eq!(remote_entry.folders[0].id, "fld-root");
+        assert_eq!(remote_entry.folders[1].id, "fld-child");
+        assert_eq!(remote_entry.requests.len(), 1);
+        assert_eq!(remote_entry.requests[0].id, "req-in-folder");
+        assert_eq!(remote_entry.origin, "集合 T");
+        assert!(remote_folder_deletion_trash_entry(&collection, "no-such-folder", 1).is_none());
+
+        let many: Vec<TrashEntry> = (0..(apilogue_sync::SYNC_TOMBSTONE_LIMIT + 10))
+            .map(|i| TrashEntry {
+                id: format!("t-{i}"),
+                kind: TrashKind::Request,
+                name: format!("请求 {i}"),
+                deleted_at_ms: i as u64,
+                collection_id: "col-t".into(),
+                requests: vec![RequestData {
+                    id: format!("req-{i}"),
+                    name: format!("请求 {i}"),
+                    ..RequestData::default()
+                }],
+                ..TrashEntry::default()
+            })
+            .collect();
+        let capped = sync_tombstones_from_trash(&many);
+        assert_eq!(capped.len(), apilogue_sync::SYNC_TOMBSTONE_LIMIT);
+        assert_eq!(
+            capped[0].deleted_at_ms,
+            (apilogue_sync::SYNC_TOMBSTONE_LIMIT + 9) as u64
+        );
     }
 
     #[test]

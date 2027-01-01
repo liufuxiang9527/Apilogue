@@ -3,7 +3,7 @@
 //!
 //! Remote layout (under `<base>/<remote_dir>/`), DAV-13 split layout:
 //! ```text
-//! manifest.json         # schema_version 6, layout="split", overall sha256, parts{path→sha256,size}
+//! manifest.json         # schema_version 7, layout="split", overall sha256, parts{path→sha256,size}
 //! manifest.backup.json  # DAV-23 redundant manifest copy (used when manifest.json is corrupt/missing)
 //! settings.json         # workspace settings block (collections/env/globals/history cleared)
 //! collections/0000-<id>.json  # one file per collection (only changed files are uploaded)
@@ -51,7 +51,9 @@ pub const LAYOUT_SPLIT: &str = "split";
 pub const LAYOUT_ENCRYPTED: &str = "encrypted";
 /// DAV-17: remote directory holding content-addressed encrypted snapshot payloads.
 pub const ENCRYPTED_DIR: &str = "encrypted";
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 6;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 7;
+/// DAV-11: maximum deletion tombstones carried in a sync snapshot.
+pub const SYNC_TOMBSTONE_LIMIT: usize = 200;
 
 /// DAV-18: remote directory holding named version snapshots (manifest copies).
 pub const VERSION_SNAPSHOT_DIR: &str = "snapshots/versions";
@@ -73,6 +75,21 @@ pub fn is_sha256_hex(value: &str) -> bool {
 /* ----------------------------- data ----------------------------- */
 
 /// The synced configuration payload (workspace request + collections + environments + globals).
+/// DAV-11: deletion tombstone propagated through WebDAV snapshots so local
+/// deletions reach other devices (and remote deletions can be soft-deleted
+/// into the local recycle bin for recovery).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SyncTombstone {
+    /// Collection / folder / request id that was deleted.
+    pub id: String,
+    /// `collection` / `folder` / `request`.
+    pub kind: String,
+    pub name: String,
+    /// Unix milliseconds when the deletion happened.
+    pub deleted_at_ms: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SyncSnapshot {
@@ -114,6 +131,9 @@ pub struct SyncSnapshot {
     /// Request history when history sync is enabled (DAV-04); `None` when the
     /// module was not part of the snapshot (also for legacy snapshots).
     pub history: Option<Vec<HistoryEntry>>,
+    /// DAV-11: deletion tombstones (derived from the local recycle bin, newest
+    /// first, bounded by [`SYNC_TOMBSTONE_LIMIT`]).
+    pub tombstones: Vec<SyncTombstone>,
 }
 
 impl Default for SyncSnapshot {
@@ -147,6 +167,7 @@ impl Default for SyncSnapshot {
             runner_stop_on_script_error: false,
             includes_settings: true,
             history: None,
+            tombstones: Vec::new(),
         }
     }
 }
@@ -252,7 +273,10 @@ impl SyncApplyPlan {
 /// local data owned by another module selection.
 pub fn sync_apply_plan(snapshot: &SyncSnapshot, scope: SyncScope) -> SyncApplyPlan {
     SyncApplyPlan {
-        collections: scope.collections && !snapshot.collections.is_empty(),
+        // DAV-11: an empty collection list with tombstones represents deleting
+        // the last collection(s) and must be applied rather than skipped.
+        collections: scope.collections
+            && (!snapshot.collections.is_empty() || !snapshot.tombstones.is_empty()),
         environments: scope.environments && !snapshot.environments.is_empty(),
         globals: scope.globals && !snapshot.globals.is_empty(),
         settings: scope.settings && snapshot.includes_settings,
@@ -454,6 +478,70 @@ fn copy_settings_block(dst: &mut SyncSnapshot, src: &SyncSnapshot) {
     dst.includes_settings = true;
 }
 
+/// DAV-11: whether `tombstone` targets an item that currently exists in
+/// `collections` (e.g. locally restored from the recycle bin after a remote
+/// deletion).
+pub fn tombstone_target_exists(
+    collections: &[CollectionData],
+    tombstone: &SyncTombstone,
+) -> bool {
+    match tombstone.kind.as_str() {
+        "collection" => collections.iter().any(|c| c.id == tombstone.id),
+        "folder" => collections
+            .iter()
+            .any(|c| c.folders.iter().any(|f| f.id == tombstone.id)),
+        "request" => collections
+            .iter()
+            .any(|c| c.requests.iter().any(|r| r.id == tombstone.id)),
+        _ => false,
+    }
+}
+
+/// DAV-11: merge local and remote tombstones for collection sync. Local
+/// tombstones always win; a remote tombstone is kept unless the local snapshot
+/// contains the item again (restored / recreated locally), while stale remote
+/// tombstones for items already absent remain for other devices. Deduplicated
+/// by `(kind, id)` keeping the newest timestamp and capped to
+/// [`SYNC_TOMBSTONE_LIMIT`] newest entries.
+pub fn merge_tombstones_for_upload(
+    remote: &[SyncTombstone],
+    local: &[SyncTombstone],
+    local_collections: &[CollectionData],
+) -> Vec<SyncTombstone> {
+    let mut merged: Vec<SyncTombstone> = Vec::new();
+    let mut push_unique = |tombstone: SyncTombstone| {
+        if tombstone.id.is_empty() || tombstone.kind.is_empty() {
+            return;
+        }
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|t| t.id == tombstone.id && t.kind == tombstone.kind)
+        {
+            if tombstone.deleted_at_ms > existing.deleted_at_ms {
+                *existing = tombstone;
+            }
+        } else {
+            merged.push(tombstone);
+        }
+    };
+    for tombstone in local {
+        push_unique(tombstone.clone());
+    }
+    for tombstone in remote {
+        if !tombstone_target_exists(local_collections, tombstone) {
+            push_unique(tombstone.clone());
+        }
+    }
+    merged.sort_by(|a, b| {
+        b.deleted_at_ms
+            .cmp(&a.deleted_at_ms)
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    merged.truncate(SYNC_TOMBSTONE_LIMIT);
+    merged
+}
+
 /// Merge the local snapshot into the existing remote snapshot according to
 /// `scope` (DAV-04). Selected modules are taken from `local`; unselected
 /// modules keep the remote values (or stay empty when the remote does not
@@ -473,6 +561,11 @@ pub fn merge_snapshot_for_upload(
     };
     if scope.collections {
         out.collections = local.collections.clone();
+        out.tombstones = merge_tombstones_for_upload(
+            remote.map(|r| r.tombstones.as_slice()).unwrap_or(&[]),
+            &local.tombstones,
+            &local.collections,
+        );
     }
     if scope.environments {
         out.environments = local.environments.clone();
@@ -3479,6 +3572,101 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
     }
 
     #[test]
+    fn dav11_tombstones_propagate_deletions_and_respect_local_restore() {
+        let base = sample_snapshot("users");
+        let mut local_after_delete = base.clone();
+        let deleted_col = local_after_delete.collections[0].clone();
+        local_after_delete.collections.clear();
+        let tombstone = SyncTombstone {
+            id: deleted_col.id.clone(),
+            kind: "collection".into(),
+            name: deleted_col.name.clone(),
+            deleted_at_ms: 10_000,
+        };
+        local_after_delete.tombstones = vec![tombstone.clone()];
+
+        // Upload merge: local deletion wins over the old remote collection and
+        // carries the tombstone into the merged remote snapshot.
+        let merged = merge_snapshot_for_upload(
+            Some(&base),
+            &local_after_delete,
+            SyncScope::DEFAULT,
+        );
+        assert!(merged.collections.is_empty());
+        assert_eq!(merged.tombstones, vec![tombstone.clone()]);
+        assert!(sync_apply_plan(&merged, SyncScope::DEFAULT).collections);
+
+        // Remote deletion with local item still present but not tombstoned:
+        // local restored/recreated item wins on upload and clears the remote
+        // tombstone.
+        let mut remote_with_tombstone = base.clone();
+        remote_with_tombstone.tombstones = vec![tombstone.clone()];
+        let restored_local = base.clone();
+        let merged_restored = merge_snapshot_for_upload(
+            Some(&remote_with_tombstone),
+            &restored_local,
+            SyncScope::DEFAULT,
+        );
+        assert_eq!(merged_restored.collections, base.collections);
+        assert!(merged_restored.tombstones.is_empty());
+
+        // Remote deletion with item absent locally keeps the tombstone for
+        // other devices, and duplicate (kind,id) entries keep the newest time.
+        let mut remote_two = remote_with_tombstone.clone();
+        remote_two.tombstones.push(SyncTombstone {
+            id: "req-old".into(),
+            kind: "request".into(),
+            name: "旧请求".into(),
+            deleted_at_ms: 5_000,
+        });
+        let mut local_two = local_after_delete.clone();
+        local_two.tombstones.push(SyncTombstone {
+            id: deleted_col.id.clone(),
+            kind: "collection".into(),
+            name: deleted_col.name.clone(),
+            deleted_at_ms: 12_000,
+        });
+        let merged_two = merge_snapshot_for_upload(
+            Some(&remote_two),
+            &local_two,
+            SyncScope::DEFAULT,
+        );
+        assert_eq!(merged_two.tombstones.len(), 2);
+        assert_eq!(merged_two.tombstones[0].deleted_at_ms, 12_000);
+        assert_eq!(merged_two.tombstones[0].id, deleted_col.id);
+        assert!(merged_two
+            .tombstones
+            .iter()
+            .any(|t| t.kind == "request" && t.id == "req-old"));
+
+        // Non-collection sync scopes leave remote tombstones untouched.
+        let only_env = SyncScope {
+            collections: false,
+            environments: true,
+            globals: false,
+            settings: false,
+            history: false,
+        };
+        let merged_env = merge_snapshot_for_upload(
+            Some(&remote_with_tombstone),
+            &local_after_delete,
+            only_env,
+        );
+        assert_eq!(merged_env.tombstones, vec![tombstone]);
+
+        // Tombstones travel through the split layout's settings.json part and
+        // round-trip through upload / fetch with an empty collection list.
+        let dav = spawn_mock_dav(false);
+        let client = WebDavClient::new(&config(&dav.base_url, "", "")).unwrap();
+        upload_tracked(&client, &merged, None).unwrap();
+        let fetched = fetch_remote(&client).unwrap().unwrap();
+        assert!(fetched.snapshot.collections.is_empty());
+        assert_eq!(fetched.snapshot.tombstones.len(), 1);
+        assert_eq!(fetched.snapshot.tombstones[0].id, "col-users");
+        assert_eq!(fetched.snapshot.tombstones[0].kind, "collection");
+    }
+
+    #[test]
     fn dav17_encrypted_remote_hides_payload_and_requires_matching_passphrase() {
         let dav = spawn_mock_dav(false);
         let client = WebDavClient::new(&config(&dav.base_url, "", "")).unwrap();
@@ -3618,21 +3806,24 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
             "old ciphertext copy should be kept for older manifests"
         );
 
-        // Tampering with the ciphertext is rejected.
-        let cipher_path = dav
-            .state
-            .lock()
-            .unwrap()
+        // Tampering with the current manifest's ciphertext is rejected.
+        let cipher_rel = new_manifest
+            .parts
             .keys()
-            .find(|key| key.contains("/encrypted/"))
-            .cloned()
-            .expect("ciphertext path");
+            .next()
+            .expect("encrypted manifest part")
+            .clone();
+        let cipher_path = format!("/dav/Apilogue/{cipher_rel}");
         {
             let mut state = dav.state.lock().unwrap();
-            let bytes = state.get_mut(&cipher_path).unwrap();
+            let bytes = state.get_mut(&cipher_path).expect("current ciphertext file");
             bytes[0] ^= 0x5a;
         }
-        assert!(fetch_remote_encrypted(&client, password).is_err());
+        let err = fetch_remote_encrypted(&client, password).unwrap_err();
+        assert!(
+            err.to_string().contains("SHA-256") || err.to_string().contains("无法解密"),
+            "{err}"
+        );
 
         // A plaintext remote cannot be read in encrypted mode (no silent
         // overwrite of existing unencrypted data).
