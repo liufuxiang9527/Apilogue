@@ -438,6 +438,7 @@ docs/design/
 - WebSocket / SSE 客户端证书（mTLS）：无新增控件；连接设置卡的「代理 / TLS」说明补充「客户端证书（mTLS）」。SOCKS5 代理（`socks5://` / `socks5h://`）经环境变量或显式选项启用，不新增 UI 控件。
 - WebSocket permessage-deflate（RFC 7692）：连接设置卡自动重连下方新增 `ws-permessage-deflate-toggle` 开关行（`panel_2` / 开启 `accent_soft`，主文案「permessage-deflate 压缩（已开启 / 已关闭）」，副文案说明 `Sec-WebSocket-Extensions` 协商与服务器不支持时自动回退）；连接成功反馈与日志显示「已连接 WebSocket（permessage-deflate 压缩）」。
 
+- 配置数据包 ZIP（IO-10）：导入页卡片标题改为「配置数据包 .apilogue / ZIP」；导出弹窗在摘要卡下方新增「导出格式」行，含 `bundle-format-json`「JSON (.apilogue)」与 `bundle-format-zip`「ZIP (.zip)」两个 chip（选中 `accent_soft` + Check，默认 JSON）；选择 ZIP 时密码提示改为「ZIP 格式暂不支持密码加密；请改用 JSON 格式或留空密码」，底部主按钮文字变为「导出 .zip」并默认保存名 `apilogue-backup.zip`；导入文件选择器同时接受 `.apilogue` / `.zip`，沿用既有预览弹窗。
 - 无障碍语义（UX-14）：不新增视觉元素；自绘可交互元素补充 AccessKit `role` / `aria_label` / `aria_selected` / `aria_expanded` / `aria_keyshortcuts` / 稳定 AutomationId（标题栏、侧栏分段与集合树、请求 / 响应标签、工具栏按钮、模态 Dialog / AlertDialog、设置导航、环境侧栏、搜索命中行），UIAutomation 可见角色与中文名称。
 - 加密配置数据包（IO-10/11）：导出弹窗在「包含凭据」行后新增 `panel_2` 卡片（Lock 图标 +「加密密码（可选）」+ 说明 + 32px 高掩码输入框）；加密 `.apilogue` 导入先显示 520px 密码弹窗（Lock 图标头 + 文件名 + 说明卡 + 错误红条 + `bundle-encrypted-cancel` / `bundle-encrypted-submit`），解密通过后进入原导入预览弹窗。
 - 响应视图设置扩展（RES-17）：`response-view-settings` 浮层加宽为 318px 并上移至 `top:420`；新增「代码行高」五档 chips `resp-lineheight-{150,170,190,210,230}`、「等宽字体」chips `resp-font-family-{default,consolas,cascadia_code,jetbrains_mono,courier_new}`（`flex_wrap`）与「按内容类型自动切换视图」开关 `resp-auto-view-toggle`（开启为 `accent_soft` + Check），底部说明「作用于响应代码区」。

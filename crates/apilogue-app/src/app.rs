@@ -3340,6 +3340,8 @@ pub struct ApilogueApp {
     pub show_bundle_export: bool,
     pub bundle_export_include_history: bool,
     pub bundle_export_include_credentials: bool,
+    /// IO-10: export format (`false` = `.apilogue` JSON, `true` = ZIP package).
+    pub bundle_export_zip: bool,
     pub bundle_feedback: Option<(bool, String)>,
     pub pending_bundle: Option<BundlePending>,
     /// Optional passphrase for encrypting an exported `.apilogue` bundle.
@@ -5838,6 +5840,7 @@ impl ApilogueApp {
             show_bundle_export: false,
             bundle_export_include_history: false,
             bundle_export_include_credentials: false,
+            bundle_export_zip: false,
             bundle_feedback: None,
             pending_bundle: None,
             bundle_export_password_input,
@@ -12433,7 +12436,13 @@ impl ApilogueApp {
         self.show_snippets = false;
         self.bundle_export_include_history = false;
         self.bundle_export_include_credentials = false;
+        self.bundle_export_zip = false;
         self.show_bundle_export = true;
+        cx.notify();
+    }
+
+    pub fn set_bundle_export_format(&mut self, zip: bool, cx: &mut Context<Self>) {
+        self.bundle_export_zip = zip;
         cx.notify();
     }
 
@@ -12478,39 +12487,68 @@ impl ApilogueApp {
             },
         );
         bundle.app_version = APP_VERSION.to_string();
-        let json = match bundle_to_json(&bundle) {
-            Ok(json) => json,
-            Err(err) => {
-                self.show_bundle_export = false;
-                self.bundle_feedback = Some((false, err));
-                self.push_toast(ToastTone::Error, "导出配置数据包失败", cx);
-                cx.notify();
-                return;
-            }
-        };
-        // Optional passphrase encryption (AES-256-GCM + PBKDF2-HMAC-SHA256).
+        let export_zip = self.bundle_export_zip;
         let password = self.bundle_export_password_input.read(cx).value().to_string();
-        let encrypted = !password.trim().is_empty();
-        let payload = if encrypted {
-            match apilogue_storage::encrypt_bundle_json(&json, &password) {
-                Ok(payload) => payload,
+        if export_zip && !password.trim().is_empty() {
+            self.show_bundle_export = false;
+            let message = "ZIP 格式暂不支持密码加密，请清空加密密码或改用 JSON（.apilogue）格式".to_string();
+            self.bundle_feedback = Some((false, message.clone()));
+            self.push_toast(ToastTone::Error, message, cx);
+            cx.notify();
+            return;
+        }
+        let mut encrypted = false;
+        let payload: Vec<u8> = if export_zip {
+            match apilogue_storage::bundle_to_zip(&bundle) {
+                Ok(bytes) => bytes,
                 Err(err) => {
                     self.show_bundle_export = false;
-                    self.bundle_feedback = Some((false, format!("加密配置数据包失败：{err}")));
-                    self.push_toast(ToastTone::Error, "加密配置数据包失败", cx);
+                    self.bundle_feedback = Some((false, format!("导出 ZIP 数据包失败：{err}")));
+                    self.push_toast(ToastTone::Error, "导出 ZIP 数据包失败", cx);
                     cx.notify();
                     return;
                 }
             }
         } else {
-            json
+            let json = match bundle_to_json(&bundle) {
+                Ok(json) => json,
+                Err(err) => {
+                    self.show_bundle_export = false;
+                    self.bundle_feedback = Some((false, err));
+                    self.push_toast(ToastTone::Error, "导出配置数据包失败", cx);
+                    cx.notify();
+                    return;
+                }
+            };
+            // Optional passphrase encryption (AES-256-GCM + PBKDF2-HMAC-SHA256).
+            encrypted = !password.trim().is_empty();
+            let text = if encrypted {
+                match apilogue_storage::encrypt_bundle_json(&json, &password) {
+                    Ok(payload) => payload,
+                    Err(err) => {
+                        self.show_bundle_export = false;
+                        self.bundle_feedback = Some((false, format!("加密配置数据包失败：{err}")));
+                        self.push_toast(ToastTone::Error, "加密配置数据包失败", cx);
+                        cx.notify();
+                        return;
+                    }
+                }
+            } else {
+                json
+            };
+            text.into_bytes()
+        };
+        let default_name = if export_zip {
+            "apilogue-backup.zip"
+        } else {
+            "apilogue-backup.apilogue"
         };
         let directory = std::env::current_dir().unwrap_or_else(|_| self.data_dir.clone());
-        let rx = cx.prompt_for_new_path(&directory, Some("apilogue-backup.apilogue"));
+        let rx = cx.prompt_for_new_path(&directory, Some(default_name));
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(path))) = rx.await {
                 let _ = this.update_in(cx, |this, window, cx| {
-                    match std::fs::write(&path, payload.as_bytes()) {
+                    match std::fs::write(&path, &payload) {
                         Ok(_) => {
                             this.show_bundle_export = false;
                             if encrypted {
@@ -12530,9 +12568,17 @@ impl ApilogueApp {
                             } else {
                                 msg.push_str("；已剔除凭据");
                             }
-                            msg.push_str("；schema v2 · SHA-256 校验和已写入");
-                            if encrypted {
-                                msg.push_str("；已使用 AES-256-GCM 加密（PBKDF2-HMAC-SHA256 100,000 次）");
+                            if export_zip {
+                                msg.push_str("；ZIP 格式（manifest.json + collections/ + environments/ + globals.json + settings.json");
+                                if include_history {
+                                    msg.push_str(" + history.json");
+                                }
+                                msg.push_str(" · 每文件 SHA-256 校验和）");
+                            } else {
+                                msg.push_str("；schema v2 · SHA-256 校验和已写入");
+                                if encrypted {
+                                    msg.push_str("；已使用 AES-256-GCM 加密（PBKDF2-HMAC-SHA256 100,000 次）");
+                                }
                             }
                             msg.push('）');
                             this.bundle_feedback = Some((true, msg));
@@ -12558,7 +12604,7 @@ impl ApilogueApp {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择 Apilogue 配置数据包 (.apilogue)".into()),
+            prompt: Some("选择 Apilogue 配置数据包 (.apilogue / .zip)".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -12569,39 +12615,66 @@ impl ApilogueApp {
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| path.to_string_lossy().to_string());
-                let content = std::fs::read_to_string(&path);
+                let content = std::fs::read(&path);
                 let _ = this.update_in(cx, |this, window, cx| {
                     match content {
                         Err(err) => {
                             this.bundle_feedback =
                                 Some((false, format!("读取配置数据包失败：{err}")));
                         }
-                        Ok(text) if apilogue_storage::is_encrypted_bundle_json(&text) => {
-                            this.bundle_feedback = None;
-                            this.pending_bundle = None;
-                            this.pending_encrypted_bundle = Some(PendingEncryptedBundle {
-                                file_name,
-                                envelope: text,
-                                error: None,
-                            });
-                            this.bundle_import_password_input.update(cx, |state, cx| {
-                                state.set_value(String::new(), window, cx)
-                            });
-                        }
-                        Ok(text) => match parse_bundle_json(&text) {
-                            Err(err) => {
-                                this.bundle_feedback = Some((false, err));
+                        Ok(bytes) if apilogue_storage::is_zip_bundle(&bytes) => {
+                            match apilogue_storage::parse_bundle_zip(&bytes) {
+                                Err(err) => {
+                                    this.bundle_feedback = Some((false, err));
+                                    this.pending_bundle = None;
+                                    this.pending_encrypted_bundle = None;
+                                }
+                                Ok(bundle) => {
+                                    this.bundle_feedback = None;
+                                    this.pending_encrypted_bundle = None;
+                                    let selection = BundleSelection::all(&bundle);
+                                    this.pending_bundle = Some(BundlePending {
+                                        file_name,
+                                        bundle,
+                                        selection,
+                                    });
+                                }
                             }
-                            Ok(bundle) => {
+                        }
+                        Ok(bytes) => match String::from_utf8(bytes) {
+                            Err(_) => {
+                                this.bundle_feedback = Some((
+                                    false,
+                                    "读取配置数据包失败：文件既不是有效的 ZIP 数据包，也不是 UTF-8 JSON 文本".into(),
+                                ));
+                            }
+                            Ok(text) if apilogue_storage::is_encrypted_bundle_json(&text) => {
                                 this.bundle_feedback = None;
-                                this.pending_encrypted_bundle = None;
-                                let selection = BundleSelection::all(&bundle);
-                                this.pending_bundle = Some(BundlePending {
+                                this.pending_bundle = None;
+                                this.pending_encrypted_bundle = Some(PendingEncryptedBundle {
                                     file_name,
-                                    bundle,
-                                    selection,
+                                    envelope: text,
+                                    error: None,
+                                });
+                                this.bundle_import_password_input.update(cx, |state, cx| {
+                                    state.set_value(String::new(), window, cx)
                                 });
                             }
+                            Ok(text) => match parse_bundle_json(&text) {
+                                Err(err) => {
+                                    this.bundle_feedback = Some((false, err));
+                                }
+                                Ok(bundle) => {
+                                    this.bundle_feedback = None;
+                                    this.pending_encrypted_bundle = None;
+                                    let selection = BundleSelection::all(&bundle);
+                                    this.pending_bundle = Some(BundlePending {
+                                        file_name,
+                                        bundle,
+                                        selection,
+                                    });
+                                }
+                            },
                         },
                     }
                     cx.notify();

@@ -384,6 +384,8 @@ name = "apilogue-storage"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "crc32fast",
+ "flate2",
  "ring",
  "serde",
  "serde_json",

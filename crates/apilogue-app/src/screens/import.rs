@@ -1490,7 +1490,7 @@ fn aside(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEle
         .pt(px(8.))
         .gap(px(8.))
         .child(paragraph(
-            "备份 / 迁移集合、环境、全局变量与工作区设置；导入前可预览并选择合并、覆盖或另存为副本。",
+            "备份 / 迁移集合、环境、全局变量与工作区设置（支持 .apilogue JSON 或 ZIP 数据包）；导入前可预览并选择合并、覆盖或另存为副本。",
             10.5,
             t.text_muted,
         ))
@@ -1532,7 +1532,7 @@ fn aside(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEle
         .child(side_head(
             t,
             Ic::Package,
-            "配置数据包 .apilogue",
+            "配置数据包 .apilogue / ZIP",
             Some("备份 / 迁移"),
         ))
         .child(bundle_body)
@@ -1663,7 +1663,7 @@ pub fn bundle_export_modal(
                         .gap(px(2.))
                         .child(bold("导出配置数据包", 14., t.text))
                         .child(normal(
-                            "集合 / 环境 / 全局变量 / 工作区设置 · .apilogue JSON",
+                            "集合 / 环境 / 全局变量 / 工作区设置 · .apilogue JSON / ZIP",
                             11.,
                             t.text_muted,
                         )),
@@ -1748,7 +1748,11 @@ pub fn bundle_export_modal(
                 .child(icon(Ic::Lock, t.text_muted, 12.))
                 .child(semibold("加密密码（可选）", 12., t.text))
                 .child(normal(
-                    "留空 = 明文 JSON；设置后 AES-256-GCM + PBKDF2 加密",
+                    if app.bundle_export_zip {
+                        "ZIP 格式暂不支持密码加密；请改用 JSON 格式或留空密码"
+                    } else {
+                        "留空 = 明文 JSON；设置后 AES-256-GCM + PBKDF2 加密"
+                    },
                     10.,
                     t.text_faint,
                 )),
@@ -1822,6 +1826,41 @@ pub fn bundle_export_modal(
             t.text_2,
         ));
 
+    let format_chip = |zip: bool, label: &'static str, id: &'static str| -> AnyElement {
+        let active = app.bundle_export_zip == zip;
+        let base = row()
+            .id(id)
+            .h(px(26.))
+            .px(px(10.))
+            .gap(px(5.))
+            .rounded(px(7.))
+            .border_1()
+            .cursor_pointer()
+            .on_click(
+                cx.listener(move |this, _, _, cx| this.set_bundle_export_format(zip, cx)),
+            );
+        if active {
+            base.bg(t.accent_soft)
+                .border_color(t.accent_line)
+                .child(icon(Ic::Check, t.accent_text, 10.))
+                .child(semibold(label, 11., t.text))
+        } else {
+            base.bg(t.input)
+                .border_color(t.line)
+                .child(normal(label, 11., t.text_muted))
+        }
+        .into_any_element()
+    };
+    let format_row = col()
+        .gap(px(5.))
+        .child(normal("导出格式", 11., t.text_faint))
+        .child(
+            row()
+                .gap(px(8.))
+                .child(format_chip(false, "JSON (.apilogue)", "bundle-format-json"))
+                .child(format_chip(true, "ZIP (.zip)", "bundle-format-zip")),
+        );
+
     let footer = row()
         .justify_end()
         .gap(px(8.))
@@ -1834,7 +1873,14 @@ pub fn bundle_export_modal(
                 .on_click(cx.listener(|this, _, _, cx| this.close_bundle_export(cx))),
         )
         .child(
-            button(&t, BtnKind::Primary, Some(Ic::Download), "导出 .apilogue", 32., false)
+            button(
+                &t,
+                BtnKind::Primary,
+                Some(Ic::Download),
+                if app.bundle_export_zip { "导出 .zip" } else { "导出 .apilogue" },
+                32.,
+                false,
+            )
                 .id("bundle-export-save")
                 .on_click(cx.listener(|this, _, window, cx| this.export_bundle_file(window, cx))),
         );
@@ -1861,6 +1907,7 @@ pub fn bundle_export_modal(
                         .pt(px(8.))
                         .gap(px(10.))
                         .child(summary)
+                        .child(format_row)
                         .child(history_row)
                         .child(credentials_row)
                         .child(password_row)

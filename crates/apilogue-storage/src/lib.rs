@@ -15,6 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 mod bundle;
 mod bundle_crypto;
+mod bundle_zip;
 mod diagnostics;
 mod git_store;
 mod migrate;
@@ -33,6 +34,9 @@ pub use bundle_crypto::{
     decrypt_bundle_json, encrypt_bundle_json, is_encrypted_bundle_json,
     BUNDLE_ENCRYPTION_FORMAT, BUNDLE_ENCRYPTION_ITERATIONS, BUNDLE_ENCRYPTION_KDF,
     BUNDLE_ENCRYPTION_VERSION,
+};
+pub use bundle_zip::{
+    bundle_to_zip, is_zip_bundle, parse_bundle_zip, BUNDLE_ZIP_FORMAT, BUNDLE_ZIP_VERSION,
 };
 pub use git_store::{
     write_git_friendly_store, GitStoreSummary, GIT_STORE_DIR, GIT_STORE_FORMAT,
