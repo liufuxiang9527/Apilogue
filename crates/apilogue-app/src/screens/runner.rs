@@ -434,7 +434,7 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
             base.bg(t.accent_soft)
                 .border_color(t.accent_line)
                 .child(icon(Ic::Folder, t.accent_text, 12.))
-                .child(semibold(col.name.clone(), 11.5, t.accent_text))
+                .child(raw_semibold(col.name.clone(), 11.5, t.accent_text))
                 .child(mono(
                     col.requests.len().to_string(),
                     10.,
@@ -447,7 +447,7 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
                 .cursor_pointer()
                 .hover(move |s| s.bg(t.panel_2))
                 .child(icon(Ic::Folder, t.text_faint, 12.))
-                .child(normal(col.name.clone(), 11.5, t.text_muted))
+                .child(raw_normal(col.name.clone(), 11.5, t.text_muted))
                 .child(mono(
                     col.requests.len().to_string(),
                     10.,

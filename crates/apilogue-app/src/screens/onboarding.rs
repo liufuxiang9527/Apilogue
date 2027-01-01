@@ -372,7 +372,7 @@ pub fn onboarding_modal(
     let panel = col()
         .id("onboarding-panel")
         .role(Role::Dialog)
-        .aria_label("欢迎使用 Apilogue")
+        .aria_label(crate::i18n::tr("欢迎使用 Apilogue"))
         .w(px(780.))
         .max_w(px(780.))
         .rounded(px(16.))

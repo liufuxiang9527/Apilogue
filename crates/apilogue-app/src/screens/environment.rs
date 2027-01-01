@@ -64,7 +64,7 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
                 .id("env-seg-collections")
                 .role(Role::Tab)
                 .aria_selected(false)
-                .aria_label("集合")
+                .aria_label(crate::i18n::tr("集合"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.go(View::Main(MainScreen::Workspace), cx)
                 })),
@@ -74,14 +74,14 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
                 .id("env-seg-current")
                 .role(Role::Tab)
                 .aria_selected(true)
-                .aria_label("环境"),
+                .aria_label(crate::i18n::tr("环境")),
         )
         .child(
             seg_btn(Ic::History, "历史", false)
                 .id("env-seg-history")
                 .role(Role::Tab)
                 .aria_selected(false)
-                .aria_label("历史")
+                .aria_label(crate::i18n::tr("历史"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.sidebar_tab = SidebarTab::History;
                     this.go(View::Main(MainScreen::Workspace), cx)
@@ -172,9 +172,9 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
                 .child(
                     div().flex_1().min_w(px(0.)).overflow_hidden().child(
                         if active {
-                            semibold(env.name.clone(), 12.5, t.text)
+                            raw_semibold(env.name.clone(), 12.5, t.text)
                         } else {
-                            normal(env.name.clone(), 12.5, t.text_2)
+                            raw_normal(env.name.clone(), 12.5, t.text_2)
                         }
                         .truncate(),
                     ),
@@ -297,7 +297,7 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
                 .id("global-vars-row")
                 .role(Role::Tab)
                 .aria_selected(app.viewing_global)
-                .aria_label("全局变量")
+                .aria_label(crate::i18n::tr("全局变量"))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.switch_to_globals(window, cx);
                 })),

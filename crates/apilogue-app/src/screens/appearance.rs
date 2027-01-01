@@ -1,6 +1,7 @@
 //! 07 · 外观与语言（主题设置）
 
 use crate::app::{ApilogueApp, SettingsTab};
+use crate::i18n::Language;
 use crate::icons::{icon, Ic};
 use crate::screens::settings_common::{page_head, settings_page};
 use crate::theme::{tokens, tokens_from_custom, ThemeMode, Tokens};
@@ -635,19 +636,52 @@ fn display_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
                 )),
         );
 
-    let select = |label: &'static str| -> Div {
-        row()
-            .h(px(34.))
-            .px(px(10.))
-            .gap(px(8.))
-            .rounded(px(8.))
-            .bg(t.input)
+    let mut language_chips = row().gap(px(4.));
+    for language in Language::ALL {
+        let active = !app.follow_system_language && app.language == language;
+        let base = row()
+            .id(SharedString::from(format!("language-{}", language.id())))
+            .h(px(28.))
+            .px(px(8.))
+            .gap(px(4.))
+            .rounded(px(6.))
             .border_1()
-            .border_color(t.line)
-            .child(normal(label, 12., t.text))
-            .child(div().flex_1())
-            .child(icon(Ic::ChevDown, t.text_faint, 13.))
-    };
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.set_language(language, cx)));
+        let chip = if active {
+            base.bg(t.accent_soft)
+                .border_color(t.accent_line)
+                .child(icon(Ic::Check, t.accent_text, 11.))
+                .child(normal(language.label(), 11., t.accent_text))
+        } else {
+            base.bg(t.input)
+                .border_color(t.line)
+                .hover(move |s| s.bg(t.panel_2))
+                .child(normal(language.label(), 11., t.text_muted))
+        };
+        language_chips = language_chips.child(chip);
+    }
+    let language_controls = col().gap(px(6.)).child(language_chips).child(
+        row()
+            .id("language-follow-system")
+            .h(px(26.))
+            .px(px(6.))
+            .gap(px(6.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.panel_2))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_follow_system_language(cx)))
+            .child(checkbox_box(app.follow_system_language, &t))
+            .child(normal(
+                "跟随系统语言",
+                11.,
+                if app.follow_system_language {
+                    t.accent_text
+                } else {
+                    t.text_muted
+                },
+            )),
+    );
 
     let mut mono_chips = row().flex_wrap().gap(px(4.));
     for font in crate::fonts::MonoFont::ALL {
@@ -743,8 +777,12 @@ fn display_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
                                 .min_w(px(0.))
                                 .gap(px(6.))
                                 .child(tile_label(&t, Ic::Globe, "界面语言"))
-                                .child(select("简体中文（默认）"))
-                                .child(normal("English 随安装包内置 · 详细设置见多语言", 10.5, t.text_faint)),
+                                .child(language_controls)
+                                .child(normal(
+                                    "简体中文 / English 随安装包内置 · 切换立即生效",
+                                    10.5,
+                                    t.text_faint,
+                                )),
                         ),
                 )
                 .child({

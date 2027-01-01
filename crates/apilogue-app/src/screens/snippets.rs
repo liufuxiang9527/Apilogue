@@ -248,7 +248,7 @@ pub fn snippet_modal(
     let mut panel = col()
         .id("snippets-panel")
         .role(Role::Dialog)
-        .aria_label("生成代码片段")
+        .aria_label(crate::i18n::tr("生成代码片段"))
         .w(px(920.))
         .rounded(px(14.))
         .bg(t.panel)

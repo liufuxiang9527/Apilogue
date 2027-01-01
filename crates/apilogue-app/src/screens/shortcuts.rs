@@ -282,8 +282,8 @@ fn rule_line(t: &Tokens, label: &'static str, text: &'static str) -> AnyElement 
         .child(
             div()
                 .flex_none()
-                .w(px(72.))
-                .child(semibold(label, 11., t.text_2)),
+                .w(px(124.))
+                .child(paragraph(label, 11., t.text_2)),
         )
         .child(
             div()

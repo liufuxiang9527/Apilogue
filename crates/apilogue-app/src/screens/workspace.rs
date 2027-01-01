@@ -105,7 +105,7 @@ impl Render for DragGhost {
                         t.accent_text,
                         12.,
                     ))
-                    .child(normal(self.name.clone(), 11.5, t.text)),
+                    .child(raw_normal(self.name.clone(), 11.5, t.text)),
             )
     }
 }
@@ -701,9 +701,9 @@ fn tab(
     let tab_menu_id = entry.id.clone();
 
     let label = if active {
-        semibold(entry.name.clone(), 12.5, t.text)
+        raw_semibold(entry.name.clone(), 12.5, t.text)
     } else {
-        normal(entry.name.clone(), 12.5, t.text_muted)
+        raw_normal(entry.name.clone(), 12.5, t.text_muted)
     };
     let mut main = row()
         .id(open_key)
@@ -822,7 +822,7 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
                 .id("seg-collections")
                 .role(Role::Tab)
                 .aria_selected(collections_active)
-                .aria_label("集合")
+                .aria_label(crate::i18n::tr("集合"))
                 .accessibility_id("sidebar-tab-collections")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.set_sidebar_tab(SidebarTab::Collections, cx);
@@ -833,7 +833,7 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
                 .id("seg-env")
                 .role(Role::Tab)
                 .aria_selected(false)
-                .aria_label("环境")
+                .aria_label(crate::i18n::tr("环境"))
                 .accessibility_id("sidebar-tab-environment")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.go(View::Main(MainScreen::Environment), cx)
@@ -844,7 +844,7 @@ fn sidebar(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyE
                 .id("seg-history")
                 .role(Role::Tab)
                 .aria_selected(history_active)
-                .aria_label("历史")
+                .aria_label(crate::i18n::tr("历史"))
                 .accessibility_id("sidebar-tab-history")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.set_sidebar_tab(SidebarTab::History, cx);
@@ -1454,7 +1454,7 @@ fn collection_group(
             )
             .child(
                 div().flex_1().min_w(px(0.)).overflow_hidden().child(
-                    semibold(collection.name.clone(), 12.5, t.text).truncate(),
+                    raw_semibold(collection.name.clone(), 12.5, t.text).truncate(),
                 ),
             )
             .into_any_element()
@@ -1621,7 +1621,7 @@ fn folder_node(
             )
             .child(
                 div().flex_1().min_w(px(0.)).overflow_hidden().child(
-                    semibold(folder.name.clone(), 12., t.text_2).truncate(),
+                    raw_semibold(folder.name.clone(), 12., t.text_2).truncate(),
                 ),
             )
             .into_any_element()
@@ -1905,9 +1905,9 @@ fn request_leaf(
             .child(
                 div().flex_1().min_w(px(0.)).overflow_hidden().child(
                     if active {
-                        semibold(req.name.clone(), 12.5, t.text)
+                        raw_semibold(req.name.clone(), 12.5, t.text)
                     } else {
-                        normal(req.name.clone(), 12.5, t.text_2)
+                        raw_normal(req.name.clone(), 12.5, t.text_2)
                     }
                     .truncate(),
                 ),
@@ -2314,7 +2314,7 @@ fn request_panel(
                     row()
                         .id("req-undo")
                         .role(Role::Button)
-                        .aria_label("撤销")
+                        .aria_label(crate::i18n::tr("撤销"))
                         .h(px(24.))
                         .w(px(26.))
                         .items_center()
@@ -2341,7 +2341,7 @@ fn request_panel(
                     row()
                         .id("req-redo")
                         .role(Role::Button)
-                        .aria_label("重做")
+                        .aria_label(crate::i18n::tr("重做"))
                         .h(px(24.))
                         .w(px(26.))
                         .items_center()
@@ -2368,7 +2368,7 @@ fn request_panel(
                     row()
                         .id("req-format-body")
                         .role(Role::Button)
-                        .aria_label("格式化请求体")
+                        .aria_label(crate::i18n::tr("格式化请求体"))
                         .h(px(24.))
                         .px(px(8.))
                         .gap(px(5.))
@@ -2388,7 +2388,7 @@ fn request_panel(
                     row()
                         .id("req-minify-body")
                         .role(Role::Button)
-                        .aria_label("压缩 JSON 请求体")
+                        .aria_label(crate::i18n::tr("压缩 JSON 请求体"))
                         .h(px(24.))
                         .px(px(8.))
                         .gap(px(5.))
@@ -2408,7 +2408,7 @@ fn request_panel(
                     row()
                         .id("req-preview-final")
                         .role(Role::Button)
-                        .aria_label("查看最终请求预览")
+                        .aria_label(crate::i18n::tr("查看最终请求预览"))
                         .h(px(24.))
                         .px(px(8.))
                         .gap(px(5.))
@@ -2426,7 +2426,7 @@ fn request_panel(
                     row()
                         .id("req-copy-curl")
                         .role(Role::Button)
-                        .aria_label("复制为 cURL")
+                        .aria_label(crate::i18n::tr("复制为 cURL"))
                         .h(px(24.))
                         .px(px(8.))
                         .gap(px(5.))
@@ -2452,7 +2452,7 @@ fn request_panel(
                     row()
                         .id("req-code-snippets")
                         .role(Role::Button)
-                        .aria_label("生成代码片段")
+                        .aria_label(crate::i18n::tr("生成代码片段"))
                         .h(px(24.))
                         .px(px(8.))
                         .gap(px(5.))
@@ -2470,7 +2470,7 @@ fn request_panel(
                     div()
                         .id("req-save")
                         .role(Role::Button)
-                        .aria_label("保存当前请求")
+                        .aria_label(crate::i18n::tr("保存当前请求"))
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| this.save_active_request(cx)))
                         .child(icon_btn(Ic::Save, t.text_muted, 13., 24., t.panel_2)),
@@ -5727,7 +5727,7 @@ fn drag_out_response_text(app: &ApilogueApp, t: &Tokens) -> AnyElement {
     div()
         .id("res-drag-text")
         .role(Role::Button)
-        .aria_label("拖出响应文本")
+        .aria_label(crate::i18n::tr("拖出响应文本"))
         .rounded(px(7.))
         .cursor_pointer()
         .tooltip(move |_, cx| {
@@ -5778,7 +5778,7 @@ fn response_actions(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
             div()
                 .id("res-copy")
                 .role(Role::Button)
-                .aria_label("复制响应体")
+                .aria_label(crate::i18n::tr("复制响应体"))
                 .rounded(px(7.))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| this.copy_response(cx)))
@@ -5788,7 +5788,7 @@ fn response_actions(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
             div()
                 .id("res-save")
                 .role(Role::Button)
-                .aria_label("保存响应体到文件")
+                .aria_label(crate::i18n::tr("保存响应体到文件"))
                 .rounded(px(7.))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, window, cx| this.save_response_file(window, cx)))
@@ -5799,7 +5799,7 @@ fn response_actions(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
             div()
                 .id("res-snapshot")
                 .role(Role::Button)
-                .aria_label("保存请求与响应快照")
+                .aria_label(crate::i18n::tr("保存请求与响应快照"))
                 .rounded(px(7.))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| this.save_response_snapshot(cx)))
@@ -5819,7 +5819,7 @@ fn response_actions(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
             div()
                 .id("res-snapshots")
                 .role(Role::Button)
-                .aria_label("打开快照列表")
+                .aria_label(crate::i18n::tr("打开快照列表"))
                 .rounded(px(7.))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| this.open_snapshots(cx)))
@@ -5839,7 +5839,7 @@ fn response_actions(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
             div()
                 .id("res-example-save")
                 .role(Role::Button)
-                .aria_label("保存为响应示例")
+                .aria_label(crate::i18n::tr("保存为响应示例"))
                 .rounded(px(7.))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| this.save_response_example(cx)))
@@ -5859,7 +5859,7 @@ fn response_actions(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
             div()
                 .id("res-examples-open")
                 .role(Role::Button)
-                .aria_label("打开响应示例列表")
+                .aria_label(crate::i18n::tr("打开响应示例列表"))
                 .rounded(px(7.))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, window, cx| this.open_examples(window, cx)))
@@ -5879,7 +5879,7 @@ fn response_actions(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>
             div()
                 .id("res-compare")
                 .role(Role::Button)
-                .aria_label("响应对比")
+                .aria_label(crate::i18n::tr("响应对比"))
                 .rounded(px(7.))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| this.open_compare(cx)))
@@ -6227,7 +6227,7 @@ fn tests_panel(app: &ApilogueApp, t: &Tokens) -> AnyElement {
                 };
                 let mut title = row()
                     .gap(px(6.))
-                    .child(normal(result.name.clone(), 11.5, name_color));
+                    .child(raw_normal(result.name.clone(), 11.5, name_color));
                 if !result.passed && !skipped_test {
                     if let Some(line) = result.line {
                         title = title.child(normal(format!("第 {line} 行"), 10., t.text_faint));
@@ -6554,7 +6554,7 @@ fn response_tools(
             div()
                 .id("response-view-settings")
                 .role(Role::Button)
-                .aria_label("响应视图设置")
+                .aria_label(crate::i18n::tr("响应视图设置"))
                 .rounded(px(7.))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_response_view_panel(cx)))
@@ -9826,7 +9826,7 @@ pub fn request_preview_modal(
     let panel = col()
         .id("req-preview-panel")
         .role(Role::Dialog)
-        .aria_label("最终请求预览")
+        .aria_label(crate::i18n::tr("最终请求预览"))
         .w(px(760.))
         .max_h(px(720.))
         .rounded(px(14.))
@@ -10258,12 +10258,12 @@ pub fn save_as_request_modal(
             base.bg(t.accent_soft)
                 .border_color(t.accent_line)
                 .child(icon(Ic::Check, t.accent_text, 11.))
-                .child(semibold(collection.name.clone(), 11., t.text))
+                .child(raw_semibold(collection.name.clone(), 11., t.text))
         } else {
             base.bg(t.input)
                 .border_color(t.line)
                 .hover(move |s| s.bg(t.panel_2))
-                .child(normal(collection.name.clone(), 11., t.text_muted))
+                .child(raw_normal(collection.name.clone(), 11., t.text_muted))
         };
         chips = chips.child(chip);
     }
@@ -12031,9 +12031,9 @@ pub fn env_menu_overlay(
                     .overflow_hidden()
                     .child(
                         if active {
-                            semibold(env.name.clone(), 12., t.accent_text)
+                            raw_semibold(env.name.clone(), 12., t.accent_text)
                         } else {
-                            normal(env.name.clone(), 12., t.text_2)
+                            raw_normal(env.name.clone(), 12., t.text_2)
                         }
                         .truncate(),
                     ),
@@ -12660,9 +12660,9 @@ pub fn tab_menu_overlay(
             .child(
                 div().flex_1().min_w(px(0.)).overflow_hidden().child(
                     if active {
-                        semibold(req.name.clone(), 12., t.text)
+                        raw_semibold(req.name.clone(), 12., t.text)
                     } else {
-                        normal(req.name.clone(), 12., t.text_2)
+                        raw_normal(req.name.clone(), 12., t.text_2)
                     }
                     .truncate(),
                 ),
@@ -12979,7 +12979,7 @@ pub fn trash_modal(
                                             .min_w(px(0.))
                                             .overflow_hidden()
                                             .child(
-                                                semibold(entry.name.clone(), 12., t.text)
+                                                raw_semibold(entry.name.clone(), 12., t.text)
                                                     .truncate(),
                                             ),
                                     )
@@ -13377,7 +13377,7 @@ pub fn snapshots_modal(
                 .flex_1()
                 .min_w(px(0.))
                 .gap(px(2.))
-                .child(semibold(snap.name.clone(), 11.5, t.text).truncate())
+                .child(raw_semibold(snap.name.clone(), 11.5, t.text).truncate())
                 .child(
                     div().min_w(px(0.)).overflow_hidden().child(
                         normal(
@@ -13543,7 +13543,7 @@ pub fn snapshots_modal(
                     row()
                         .gap(px(8.))
                         .items_center()
-                        .child(bold(snap.name.clone(), 13., t.text))
+                        .child(raw_bold(snap.name.clone(), 13., t.text))
                         .child(method_tag(&t, method, 16., 32., 8.))
                         .child(div().flex_1())
                         .child(normal(snap.saved_at.clone(), 10.5, t.text_faint)),

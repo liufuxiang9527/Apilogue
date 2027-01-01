@@ -2,6 +2,7 @@
 
 use crate::diag_log::{self, log_diag, DiagEntry, DiagLevel};
 use crate::fonts::MonoFont;
+use crate::i18n::Language;
 use crate::icons::{icon, Ic};
 use crate::launch::LaunchRequest;
 use crate::screens;
@@ -4176,6 +4177,9 @@ pub struct ApilogueApp {
     sse_last_history_persist_ms: u128,
     /// UX-15: minimize to system tray when enabled (local only).
     pub tray_enabled: bool,
+    /// M17: UI language and optional follow-system-language preference.
+    pub language: Language,
+    pub follow_system_language: bool,
     /// SEC-01: optional master password protection and app lock state.
     pub security: SecuritySettingsData,
     pub app_locked: bool,
@@ -4572,6 +4576,13 @@ impl ApilogueApp {
         };
         let security = saved.security.clone();
         let app_locked = security.master_password_enabled;
+        let follow_system_language = saved.follow_system_language;
+        let language = if follow_system_language {
+            crate::i18n::detect_system_language()
+        } else {
+            Language::from_id(&saved.language)
+        };
+        crate::i18n::set_language(language);
         // UPD-13: reconcile a pending update marker from a previous launch and
         // load the latest executable backup record (if any).
         let update_recovery = apilogue_update::reconcile_pending_update(&data_dir, APP_VERSION);
@@ -4834,35 +4845,35 @@ impl ApilogueApp {
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_url)
-                .placeholder("输入请求 URL，例如 https://api.example.com/v1/users")
+                .placeholder(crate::i18n::tr("输入请求 URL，例如 https://api.example.com/v1/users"))
         });
         let headers_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(7)
                 .default_value(saved_headers)
-                .placeholder("每行一个 Header，例如：Accept: application/json")
+                .placeholder(crate::i18n::tr("每行一个 Header，例如：Accept: application/json"))
         });
         let body_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(9)
                 .default_value(saved_body)
-                .placeholder("请求体，例如 JSON")
+                .placeholder(crate::i18n::tr("请求体，例如 JSON"))
         });
         // PRO-07 / PRO-11 GraphQL editors.
         let graphql_query_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(11)
                 .default_value(saved_graphql_query)
-                .placeholder("GraphQL Query，例如 query { users { id name } }")
+                .placeholder(crate::i18n::tr("GraphQL Query，例如 query { users { id name } }"))
         });
         let graphql_variables_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(7)
                 .default_value(saved_graphql_variables)
-                .placeholder("GraphQL Variables（JSON 对象），例如 { \"id\": \"1\" }")
+                .placeholder(crate::i18n::tr("GraphQL Variables（JSON 对象），例如 { \"id\": \"1\" }"))
         });
         let graphql_schema_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索类型 / 字段…")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("搜索类型 / 字段…"))
         });
         let graphql_sdl_url_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("https://api.example.com/schema.graphql")
@@ -4880,7 +4891,7 @@ impl ApilogueApp {
         let binary_path_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_binary_path)
-                .placeholder("文件路径，例如 C:\\data\\upload.bin")
+                .placeholder(crate::i18n::tr("文件路径，例如 C:\\data\\upload.bin"))
         });
         let binary_comp = binary_path_input.clone();
         let binary_sub = cx.subscribe_in(
@@ -4908,7 +4919,7 @@ impl ApilogueApp {
             TextareaState::new(window, cx)
                 .rows(6)
                 .default_value(saved_pre_script)
-                .placeholder("Pre-request Script（JavaScript，支持 {{变量}}）")
+                .placeholder(crate::i18n::tr("Pre-request Script（JavaScript，支持 {{变量}}）"))
         });
         let test_script_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -4920,70 +4931,70 @@ impl ApilogueApp {
             TextareaState::new(window, cx)
                 .rows(8)
                 .default_value(saved_description)
-                .placeholder("请求说明（Markdown）：用途、参数说明、示例等…")
+                .placeholder(crate::i18n::tr("请求说明（Markdown）：用途、参数说明、示例等…"))
         });
         let collection_pre_script_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(8)
-                .placeholder("集合级 Pre-request Script（先于请求级脚本执行）")
+                .placeholder(crate::i18n::tr("集合级 Pre-request Script（先于请求级脚本执行）"))
         });
         let collection_test_script_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(8)
-                .placeholder("集合级 Tests Script（先于请求级 Tests 执行）")
+                .placeholder(crate::i18n::tr("集合级 Tests Script（先于请求级 Tests 执行）"))
         });
         let collection_description_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(10)
-                .placeholder("集合说明（Markdown）：接口分组说明、鉴权方式、注意事项…")
+                .placeholder(crate::i18n::tr("集合说明（Markdown）：接口分组说明、鉴权方式、注意事项…"))
         });
         let collection_auth_token_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("集合 Bearer Token，支持 {{变量}}")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("集合 Bearer Token，支持 {{变量}}"))
         });
         let collection_auth_user_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("用户名，支持 {{变量}}")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("用户名，支持 {{变量}}"))
         });
         let collection_auth_pass_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("密码，支持 {{变量}}")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("密码，支持 {{变量}}"))
         });
         let collection_auth_key_name_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("例如 X-API-Key")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("例如 X-API-Key"))
         });
         let collection_auth_key_value_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Key 值，支持 {{变量}}")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("Key 值，支持 {{变量}}"))
         });
         let collection_oauth_token_url_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Token 端点 URL，例如 https://auth.example.com/oauth/token")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("Token 端点 URL，例如 https://auth.example.com/oauth/token"))
         });
         let collection_oauth_client_id_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Client ID"));
         let collection_oauth_client_secret_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Client Secret（可选）"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("Client Secret（可选）")));
         let collection_oauth_scope_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Scope（可选，空格分隔）"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("Scope（可选，空格分隔）")));
         let collection_oauth_authorization_url_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("授权端点 URL（授权码流程），例如 https://auth.example.com/oauth/authorize")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("授权端点 URL（授权码流程），例如 https://auth.example.com/oauth/authorize"))
         });
         let collection_oauth_device_authorization_url_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("设备授权端点 URL（设备码流程），例如 https://auth.example.com/oauth/device")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("设备授权端点 URL（设备码流程），例如 https://auth.example.com/oauth/device"))
         });
         let collection_oauth_redirect_port_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("回调端口，例如 53682（留空 = 默认 53682）")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("回调端口，例如 53682（留空 = 默认 53682）"))
         });
         let collection_auth_aws_access_key_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("AWS Access Key ID，例如 AKIA…")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("AWS Access Key ID，例如 AKIA…"))
         });
         let collection_auth_aws_secret_key_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("AWS Secret Access Key，支持 {{变量}}")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("AWS Secret Access Key，支持 {{变量}}"))
         });
         let collection_auth_aws_session_token_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Session Token（可选，临时凭据）")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("Session Token（可选，临时凭据）"))
         });
         let collection_auth_aws_region_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Region，例如 us-east-1")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("Region，例如 us-east-1"))
         });
         let collection_auth_aws_service_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Service，例如 execute-api / s3 / ec2")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("Service，例如 execute-api / s3 / ec2"))
         });
         let collection_auth_oauth1_consumer_key_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("OAuth 1.0a Consumer Key")
@@ -4998,22 +5009,22 @@ impl ApilogueApp {
             InputState::new(window, cx).placeholder("OAuth 1.0a Token Secret")
         });
         let collection_auth_oauth1_realm_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Realm（可选）")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("Realm（可选）"))
         });
         let collection_auth_jwt_prefix_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Header 前缀，默认 Bearer")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("Header 前缀，默认 Bearer"))
         });
         let collection_auth_hawk_id_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Hawk Auth ID，例如 dh37fgj492je")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("Hawk Auth ID，例如 dh37fgj492je"))
         });
         let collection_auth_hawk_key_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Hawk Auth Key，支持 {{变量}}")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("Hawk Auth Key，支持 {{变量}}"))
         });
         let collection_auth_hawk_algorithm_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("算法：sha256（默认）或 sha1")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("算法：sha256（默认）或 sha1"))
         });
         let collection_auth_hawk_ext_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("ext 扩展数据（可选）")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("ext 扩展数据（可选）"))
         });
         let mut collection_field_subs = Vec::new();
         collection_field_subs.push(cx.subscribe_in(
@@ -5114,7 +5125,7 @@ impl ApilogueApp {
         ));
         let import_path_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Postman Collection JSON 或 OpenAPI / Swagger 文件路径（.yaml / .json）")
+                .placeholder(crate::i18n::tr("Postman Collection JSON 或 OpenAPI / Swagger 文件路径（.yaml / .json）"))
         });
         let import_sub = cx.subscribe_in(
             &import_path_input,
@@ -5176,7 +5187,7 @@ impl ApilogueApp {
         let runner_delay_random_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_runner_delay_random.to_string())
-                .placeholder("0 = 固定")
+                .placeholder(crate::i18n::tr("0 = 固定"))
         });
         let runner_delay_random_sub = cx.subscribe_in(
             &runner_delay_random_input,
@@ -5190,7 +5201,7 @@ impl ApilogueApp {
         let runner_max_failures_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_runner_max_failures.to_string())
-                .placeholder("0 = 不限")
+                .placeholder(crate::i18n::tr("0 = 不限"))
         });
         let runner_max_failures_sub = cx.subscribe_in(
             &runner_max_failures_input,
@@ -5204,7 +5215,7 @@ impl ApilogueApp {
         let runner_max_duration_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_runner_max_duration.to_string())
-                .placeholder("0 = 不限")
+                .placeholder(crate::i18n::tr("0 = 不限"))
         });
         let runner_max_duration_sub = cx.subscribe_in(
             &runner_max_duration_input,
@@ -5246,7 +5257,7 @@ impl ApilogueApp {
         let runner_webhook_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_runner.webhook_url.clone())
-                .placeholder("可选：http(s)://… 运行结束后 POST JSON 汇总")
+                .placeholder(crate::i18n::tr("可选：http(s)://… 运行结束后 POST JSON 汇总"))
         });
         let runner_webhook_sub = cx.subscribe_in(
             &runner_webhook_input,
@@ -5260,7 +5271,7 @@ impl ApilogueApp {
         let runner_data_path_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_runner.data_path.clone())
-                .placeholder("可选：CSV / JSON 数据文件路径（每行一次迭代，pm.iterationData 读取）")
+                .placeholder(crate::i18n::tr("可选：CSV / JSON 数据文件路径（每行一次迭代，pm.iterationData 读取）"))
         });
         let runner_data_sub = cx.subscribe_in(
             &runner_data_path_input,
@@ -5276,7 +5287,7 @@ impl ApilogueApp {
             },
         );
         let history_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索历史（方法 / URL / 状态）")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("搜索历史（方法 / URL / 状态）"))
         });
         let history_search_sub = cx.subscribe_in(
             &history_search_input,
@@ -5287,7 +5298,7 @@ impl ApilogueApp {
             },
         );
         let response_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索响应…")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("搜索响应…"))
         });
         let response_search_sub = cx.subscribe_in(
             &response_search_input,
@@ -5304,7 +5315,7 @@ impl ApilogueApp {
             },
         );
         let example_name_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("响应示例名称")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("响应示例名称"))
         });
         let example_name_sub = cx.subscribe_in(
             &example_name_input,
@@ -5319,7 +5330,7 @@ impl ApilogueApp {
         );
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("搜索请求、文件夹、URL、环境变量或命令…")
+                .placeholder(crate::i18n::tr("搜索请求、文件夹、URL、环境变量或命令…"))
         });
         let search_sub = cx.subscribe_in(
             &search_input,
@@ -5338,7 +5349,7 @@ impl ApilogueApp {
         );
         let find_query_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("查找内容（名称 / URL / Headers / Body / 脚本 / 变量）")
+                .placeholder(crate::i18n::tr("查找内容（名称 / URL / Headers / Body / 脚本 / 变量）"))
         });
         let find_query_sub = cx.subscribe_in(
             &find_query_input,
@@ -5355,7 +5366,7 @@ impl ApilogueApp {
             },
         );
         let find_replace_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("替换为（留空则删除匹配内容）")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("替换为（留空则删除匹配内容）"))
         });
         let find_replace_sub = cx.subscribe_in(
             &find_replace_input,
@@ -5372,7 +5383,7 @@ impl ApilogueApp {
             },
         );
         let workspace_name_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("工作区名称（新建或重命名）")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("工作区名称（新建或重命名）"))
         });
         let workspace_name_sub = cx.subscribe_in(
             &workspace_name_input,
@@ -5389,7 +5400,7 @@ impl ApilogueApp {
             },
         );
         let monitor_name_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("监控名称（留空自动命名）")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("监控名称（留空自动命名）"))
         });
         let monitor_iterations_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -5445,22 +5456,22 @@ impl ApilogueApp {
         );
         let master_lock_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("输入主密码解锁")
+                .placeholder(crate::i18n::tr("输入主密码解锁"))
                 .masked(true)
         });
         let master_current_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("当前主密码")
+                .placeholder(crate::i18n::tr("当前主密码"))
                 .masked(true)
         });
         let master_new_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("新主密码（至少 8 个字符）")
+                .placeholder(crate::i18n::tr("新主密码（至少 8 个字符）"))
                 .masked(true)
         });
         let master_confirm_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("确认新主密码")
+                .placeholder(crate::i18n::tr("确认新主密码"))
                 .masked(true)
         });
         let master_lock_sub = cx.subscribe_in(
@@ -5680,32 +5691,32 @@ impl ApilogueApp {
         let auth_token_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_auth.token.clone())
-                .placeholder("Bearer Token，支持 {{变量}}")
+                .placeholder(crate::i18n::tr("Bearer Token，支持 {{变量}}"))
         });
         let auth_user_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_auth.username.clone())
-                .placeholder("用户名，支持 {{变量}}")
+                .placeholder(crate::i18n::tr("用户名，支持 {{变量}}"))
         });
         let auth_pass_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_auth.password.clone())
-                .placeholder("密码，支持 {{变量}}")
+                .placeholder(crate::i18n::tr("密码，支持 {{变量}}"))
         });
         let auth_key_name_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_auth.api_key_name.clone())
-                .placeholder("例如 X-API-Key")
+                .placeholder(crate::i18n::tr("例如 X-API-Key"))
         });
         let auth_key_value_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_auth.api_key_value.clone())
-                .placeholder("Key 值，支持 {{变量}}")
+                .placeholder(crate::i18n::tr("Key 值，支持 {{变量}}"))
         });
         let oauth_token_url_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_auth.oauth_token_url.clone())
-                .placeholder("Token 端点 URL，例如 https://auth.example.com/oauth/token")
+                .placeholder(crate::i18n::tr("Token 端点 URL，例如 https://auth.example.com/oauth/token"))
         });
         let oauth_client_id_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -5715,22 +5726,22 @@ impl ApilogueApp {
         let oauth_client_secret_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_auth.oauth_client_secret.clone())
-                .placeholder("Client Secret（可选）")
+                .placeholder(crate::i18n::tr("Client Secret（可选）"))
         });
         let oauth_scope_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_auth.oauth_scope.clone())
-                .placeholder("Scope（可选，空格分隔）")
+                .placeholder(crate::i18n::tr("Scope（可选，空格分隔）"))
         });
         let oauth_authorization_url_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_auth.oauth_authorization_url.clone())
-                .placeholder("授权端点 URL（授权码流程），例如 https://auth.example.com/oauth/authorize")
+                .placeholder(crate::i18n::tr("授权端点 URL（授权码流程），例如 https://auth.example.com/oauth/authorize"))
         });
         let oauth_device_authorization_url_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_auth.oauth_device_authorization_url.clone())
-                .placeholder("设备授权端点 URL（设备码流程），例如 https://auth.example.com/oauth/device")
+                .placeholder(crate::i18n::tr("设备授权端点 URL（设备码流程），例如 https://auth.example.com/oauth/device"))
         });
         let oauth_redirect_port_input = cx.new(|cx| {
             let port = saved_auth.oauth_redirect_port;
@@ -5740,32 +5751,32 @@ impl ApilogueApp {
                 } else {
                     port.to_string()
                 })
-                .placeholder("回调端口，例如 53682（留空 = 默认 53682）")
+                .placeholder(crate::i18n::tr("回调端口，例如 53682（留空 = 默认 53682）"))
         });
         let auth_aws_access_key_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_auth.aws_access_key_id.clone())
-                .placeholder("AWS Access Key ID，例如 AKIA…")
+                .placeholder(crate::i18n::tr("AWS Access Key ID，例如 AKIA…"))
         });
         let auth_aws_secret_key_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_auth.aws_secret_access_key.clone())
-                .placeholder("AWS Secret Access Key，支持 {{变量}}")
+                .placeholder(crate::i18n::tr("AWS Secret Access Key，支持 {{变量}}"))
         });
         let auth_aws_session_token_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_auth.aws_session_token.clone())
-                .placeholder("Session Token（可选，临时凭据）")
+                .placeholder(crate::i18n::tr("Session Token（可选，临时凭据）"))
         });
         let auth_aws_region_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_auth.aws_region.clone())
-                .placeholder("Region，例如 us-east-1")
+                .placeholder(crate::i18n::tr("Region，例如 us-east-1"))
         });
         let auth_aws_service_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_auth.aws_service.clone())
-                .placeholder("Service，例如 execute-api / s3 / ec2")
+                .placeholder(crate::i18n::tr("Service，例如 execute-api / s3 / ec2"))
         });
         let auth_oauth1_consumer_key_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -5790,36 +5801,36 @@ impl ApilogueApp {
         let auth_oauth1_realm_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_auth.oauth1_realm.clone())
-                .placeholder("Realm（可选）")
+                .placeholder(crate::i18n::tr("Realm（可选）"))
         });
         let auth_jwt_prefix_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_auth.jwt_prefix.clone())
-                .placeholder("Header 前缀，默认 Bearer")
+                .placeholder(crate::i18n::tr("Header 前缀，默认 Bearer"))
         });
         let auth_hawk_id_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_auth.hawk_id.clone())
-                .placeholder("Hawk Auth ID，例如 dh37fgj492je")
+                .placeholder(crate::i18n::tr("Hawk Auth ID，例如 dh37fgj492je"))
         });
         let auth_hawk_key_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_auth.hawk_key.clone())
-                .placeholder("Hawk Auth Key，支持 {{变量}}")
+                .placeholder(crate::i18n::tr("Hawk Auth Key，支持 {{变量}}"))
         });
         let auth_hawk_algorithm_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_auth.hawk_algorithm.clone())
-                .placeholder("算法：sha256（默认）或 sha1")
+                .placeholder(crate::i18n::tr("算法：sha256（默认）或 sha1"))
         });
         let auth_hawk_ext_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_auth.hawk_ext.clone())
-                .placeholder("ext 扩展数据（可选）")
+                .placeholder(crate::i18n::tr("ext 扩展数据（可选）"))
         });
         let oauth_flow_code_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("粘贴完整回调 URL（含 code 与 state）或授权码")
+                .placeholder(crate::i18n::tr("粘贴完整回调 URL（含 code 与 state）或授权码"))
         });
         let timeout_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -5829,12 +5840,12 @@ impl ApilogueApp {
         let max_redirects_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_max_redirects.to_string())
-                .placeholder("1–50，默认 10")
+                .placeholder(crate::i18n::tr("1–50，默认 10"))
         });
         let proxy_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_proxy.clone())
-                .placeholder("HTTP 代理，例如 http://127.0.0.1:7890（留空使用系统代理）")
+                .placeholder(crate::i18n::tr("HTTP 代理，例如 http://127.0.0.1:7890（留空使用系统代理）"))
         });
         let script_timeout_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -5867,22 +5878,22 @@ impl ApilogueApp {
         let webdav_user_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_webdav.username.clone())
-                .placeholder("用户名 / 邮箱")
+                .placeholder(crate::i18n::tr("用户名 / 邮箱"))
         });
         let webdav_pass_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_webdav.password.clone())
-                .placeholder("密码 / 应用专用密码")
+                .placeholder(crate::i18n::tr("密码 / 应用专用密码"))
         });
         let webdav_e2e_password_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_webdav.e2e_password.clone())
-                .placeholder("端到端加密同步口令（多设备需一致）")
+                .placeholder(crate::i18n::tr("端到端加密同步口令（多设备需一致）"))
         });
         let webdav_ca_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_webdav.ca_cert_path.clone())
-                .placeholder("可选：PEM 格式自签 CA 证书路径")
+                .placeholder(crate::i18n::tr("可选：PEM 格式自签 CA 证书路径"))
         });
         let webdav_auto_sync_interval_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -5892,7 +5903,7 @@ impl ApilogueApp {
                         .clamp(1, 1440)
                         .to_string(),
                 )
-                .placeholder("定时同步间隔（分钟，1–1440）")
+                .placeholder(crate::i18n::tr("定时同步间隔（分钟，1–1440）"))
         });
 
         // SEC-02 / SEC-03 global proxy + TLS inputs.
@@ -5901,128 +5912,128 @@ impl ApilogueApp {
         let network_proxy_host_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_network.proxy_host.clone())
-                .placeholder("代理主机，例如 127.0.0.1（不含 http://）")
+                .placeholder(crate::i18n::tr("代理主机，例如 127.0.0.1（不含 http://）"))
         });
         let network_proxy_port_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_network.proxy_port.clone())
-                .placeholder("端口，例如 7890")
+                .placeholder(crate::i18n::tr("端口，例如 7890"))
         });
         let network_proxy_user_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_network.proxy_username.clone())
-                .placeholder("代理认证用户名（可选）")
+                .placeholder(crate::i18n::tr("代理认证用户名（可选）"))
         });
         let network_proxy_pass_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_network.proxy_password.clone())
-                .placeholder("代理认证密码（可选，保存时加密）")
+                .placeholder(crate::i18n::tr("代理认证密码（可选，保存时加密）"))
         });
         let network_proxy_bypass_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_network.proxy_bypass.clone())
-                .placeholder("绕过列表：localhost, .internal, 127.0.0.1")
+                .placeholder(crate::i18n::tr("绕过列表：localhost, .internal, 127.0.0.1"))
         });
         let network_pac_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_network.pac_url.clone())
-                .placeholder("PAC 脚本 URL 或本地 .pac 文件（留空使用系统 PAC / 环境代理）")
+                .placeholder(crate::i18n::tr("PAC 脚本 URL 或本地 .pac 文件（留空使用系统 PAC / 环境代理）"))
         });
         let network_verify_tls = saved_network.verify_tls;
         let network_allow_dangerous_protocols = saved_network.allow_dangerous_protocols;
         let network_ca_cert_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_network.ca_cert_path.clone())
-                .placeholder("自定义 CA 证书（PEM，可包含多个 CERTIFICATE 块）")
+                .placeholder(crate::i18n::tr("自定义 CA 证书（PEM，可包含多个 CERTIFICATE 块）"))
         });
         let network_client_cert_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_network.client_cert_path.clone())
-                .placeholder("客户端证书：PKCS#12（.p12/.pfx）或 PEM（证书 + PKCS#8 私钥）")
+                .placeholder(crate::i18n::tr("客户端证书：PKCS#12（.p12/.pfx）或 PEM（证书 + PKCS#8 私钥）"))
         });
         let network_client_cert_pass_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_network.client_cert_password.clone())
-                .placeholder("客户端证书密码（PKCS#12 可选，保存时加密）")
+                .placeholder(crate::i18n::tr("客户端证书密码（PKCS#12 可选，保存时加密）"))
         });
         // M16 online update inputs.
         let saved_update = saved.update.normalized();
         let update_interval_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_update.interval_minutes.to_string())
-                .placeholder("自动检查间隔（分钟，30–10080）")
+                .placeholder(crate::i18n::tr("自动检查间隔（分钟，30–10080）"))
         });
         let update_manifest_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_update.manifest_url.clone())
-                .placeholder("自定义 latest.json 地址（留空使用当前通道默认 GitHub Releases）")
+                .placeholder(crate::i18n::tr("自定义 latest.json 地址（留空使用当前通道默认 GitHub Releases）"))
         });
         let update_mirror_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_update.mirror_url.clone())
-                .placeholder("下载镜像源前缀（例如 https://mirror.example/apilogue）")
+                .placeholder(crate::i18n::tr("下载镜像源前缀（例如 https://mirror.example/apilogue）"))
         });
         // PRO-04 / PRO-09 WebSocket debugger inputs.
         let saved_ws = saved.websocket.normalized();
         let ws_url_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_ws.url.clone())
-                .placeholder("WebSocket 地址，例如 ws://127.0.0.1:9001/echo 或 wss://…")
+                .placeholder(crate::i18n::tr("WebSocket 地址，例如 ws://127.0.0.1:9001/echo 或 wss://…"))
         });
         let ws_headers_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(4)
                 .default_value(saved_ws.headers_text.clone())
-                .placeholder("每行一个 Header，例如：Authorization: Bearer {{token}}")
+                .placeholder(crate::i18n::tr("每行一个 Header，例如：Authorization: Bearer {{token}}"))
         });
         let ws_subprotocol_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_ws.subprotocol.clone())
-                .placeholder("子协议（逗号分隔），例如 chat, json")
+                .placeholder(crate::i18n::tr("子协议（逗号分隔），例如 chat, json"))
         });
         let ws_ping_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_ws.ping_interval_ms.to_string())
-                .placeholder("Ping 间隔 ms（0 = 关闭，默认 30000）")
+                .placeholder(crate::i18n::tr("Ping 间隔 ms（0 = 关闭，默认 30000）"))
         });
         let ws_max_message_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_ws.max_message_bytes.to_string())
-                .placeholder("单条消息上限字节（1024–16777216）")
+                .placeholder(crate::i18n::tr("单条消息上限字节（1024–16777216）"))
         });
         let ws_message_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(4)
-                .placeholder("输入要发送的消息；二进制模式请输入十六进制字节，例如 48 65 6c 6c 6f")
+                .placeholder(crate::i18n::tr("输入要发送的消息；二进制模式请输入十六进制字节，例如 48 65 6c 6c 6f"))
         });
         let ws_filter_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("筛选消息（方向 / 类型 / 内容）")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("筛选消息（方向 / 类型 / 内容）"))
         });
         // PRO-05 / PRO-12 SSE debugger inputs.
         let saved_sse = saved.sse.normalized();
         let sse_url_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_sse.url.clone())
-                .placeholder("SSE 地址，例如 http://127.0.0.1:9002/events 或 https://…")
+                .placeholder(crate::i18n::tr("SSE 地址，例如 http://127.0.0.1:9002/events 或 https://…"))
         });
         let sse_headers_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(4)
                 .default_value(saved_sse.headers_text.clone())
-                .placeholder("每行一个 Header，例如：Authorization: Bearer {{token}}")
+                .placeholder(crate::i18n::tr("每行一个 Header，例如：Authorization: Bearer {{token}}"))
         });
         let sse_retry_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_sse.retry_ms.to_string())
-                .placeholder("重连间隔 ms（0 = 使用服务器 retry / 默认 3000）")
+                .placeholder(crate::i18n::tr("重连间隔 ms（0 = 使用服务器 retry / 默认 3000）"))
         });
         let sse_max_event_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_sse.max_event_bytes.to_string())
-                .placeholder("单条事件上限字节（1024–16777216）")
+                .placeholder(crate::i18n::tr("单条事件上限字节（1024–16777216）"))
         });
         let sse_filter_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("筛选事件（类型 / id / 内容）")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("筛选事件（类型 / id / 内容）"))
         });
 
         // MOCK-02/03/07/08 local Mock Server inputs.
@@ -6036,35 +6047,35 @@ impl ApilogueApp {
         let mock_delay_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_mock.default_delay_ms.to_string())
-                .placeholder("默认延迟毫秒，例如 0")
+                .placeholder(crate::i18n::tr("默认延迟毫秒，例如 0"))
         });
         let mock_identity_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_mock.identity_path.clone())
-                .placeholder("PKCS#12 服务器证书（启用 HTTPS 时必填）")
+                .placeholder(crate::i18n::tr("PKCS#12 服务器证书（启用 HTTPS 时必填）"))
         });
         let mock_identity_pass_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_mock.identity_password.clone())
-                .placeholder("PKCS#12 密码（可选，保存时加密）")
+                .placeholder(crate::i18n::tr("PKCS#12 密码（可选，保存时加密）"))
         });
         let mock_rule_name_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("规则名称（留空使用请求名称）")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("规则名称（留空使用请求名称）"))
         });
         let mock_rule_method_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("方法覆盖（留空使用请求方法）")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("方法覆盖（留空使用请求方法）"))
         });
         let mock_rule_path_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("路径覆盖，例如 /v1/users/:id（留空自动从请求 URL 推导）")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("路径覆盖，例如 /v1/users/:id（留空自动从请求 URL 推导）"))
         });
         let mock_rule_example_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("示例名（留空使用最新示例；也可填完整或部分名称）")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("示例名（留空使用最新示例；也可填完整或部分名称）"))
         });
         let mock_rule_status_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("状态码覆盖（留空/0 使用示例状态码）")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("状态码覆盖（留空/0 使用示例状态码）"))
         });
         let mock_rule_delay_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("延迟毫秒（0 使用全局默认延迟）")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("延迟毫秒（0 使用全局默认延迟）"))
         });
         // DATA-12 storage cleanup policy inputs.
         let saved_cleanup = saved.cleanup.normalized();
@@ -6087,12 +6098,12 @@ impl ApilogueApp {
         let cleanup_history_days_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_cleanup.history_retention_days.to_string())
-                .placeholder("0 = 不限")
+                .placeholder(crate::i18n::tr("0 = 不限"))
         });
         let cleanup_snapshot_days_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_cleanup.snapshot_retention_days.to_string())
-                .placeholder("0 = 不限")
+                .placeholder(crate::i18n::tr("0 = 不限"))
         });
         let cleanup_runner_log_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -6348,7 +6359,7 @@ impl ApilogueApp {
             },
         ));
         let tree_filter_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("筛选集合 / 请求 / 方法 / URL…")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("筛选集合 / 请求 / 方法 / URL…"))
         });
         let tree_filter_sub = cx.subscribe_in(
             &tree_filter_input,
@@ -6360,7 +6371,7 @@ impl ApilogueApp {
             },
         );
         let scope_probe_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入变量名查看最终命中…")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("输入变量名查看最终命中…"))
         });
         let scope_probe_sub = cx.subscribe_in(
             &scope_probe_input,
@@ -6373,17 +6384,17 @@ impl ApilogueApp {
         );
         form_subs.push(scope_probe_sub);
         let cookie_filter_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("按名称 / 域名 / 路径筛选 Cookie")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("按名称 / 域名 / 路径筛选 Cookie"))
         });
         let cookie_name_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("名称，如 sid")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("名称，如 sid"))
         });
         let cookie_value_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Cookie 值"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("Cookie 值")));
         let cookie_domain_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("域名，如 .example.com")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("域名，如 .example.com"))
         });
-        let cookie_path_input = cx.new(|cx| InputState::new(window, cx).placeholder("路径 /"));
+        let cookie_path_input = cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("路径 /")));
         let mut cookie_subs = Vec::new();
         cookie_subs.push(cx.subscribe_in(
             &cookie_filter_input,
@@ -6412,7 +6423,7 @@ impl ApilogueApp {
                 },
             ));
         }
-        let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("名称"));
+        let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("名称")));
         let rename_sub = cx.subscribe_in(
             &rename_input,
             window,
@@ -6426,7 +6437,7 @@ impl ApilogueApp {
         let curl_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(10)
-                .placeholder("粘贴 cURL 命令、HTTP 报文或完整 URL，例如：\ncurl -X POST 'https://api.example.com/v1/users' \\\n  -H 'Content-Type: application/json' \\\n  --data-raw '{\"name\":\"林知夏\"}'\n\nPOST /v1/users HTTP/1.1\nHost: api.example.com\nContent-Type: application/json\n\n{\"name\":\"林知夏\"}")
+                .placeholder(crate::i18n::tr("粘贴 cURL 命令、HTTP 报文或完整 URL，例如：\ncurl -X POST 'https://api.example.com/v1/users' \\\n  -H 'Content-Type: application/json' \\\n  --data-raw '{\"name\":\"林知夏\"}'\n\nPOST /v1/users HTTP/1.1\nHost: api.example.com\nContent-Type: application/json\n\n{\"name\":\"林知夏\"}"))
         });
         let curl_sub = cx.subscribe_in(
             &curl_input,
@@ -6441,7 +6452,7 @@ impl ApilogueApp {
         );
         form_subs.push(curl_sub);
         let save_as_name_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("另存为请求名称")
+            InputState::new(window, cx).placeholder(crate::i18n::tr("另存为请求名称"))
         });
         let save_as_sub = cx.subscribe_in(
             &save_as_name_input,
@@ -6458,7 +6469,7 @@ impl ApilogueApp {
         let env_batch_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(14)
-                .placeholder("每行一个变量：KEY=VALUE\n以 # 开头的行会被忽略")
+                .placeholder(crate::i18n::tr("每行一个变量：KEY=VALUE\n以 # 开头的行会被忽略"))
         });
         let env_batch_sub = cx.subscribe_in(
             &env_batch_input,
@@ -6474,7 +6485,7 @@ impl ApilogueApp {
         let bundle_export_password_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder("可选：输入密码加密导出（AES-256-GCM）")
+                .placeholder(crate::i18n::tr("可选：输入密码加密导出（AES-256-GCM）"))
         });
         let bundle_export_password_sub = cx.subscribe_in(
             &bundle_export_password_input,
@@ -6488,7 +6499,7 @@ impl ApilogueApp {
         let bundle_import_password_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder("输入加密数据包密码")
+                .placeholder(crate::i18n::tr("输入加密数据包密码"))
         });
         let bundle_import_password_sub = cx.subscribe_in(
             &bundle_import_password_input,
@@ -6958,6 +6969,8 @@ impl ApilogueApp {
             sse_history_dirty: false,
             sse_last_history_persist_ms: 0,
             tray_enabled: saved.tray_enabled,
+            language,
+            follow_system_language,
             security,
             app_locked,
             show_master_password_modal: false,
@@ -21032,7 +21045,7 @@ impl ApilogueApp {
             let value = cx.new(|cx| {
                 InputState::new(window, cx)
                     .default_value(initial)
-                    .placeholder("变量值，支持 {{变量}}")
+                    .placeholder(crate::i18n::tr("变量值，支持 {{变量}}"))
             });
             let target = CompletionTarget::PathVar(self.path_rows.len());
             self.subscribe_path_input(&value, target, window, cx);
@@ -21197,7 +21210,7 @@ impl ApilogueApp {
             let key = cx.new(|cx| {
                 InputState::new(window, cx)
                     .default_value(field.key.clone())
-                    .placeholder("字段名")
+                    .placeholder(crate::i18n::tr("字段名"))
             });
             let value_placeholder = if field.is_file {
                 "文件路径，例如 C:\\data\\a.png"
@@ -22332,12 +22345,12 @@ impl ApilogueApp {
             let initial = cx.new(|cx| {
                 InputState::new(window, cx)
                     .default_value(v.initial().to_string())
-                    .placeholder("持久化初始值（用于导出 / 持久化镜像）")
+                    .placeholder(crate::i18n::tr("持久化初始值（用于导出 / 持久化镜像）"))
             });
             let value = cx.new(|cx| {
                 InputState::new(window, cx)
                     .default_value(v.value.clone())
-                    .placeholder("本地当前值（运行时生效）")
+                    .placeholder(crate::i18n::tr("本地当前值（运行时生效）"))
             });
             let desc =
                 cx.new(|cx| InputState::new(window, cx).default_value(v.description.clone()));
@@ -23900,6 +23913,8 @@ impl ApilogueApp {
             auto_backup,
             tray_enabled: self.tray_enabled,
             security: self.security.clone(),
+            language: self.language.id().to_string(),
+            follow_system_language: self.follow_system_language,
             git_friendly_store: self.git_friendly_store,
             history_redact_sensitive: self.history_redact_sensitive,
             duplicate_send_policy: self.duplicate_send_policy.id().to_string(),
@@ -24080,6 +24095,41 @@ impl ApilogueApp {
         if crate::tray::hide_if_minimized(true) {
             log_diag(DiagLevel::Info, "tray", "窗口已最小化到系统托盘");
         }
+    }
+
+    /* ------------------------------ M17 i18n ------------------------------ */
+
+    pub fn set_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        if self.language == language && !self.follow_system_language {
+            return;
+        }
+        self.language = language;
+        self.follow_system_language = false;
+        crate::i18n::set_language(language);
+        self.persist(cx);
+        let message_key = if language == Language::EnUs {
+            "language.switched_en"
+        } else {
+            "language.switched_zh"
+        };
+        self.push_toast(ToastTone::Info, crate::i18n::t(message_key), cx);
+        cx.notify();
+    }
+
+    pub fn toggle_follow_system_language(&mut self, cx: &mut Context<Self>) {
+        self.follow_system_language = !self.follow_system_language;
+        if self.follow_system_language {
+            self.language = crate::i18n::detect_system_language();
+            crate::i18n::set_language(self.language);
+        }
+        self.persist(cx);
+        let key = if self.follow_system_language {
+            "language.follow_on"
+        } else {
+            "language.follow_off"
+        };
+        self.push_toast(ToastTone::Info, crate::i18n::t(key), cx);
+        cx.notify();
     }
 
     /* ------------------------- SEC-01 master password ------------------------- */
@@ -25963,12 +26013,13 @@ impl ApilogueApp {
     /// Show a transient toast notification in the top-right corner (UX-11).
     pub fn push_toast(&mut self, tone: ToastTone, message: impl Into<String>, cx: &mut Context<Self>) {
         let id = new_id("toast");
+        let raw = message.into();
         self.toasts.insert(
             0,
             ToastState {
                 id: id.clone(),
                 tone,
-                message: message.into(),
+                message: crate::i18n::tr(&raw),
             },
         );
         if self.toasts.len() > 4 {
@@ -30190,7 +30241,7 @@ impl ApilogueApp {
                 row()
                     .id("tb-workspace")
                     .role(Role::Button)
-                    .aria_label("切换或管理工作区")
+                    .aria_label(crate::i18n::tr("切换或管理工作区"))
                     .h(px(26.))
                     .px(px(8.))
                     .gap(px(6.))
@@ -30203,7 +30254,7 @@ impl ApilogueApp {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_workspace_manager(window, cx)
                     }))
-                    .child(normal(self.active_workspace_name(), 12., t.text_2))
+                    .child(raw_normal(self.active_workspace_name(), 12., t.text_2))
                     .child(icon(Ic::ChevDown, t.text_muted, 11.)),
             );
 
@@ -30215,7 +30266,7 @@ impl ApilogueApp {
         let search = row()
             .id("tb-search")
             .role(Role::Button)
-            .aria_label("全局搜索与命令面板")
+            .aria_label(crate::i18n::tr("全局搜索与命令面板"))
             .aria_keyshortcuts(crate::shortcuts::shortcut_label("K"))
             .cursor_pointer()
             .hover(move |s| s.border_color(t.accent_line))
@@ -30260,13 +30311,13 @@ impl ApilogueApp {
                     .cursor_pointer()
                     .hover(move |s| s.bg(t.panel_2))
                     .child(icon(Ic::Globe, t.text_muted, 13.))
-                    .child(normal("简体中文", 12., t.text_muted)),
+                    .child(normal(self.language.label(), 12., t.text_muted)),
             )
             .child(
                 div()
                     .id("tb-websocket")
                     .role(Role::Button)
-                    .aria_label("WebSocket 调试")
+                    .aria_label(crate::i18n::tr("WebSocket 调试"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.go(View::Main(MainScreen::WebSocket), cx)
                     }))
@@ -30282,7 +30333,7 @@ impl ApilogueApp {
                 div()
                     .id("tb-sse")
                     .role(Role::Button)
-                    .aria_label("SSE 事件流调试")
+                    .aria_label(crate::i18n::tr("SSE 事件流调试"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.go(View::Main(MainScreen::Sse), cx)
                     }))
@@ -30468,12 +30519,12 @@ impl ApilogueApp {
             }
             View::Main(MainScreen::Runner) => {
                 right = right
-                    .child(self.status_item(Some(Ic::Globe), "简体中文", faint))
+                    .child(self.status_item(Some(Ic::Globe), self.language.label(), faint))
                     .child(sync_chip());
             }
             View::Main(MainScreen::Import) | View::Settings(SettingsTab::WebDav) => {
                 right = right
-                    .child(self.status_item(Some(Ic::Globe), "简体中文", faint))
+                    .child(self.status_item(Some(Ic::Globe), self.language.label(), faint))
                     .child(sync_chip());
             }
             View::Main(MainScreen::WebSocket) => {
@@ -30560,7 +30611,7 @@ impl ApilogueApp {
         let version = div()
             .id("status-version")
             .role(Role::Button)
-            .aria_label("检查更新")
+            .aria_label(crate::i18n::tr("检查更新"))
             .cursor_pointer()
             .rounded(px(4.))
             .px(px(4.))
@@ -30657,6 +30708,7 @@ impl Render for ApilogueApp {
         // every `px(...)` in UI modules scales consistently.
         crate::scale::set_ui_scale(self.ui_scale);
         crate::fonts::set_mono_font(self.mono_font);
+        crate::i18n::set_language(self.language);
         let t = self.t();
         let content = self.content(&t, cx);
         let titlebar = self.titlebar(&t, cx);
@@ -37226,6 +37278,7 @@ paths:
             release_date: "2026-12-26".into(),
             security: false,
             notes: "notes".into(),
+            notes_en: String::new(),
             url: "https://example.com/Apilogue-0.7.0.exe".into(),
             size: 1024,
             sha256: "a".repeat(64),

@@ -488,7 +488,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                             row()
                                 .gap(px(4.))
                                 .child(icon(Ic::Rss, t.accent_text, 11.))
-                                .child(semibold(saved.name.clone(), 11.5, t.text).truncate()),
+                                .child(raw_semibold(saved.name.clone(), 11.5, t.text).truncate()),
                         )
                         .child(
                             div().min_w(px(0.)).overflow_hidden().child(

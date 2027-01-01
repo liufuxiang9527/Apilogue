@@ -1401,7 +1401,7 @@ fn aside(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEle
                             .flex_1()
                             .min_w(px(0.))
                             .overflow_hidden()
-                            .child(normal(collection.name.clone(), 11.5, t.text_2).truncate()),
+                            .child(raw_normal(collection.name.clone(), 11.5, t.text_2).truncate()),
                     )
                     .child(mono(
                         count_label,
@@ -2642,7 +2642,7 @@ pub fn batch_export_modal(
                             .flex_1()
                             .min_w(px(0.))
                             .overflow_hidden()
-                            .child(normal(collection.name.clone(), 12., t.text_2).truncate()),
+                            .child(raw_normal(collection.name.clone(), 12., t.text_2).truncate()),
                     )
                     .child(mono(meta, 10., t.text_faint, FontWeight::NORMAL)),
             );
@@ -2957,7 +2957,7 @@ pub fn batch_report_modal(
                             .flex_1()
                             .min_w(px(0.))
                             .gap(px(2.))
-                            .child(semibold(entry.name.clone(), 12., t.text))
+                            .child(raw_semibold(entry.name.clone(), 12., t.text))
                             .child(mono(
                                 entry.target.clone(),
                                 10.5,

@@ -251,13 +251,7 @@ fn stat_box(t: &Tokens, value: String, label: &'static str) -> AnyElement {
 }
 
 pub(crate) fn readable_bytes(bytes: u64) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
-    } else if bytes >= 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{bytes} B")
-    }
+    crate::i18n::format_bytes(bytes)
 }
 
 fn dir_size(path: &Path) -> u64 {

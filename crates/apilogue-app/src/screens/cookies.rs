@@ -606,7 +606,7 @@ pub fn cookies_modal(
     let mut panel = col()
         .id("cookies-panel")
         .role(Role::Dialog)
-        .aria_label("Cookie 管理器")
+        .aria_label(crate::i18n::tr("Cookie 管理器"))
         .w(px(940.))
         .rounded(px(14.))
         .bg(t.panel)

@@ -186,9 +186,12 @@ pub struct ReleaseManifest {
     /// UPD-04: security release badge.
     #[serde(default)]
     pub security: bool,
-    /// Markdown release notes.
+    /// Markdown release notes (zh-CN fallback / default).
     #[serde(default)]
     pub notes: String,
+    /// I18N-14: optional English release notes selected when UI language is en-US.
+    #[serde(default)]
+    pub notes_en: String,
     /// Download URL (absolute, or relative to the manifest URL).
     pub url: String,
     /// Installer size in bytes (0 = unknown).
@@ -1271,6 +1274,25 @@ mod tests {
     }
 
     #[test]
+    fn manifest_parses_optional_english_release_notes() {
+        let json = r#"{
+            "schema": 1,
+            "channel": "stable",
+            "version": "0.7.0",
+            "notes": "中文说明",
+            "notes_en": "English notes",
+            "url": "https://example.com/Apilogue-0.7.0.exe",
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }"#;
+        let manifest = parse_manifest(json).unwrap();
+        assert_eq!(manifest.notes, "中文说明");
+        assert_eq!(manifest.notes_en, "English notes");
+        // Older manifests without notes_en still parse.
+        let legacy = parse_manifest(&json.replace("\"notes_en\": \"English notes\",", "")).unwrap();
+        assert!(legacy.notes_en.is_empty());
+    }
+
+    #[test]
     fn manifest_fetch_and_mirror_resolution_honor_network_config() {
         let manifest = ReleaseManifest {
             schema: 1,
@@ -1279,6 +1301,7 @@ mod tests {
             release_date: "2026-12-26".into(),
             security: false,
             notes: "notes".into(),
+            notes_en: String::new(),
             url: "https://github.com/await-ll/Apilogue/releases/download/v0.7.0/Apilogue-0.7.0.exe"
                 .into(),
             size: 10,

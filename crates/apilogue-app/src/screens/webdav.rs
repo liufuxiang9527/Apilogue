@@ -2158,7 +2158,7 @@ pub fn merge_wizard_modal(
             col()
                 .id("merge-wizard-panel")
         .role(Role::Dialog)
-        .aria_label("首次同步合并策略")
+        .aria_label(crate::i18n::tr("首次同步合并策略"))
                 .w(px(680.))
                 .rounded(px(14.))
                 .bg(t.panel)

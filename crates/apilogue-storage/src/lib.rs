@@ -1421,6 +1421,9 @@ pub struct AppStateData {
     pub tray_enabled: bool,
     /// SEC-01: optional master password protection (local only).
     pub security: SecuritySettingsData,
+    /// M17: UI language (`zh-CN` default / `en-US`) and follow-system flag.
+    pub language: String,
+    pub follow_system_language: bool,
 }
 
 impl Default for AppStateData {
@@ -1489,6 +1492,8 @@ impl Default for AppStateData {
             install_id: String::new(),
             tray_enabled: false,
             security: SecuritySettingsData::default(),
+            language: "zh-CN".into(),
+            follow_system_language: false,
         }
     }
 }
@@ -2912,6 +2917,8 @@ mod tests {
             update_channel: "beta".into(),
             install_id: "install-test-device".into(),
             tray_enabled: true,
+            language: "en-US".into(),
+            follow_system_language: true,
             ..Default::default()
         }
     }
@@ -3199,6 +3206,10 @@ mod tests {
         assert_eq!(loaded.runner.monitors[0], state.runner.monitors[0]);
         assert_eq!(loaded.install_id, "install-test-device");
         assert!(loaded.tray_enabled);
+        assert_eq!(loaded.language, "en-US");
+        assert!(loaded.follow_system_language);
+        assert_eq!(AppStateData::default().language, "zh-CN");
+        assert!(!AppStateData::default().follow_system_language);
         let _ = fs::remove_dir_all(&dir);
     }
 

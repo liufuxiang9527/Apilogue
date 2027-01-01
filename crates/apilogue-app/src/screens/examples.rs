@@ -146,7 +146,7 @@ pub fn examples_modal(
                         .flex_1()
                         .min_w(px(0.))
                         .gap(px(2.))
-                        .child(semibold(example.name.clone(), 11.5, t.text).truncate())
+                        .child(raw_semibold(example.name.clone(), 11.5, t.text).truncate())
                         .child(normal(
                             format!("{} ms · {}", example.elapsed_ms, example.saved_at),
                             9.5,

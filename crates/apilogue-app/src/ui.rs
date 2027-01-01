@@ -52,10 +52,54 @@ pub fn card(t: &Tokens) -> Div {
         .overflow_hidden()
 }
 
+/// Translate a static UI source string through the locale resources when a
+/// non-Chinese UI language is active. Strings without a translation (including
+/// user content) pass through unchanged.
+fn localize_ui_text(s: impl Into<SharedString>) -> SharedString {
+    let shared: SharedString = s.into();
+    if crate::i18n::current_language() == crate::i18n::Language::ZhCn {
+        return shared;
+    }
+    let text = shared.as_ref();
+    if !text
+        .chars()
+        .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+    {
+        return shared;
+    }
+    SharedString::from(crate::i18n::tr(text))
+}
+
+/// Raw text primitives for user-authored content (collection / request /
+/// workspace / variable names, values, responses). Unlike `txt` / `normal`
+/// these never consult the locale resources (I18N-08).
+pub fn raw_txt(s: impl Into<SharedString>, size: f32, color: Rgba, weight: FontWeight) -> Div {
+    div()
+        .child(s.into())
+        .font(ui_text_font())
+        .text_size(px(size))
+        .text_color(color)
+        .font_weight(weight)
+        .whitespace_nowrap()
+        .line_height(relative(1.35))
+}
+
+pub fn raw_normal(s: impl Into<SharedString>, size: f32, color: Rgba) -> Div {
+    raw_txt(s, size, color, FontWeight::NORMAL)
+}
+
+pub fn raw_semibold(s: impl Into<SharedString>, size: f32, color: Rgba) -> Div {
+    raw_txt(s, size, color, FontWeight::SEMIBOLD)
+}
+
+pub fn raw_bold(s: impl Into<SharedString>, size: f32, color: Rgba) -> Div {
+    raw_txt(s, size, color, FontWeight::BOLD)
+}
+
 /// Single-line, non-wrapping text.
 pub fn txt(s: impl Into<SharedString>, size: f32, color: Rgba, weight: FontWeight) -> Div {
     div()
-        .child(s.into())
+        .child(localize_ui_text(s))
         .font(ui_text_font())
         .text_size(px(size))
         .text_color(color)
@@ -73,7 +117,7 @@ pub fn mono(s: impl Into<SharedString>, size: f32, color: Rgba, weight: FontWeig
 /// Wrapping paragraph text (for descriptions and notes).
 pub fn paragraph(s: impl Into<SharedString>, size: f32, color: Rgba) -> Div {
     div()
-        .child(s.into())
+        .child(localize_ui_text(s))
         .font(ui_text_font())
         .text_size(px(size))
         .text_color(color)
@@ -83,7 +127,7 @@ pub fn paragraph(s: impl Into<SharedString>, size: f32, color: Rgba) -> Div {
 
 pub fn paragraph_muted(s: impl Into<SharedString>, size: f32, color: Rgba) -> Div {
     div()
-        .child(s.into())
+        .child(localize_ui_text(s))
         .font(ui_text_font())
         .text_size(px(size))
         .text_color(color)
@@ -298,7 +342,7 @@ pub fn button(
 
 pub fn section_label(label: &str, color: Rgba) -> Div {
     div()
-        .child(label.to_string())
+        .child(crate::i18n::tr(label))
         .text_size(px(10.5))
         .text_color(color)
         .font_weight(FontWeight::MEDIUM)

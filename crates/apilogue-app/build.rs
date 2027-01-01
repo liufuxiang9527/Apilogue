@@ -51,6 +51,8 @@ fn main() {
     }
     let themes_dir = manifest.join("themes");
     println!("cargo:rerun-if-changed={}", themes_dir.display());
+    let locales_dir = manifest.join("locales");
+    println!("cargo:rerun-if-changed={}", locales_dir.display());
 
     let mut files: Vec<PathBuf> = fs::read_dir(&themes_dir)
         .expect("crates/apilogue-app/themes must exist")

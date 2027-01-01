@@ -212,7 +212,7 @@ pub fn workspace_manager_modal(
                                     .items_center()
                                     .child(
                                         div().min_w(px(0.)).overflow_hidden().child(
-                                            semibold(
+                                            raw_semibold(
                                                 workspace.name.clone(),
                                                 12.5,
                                                 if active { t.accent_text } else { t.text },

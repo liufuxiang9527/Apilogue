@@ -644,8 +644,8 @@ fn info_row(t: &Tokens, label: &'static str, value: String, value_color: Rgba) -
         .child(
             div()
                 .flex_none()
-                .w(px(92.))
-                .child(normal(label, 11., t.text_muted)),
+                .w(px(112.))
+                .child(paragraph(label, 11., t.text_muted)),
         )
         .child(
             div()

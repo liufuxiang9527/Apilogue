@@ -372,6 +372,7 @@ mod tests {
             release_date: "2027-01-01".into(),
             security: false,
             notes: String::new(),
+            notes_en: String::new(),
             url: "https://example.com/Apilogue-0.7.0.exe".into(),
             size: 1000,
             sha256: sha.clone(),

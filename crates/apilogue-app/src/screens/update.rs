@@ -313,8 +313,16 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 ));
             body = body.child(facts);
 
-            let notes_blocks = parse_markdown(manifest.notes.trim());
-            let notes_content: AnyElement = if manifest.notes.trim().is_empty() {
+            // I18N-14: prefer English release notes when present for en-US.
+            let notes_text = if crate::i18n::current_language() == crate::i18n::Language::EnUs
+                && !manifest.notes_en.trim().is_empty()
+            {
+                manifest.notes_en.trim()
+            } else {
+                manifest.notes.trim()
+            };
+            let notes_blocks = parse_markdown(notes_text);
+            let notes_content: AnyElement = if notes_text.is_empty() {
                 normal("此次发布未提供更新说明。", 12., t.text_faint).into_any_element()
             } else {
                 crate::screens::workspace::markdown_preview(&t, &notes_blocks)
@@ -335,7 +343,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                             .pb(px(6.))
                             .child(normal("本次更新 · 发布说明", 11., t.text_muted))
                             .child(normal(
-                                format!("Markdown · {} 字", manifest.notes.chars().count()),
+                                format!("Markdown · {} 字", notes_text.chars().count()),
                                 10.5,
                                 t.text_faint,
                             )),

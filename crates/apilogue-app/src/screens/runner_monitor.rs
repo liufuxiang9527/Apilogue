@@ -193,12 +193,12 @@ pub fn runner_monitor_modal(
             chip.bg(t.accent_soft)
                 .border_color(t.accent_line)
                 .child(icon(Ic::Check, t.accent_text, 11.))
-                .child(semibold(collection.name.clone(), 11., t.accent_text))
+                .child(raw_semibold(collection.name.clone(), 11., t.accent_text))
         } else {
             chip.bg(t.panel)
                 .border_color(t.line)
                 .hover(move |s| s.bg(t.panel_2))
-                .child(normal(collection.name.clone(), 11., t.text_muted))
+                .child(raw_normal(collection.name.clone(), 11., t.text_muted))
         };
         collection_chips = collection_chips.child(
             chip.on_click(cx.listener(move |this, _, _, cx| {
