@@ -487,8 +487,100 @@ fn update_channel_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueA
         .into_any_element()
 }
 
-fn update_log_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
+fn update_log_card(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
     let t = *t;
+    let backup_section: Option<AnyElement> = app.update_backup_record.as_ref().map(|record| {
+        let backup_ready = std::path::Path::new(&record.backup_path).is_file();
+        let script_ready = std::path::Path::new(&record.rollback_script_path).is_file();
+        let ready = backup_ready && script_ready;
+        let sha_short: String = record.backup_sha256.chars().take(16).collect();
+        col()
+            .w_full()
+            .px(px(10.))
+            .py(px(8.))
+            .gap(px(5.))
+            .rounded(px(9.))
+            .bg(t.panel_2)
+            .border_1()
+            .border_color(if ready { t.line } else { t.danger })
+            .child(
+                row()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(icon(Ic::Shield, t.accent_text, 12.))
+                            .child(bold(
+                                format!("上一版本备份 v{}", record.from_version),
+                                11.5,
+                                t.text,
+                            )),
+                    )
+                    .child(tag(
+                        &t,
+                        if ready { t.ok_text } else { t.danger_text },
+                        if ready { t.ok_soft } else { t.danger_soft },
+                        if ready { "备份可用" } else { "备份缺失" },
+                    )),
+            )
+            .child(
+                row()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(mono(
+                        format!("{} → {}", record.from_version, record.to_version),
+                        10.,
+                        t.text_muted,
+                        FontWeight::NORMAL,
+                    ))
+                    .child(mono(
+                        format!("SHA-256 {sha_short}…"),
+                        10.,
+                        t.text_faint,
+                        FontWeight::NORMAL,
+                    )),
+            )
+            .child(paragraph(
+                format!("备份路径：{}", record.backup_path),
+                10.5,
+                t.text_faint,
+            ))
+            .child(
+                row()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div().flex_1().min_w(px(0.)).child(paragraph(
+                            "回滚会退出 Apilogue，等待进程结束后用备份覆盖可执行文件并重新启动；未保存草稿会保留。",
+                            10.,
+                            t.text_faint,
+                        )),
+                    )
+                    .child(
+                        button(
+                            &t,
+                            BtnKind::DangerSoft,
+                            Some(Ic::Refresh),
+                            "回滚到上一版本",
+                            26.,
+                            true,
+                        )
+                        .id("about-rollback-update")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.request_rollback_update(cx)
+                        })),
+                    ),
+            )
+            .into_any_element()
+    });
     let mut list = col().gap(px(6.));
     if app.update_log.is_empty() {
         list = list.child(paragraph(
@@ -555,6 +647,20 @@ fn update_log_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
             );
         }
     }
+    let mut body = col()
+        .px(px(16.))
+        .pt(px(10.))
+        .pb(px(14.))
+        .gap(px(8.))
+        .child(list);
+    if let Some(backup) = backup_section {
+        body = body.child(backup);
+    }
+    body = body.child(paragraph(
+        "记录检查（手动 / 自动与结果）、下载开始 / 完成 / 失败、取消或校验失败后的回滚清理、跳过版本、安装前备份与启动安装包；消息写入前经过凭据脱敏，「导出诊断包（JSON）」包含完整更新日志与状态摘要。启动安装包前会备份当前可执行文件，若新版本未成功启动或更新未完成将保留上一版本备份并尝试回滚（UPD-13）。",
+        10.5,
+        t.text_faint,
+    ));
     card(&t)
         .flex_none()
         .child(
@@ -578,19 +684,7 @@ fn update_log_card(app: &ApilogueApp, t: &Tokens) -> AnyElement {
                     t.text_faint,
                 )),
         )
-        .child(
-            col()
-                .px(px(16.))
-                .pt(px(10.))
-                .pb(px(14.))
-                .gap(px(8.))
-                .child(list)
-                .child(paragraph(
-                    "记录检查（手动 / 自动与结果）、下载开始 / 完成 / 失败、取消或校验失败后的回滚清理、跳过版本与启动安装包；消息写入前经过凭据脱敏，「导出诊断包（JSON）」包含完整更新日志与状态摘要。更新失败不会自动回退已安装版本（UPD-08 限制）。",
-                    10.5,
-                    t.text_faint,
-                )),
-        )
+        .child(body)
         .into_any_element()
 }
 
@@ -896,7 +990,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                                 .gap(px(12.))
                                 .child(hero_card(&t))
                                 .child(update_channel_card(app, &t, cx))
-                                .child(update_log_card(app, &t))
+                                .child(update_log_card(app, &t, cx))
                                 .child(licenses_card(&t)),
                         )
                         .child(

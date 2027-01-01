@@ -18,6 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use url::Url;
 
+pub mod rollback;
+pub use rollback::*;
+
 /// Manifest schema version supported by this build.
 pub const MANIFEST_SCHEMA: u32 = 1;
 

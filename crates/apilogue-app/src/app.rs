@@ -2846,6 +2846,8 @@ pub enum ConfirmAction {
     OverwriteCustomTheme,
     /// THM-12: delete an imported custom theme (THM-12).
     DeleteCustomTheme(String),
+    /// UPD-13: roll back to the backed-up previous version and quit.
+    RollbackUpdate,
 }
 
 /// State of the destructive-action confirmation modal (UX-11).
@@ -4082,6 +4084,8 @@ pub struct ApilogueApp {
     update_download_control: Option<Arc<UpdateDownloadControl>>,
     /// UPD-11: guard so the downloaded installer is launched once on exit.
     pub update_exit_install_launched: bool,
+    /// UPD-13: latest executable backup created before launching an update.
+    pub update_backup_record: Option<apilogue_update::UpdateBackupRecord>,
     /// PRO-04 / PRO-09 WebSocket debugger state (session + persisted input/saved).
     pub ws_url_input: Entity<InputState>,
     pub ws_headers_input: Entity<TextareaState>,
@@ -4500,6 +4504,10 @@ impl ApilogueApp {
         let saved = apilogue_storage::load_state(&data_dir).unwrap_or_default();
         let saved_workspaces = saved.workspaces.clone();
         let saved_active_workspace_id = saved.active_workspace_id.clone();
+        // UPD-13: reconcile a pending update marker from a previous launch and
+        // load the latest executable backup record (if any).
+        let update_recovery = apilogue_update::reconcile_pending_update(&data_dir, APP_VERSION);
+        let update_backup_record = apilogue_update::latest_update_backup(&data_dir);
         // DATA-02 / UPD-19: one-shot migration result notice (backup path / failure).
         let pending_migration_notice = apilogue_storage::take_migration_notice(&data_dir);
         // DATA-09: one-shot notice when a corrupted state.json was restored
@@ -6763,6 +6771,7 @@ impl ApilogueApp {
             update_download_generation: 0,
             update_download_control: None,
             update_exit_install_launched: false,
+            update_backup_record,
             ws_url_input,
             ws_headers_input,
             ws_subprotocol_input,
@@ -7034,6 +7043,7 @@ impl ApilogueApp {
         app.rebuild_path_rows(&saved_path_vars, window, cx);
         app.refresh_graphql_validation(cx);
         app.update_display_metrics(window, cx);
+        app.apply_update_recovery(update_recovery, cx);
         if let Some(notice) = pending_crash_notice {
             app.push_toast(ToastTone::Error, notice, cx);
         }
@@ -25613,6 +25623,7 @@ impl ApilogueApp {
             ConfirmAction::EmptyTrash => "已清空回收站",
             ConfirmAction::OverwriteCustomTheme => "已覆盖导入自定义主题",
             ConfirmAction::DeleteCustomTheme(_) => "已删除自定义主题",
+            ConfirmAction::RollbackUpdate => "正在回滚到上一版本",
         };
         match dialog.action {
             ConfirmAction::DeleteCollection(id) => {
@@ -25636,6 +25647,10 @@ impl ApilogueApp {
             ConfirmAction::EmptyTrash => self.empty_trash_now(cx),
             ConfirmAction::OverwriteCustomTheme => self.confirm_theme_overwrite(cx),
             ConfirmAction::DeleteCustomTheme(id) => self.delete_custom_theme_now(&id, cx),
+            ConfirmAction::RollbackUpdate => {
+                self.start_update_rollback_confirmed(cx);
+                return;
+            }
         }
         self.push_toast(ToastTone::Success, toast_message, cx);
         cx.notify();
@@ -27436,6 +27451,207 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    /// UPD-13: reconcile a pending update marker after startup and log the
+    /// outcome (new version confirmed / installer did not take effect / unknown).
+    fn apply_update_recovery(
+        &mut self,
+        recovery: Result<Option<apilogue_update::UpdateRecovery>, apilogue_update::UpdateError>,
+        cx: &mut Context<Self>,
+    ) {
+        match recovery {
+            Ok(None) => {}
+            Ok(Some(apilogue_update::UpdateRecovery::Updated(record))) => {
+                self.update_backup_record = Some(record.clone());
+                self.record_update_log(
+                    "install",
+                    "info",
+                    &record.to_version,
+                    format!(
+                        "检测到更新成功：v{} → v{}，上一版本备份保留于 {}",
+                        record.from_version, record.to_version, record.backup_path
+                    ),
+                    cx,
+                );
+                self.push_toast(
+                    ToastTone::Success,
+                    format!("已更新到 v{}（上一版本备份已保留）", record.to_version),
+                    cx,
+                );
+            }
+            Ok(Some(apilogue_update::UpdateRecovery::KeptPrevious(record))) => {
+                self.update_backup_record = Some(record.clone());
+                self.record_update_log(
+                    "rollback",
+                    "warn",
+                    &record.from_version,
+                    format!(
+                        "上次更新未安装成功，当前仍为上一版本 v{}；待安装标记已清理，备份保留于 {}",
+                        record.from_version, record.backup_path
+                    ),
+                    cx,
+                );
+                self.push_toast(
+                    ToastTone::Info,
+                    format!(
+                        "上次更新未完成，当前仍为 v{}（上一版本备份已保留）",
+                        record.from_version
+                    ),
+                    cx,
+                );
+            }
+            Ok(Some(apilogue_update::UpdateRecovery::UnknownVersion {
+                record,
+                current_version,
+            })) => {
+                self.update_backup_record = Some(record.clone());
+                self.record_update_log(
+                    "rollback",
+                    "warn",
+                    &record.to_version,
+                    format!(
+                        "检测到待更新记录 v{} → v{}，但当前版本为 v{}；已清理待安装标记并保留备份 {}",
+                        record.from_version,
+                        record.to_version,
+                        current_version,
+                        record.backup_path
+                    ),
+                    cx,
+                );
+                self.push_toast(
+                    ToastTone::Info,
+                    "检测到未完成的更新记录（旧版本备份已保留）",
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.record_update_log(
+                    "rollback",
+                    "error",
+                    "",
+                    format!("读取待安装更新记录失败：{err}"),
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    /// UPD-13: copy the running executable into the update backup directory
+    /// before launching an installer.
+    fn prepare_update_backup_for_launch(
+        &mut self,
+        version: &str,
+        installer: &Path,
+        cx: &mut Context<Self>,
+    ) -> Result<apilogue_update::UpdateBackupRecord, String> {
+        let current_exe =
+            std::env::current_exe().map_err(|err| format!("无法定位当前可执行文件：{err}"))?;
+        let record = apilogue_update::prepare_update_backup(
+            &self.data_dir,
+            &current_exe,
+            APP_VERSION,
+            version,
+            installer,
+            now_unix_ms() as u64,
+        )
+        .map_err(|err| err.to_string())?;
+        self.update_backup_record = Some(record.clone());
+        let sha_prefix: String = record.backup_sha256.chars().take(12).collect();
+        self.record_update_log(
+            "install",
+            "info",
+            version,
+            format!(
+                "已备份当前版本 v{} → {}（SHA-256 {}…）",
+                APP_VERSION, record.backup_path, sha_prefix
+            ),
+            cx,
+        );
+        Ok(record)
+    }
+
+    /// UPD-13: ask for confirmation before replacing the executable with the
+    /// backed-up previous version after the app quits.
+    pub fn request_rollback_update(&mut self, cx: &mut Context<Self>) {
+        let Some(record) = self.update_backup_record.clone() else {
+            self.push_toast(ToastTone::Info, "暂无上一版本备份，无法回滚", cx);
+            cx.notify();
+            return;
+        };
+        if !Path::new(&record.backup_path).is_file() {
+            self.record_update_log(
+                "rollback",
+                "error",
+                &record.to_version,
+                format!("上一版本备份文件不存在，无法回滚：{}", record.backup_path),
+                cx,
+            );
+            self.push_toast(ToastTone::Error, "上一版本备份文件不存在，无法回滚", cx);
+            cx.notify();
+            return;
+        }
+        if !Path::new(&record.rollback_script_path).is_file() {
+            self.record_update_log(
+                "rollback",
+                "error",
+                &record.to_version,
+                format!("回滚脚本不存在，无法回滚：{}", record.rollback_script_path),
+                cx,
+            );
+            self.push_toast(ToastTone::Error, "回滚脚本不存在，无法回滚", cx);
+            cx.notify();
+            return;
+        }
+        self.open_confirm(
+            ConfirmAction::RollbackUpdate,
+            "回滚到上一版本？",
+            format!(
+                "将退出 Apilogue，并在进程结束后用备份 v{} 恢复可执行文件：\n{}\n→ {}\n随后自动重新启动上一版本；未保存草稿会保留。",
+                record.from_version, record.backup_path, record.target_path
+            ),
+            "回滚并退出",
+            cx,
+        );
+    }
+
+    fn start_update_rollback_confirmed(&mut self, cx: &mut Context<Self>) {
+        let Some(record) = self.update_backup_record.clone() else {
+            self.push_toast(ToastTone::Info, "暂无上一版本备份，无法回滚", cx);
+            cx.notify();
+            return;
+        };
+        match apilogue_update::spawn_manual_rollback(&self.data_dir, &record, std::process::id())
+        {
+            Ok(()) => {
+                self.record_update_log(
+                    "rollback",
+                    "warn",
+                    &record.to_version,
+                    format!(
+                        "开始手动回滚到上一版本 v{}：退出后将用 {} 恢复 {} 并重启",
+                        record.from_version, record.backup_path, record.target_path
+                    ),
+                    cx,
+                );
+                self.persist(cx);
+                self.push_toast(ToastTone::Info, "正在退出并回滚到上一版本…", cx);
+                cx.notify();
+                cx.quit();
+            }
+            Err(err) => {
+                self.record_update_log(
+                    "rollback",
+                    "error",
+                    &record.to_version,
+                    format!("启动回滚脚本失败：{err}"),
+                    cx,
+                );
+                self.push_toast(ToastTone::Error, format!("启动回滚失败：{err}"), cx);
+                cx.notify();
+            }
+        }
+    }
+
     /// UPD-11: invoked from `Context::on_app_quit`; launches the downloaded
     /// installer when the active policy is "自动下载，退出时安装".
     pub(crate) fn install_pending_update_on_exit(&mut self, cx: &mut Context<Self>) {
@@ -27473,25 +27689,72 @@ impl ApilogueApp {
             self.persist_update_fields(cx);
             return;
         }
+        let backup = match self.prepare_update_backup_for_launch(&version, &path, cx) {
+            Ok(record) => record,
+            Err(err) => {
+                self.record_update_log(
+                    "rollback",
+                    "error",
+                    &version,
+                    format!("退出时更新前备份当前版本失败，已取消启动安装包：{err}"),
+                    cx,
+                );
+                self.persist_update_fields(cx);
+                return;
+            }
+        };
         // Persist the intent before launching so the quit handler stays well
         // within GPUI's short shutdown budget even if process creation blocks.
         self.record_update_log(
             "install",
             "info",
             &version,
-            format!("退出时尝试启动更新安装包：{}", path.display()),
+            format!(
+                "退出时尝试启动更新安装包：{}（已备份上一版本到 {}）",
+                path.display(),
+                backup.backup_path
+            ),
             cx,
         );
         self.persist_update_fields(cx);
-        if let Err(err) = launch_installer_file(&path) {
-            self.record_update_log(
-                "install",
-                "error",
-                &version,
-                format!("退出时自动安装失败：{err}"),
-                cx,
-            );
-            self.persist_update_fields(cx);
+        match launch_installer_file(&path) {
+            Ok(()) => {
+                if let Err(err) = apilogue_update::spawn_update_watchdog(
+                    &self.data_dir,
+                    &backup,
+                    std::process::id(),
+                ) {
+                    self.record_update_log(
+                        "rollback",
+                        "warn",
+                        &version,
+                        format!("退出时已启动安装包，但回滚监视脚本启动失败：{err}"),
+                        cx,
+                    );
+                    self.persist_update_fields(cx);
+                }
+            }
+            Err(err) => {
+                apilogue_update::clear_pending_update(&self.data_dir);
+                self.record_update_log(
+                    "install",
+                    "error",
+                    &version,
+                    format!("退出时自动安装失败：{err}"),
+                    cx,
+                );
+                self.record_update_log(
+                    "rollback",
+                    "warn",
+                    &version,
+                    format!(
+                        "退出时安装启动失败，当前版本 v{} 未受影响；已清理待安装标记（备份保留于 {}）",
+                        APP_VERSION, backup.backup_path
+                    ),
+                    cx,
+                );
+                self.persist_update_fields(cx);
+            }
         }
     }
 
@@ -28336,27 +28599,74 @@ impl ApilogueApp {
         }) else {
             return;
         };
+        let backup = match self.prepare_update_backup_for_launch(&version, &path, cx) {
+            Ok(record) => record,
+            Err(err) => {
+                self.record_update_log(
+                    "rollback",
+                    "error",
+                    &version,
+                    format!("更新前备份当前版本失败，已取消启动安装包：{err}"),
+                    cx,
+                );
+                self.push_toast(
+                    ToastTone::Error,
+                    format!("更新前备份当前版本失败，未启动安装包：{err}"),
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+        };
         match launch_installer_file(&path) {
             Ok(()) => {
+                if let Err(err) = apilogue_update::spawn_update_watchdog(
+                    &self.data_dir,
+                    &backup,
+                    std::process::id(),
+                ) {
+                    self.record_update_log(
+                        "rollback",
+                        "warn",
+                        &version,
+                        format!("已启动安装包，但回滚监视脚本启动失败：{err}"),
+                        cx,
+                    );
+                }
                 self.record_update_log(
                     "install",
                     "info",
                     &version,
-                    format!("已启动更新安装包：{}", path.display()),
+                    format!(
+                        "已启动更新安装包：{}（上一版本已备份到 {}）",
+                        path.display(),
+                        backup.backup_path
+                    ),
                     cx,
                 );
                 self.push_toast(
                     ToastTone::Info,
-                    "已启动下载的安装包；安装完成后请重启 Apilogue（会话与草稿会自动恢复）",
+                    "已备份上一版本并启动安装包；安装完成后请重启 Apilogue（若新版本未成功启动将尝试回滚）",
                     cx,
                 );
             }
             Err(err) => {
+                apilogue_update::clear_pending_update(&self.data_dir);
                 self.record_update_log(
                     "install",
                     "error",
                     &version,
                     format!("无法启动更新安装包：{err}"),
+                    cx,
+                );
+                self.record_update_log(
+                    "rollback",
+                    "warn",
+                    &version,
+                    format!(
+                        "安装包启动失败，当前版本 v{} 未受影响；已清理待安装标记（备份保留于 {}）",
+                        APP_VERSION, backup.backup_path
+                    ),
                     cx,
                 );
                 self.push_toast(ToastTone::Error, format!("无法启动更新包：{err}"), cx);
