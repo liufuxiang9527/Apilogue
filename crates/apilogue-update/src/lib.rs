@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use url::Url;
 
+pub mod delta;
 pub mod rollback;
+pub use delta::*;
 pub use rollback::*;
 
 /// Manifest schema version supported by this build.
@@ -54,6 +56,7 @@ pub enum UpdateError {
     Downgrade { current: String, latest: String },
     ChecksumMismatch { expected: String, actual: String },
     SignatureInvalid(String),
+    DeltaInvalid(String),
     Cancelled,
     Config(String),
 }
@@ -71,6 +74,7 @@ impl UpdateError {
             UpdateError::Downgrade { .. } => "downgrade",
             UpdateError::ChecksumMismatch { .. } => "checksum_mismatch",
             UpdateError::SignatureInvalid(_) => "signature_invalid",
+            UpdateError::DeltaInvalid(_) => "delta_invalid",
             UpdateError::Cancelled => "cancelled",
             UpdateError::Config(_) => "config",
         }
@@ -107,6 +111,7 @@ impl fmt::Display for UpdateError {
             UpdateError::SignatureInvalid(msg) => {
                 write!(f, "更新包 Ed25519 签名校验失败：{msg}，已删除下载文件")
             }
+            UpdateError::DeltaInvalid(msg) => write!(f, "差量更新包无效：{msg}"),
             UpdateError::Cancelled => write!(f, "已取消下载，临时文件已清理"),
             UpdateError::Config(msg) => write!(f, "更新网络配置错误：{msg}"),
         }
@@ -148,6 +153,24 @@ impl Default for RolloutInfo {
     }
 }
 
+/// UPD-16: optional delta update package descriptor in the manifest.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DeltaInfo {
+    /// Installed version this delta can patch from.
+    pub from_version: String,
+    /// Download URL of the delta patch package.
+    pub url: String,
+    /// Delta package size in bytes (0 = unknown).
+    pub size: u64,
+    /// SHA-256 of the delta package file.
+    pub sha256: String,
+    /// Base64 Ed25519 signature over the delta package bytes.
+    pub signature: String,
+    /// Optional SHA-256 of the base executable used to create the patch.
+    pub base_sha256: String,
+}
+
 /// `latest.json` manifest published with each release (UPD-01).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseManifest {
@@ -180,13 +203,16 @@ pub struct ReleaseManifest {
     /// UPD-17: optional staged rollout filter (absent = 100%).
     #[serde(default)]
     pub rollout: Option<RolloutInfo>,
+    /// UPD-16: optional delta package from the previous installed version.
+    #[serde(default)]
+    pub delta: Option<DeltaInfo>,
 }
 
 /// Parse and validate a `latest.json` manifest. Validation checks schema,
 /// SemVer, download URL syntax and SHA-256 shape (signature is required at
 /// install/download time so a manifest can still describe its channel).
 pub fn parse_manifest(text: &str) -> Result<ReleaseManifest, UpdateError> {
-    let manifest: ReleaseManifest = serde_json::from_str(text)
+    let mut manifest: ReleaseManifest = serde_json::from_str(text)
         .map_err(|e| UpdateError::InvalidManifest(format!("JSON 解析失败：{e}")))?;
     if manifest.schema == 0 || manifest.schema > MANIFEST_SCHEMA {
         return Err(UpdateError::InvalidManifest(format!(
@@ -222,6 +248,45 @@ pub fn parse_manifest(text: &str) -> Result<ReleaseManifest, UpdateError> {
                 "rollout.percentage 必须为 0–100".into(),
             ));
         }
+    }
+    if let Some(delta) = &mut manifest.delta {
+        let from_version = normalized_version(&delta.from_version)?;
+        if from_version.is_empty() {
+            return Err(UpdateError::InvalidManifest(
+                "delta.from_version 不能为空".into(),
+            ));
+        }
+        delta.from_version = from_version;
+        let delta_url = delta.url.trim();
+        if delta_url.is_empty() {
+            return Err(UpdateError::InvalidManifest(
+                "delta.url 不能为空".into(),
+            ));
+        }
+        if Url::parse(delta_url).is_err() && !delta_url.starts_with('/') && !delta_url.contains("://") {
+            // Relative URLs are resolved against the manifest URL later.
+        } else if Url::parse(delta_url).is_err() {
+            return Err(UpdateError::InvalidManifest(format!(
+                "delta.url `{delta_url}` 不是有效 URL"
+            )));
+        }
+        let delta_sha = delta.sha256.trim();
+        if delta_sha.len() != 64 || !delta_sha.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(UpdateError::InvalidManifest(
+                "delta.sha256 必须为 64 位十六进制字符串".into(),
+            ));
+        }
+        let base_sha = delta.base_sha256.trim();
+        if !base_sha.is_empty()
+            && (base_sha.len() != 64 || !base_sha.chars().all(|c| c.is_ascii_hexdigit()))
+        {
+            return Err(UpdateError::InvalidManifest(
+                "delta.base_sha256 必须为 64 位十六进制字符串".into(),
+            ));
+        }
+        delta.url = delta_url.to_string();
+        delta.sha256 = delta_sha.to_ascii_lowercase();
+        delta.base_sha256 = base_sha.to_ascii_lowercase();
     }
     Ok(ReleaseManifest {
         version: version.to_string(),
@@ -373,12 +438,18 @@ pub fn resolve_download_url(
     manifest: &ReleaseManifest,
     mirror_url: &str,
 ) -> Result<String, UpdateError> {
-    let raw = manifest.url.trim();
+    resolve_asset_url(manifest_url, &manifest.url, mirror_url)
+}
+
+fn resolve_asset_url(
+    manifest_url: &str,
+    raw: &str,
+    mirror_url: &str,
+) -> Result<String, UpdateError> {
+    let raw = raw.trim();
     let parsed = Url::parse(raw);
-    if parsed.is_ok() {
-        if mirror_url.trim().is_empty() {
-            return Ok(raw.to_string());
-        }
+    if parsed.is_ok() && mirror_url.trim().is_empty() {
+        return Ok(raw.to_string());
     }
     let mirror = mirror_url.trim();
     if !mirror.is_empty() {
@@ -398,6 +469,96 @@ pub fn resolve_download_url(
     base.join(raw)
         .map(|u| u.to_string())
         .map_err(|e| UpdateError::InvalidUrl(format!("无法解析下载地址 `{raw}`：{e}")))
+}
+
+/// UPD-16: resolved package choice for the current device / version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdatePackageChoice {
+    Full {
+        url: String,
+        size: u64,
+    },
+    Delta {
+        from_version: String,
+        url: String,
+        size: u64,
+    },
+}
+
+impl UpdatePackageChoice {
+    pub fn url(&self) -> &str {
+        match self {
+            UpdatePackageChoice::Full { url, .. } | UpdatePackageChoice::Delta { url, .. } => url,
+        }
+    }
+
+    pub fn size(&self) -> u64 {
+        match self {
+            UpdatePackageChoice::Full { size, .. } | UpdatePackageChoice::Delta { size, .. } => *size,
+        }
+    }
+
+    pub fn is_delta(&self) -> bool {
+        matches!(self, UpdatePackageChoice::Delta { .. })
+    }
+}
+
+/// UPD-16: choose a delta package when it matches the running version / base
+/// hash and is smaller than the full package; otherwise fall back to the full
+/// package. `base_sha256` is the SHA-256 of the current executable (only
+/// needed when the manifest delta declares `base_sha256`).
+pub fn choose_update_package(
+    manifest: &ReleaseManifest,
+    current_version: &str,
+    manifest_url: &str,
+    mirror_url: &str,
+    base_sha256: Option<&str>,
+) -> Result<UpdatePackageChoice, UpdateError> {
+    let full_url = resolve_download_url(manifest_url, manifest, mirror_url)?;
+    let current = current_version.trim().trim_start_matches(['v', 'V']);
+    if let Some(delta) = &manifest.delta {
+        let from_matches = delta
+            .from_version
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            == current;
+        let size_smaller = delta.size == 0
+            || manifest.size == 0
+            || delta.size < manifest.size;
+        let base_matches = if delta.base_sha256.trim().is_empty() {
+            true
+        } else {
+            base_sha256
+                .map(|sha| sha.trim().eq_ignore_ascii_case(delta.base_sha256.trim()))
+                .unwrap_or(false)
+        };
+        if from_matches && size_smaller && base_matches {
+            let delta_url = resolve_asset_url(manifest_url, &delta.url, mirror_url)?;
+            return Ok(UpdatePackageChoice::Delta {
+                from_version: delta.from_version.clone(),
+                url: delta_url,
+                size: delta.size,
+            });
+        }
+    }
+    Ok(UpdatePackageChoice::Full {
+        url: full_url,
+        size: manifest.size,
+    })
+}
+
+/// UPD-16: filename used for a downloaded delta patch in `data/updates/`.
+pub fn delta_file_name(from_version: &str, to_version: &str) -> String {
+    let clean = |value: &str| -> String {
+        let text: String = value
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+            .collect();
+        if text.is_empty() { "unknown".to_string() } else { text }
+    };
+    format!("delta-{}-to-{}.patch", clean(from_version), clean(to_version))
 }
 
 /// Network options derived from the global proxy / TLS settings (UPD-01).
@@ -755,6 +916,48 @@ pub fn download_and_verify(
     })
 }
 
+/// UPD-16: verify an already-written package (for example a package
+/// reconstructed from a delta patch) against the manifest SHA-256 + Ed25519
+/// signature. On failure the file is removed.
+pub fn verify_downloaded_file(
+    path: &Path,
+    expected_sha256: &str,
+    signature_b64: &str,
+    public_key_b64: &str,
+) -> Result<DownloadedUpdate, UpdateError> {
+    if signature_b64.trim().is_empty() {
+        let _ = fs::remove_file(path);
+        return Err(UpdateError::SignatureInvalid(
+            "清单缺少 signature 字段，已拒绝安装未签名更新包".into(),
+        ));
+    }
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return Err(UpdateError::Io(format!(
+                "读取重建更新包 {} 失败：{err}",
+                path.display()
+            )));
+        }
+    };
+    let actual = match verify_sha256_hex(&bytes, expected_sha256) {
+        Ok(actual) => actual,
+        Err(err) => {
+            let _ = fs::remove_file(path);
+            return Err(err);
+        }
+    };
+    if let Err(err) = verify_ed25519(public_key_b64, &bytes, signature_b64) {
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(DownloadedUpdate {
+        path: path.to_path_buf(),
+        bytes: bytes.len() as u64,
+        sha256: actual,
+    })
+}
+
 pub fn part_path(dest: &Path) -> PathBuf {
     let mut os = dest.as_os_str().to_os_string();
     os.push(".part");
@@ -1082,6 +1285,7 @@ mod tests {
             sha256: "a".repeat(64),
             signature: "sig".into(),
             rollout: None,
+            delta: None,
         };
         let json = serde_json::to_vec(&manifest).unwrap();
         let url = serve_http(json, "200 OK", "application/json");

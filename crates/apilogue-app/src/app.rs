@@ -28120,12 +28120,51 @@ impl ApilogueApp {
             .value()
             .trim()
             .to_string();
-        let download_url = match apilogue_update::resolve_download_url(
-            &manifest_url,
+        let full_download_url =
+            match apilogue_update::resolve_download_url(&manifest_url, &manifest, &mirror) {
+                Ok(url) => url,
+                Err(err) => {
+                    let message = err.to_string();
+                    self.record_update_log(
+                        "download",
+                        "error",
+                        &manifest.version,
+                        format!("无法开始下载：{message}"),
+                        cx,
+                    );
+                    self.update_phase = UpdatePhase::Error {
+                        message: message.clone(),
+                        manifest: Some(manifest),
+                    };
+                    self.update_feedback = Some((false, message.clone()));
+                    self.push_toast(
+                        ToastTone::Error,
+                        format!("无法开始下载：{message}"),
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+            };
+        let base_sha = if manifest
+            .delta
+            .as_ref()
+            .is_some_and(|delta| !delta.base_sha256.trim().is_empty())
+        {
+            std::env::current_exe()
+                .ok()
+                .and_then(|path| apilogue_update::file_sha256(&path).ok())
+        } else {
+            None
+        };
+        let package = match apilogue_update::choose_update_package(
             &manifest,
+            APP_VERSION,
+            &manifest_url,
             &mirror,
+            base_sha.as_deref(),
         ) {
-            Ok(url) => url,
+            Ok(choice) => choice,
             Err(err) => {
                 let message = err.to_string();
                 self.record_update_log(
@@ -28148,6 +28187,14 @@ impl ApilogueApp {
                 cx.notify();
                 return;
             }
+        };
+        let download_url = package.url().to_string();
+        let package_size = package.size();
+        let delta_from = match &package {
+            apilogue_update::UpdatePackageChoice::Delta { from_version, .. } => {
+                Some(from_version.clone())
+            }
+            apilogue_update::UpdatePackageChoice::Full { .. } => None,
         };
         if let Err(err) = apilogue_update::validate_update_url(&download_url) {
             let message = err.to_string();
@@ -28173,15 +28220,17 @@ impl ApilogueApp {
         }
         let net = self.update_net_config(cx, &download_url);
         let public_key = apilogue_update::effective_public_key();
-        let dest = self
-            .data_dir
-            .join("updates")
-            .join(apilogue_update::installer_file_name(&manifest, &download_url));
+        let updates_dir = self.data_dir.join("updates");
+        let dest = updates_dir
+            .join(apilogue_update::installer_file_name(&manifest, &full_download_url));
+        let delta_dest = delta_from
+            .as_ref()
+            .map(|from| updates_dir.join(apilogue_update::delta_file_name(from, &manifest.version)));
         self.update_download_generation = self.update_download_generation.wrapping_add(1);
         let generation = self.update_download_generation;
         let control = Arc::new(UpdateDownloadControl::new());
         self.update_download_control = Some(control.clone());
-        let initial_total = (manifest.size > 0).then_some(manifest.size);
+        let initial_total = (package_size > 0).then_some(package_size);
         self.update_phase = UpdatePhase::Downloading {
             manifest: manifest.clone(),
             downloaded: 0,
@@ -28192,49 +28241,94 @@ impl ApilogueApp {
         };
         self.update_feedback = None;
         self.show_update = true;
-        self.record_update_log(
-            "download",
-            "info",
-            &manifest.version,
+        let start_target = delta_dest
+            .as_ref()
+            .unwrap_or(&dest)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let start_message = if let Some(from) = &delta_from {
+            format!(
+                "开始下载差分更新包 v{}（旧版 v{} → 新版 v{}，{} 字节）→ {}",
+                manifest.version, from, manifest.version, package_size, start_target
+            )
+        } else {
             format!(
                 "开始下载更新包 v{}（{} 字节）→ {}",
-                manifest.version,
-                manifest.size,
-                dest.file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default()
-            ),
-            cx,
-        );
+                manifest.version, package_size, start_target
+            )
+        };
+        self.record_update_log("download", "info", &manifest.version, start_message, cx);
         cx.notify();
 
         let url_bg = download_url.clone();
         let dest_bg = dest.clone();
+        let delta_dest_bg = delta_dest.clone();
         let manifest_bg = manifest.clone();
         let net_bg = net.clone();
         let key_bg = public_key.clone();
         let ctl_bg = control.clone();
         let task = cx.background_spawn(async move {
-            let spec = apilogue_update::DownloadSpec {
-                url: &url_bg,
-                dest: &dest_bg,
-                expected_sha256: &manifest_bg.sha256,
-                signature_b64: &manifest_bg.signature,
-                public_key_b64: &key_bg,
-                net: &net_bg,
-                cancel: Some(&ctl_bg.cancel),
-            };
-            let result = apilogue_update::download_and_verify(&spec, &mut |downloaded, total| {
-                ctl_bg.downloaded.store(downloaded, Ordering::Relaxed);
-                if let Some(total) = total {
-                    ctl_bg.total.store(total, Ordering::Relaxed);
-                }
-            });
-            ctl_bg.finished.store(true, Ordering::Relaxed);
-            result
+            if let (Some(delta), Some(delta_dest)) =
+                (manifest_bg.delta.as_ref(), delta_dest_bg.as_ref())
+            {
+                let delta_spec = apilogue_update::DownloadSpec {
+                    url: &url_bg,
+                    dest: delta_dest,
+                    expected_sha256: &delta.sha256,
+                    signature_b64: &delta.signature,
+                    public_key_b64: &key_bg,
+                    net: &net_bg,
+                    cancel: Some(&ctl_bg.cancel),
+                };
+                let mut progress = |downloaded: u64, total: Option<u64>| {
+                    ctl_bg.downloaded.store(downloaded, Ordering::Relaxed);
+                    if let Some(total) = total {
+                        ctl_bg.total.store(total, Ordering::Relaxed);
+                    }
+                };
+                let result = (|| {
+                    apilogue_update::download_and_verify(&delta_spec, &mut progress)?;
+                    let base = std::env::current_exe().map_err(|err| {
+                        apilogue_update::UpdateError::Io(format!(
+                            "无法定位当前可执行文件以应用差分包：{err}"
+                        ))
+                    })?;
+                    apilogue_update::apply_delta_file(&base, delta_dest, &dest_bg)?;
+                    apilogue_update::verify_downloaded_file(
+                        &dest_bg,
+                        &manifest_bg.sha256,
+                        &manifest_bg.signature,
+                        &key_bg,
+                    )
+                })();
+                let _ = std::fs::remove_file(delta_dest);
+                ctl_bg.finished.store(true, Ordering::Relaxed);
+                result
+            } else {
+                let spec = apilogue_update::DownloadSpec {
+                    url: &url_bg,
+                    dest: &dest_bg,
+                    expected_sha256: &manifest_bg.sha256,
+                    signature_b64: &manifest_bg.signature,
+                    public_key_b64: &key_bg,
+                    net: &net_bg,
+                    cancel: Some(&ctl_bg.cancel),
+                };
+                let result =
+                    apilogue_update::download_and_verify(&spec, &mut |downloaded, total| {
+                        ctl_bg.downloaded.store(downloaded, Ordering::Relaxed);
+                        if let Some(total) = total {
+                            ctl_bg.total.store(total, Ordering::Relaxed);
+                        }
+                    });
+                ctl_bg.finished.store(true, Ordering::Relaxed);
+                result
+            }
         });
 
         let ctl_poll = control.clone();
+        let package_size_poll = package_size;
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(80))
@@ -28246,8 +28340,8 @@ impl ApilogueApp {
             let total_raw = ctl_poll.total.load(Ordering::Relaxed);
             let total_opt = if total_raw > 0 {
                 Some(total_raw)
-            } else if manifest.size > 0 {
-                Some(manifest.size)
+            } else if package_size_poll > 0 {
+                Some(package_size_poll)
             } else {
                 None
             };
@@ -28283,6 +28377,7 @@ impl ApilogueApp {
 
         let ctl_res = control.clone();
         let manifest_res = manifest;
+        let delta_from_res = delta_from;
         cx.spawn(async move |this, cx| {
             let result = task.await;
             ctl_res.finished.store(true, Ordering::Relaxed);
@@ -28294,27 +28389,48 @@ impl ApilogueApp {
                 let version = manifest_res.version.clone();
                 match result {
                     Ok(done) => {
-                        this.record_update_log(
-                            "download",
-                            "info",
-                            &version,
-                            format!(
-                                "下载完成并通过 SHA-256 与 Ed25519 校验 · {} 字节 · {}",
-                                done.bytes,
-                                done.path.display()
-                            ),
-                            cx,
-                        );
+                        if let Some(from_version) = &delta_from_res {
+                            this.record_update_log(
+                                "download",
+                                "info",
+                                &version,
+                                format!(
+                                    "差量更新包下载并应用成功（旧版 v{from_version} → 新版 v{version}）：完整包 {} 字节已通过 SHA-256 与 Ed25519 校验 · {}",
+                                    done.bytes,
+                                    done.path.display()
+                                ),
+                                cx,
+                            );
+                        } else {
+                            this.record_update_log(
+                                "download",
+                                "info",
+                                &version,
+                                format!(
+                                    "下载完成并通过 SHA-256 与 Ed25519 校验 · {} 字节 · {}",
+                                    done.bytes,
+                                    done.path.display()
+                                ),
+                                cx,
+                            );
+                        }
                         this.update_phase = UpdatePhase::Downloaded {
                             manifest: manifest_res.clone(),
                             path: done.path.clone(),
                             bytes: done.bytes,
                             sha256: done.sha256.clone(),
                         };
-                        let base_feedback = format!(
-                            "更新包已通过 SHA-256 与 Ed25519 签名校验：{}",
-                            done.path.display()
-                        );
+                        let base_feedback = if delta_from_res.is_some() {
+                            format!(
+                                "差分更新包已应用并通过完整包 SHA-256 与 Ed25519 签名校验：{}",
+                                done.path.display()
+                            )
+                        } else {
+                            format!(
+                                "更新包已通过 SHA-256 与 Ed25519 签名校验：{}",
+                                done.path.display()
+                            )
+                        };
                         match this.update_policy {
                             UpdatePolicy::Notify => {
                                 this.update_feedback = Some((true, base_feedback));
@@ -36709,6 +36825,7 @@ paths:
             sha256: "a".repeat(64),
             signature: "sig".into(),
             rollout: None,
+            delta: None,
         };
         let available = UpdatePhase::Available {
             manifest: manifest.clone(),
