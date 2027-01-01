@@ -123,6 +123,31 @@ fn default_schema() -> u32 {
     1
 }
 
+fn default_rollout_percentage() -> u32 {
+    100
+}
+
+/// UPD-17: staged rollout configuration in the update manifest.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RolloutInfo {
+    /// Eligible device percentage (`0–100`; 0 pauses the rollout, 100 = all).
+    #[serde(default = "default_rollout_percentage")]
+    pub percentage: u32,
+    /// Optional salt to reshuffle device buckets between release waves.
+    #[serde(default)]
+    pub salt: String,
+}
+
+impl Default for RolloutInfo {
+    fn default() -> Self {
+        Self {
+            percentage: 100,
+            salt: String::new(),
+        }
+    }
+}
+
 /// `latest.json` manifest published with each release (UPD-01).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseManifest {
@@ -152,6 +177,9 @@ pub struct ReleaseManifest {
     /// Base64 Ed25519 signature over the installer bytes.
     #[serde(default)]
     pub signature: String,
+    /// UPD-17: optional staged rollout filter (absent = 100%).
+    #[serde(default)]
+    pub rollout: Option<RolloutInfo>,
 }
 
 /// Parse and validate a `latest.json` manifest. Validation checks schema,
@@ -187,6 +215,13 @@ pub fn parse_manifest(text: &str) -> Result<ReleaseManifest, UpdateError> {
         return Err(UpdateError::InvalidManifest(
             "sha256 必须为 64 位十六进制字符串".into(),
         ));
+    }
+    if let Some(rollout) = &manifest.rollout {
+        if rollout.percentage > 100 {
+            return Err(UpdateError::InvalidManifest(
+                "rollout.percentage 必须为 0–100".into(),
+            ));
+        }
     }
     Ok(ReleaseManifest {
         version: version.to_string(),
@@ -237,6 +272,65 @@ pub enum CheckResult {
     Skipped {
         manifest: ReleaseManifest,
     },
+    /// UPD-17: newer release exists but the current device is outside the
+    /// staged rollout percentage.
+    Withheld {
+        manifest: ReleaseManifest,
+        percentage: u32,
+        bucket: u32,
+    },
+}
+
+/// UPD-17: deterministic device bucket (`0–99`) derived from install id,
+/// target version and optional rollout salt.
+pub fn rollout_bucket(device_id: &str, version: &str, salt: &str) -> u32 {
+    let version = version.trim().trim_start_matches(['v', 'V']);
+    let key = format!("{}:{}:{}", device_id.trim(), version, salt.trim());
+    let digest = Sha256::digest(key.as_bytes());
+    let value = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    value % 100
+}
+
+/// UPD-17: whether a device is eligible for a staged rollout of `version`.
+pub fn rollout_eligible(rollout: &RolloutInfo, device_id: &str, version: &str) -> bool {
+    let percentage = rollout.percentage.min(100);
+    if percentage >= 100 {
+        return true;
+    }
+    if percentage == 0 {
+        return false;
+    }
+    rollout_bucket(device_id, version, &rollout.salt) < percentage
+}
+
+/// UPD-17: evaluate the manifest with staged-rollout filtering for `device_id`.
+/// Skipped versions still return `Skipped`; offline package import uses
+/// [`evaluate_manifest`] directly and intentionally bypasses rollout filtering.
+pub fn evaluate_manifest_for_device(
+    manifest: ReleaseManifest,
+    current_version: &str,
+    channel: &str,
+    skipped_version: &str,
+    device_id: &str,
+) -> Result<CheckResult, UpdateError> {
+    match evaluate_manifest(manifest, current_version, channel, skipped_version)? {
+        CheckResult::Available { manifest } => {
+            if let Some(rollout) = manifest.rollout.clone() {
+                if rollout.percentage < 100
+                    && !rollout_eligible(&rollout, device_id, &manifest.version)
+                {
+                    let bucket = rollout_bucket(device_id, &manifest.version, &rollout.salt);
+                    return Ok(CheckResult::Withheld {
+                        manifest,
+                        percentage: rollout.percentage,
+                        bucket,
+                    });
+                }
+            }
+            Ok(CheckResult::Available { manifest })
+        }
+        other => Ok(other),
+    }
 }
 
 pub fn evaluate_manifest(
@@ -508,7 +602,8 @@ pub fn verify_offline_update_package(
     let manifest = parse_manifest(manifest_text)?;
     let manifest = match evaluate_manifest(manifest.clone(), current_version, channel, "")? {
         CheckResult::Available { manifest }
-        | CheckResult::Skipped { manifest } => manifest,
+        | CheckResult::Skipped { manifest }
+        | CheckResult::Withheld { manifest, .. } => manifest,
         CheckResult::UpToDate { .. } => manifest,
     };
     if manifest.size > 0 && manifest.size != package_bytes.len() as u64 {
@@ -767,8 +862,99 @@ mod tests {
         assert!(matches!(up_to_date, CheckResult::UpToDate { .. }));
         let err = evaluate_manifest(manifest.clone(), "0.8.0", "stable", "").unwrap_err();
         assert!(matches!(err, UpdateError::Downgrade { .. }));
-        let wrong_channel = evaluate_manifest(manifest, "0.6.2", "beta", "").unwrap_err();
+        let wrong_channel = evaluate_manifest(manifest.clone(), "0.6.2", "beta", "").unwrap_err();
         assert!(matches!(wrong_channel, UpdateError::InvalidManifest(_)));
+        // UPD-17: staged rollout parsing, deterministic buckets and filtering.
+        let mut rolled = manifest.clone();
+        rolled.rollout = Some(RolloutInfo {
+            percentage: 50,
+            salt: "wave-1".into(),
+        });
+        let parsed_rollout = parse_manifest(
+            &serde_json::to_string(&rolled).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed_rollout.rollout.as_ref().unwrap().percentage,
+            50
+        );
+        let mut invalid_rollout = manifest.clone();
+        invalid_rollout.rollout = Some(RolloutInfo {
+            percentage: 101,
+            salt: String::new(),
+        });
+        assert!(matches!(
+            parse_manifest(&serde_json::to_string(&invalid_rollout).unwrap()).unwrap_err(),
+            UpdateError::InvalidManifest(_)
+        ));
+        let bucket = rollout_bucket("install-device-a", "0.7.0", "wave-1");
+        assert_eq!(
+            bucket,
+            rollout_bucket(" install-device-a ", "v0.7.0", " wave-1 ")
+        );
+        assert!(bucket < 100);
+        let mut edge = manifest.clone();
+        edge.rollout = Some(RolloutInfo {
+            percentage: bucket,
+            salt: "wave-1".into(),
+        });
+        let withheld = evaluate_manifest_for_device(
+            edge.clone(),
+            "0.6.2",
+            "stable",
+            "",
+            "install-device-a",
+        )
+        .unwrap();
+        assert!(matches!(
+            withheld,
+            CheckResult::Withheld {
+                percentage,
+                bucket: got,
+                ..
+            } if percentage == bucket && got == bucket
+        ));
+        edge.rollout = Some(RolloutInfo {
+            percentage: bucket + 1,
+            salt: "wave-1".into(),
+        });
+        let eligible = evaluate_manifest_for_device(
+            edge.clone(),
+            "0.6.2",
+            "stable",
+            "",
+            "install-device-a",
+        )
+        .unwrap();
+        assert!(matches!(eligible, CheckResult::Available { .. }));
+        edge.rollout = Some(RolloutInfo {
+            percentage: 0,
+            salt: String::new(),
+        });
+        assert!(matches!(
+            evaluate_manifest_for_device(edge.clone(), "0.6.2", "stable", "", "install-device-a")
+                .unwrap(),
+            CheckResult::Withheld { .. }
+        ));
+        edge.rollout = Some(RolloutInfo {
+            percentage: 100,
+            salt: String::new(),
+        });
+        assert!(matches!(
+            evaluate_manifest_for_device(edge.clone(), "0.6.2", "stable", "", "install-device-a")
+                .unwrap(),
+            CheckResult::Available { .. }
+        ));
+        // Explicitly skipped still wins over rollout withholding.
+        edge.rollout = Some(RolloutInfo {
+            percentage: 0,
+            salt: String::new(),
+        });
+        assert!(matches!(
+            evaluate_manifest_for_device(edge, "0.6.2", "stable", "0.7.0", "install-device-a")
+                .unwrap(),
+            CheckResult::Skipped { .. }
+        ));
         assert!(matches!(
             parse_manifest(r#"{"version":"0.7.0","url":"https://x/a","sha256":"abc"}"#).unwrap_err(),
             UpdateError::InvalidManifest(_)
@@ -895,6 +1081,7 @@ mod tests {
             size: 10,
             sha256: "a".repeat(64),
             signature: "sig".into(),
+            rollout: None,
         };
         let json = serde_json::to_vec(&manifest).unwrap();
         let url = serve_http(json, "200 OK", "application/json");

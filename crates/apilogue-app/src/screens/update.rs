@@ -147,6 +147,14 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
             "在线更新 · 失败",
             "检查 / 下载更新失败".to_string(),
         ),
+        UpdatePhase::Rollout { manifest, .. } => (
+            Ic::Clock,
+            t.accent_text,
+            t.accent_soft,
+            t.accent_line,
+            "在线更新 · 灰度发布",
+            format!("v{} 正在灰度发布", manifest.version),
+        ),
     };
 
     let ico = div()
@@ -490,6 +498,56 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                     t.text_faint,
                 ));
         }
+        UpdatePhase::Rollout {
+            manifest,
+            percentage,
+            bucket,
+        } => {
+            let install_short: String = app.install_id.chars().take(12).collect();
+            body = body
+                .child(info_box(
+                    &t,
+                    Ic::Info,
+                    t.accent_text,
+                    t.accent_soft,
+                    t.accent_line,
+                    format!(
+                        "v{} 正在按比例灰度推送：当前阶段 {}%，本机分桶 {}/100 未命中，因此暂不提示下载。灰度比例提升后可点击「重新检查」；显式导入离线更新包不受灰度限制。",
+                        manifest.version, percentage, bucket
+                    ),
+                ))
+                .child(
+                    row()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .child(meta_chip(&t, format!("版本 v{}", manifest.version), true))
+                        .child(meta_chip(
+                            &t,
+                            format!("灰度比例 {percentage}%"),
+                            false,
+                        ))
+                        .child(meta_chip(
+                            &t,
+                            format!("本机分桶 {bucket}/100"),
+                            false,
+                        ))
+                        .child(meta_chip(
+                            &t,
+                            format!("通道 {}", app.update_channel.label()),
+                            false,
+                        ))
+                        .child(meta_chip(
+                            &t,
+                            format!("安装实例 {install_short}…"),
+                            false,
+                        )),
+                )
+                .child(paragraph(
+                    "灰度发布按安装实例稳定分桶：同一设备在相同版本与 salt 下结果固定；调整清单 rollout.percentage 或 salt 可推进后续批次。当前设备未命中时不会自动下载或提示安装。",
+                    10.5,
+                    t.text_faint,
+                ));
+        }
         UpdatePhase::Downloaded {
             manifest,
             path,
@@ -634,6 +692,21 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                     button(&t, BtnKind::Primary, Some(Ic::Play), "运行安装包", 34., false)
                         .id("update-run")
                         .on_click(cx.listener(|this, _, _, cx| this.run_downloaded_update(cx))),
+                );
+        }
+        UpdatePhase::Rollout { .. } => {
+            foot = foot
+                .child(normal("未命中灰度不会下载安装包", 10.5, t.text_faint))
+                .child(div().flex_1())
+                .child(
+                    button(&t, BtnKind::Secondary, None, "关闭", 34., false)
+                        .id("update-close-btn")
+                        .on_click(cx.listener(close)),
+                )
+                .child(
+                    button(&t, BtnKind::Primary, Some(Ic::Refresh), "重新检查", 34., false)
+                        .id("update-recheck")
+                        .on_click(cx.listener(|this, _, _, cx| this.check_for_update(true, cx))),
                 );
         }
         UpdatePhase::Error { manifest, .. } => {

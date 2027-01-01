@@ -1387,6 +1387,9 @@ pub struct AppStateData {
     pub workspaces: Vec<WorkspaceData>,
     /// COL-01: id of the active workspace in `workspaces` (empty = first).
     pub active_workspace_id: String,
+    /// UPD-17: stable local installation id used for staged-rollout bucketing
+    /// (generated on first launch, local only, never synced / exported).
+    pub install_id: String,
 }
 
 impl Default for AppStateData {
@@ -1452,6 +1455,7 @@ impl Default for AppStateData {
             mono_font: "consolas".into(),
             workspaces: Vec::new(),
             active_workspace_id: String::new(),
+            install_id: String::new(),
         }
     }
 }
@@ -2873,6 +2877,7 @@ mod tests {
                 }],
             },
             update_channel: "beta".into(),
+            install_id: "install-test-device".into(),
             ..Default::default()
         }
     }
@@ -3157,6 +3162,7 @@ mod tests {
         assert_eq!(loaded.runner.recent_runs[0], state.runner.recent_runs[0]);
         assert_eq!(loaded.runner.monitors.len(), 1);
         assert_eq!(loaded.runner.monitors[0], state.runner.monitors[0]);
+        assert_eq!(loaded.install_id, "install-test-device");
         let _ = fs::remove_dir_all(&dir);
     }
 

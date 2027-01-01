@@ -283,6 +283,13 @@ pub enum UpdatePhase {
         message: String,
         manifest: Option<apilogue_update::ReleaseManifest>,
     },
+    /// UPD-17: newer version exists but this device is outside the staged
+    /// rollout percentage.
+    Rollout {
+        manifest: apilogue_update::ReleaseManifest,
+        percentage: u32,
+        bucket: u32,
+    },
 }
 
 impl UpdatePhase {
@@ -295,7 +302,8 @@ impl UpdatePhase {
             UpdatePhase::Available { manifest, .. }
             | UpdatePhase::Skipped { manifest }
             | UpdatePhase::Downloading { manifest, .. }
-            | UpdatePhase::Downloaded { manifest, .. } => Some(manifest),
+            | UpdatePhase::Downloaded { manifest, .. }
+            | UpdatePhase::Rollout { manifest, .. } => Some(manifest),
             UpdatePhase::Error { manifest, .. } => manifest.as_ref(),
             _ => None,
         }
@@ -311,6 +319,7 @@ impl UpdatePhase {
             UpdatePhase::Downloading { .. } => "正在下载并校验更新包…",
             UpdatePhase::Downloaded { .. } => "更新包已下载并校验通过",
             UpdatePhase::Error { .. } => "更新检查 / 下载失败",
+            UpdatePhase::Rollout { .. } => "灰度发布中（当前设备未命中）",
         }
     }
 
@@ -4086,6 +4095,8 @@ pub struct ApilogueApp {
     pub update_exit_install_launched: bool,
     /// UPD-13: latest executable backup created before launching an update.
     pub update_backup_record: Option<apilogue_update::UpdateBackupRecord>,
+    /// UPD-17: stable local installation id for rollout bucket assignment.
+    pub install_id: String,
     /// PRO-04 / PRO-09 WebSocket debugger state (session + persisted input/saved).
     pub ws_url_input: Entity<InputState>,
     pub ws_headers_input: Entity<TextareaState>,
@@ -4504,6 +4515,11 @@ impl ApilogueApp {
         let saved = apilogue_storage::load_state(&data_dir).unwrap_or_default();
         let saved_workspaces = saved.workspaces.clone();
         let saved_active_workspace_id = saved.active_workspace_id.clone();
+        let install_id = if saved.install_id.trim().is_empty() {
+            new_id("install")
+        } else {
+            saved.install_id.trim().to_string()
+        };
         // UPD-13: reconcile a pending update marker from a previous launch and
         // load the latest executable backup record (if any).
         let update_recovery = apilogue_update::reconcile_pending_update(&data_dir, APP_VERSION);
@@ -6772,6 +6788,7 @@ impl ApilogueApp {
             update_download_control: None,
             update_exit_install_launched: false,
             update_backup_record,
+            install_id,
             ws_url_input,
             ws_headers_input,
             ws_subprotocol_input,
@@ -23735,6 +23752,7 @@ impl ApilogueApp {
             onboarding_completed: self.onboarding_completed,
             workspaces: self.workspaces.clone(),
             active_workspace_id: self.active_workspace_id.clone(),
+            install_id: self.install_id.clone(),
         }
     }
 
@@ -27865,6 +27883,7 @@ impl ApilogueApp {
         let net = self.update_net_config(cx, &manifest_url);
         let channel = self.update_channel.id().to_string();
         let skipped = self.update_skipped_version.clone();
+        let device_id = self.install_id.clone();
         self.update_phase = UpdatePhase::Checking;
         self.update_feedback = None;
         self.record_update_log(
@@ -27890,7 +27909,13 @@ impl ApilogueApp {
 
         let task = cx.background_spawn(async move {
             let manifest = apilogue_update::fetch_manifest(&manifest_url, &net)?;
-            apilogue_update::evaluate_manifest(manifest, APP_VERSION, &channel, &skipped)
+            apilogue_update::evaluate_manifest_for_device(
+                manifest,
+                APP_VERSION,
+                &channel,
+                &skipped,
+                &device_id,
+            )
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -27990,6 +28015,43 @@ impl ApilogueApp {
                             this.push_toast(
                                 ToastTone::Info,
                                 format!("当前已是最新版本 v{current}"),
+                                cx,
+                            );
+                        }
+                    }
+                    Ok(apilogue_update::CheckResult::Withheld {
+                        manifest,
+                        percentage,
+                        bucket,
+                    }) => {
+                        let version = manifest.version.clone();
+                        this.record_update_log(
+                            "check",
+                            "info",
+                            &version,
+                            format!(
+                                "v{version} 处于灰度发布阶段（{percentage}%），当前设备分桶 {bucket}/100 未命中，暂不推送"
+                            ),
+                            cx,
+                        );
+                        this.update_phase = UpdatePhase::Rollout {
+                            manifest,
+                            percentage,
+                            bucket,
+                        };
+                        this.update_feedback = Some((
+                            true,
+                            format!(
+                                "v{version} 正在灰度发布（{percentage}%），当前设备暂未命中"
+                            ),
+                        ));
+                        if manual {
+                            this.show_update = true;
+                            this.push_toast(
+                                ToastTone::Info,
+                                format!(
+                                    "v{version} 正在灰度发布（{percentage}%），当前设备暂未命中"
+                                ),
                                 cx,
                             );
                         }
@@ -36646,6 +36708,7 @@ paths:
             size: 1024,
             sha256: "a".repeat(64),
             signature: "sig".into(),
+            rollout: None,
         };
         let available = UpdatePhase::Available {
             manifest: manifest.clone(),
@@ -36678,6 +36741,18 @@ paths:
         };
         assert!(downloading.is_busy());
         assert!(downloading.has_pending_update());
+        let rollout = UpdatePhase::Rollout {
+            manifest: manifest.clone(),
+            percentage: 25,
+            bucket: 80,
+        };
+        assert_eq!(rollout.status_label(), "灰度发布中（当前设备未命中）");
+        assert!(!rollout.is_busy());
+        assert!(!rollout.has_pending_update());
+        assert_eq!(
+            rollout.manifest().map(|m| m.version.as_str()),
+            Some("0.7.0")
+        );
         assert_eq!(
             UpdatePhase::Error {
                 message: "boom".into(),
