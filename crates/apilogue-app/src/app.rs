@@ -32417,7 +32417,7 @@ mod tests {
           "item": [
             {"name": "请求一", "request": {"method": "GET", "url": "https://example.com/a"}, "event": [
               {"listen": "prerequest", "script": {"exec": ["const _ = require('lodash/get');", "require('left-pad');"]}},
-              {"listen": "test", "script": {"exec": ["const CryptoJS = require('crypto-js');", "CryptoJS.AES.encrypt('x', 'k');"]}}
+              {"listen": "test", "script": {"exec": ["const CryptoJS = require('crypto-js');", "CryptoJS.AES.encrypt('x', 'k');", "pm.visualizer.set('<p>{{x}}</p>', {});"]}}
             ]}
           ]
         }"##;
@@ -32443,7 +32443,8 @@ mod tests {
         assert!(report
             .warnings
             .iter()
-            .any(|w| w.contains("请求一 · Tests") && w.contains("CryptoJS.AES")));
+            .any(|w| w.contains("请求一 · Tests") && w.contains("pm.visualizer")));
+        assert!(!report.warnings.iter().any(|w| w.contains("CryptoJS.AES")));
         assert_eq!(report.issues_count(), 2);
     }
 

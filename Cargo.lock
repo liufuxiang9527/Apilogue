@@ -360,8 +360,10 @@ dependencies = [
 name = "apilogue-script"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "apilogue-core",
  "base64 0.22.1",
+ "getrandom 0.2.17",
  "hmac 0.12.1",
  "md-5 0.10.6",
  "reqwest",

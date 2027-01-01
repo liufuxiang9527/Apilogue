@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 mod pac;
 pub use pac::evaluate_pac_script;
 
+mod crypto_cipher;
+
+use crypto_cipher::{native_cipher, random_hex};
 const PRELUDE_JS: &str = include_str!("prelude.js");
 
 /// Blank lines prepended to the user script wrapper so stack frames coming
@@ -286,6 +289,14 @@ pub fn run_script_with_options(
             },
         ) {
             let _ = ctx.globals().set("__apilogueHash", func);
+        }
+        if let Ok(func) = Function::new(ctx.clone(), |request: String| -> String {
+            native_cipher(&request)
+        }) {
+            let _ = ctx.globals().set("__apilogueCipher", func);
+        }
+        if let Ok(func) = Function::new(ctx.clone(), |len: usize| -> String { random_hex(len) }) {
+            let _ = ctx.globals().set("__apilogueRandomHex", func);
         }
 
         let input = serde_json::json!({
@@ -828,8 +839,6 @@ pub const SUPPORTED_REQUIRE_MODULES: &[&str] = &[
 
 /// Unsupported APIs / methods recognized by the compatibility scanner.
 const UNSUPPORTED_SCRIPT_APIS: &[(&str, &str)] = &[
-    ("CryptoJS.AES", "CryptoJS.AES（暂未兼容）"),
-    ("CryptoJS.TripleDES", "CryptoJS.TripleDES（暂未兼容）"),
     ("pm.visualizer", "pm.visualizer（暂未兼容）"),
     ("pm.vault", "pm.vault（暂未兼容）"),
     ("pm.execution.runRequest", "pm.execution.runRequest（暂未兼容）"),
@@ -1582,16 +1591,84 @@ mod tests {
             pm.test("encoders", () => {
                 pm.expect(CryptoJS.enc.Base64.stringify(CryptoJS.enc.Utf8.parse("hello"))).to.equal("aGVsbG8=");
                 pm.expect(CryptoJS.enc.Hex.stringify(CryptoJS.enc.Utf8.parse("abc"))).to.equal("616263");
+                pm.expect(CryptoJS.lib.WordArray.create([0x00010203, 0x04050607], 6).toString()).to.equal("000102030405");
+                pm.expect(CryptoJS.enc.Hex.parse("deadbeef").toString(CryptoJS.enc.Base64)).to.equal("3q2+7w==");
             });
-            pm.test("unsupported AES throws readable error", () => {
-                let msg = "";
-                try { CryptoJS.AES.encrypt("x", "k"); } catch (e) { msg = String(e.message); }
-                pm.expect(msg).to.include("暂未兼容");
+            pm.test("AES passphrase roundtrip", () => {
+                const encrypted = CryptoJS.AES.encrypt("你好 Apilogue", "secret");
+                const base64 = encrypted.toString();
+                pm.expect(base64.startsWith("U2FsdGVkX1")).to.be.true;
+                pm.expect(CryptoJS.AES.decrypt(base64, "secret").toString(CryptoJS.enc.Utf8)).to.equal("你好 Apilogue");
             });
             "#,
         );
         assert!(out.error.is_none(), "{:?}", out.error);
         assert_eq!(out.tests.len(), 3);
+        for test in &out.tests {
+            assert!(test.passed, "{} failed: {:?}", test.name, test.error);
+        }
+    }
+
+    #[test]
+    fn crypto_js_aes_and_tripledes_match_known_vectors() {
+        let out = run_tests(
+            r#"
+            const CryptoJS = require("crypto-js");
+            pm.test("AES CBC NoPadding NIST vector", () => {
+                const key = CryptoJS.enc.Hex.parse("2b7e151628aed2a6abf7158809cf4f3c");
+                const iv = CryptoJS.enc.Hex.parse("000102030405060708090a0b0c0d0e0f");
+                const msg = CryptoJS.enc.Hex.parse("6bc1bee22e409f96e93d7e117393172a");
+                const encrypted = CryptoJS.AES.encrypt(msg, key, {
+                    iv,
+                    mode: CryptoJS.mode.CBC,
+                    padding: CryptoJS.pad.NoPadding,
+                });
+                pm.expect(encrypted.toString(CryptoJS.enc.Hex)).to.equal("7649abac8119b246cee98e9b12e9197d");
+                pm.expect(CryptoJS.AES.decrypt(encrypted, key, {
+                    iv,
+                    mode: CryptoJS.mode.CBC,
+                    padding: CryptoJS.pad.NoPadding,
+                }).toString(CryptoJS.enc.Hex)).to.equal("6bc1bee22e409f96e93d7e117393172a");
+            });
+            pm.test("AES ECB vector", () => {
+                const key = CryptoJS.enc.Hex.parse("2b7e151628aed2a6abf7158809cf4f3c");
+                const msg = CryptoJS.enc.Hex.parse("6bc1bee22e409f96e93d7e117393172a");
+                const encrypted = CryptoJS.AES.encrypt(msg, key, {
+                    mode: CryptoJS.mode.ECB,
+                    padding: CryptoJS.pad.NoPadding,
+                });
+                pm.expect(encrypted.toString(CryptoJS.enc.Hex)).to.equal("3ad77bb40d7a3660a89ecaf32466ef97");
+                pm.expect(CryptoJS.AES.decrypt(encrypted.toString(CryptoJS.enc.Base64), key, {
+                    mode: CryptoJS.mode.ECB,
+                    padding: CryptoJS.pad.NoPadding,
+                }).toString(CryptoJS.enc.Hex)).to.equal("6bc1bee22e409f96e93d7e117393172a");
+            });
+            pm.test("AES OpenSSL passphrase known ciphertext", () => {
+                const salt = CryptoJS.enc.Hex.parse("0011223344556677");
+                const encrypted = CryptoJS.AES.encrypt("hello", "secret", { salt });
+                pm.expect(encrypted.toString()).to.equal("U2FsdGVkX18AESIzRFVmd9PkH1U2ExPjRl0H4q80cy8=");
+                pm.expect(CryptoJS.AES.decrypt("U2FsdGVkX18AESIzRFVmd9PkH1U2ExPjRl0H4q80cy8=", "secret").toString(CryptoJS.enc.Utf8)).to.equal("hello");
+            });
+            pm.test("TripleDES CBC OpenSSL passphrase known ciphertext", () => {
+                const salt = CryptoJS.enc.Hex.parse("0011223344556677");
+                const encrypted = CryptoJS.TripleDES.encrypt("hello 3des", "secret", { salt });
+                pm.expect(encrypted.toString()).to.equal("U2FsdGVkX18AESIzRFVmd9mpPjGI9FCmGi5d0y5A/5g=");
+                pm.expect(CryptoJS.TripleDES.decrypt("U2FsdGVkX18AESIzRFVmd9mpPjGI9FCmGi5d0y5A/5g=", "secret").toString(CryptoJS.enc.Utf8)).to.equal("hello 3des");
+            });
+            pm.test("TripleDES explicit key and CTR/CFB/OFB modes", () => {
+                const key = CryptoJS.enc.Hex.parse("0123456789abcdeffedcba987654321089abcdef01234567");
+                const iv = CryptoJS.enc.Hex.parse("0102030405060708");
+                const msg = "hello world 3des";
+                for (const mode of [CryptoJS.mode.CBC, CryptoJS.mode.CTR, CryptoJS.mode.CFB, CryptoJS.mode.OFB]) {
+                    const enc = CryptoJS.TripleDES.encrypt(msg, key, { iv, mode });
+                    const dec = CryptoJS.TripleDES.decrypt(enc, key, { iv, mode });
+                    pm.expect(dec.toString(CryptoJS.enc.Utf8)).to.equal(msg);
+                }
+            });
+            "#,
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.tests.len(), 5, "{:?}", out.tests);
         for test in &out.tests {
             assert!(test.passed, "{} failed: {:?}", test.name, test.error);
         }
@@ -1703,6 +1780,7 @@ mod tests {
             pm.execution.setNextRequest("next");
             require('left-pad');
             CryptoJS.AES.encrypt("x", "k");
+            CryptoJS.TripleDES.encrypt("x", "k");
             pm.visualizer.set(template, data);
         "#;
         let b = r#"
@@ -1750,17 +1828,17 @@ mod tests {
                 .iter()
                 .map(|a| a.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["CryptoJS.AES", "pm.visualizer"]
+            vec!["pm.visualizer"]
         );
-        assert_eq!(report.warnings.len(), 3);
+        assert_eq!(report.warnings.len(), 2);
         assert!(report.warnings[0].contains("请求 A · Pre-request"));
         assert!(report.warnings[0].contains("left-pad"));
-        assert!(report.warnings.iter().any(|w| w.contains("CryptoJS.AES")));
+        assert!(!report.warnings.iter().any(|w| w.contains("CryptoJS")));
         assert!(report.warnings.iter().any(|w| w.contains("pm.visualizer")));
         assert!(report.has_issues());
         assert_eq!(report.supported_require_count(), 6);
         assert_eq!(report.unsupported_require_count(), 1);
-        assert_eq!(report.issues_count(), 3);
+        assert_eq!(report.issues_count(), 2);
     }
 
     #[test]

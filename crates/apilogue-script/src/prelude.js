@@ -796,30 +796,96 @@ const __apilogue = (() => {
     version: (v) => parseInt(String(v).slice(14, 15), 16),
   };
 
-  // ---- crypto-js (digest / HMAC / encoders subset) ----
+  // ---- crypto-js (digest / HMAC / encoders + AES / TripleDES) ----
+  const bytesToBinaryStr = (bytes) => {
+    let out = '';
+    for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i] & 0xff);
+    return out;
+  };
+  const binaryStrToBytes = (bin) => {
+    const out = [];
+    for (let i = 0; i < bin.length; i++) out.push(bin.charCodeAt(i) & 0xff);
+    return out;
+  };
+  const utf8Bytes = (s) => binaryStrToBytes(utf8ToBinary(String(s)));
+  const bytesToHex = (bytes) => {
+    let out = '';
+    for (let i = 0; i < bytes.length; i++) out += (bytes[i] & 0xff).toString(16).padStart(2, '0');
+    return out;
+  };
+  const hexToBytes = (hex) => {
+    const s = String(hex).replace(/\s+/g, '');
+    if (s.length % 2 !== 0 || /[^0-9a-fA-F]/.test(s)) throw new Error('CryptoJS：无效的 Hex 字符串');
+    const out = [];
+    for (let i = 0; i < s.length; i += 2) out.push(parseInt(s.slice(i, i + 2), 16));
+    return out;
+  };
+  const bytesToBase64 = (bytes) => btoaImpl(bytesToBinaryStr(bytes));
+  const base64ToBytes = (b64) => binaryStrToBytes(atobImpl(String(b64).trim()));
+  const randomBytes = (n) => {
+    const count = Math.max(0, Number(n) | 0);
+    if (typeof __apilogueRandomHex === 'function') {
+      const hex = String(__apilogueRandomHex(count) || '');
+      if (hex.length >= count * 2) return hexToBytes(hex.slice(0, count * 2));
+    }
+    const out = [];
+    for (let i = 0; i < count; i++) out.push(Math.floor(Math.random() * 256));
+    return out;
+  };
+  const makeWordArray = (bytes, utf8Hint) => {
+    const arr = bytes.slice();
+    const obj = {
+      __bytes: arr,
+      sigBytes: arr.length,
+      toString: (encoder) => (encoder ? encoder.stringify(obj) : encHex.stringify(obj)),
+      concat: (other) => {
+        const merged = obj.__bytes.concat(toBytes(other));
+        return makeWordArray(merged);
+      },
+      clone: () => makeWordArray(obj.__bytes),
+    };
+    if (utf8Hint !== undefined) obj.__utf8 = utf8Hint;
+    return obj;
+  };
+  const toBytes = (value) => {
+    if (typeof value === 'string') return utf8Bytes(value);
+    if (value && value.__bytes) return value.__bytes.slice();
+    if (value && value.__utf8 !== undefined) return utf8Bytes(value.__utf8);
+    if (value && typeof value.__hashValue === 'function') return hexToBytes(value.__hashValue(false));
+    throw new Error('CryptoJS：无法将值转换为字节数组');
+  };
   const encHex = {
+    parse: (hex) => makeWordArray(hexToBytes(hex)),
     stringify: (w) =>
       w && typeof w.__hashValue === 'function'
         ? w.__hashValue(false)
-        : w && w.__utf8 !== undefined
-          ? utf8Hex(w.__utf8)
-          : utf8Hex(String(w)),
+        : w && w.__bytes
+          ? bytesToHex(w.__bytes)
+          : w && w.__utf8 !== undefined
+            ? utf8Hex(w.__utf8)
+            : utf8Hex(String(w)),
   };
   const encBase64 = {
+    parse: (b64) => makeWordArray(base64ToBytes(b64)),
     stringify: (w) =>
       w && typeof w.__hashValue === 'function'
         ? w.__hashValue(true)
-        : w && w.__utf8 !== undefined
-          ? utf8ToBase64(w.__utf8)
-          : utf8ToBase64(String(w)),
+        : w && w.__bytes
+          ? bytesToBase64(w.__bytes)
+          : w && w.__utf8 !== undefined
+            ? utf8ToBase64(w.__utf8)
+            : utf8ToBase64(String(w)),
   };
   const encUtf8 = {
-    parse: (s) => ({
-      __utf8: String(s),
-      toString: (encoder) =>
-        encoder === encBase64 ? utf8ToBase64(String(s)) : encoder === encHex ? utf8Hex(String(s)) : String(s),
-    }),
-    stringify: (w) => (w && w.__utf8 !== undefined ? w.__utf8 : w && typeof w.toString === 'function' ? w.toString() : String(w)),
+    parse: (s) => makeWordArray(utf8Bytes(s), String(s)),
+    stringify: (w) => {
+      if (w && w.__utf8 !== undefined) return w.__utf8;
+      if (w && w.__bytes) return binaryToUtf8(bytesToBinaryStr(w.__bytes));
+      if (w && typeof w.__hashValue === 'function') {
+        return binaryToUtf8(bytesToBinaryStr(hexToBytes(w.__hashValue(false))));
+      }
+      return w && typeof w.toString === 'function' ? w.toString() : String(w);
+    },
   };
   function hashResult(algo, msg, key) {
     const obj = {
@@ -831,9 +897,6 @@ const __apilogue = (() => {
     };
     return obj;
   }
-  const unsupportedCrypto = (what) => () => {
-    throw new Error(what + ' 暂未兼容（内置 crypto-js 支持 MD5/SHA1/SHA256/SHA512、Hmac* 与 Hex/Base64/Utf8 编码）');
-  };
   const CryptoJS = {
     MD5: (msg) => hashResult('md5', msg),
     SHA1: (msg) => hashResult('sha1', msg),
@@ -844,10 +907,155 @@ const __apilogue = (() => {
     HmacSHA256: (msg, key) => hashResult('hmac-sha256', msg, key),
     HmacSHA512: (msg, key) => hashResult('hmac-sha512', msg, key),
     enc: { Hex: encHex, Base64: encBase64, Utf8: encUtf8 },
-    lib: {},
-    algo: {},
-    AES: { encrypt: unsupportedCrypto('CryptoJS.AES.encrypt'), decrypt: unsupportedCrypto('CryptoJS.AES.decrypt') },
-    TripleDES: { encrypt: unsupportedCrypto('CryptoJS.TripleDES.encrypt'), decrypt: unsupportedCrypto('CryptoJS.TripleDES.decrypt') },
+    lib: {
+      WordArray: {
+        create: (words, sigBytes) => {
+          const bytes = [];
+          if (Array.isArray(words)) {
+            for (const word of words) {
+              const w = Number(word) >>> 0;
+              bytes.push((w >>> 24) & 0xff, (w >>> 16) & 0xff, (w >>> 8) & 0xff, w & 0xff);
+            }
+          }
+          const len = typeof sigBytes === 'number' && sigBytes >= 0 ? Math.min(sigBytes, bytes.length) : bytes.length;
+          return makeWordArray(bytes.slice(0, len));
+        },
+        random: (nBytes) => makeWordArray(randomBytes(Math.max(0, Number(nBytes) | 0))),
+      },
+      CipherParams: {
+        create: (params) => Object.assign({ toString: (encoder) => (encoder ? encoder.stringify(params) : bytesToBase64(params.__bytes || [])) }, params),
+      },
+    },
+    mode: {
+      CBC: { name: 'CBC' },
+      ECB: { name: 'ECB' },
+      CFB: { name: 'CFB' },
+      OFB: { name: 'OFB' },
+      CTR: { name: 'CTR' },
+    },
+    pad: {
+      Pkcs7: { name: 'Pkcs7' },
+      NoPadding: { name: 'NoPadding' },
+      ZeroPadding: { name: 'ZeroPadding' },
+    },
+    format: {
+      OpenSSL: {
+        stringify: (params) => params.toString(),
+        parse: (str) => cipherParamsFromBytes(base64ToBytes(str)),
+      },
+    },
+  };
+
+  function nativeCipherCall(request) {
+    if (typeof __apilogueCipher !== 'function') {
+      throw new Error('CryptoJS 加密 / 解密不可用：缺少原生加密支持');
+    }
+    const response = JSON.parse(__apilogueCipher(JSON.stringify(request)));
+    if (!response.ok) throw new Error(response.error || 'CryptoJS 加密 / 解密失败');
+    return hexToBytes(response.hex || '');
+  }
+  function cipherParamsFromBytes(payloadBytes) {
+    let saltBytes = null;
+    let cipherBytes = payloadBytes.slice();
+    if (
+      cipherBytes.length >= 16 &&
+      cipherBytes[0] === 0x53 && cipherBytes[1] === 0x61 && cipherBytes[2] === 0x6c && cipherBytes[3] === 0x74 &&
+      cipherBytes[4] === 0x65 && cipherBytes[5] === 0x64 && cipherBytes[6] === 0x5f && cipherBytes[7] === 0x5f
+    ) {
+      saltBytes = cipherBytes.slice(8, 16);
+      cipherBytes = cipherBytes.slice(16);
+    }
+    return { __bytes: payloadBytes.slice(), ciphertext: makeWordArray(cipherBytes), salt: saltBytes ? makeWordArray(saltBytes) : undefined };
+  }
+  function cipherEncrypt(algorithm, message, key, cfg) {
+    cfg = cfg || {};
+    const mode = (cfg.mode && cfg.mode.name) || 'CBC';
+    const padding = (cfg.padding && cfg.padding.name) || 'Pkcs7';
+    const dataBytes = toBytes(message);
+    const request = {
+      op: 'encrypt',
+      algorithm,
+      mode,
+      padding,
+      data_hex: bytesToHex(dataBytes),
+    };
+    let saltBytes = null;
+    const isPassphrase = typeof key === 'string';
+    if (isPassphrase) {
+      request.passphrase = key;
+      saltBytes = cfg.salt ? toBytes(cfg.salt) : randomBytes(8);
+      request.salt_hex = bytesToHex(saltBytes);
+    } else {
+      request.key_hex = bytesToHex(toBytes(key));
+      if (mode !== 'ECB') {
+        const ivBytes = cfg.iv ? toBytes(cfg.iv) : null;
+        if (!ivBytes) throw new Error('CryptoJS：' + mode + ' 模式需要提供 iv');
+        request.iv_hex = bytesToHex(ivBytes);
+      }
+    }
+    const cipherBytes = nativeCipherCall(request);
+    let payloadBytes = cipherBytes;
+    if (saltBytes) {
+      payloadBytes = [0x53, 0x61, 0x6c, 0x74, 0x65, 0x64, 0x5f, 0x5f].concat(saltBytes, cipherBytes);
+    }
+    const params = {
+      __bytes: payloadBytes,
+      ciphertext: makeWordArray(cipherBytes),
+      salt: saltBytes ? makeWordArray(saltBytes) : undefined,
+      iv: cfg.iv ? makeWordArray(toBytes(cfg.iv)) : undefined,
+      key: isPassphrase ? undefined : makeWordArray(toBytes(key)),
+      algorithm,
+      mode: cfg.mode || CryptoJS.mode.CBC,
+      padding: cfg.padding || CryptoJS.pad.Pkcs7,
+      toString: (encoder) => (encoder ? encoder.stringify(params) : bytesToBase64(params.__bytes)),
+    };
+    return params;
+  }
+  function cipherDecrypt(algorithm, cipherInput, key, cfg) {
+    cfg = cfg || {};
+    const mode = (cfg.mode && cfg.mode.name) || 'CBC';
+    const padding = (cfg.padding && cfg.padding.name) || 'Pkcs7';
+    let cipherBytes;
+    let saltBytes = null;
+    let ivObj = cfg.iv || null;
+    if (cipherInput && typeof cipherInput === 'object' && cipherInput.ciphertext) {
+      cipherBytes = toBytes(cipherInput.ciphertext);
+      if (cipherInput.salt) saltBytes = toBytes(cipherInput.salt);
+      if (!ivObj && cipherInput.iv) ivObj = cipherInput.iv;
+    } else {
+      const payload = typeof cipherInput === 'string' ? base64ToBytes(cipherInput) : toBytes(cipherInput);
+      let parsed = cipherParamsFromBytes(payload);
+      cipherBytes = parsed.ciphertext.__bytes;
+      if (parsed.salt) saltBytes = parsed.salt.__bytes;
+    }
+    const request = {
+      op: 'decrypt',
+      algorithm,
+      mode,
+      padding,
+      data_hex: bytesToHex(cipherBytes),
+    };
+    if (typeof key === 'string') {
+      request.passphrase = key;
+      if (!saltBytes) throw new Error('CryptoJS：密文缺少 OpenSSL salt，无法使用口令解密');
+      request.salt_hex = bytesToHex(saltBytes);
+    } else {
+      request.key_hex = bytesToHex(toBytes(key));
+      if (mode !== 'ECB') {
+        if (!ivObj) throw new Error('CryptoJS：' + mode + ' 模式需要提供 iv');
+        request.iv_hex = bytesToHex(toBytes(ivObj));
+      }
+    }
+    const plain = nativeCipherCall(request);
+    return makeWordArray(plain);
+  }
+  CryptoJS.AES = {
+    encrypt: (message, key, cfg) => cipherEncrypt('AES', message, key, cfg),
+    decrypt: (cipherInput, key, cfg) => cipherDecrypt('AES', cipherInput, key, cfg),
+  };
+  CryptoJS.TripleDES = {
+    encrypt: (message, key, cfg) => cipherEncrypt('TripleDES', message, key, cfg),
+    decrypt: (cipherInput, key, cfg) => cipherDecrypt('TripleDES', cipherInput, key, cfg),
   };
 
   // ---- lodash (common collection / object helpers subset) ----
@@ -3012,7 +3220,7 @@ const __apilogue = (() => {
     else if (key === 'ajv') mod = ajvModule;
     else if (key === 'tv4') mod = tv4Module;
     else {
-      throw new Error('require("' + raw + '") 暂不兼容：Apilogue 沙箱内置 crypto-js（摘要/HMAC；AES/TripleDES 暂未兼容）、lodash、moment、uuid、cheerio、xml2js、ajv、tv4；其他 npm 模块尚未支持');
+      throw new Error('require("' + raw + '") 暂不兼容：Apilogue 沙箱内置 crypto-js（摘要/HMAC/AES/TripleDES 加解密）、lodash、moment、uuid、cheerio、xml2js、ajv、tv4；其他 npm 模块尚未支持');
     }
     moduleCache[key] = mod;
     return mod;
