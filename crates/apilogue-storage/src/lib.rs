@@ -1215,6 +1215,25 @@ pub struct CustomThemeData {
     pub syntax: std::collections::BTreeMap<String, String>,
 }
 
+/// COL-01: one local workspace holding its own user data. App-level settings
+/// (theme, network, WebDAV, runner config, cookies, etc.) remain global.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct WorkspaceData {
+    pub id: String,
+    pub name: String,
+    pub collections: Vec<CollectionData>,
+    pub environments: Vec<EnvironmentData>,
+    pub globals: Vec<VariableData>,
+    pub history: Vec<HistoryEntry>,
+    pub active_environment: String,
+    pub open_tabs: Vec<String>,
+    pub active_request: Option<String>,
+    pub collection_versions: Vec<CollectionVersionData>,
+    pub trash: Vec<TrashEntry>,
+    pub snapshots: Vec<ResponseSnapshotData>,
+}
+
 /// Everything persisted between launches. All fields use `#[serde(default)]`
 /// so older files stay readable when new fields are added (DATA-02).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1334,6 +1353,11 @@ pub struct AppStateData {
     /// UX-17: selected monospace font id (consolas / cascadia_code /
     /// jetbrains_mono / courier_new; default consolas).
     pub mono_font: String,
+    /// COL-01: local workspaces. Empty in legacy states; the app then creates
+    /// the default local workspace from the top-level fields.
+    pub workspaces: Vec<WorkspaceData>,
+    /// COL-01: id of the active workspace in `workspaces` (empty = first).
+    pub active_workspace_id: String,
 }
 
 impl Default for AppStateData {
@@ -1397,8 +1421,89 @@ impl Default for AppStateData {
             ui_scale: 100,
             code_font_size: 13,
             mono_font: "consolas".into(),
+            workspaces: Vec::new(),
+            active_workspace_id: String::new(),
         }
     }
+}
+
+/// Snapshot the top-level (active workspace) fields into the matching entry in
+/// `workspaces` before saving. Legacy states with an empty `workspaces` list
+/// are left untouched for backwards compatibility.
+fn sync_active_workspace_in_data(data: &mut AppStateData) {
+    if data.workspaces.is_empty() {
+        return;
+    }
+    if data.active_workspace_id.is_empty()
+        || !data
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.id == data.active_workspace_id)
+    {
+        data.active_workspace_id = data.workspaces[0].id.clone();
+    }
+    let active_id = data.active_workspace_id.clone();
+    let name = data
+        .workspaces
+        .iter()
+        .find(|workspace| workspace.id == active_id)
+        .map(|workspace| workspace.name.clone())
+        .unwrap_or_else(|| "个人工作区".into());
+    let snapshot = WorkspaceData {
+        id: active_id.clone(),
+        name,
+        collections: data.collections.clone(),
+        environments: data.environments.clone(),
+        globals: data.globals.clone(),
+        history: data.history.clone(),
+        active_environment: data.active_environment.clone(),
+        open_tabs: data.open_tabs.clone(),
+        active_request: data.active_request.clone(),
+        collection_versions: data.collection_versions.clone(),
+        trash: data.trash.clone(),
+        snapshots: data.snapshots.clone(),
+    };
+    if let Some(slot) = data
+        .workspaces
+        .iter_mut()
+        .find(|workspace| workspace.id == active_id)
+    {
+        *slot = snapshot;
+    }
+}
+
+/// Hydrate top-level (active workspace) data from `workspaces` after loading.
+/// States without workspaces stay untouched (legacy compatibility).
+fn hydrate_state_from_active_workspace(state: &mut AppStateData) {
+    if state.workspaces.is_empty() {
+        return;
+    }
+    if state.active_workspace_id.is_empty()
+        || !state
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.id == state.active_workspace_id)
+    {
+        state.active_workspace_id = state.workspaces[0].id.clone();
+    }
+    let Some(workspace) = state
+        .workspaces
+        .iter()
+        .find(|workspace| workspace.id == state.active_workspace_id)
+        .cloned()
+    else {
+        return;
+    };
+    state.collections = workspace.collections;
+    state.environments = workspace.environments;
+    state.globals = workspace.globals;
+    state.history = workspace.history;
+    state.active_environment = workspace.active_environment;
+    state.open_tabs = workspace.open_tabs;
+    state.active_request = workspace.active_request;
+    state.collection_versions = workspace.collection_versions;
+    state.trash = workspace.trash;
+    state.snapshots = workspace.snapshots;
 }
 
 /// Automatic local backup settings (DATA-05): periodically write `.apilogue`
@@ -2078,6 +2183,7 @@ fn try_recover_state(dir: &Path, main_path: &Path, reason: &str) -> Option<Strin
 }
 
 fn finalize_loaded_state(mut state: AppStateData, dir: &Path) -> AppStateData {
+    hydrate_state_from_active_workspace(&mut state);
     enforce_retention(&mut state, current_unix_ms());
     if state.cookies.len() > MAX_COOKIES {
         state.cookies.truncate(MAX_COOKIES);
@@ -2294,6 +2400,8 @@ pub fn save_state(dir: &Path, state: &AppStateData) -> io::Result<()> {
     if data.runner.recent_runs.len() > RUNNER_RECENT_RUNS_MAX {
         data.runner.recent_runs.truncate(RUNNER_RECENT_RUNS_MAX);
     }
+    // COL-01: keep the active workspace copy aligned with the top-level fields.
+    sync_active_workspace_in_data(&mut data);
     // REQ-15: session cookies live in memory only; never write them to disk.
     data.cookies.retain(|cookie| cookie.expires_at.is_some());
     if data.cookies.len() > MAX_COOKIES {
@@ -3027,6 +3135,85 @@ mod tests {
             value["runner"]["recent_runs"].as_array().unwrap().len(),
             RUNNER_RECENT_RUNS_MAX
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspaces_persist_active_hydration_and_encrypt_credentials() {
+        let dir = temp_dir("workspaces");
+        let mut state = sample_state();
+        // Workspace A carries a literal bearer token + secret variable.
+        let mut collection_a = state.collections[0].clone();
+        collection_a.id = "col-a".into();
+        collection_a.name = "工作区 A 集合".into();
+        collection_a.requests[0].id = "req-a".into();
+        collection_a.requests[0].auth = AuthData {
+            kind: "bearer".into(),
+            token: "workspace-secret-token".into(),
+            ..Default::default()
+        };
+        let env_a = EnvironmentData {
+            id: "env-a".into(),
+            name: "A 环境".into(),
+            variables: vec![VariableData {
+                key: "api_key".into(),
+                value: "workspace-secret-env".into(),
+                description: String::new(),
+                secret: true,
+                enabled: true,
+                ..Default::default()
+            }],
+        };
+        let ws_a = WorkspaceData {
+            id: "ws-a".into(),
+            name: "工作区 A".into(),
+            collections: vec![collection_a],
+            environments: vec![env_a],
+            globals: Vec::new(),
+            history: Vec::new(),
+            active_environment: "env-a".into(),
+            open_tabs: vec!["req-a".into()],
+            active_request: Some("req-a".into()),
+            collection_versions: Vec::new(),
+            trash: Vec::new(),
+            snapshots: Vec::new(),
+        };
+        // Workspace B is active and mirrors the top-level data; its workspace
+        // copy is deliberately stale before saving to verify save-side sync.
+        let ws_b = WorkspaceData {
+            id: "ws-b".into(),
+            name: "工作区 B".into(),
+            collections: Vec::new(),
+            ..ws_a.clone()
+        };
+        state.workspaces = vec![ws_a, ws_b];
+        state.active_workspace_id = "ws-b".into();
+        state.collections[0].id = "col-users".into();
+        save_state(&dir, &state).unwrap();
+        let loaded = load_state(&dir).unwrap();
+        assert_eq!(loaded.active_workspace_id, "ws-b");
+        assert_eq!(loaded.workspaces.len(), 2);
+        assert_eq!(loaded.collections[0].id, "col-users");
+        let ws_b_loaded = loaded
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == "ws-b")
+            .unwrap();
+        assert_eq!(ws_b_loaded.name, "工作区 B");
+        assert_eq!(ws_b_loaded.collections[0].id, "col-users");
+        // Workspace A data is preserved and decrypted transparently.
+        let ws_a_loaded = loaded
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == "ws-a")
+            .unwrap();
+        assert_eq!(ws_a_loaded.collections[0].requests[0].auth.token, "workspace-secret-token");
+        assert_eq!(ws_a_loaded.environments[0].variables[0].value, "workspace-secret-env");
+        // Neither top-level nor workspace credentials are written in plaintext.
+        let raw = fs::read_to_string(state_path(&dir)).unwrap();
+        assert!(!raw.contains("workspace-secret-token"));
+        assert!(!raw.contains("workspace-secret-env"));
+        assert!(raw.contains("enc:v1:"));
         let _ = fs::remove_dir_all(&dir);
     }
 

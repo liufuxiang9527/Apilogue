@@ -391,6 +391,50 @@ pub(crate) fn protect_state(state: &mut AppStateData, dir: &Path) -> Result<(), 
     for cookie in &mut state.cookies {
         protect_value(&mut cookie.value, &vault)?;
     }
+    // COL-01: every workspace keeps its own copy of collections / environments
+    // / history; protect all of them, not only the active top-level snapshot.
+    for workspace in &mut state.workspaces {
+        for env in &mut workspace.environments {
+            for var in &mut env.variables {
+                if var.secret {
+                    protect_value(&mut var.value, &vault)?;
+                    if let Some(initial) = &mut var.initial_value {
+                        protect_value(initial, &vault)?;
+                    }
+                }
+            }
+        }
+        for var in &mut workspace.globals {
+            if var.secret {
+                protect_value(&mut var.value, &vault)?;
+                if let Some(initial) = &mut var.initial_value {
+                    protect_value(initial, &vault)?;
+                }
+            }
+        }
+        for collection in &mut workspace.collections {
+            protect_collection(collection, &vault)?;
+        }
+        for entry in &mut workspace.history {
+            if let Some(request) = &mut entry.request {
+                protect_auth(&mut request.auth, &vault)?;
+            }
+        }
+        for item in &mut workspace.trash {
+            if let Some(collection) = &mut item.collection {
+                protect_collection(collection, &vault)?;
+            }
+            for request in &mut item.requests {
+                protect_auth(&mut request.auth, &vault)?;
+            }
+        }
+        for snapshot in &mut workspace.snapshots {
+            protect_auth(&mut snapshot.request.auth, &vault)?;
+        }
+        for version in &mut workspace.collection_versions {
+            protect_collection(&mut version.collection, &vault)?;
+        }
+    }
     Ok(())
 }
 
@@ -451,5 +495,47 @@ pub(crate) fn unprotect_state(state: &mut AppStateData, dir: &Path) {
     }
     for cookie in &mut state.cookies {
         unprotect_value(&mut cookie.value, &vault);
+    }
+    for workspace in &mut state.workspaces {
+        for env in &mut workspace.environments {
+            for var in &mut env.variables {
+                if var.secret {
+                    unprotect_value(&mut var.value, &vault);
+                    if let Some(initial) = &mut var.initial_value {
+                        unprotect_value(initial, &vault);
+                    }
+                }
+            }
+        }
+        for var in &mut workspace.globals {
+            if var.secret {
+                unprotect_value(&mut var.value, &vault);
+                if let Some(initial) = &mut var.initial_value {
+                    unprotect_value(initial, &vault);
+                }
+            }
+        }
+        for collection in &mut workspace.collections {
+            unprotect_collection(collection, &vault);
+        }
+        for entry in &mut workspace.history {
+            if let Some(request) = &mut entry.request {
+                unprotect_auth(&mut request.auth, &vault);
+            }
+        }
+        for item in &mut workspace.trash {
+            if let Some(collection) = &mut item.collection {
+                unprotect_collection(collection, &vault);
+            }
+            for request in &mut item.requests {
+                unprotect_auth(&mut request.auth, &vault);
+            }
+        }
+        for snapshot in &mut workspace.snapshots {
+            unprotect_auth(&mut snapshot.request.auth, &vault);
+        }
+        for version in &mut workspace.collection_versions {
+            unprotect_collection(&mut version.collection, &vault);
+        }
     }
 }

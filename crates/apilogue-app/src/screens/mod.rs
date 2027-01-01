@@ -25,3 +25,4 @@ pub mod update;
 pub mod webdav;
 pub mod websocket;
 pub mod workspace;
+pub mod workspace_manager;

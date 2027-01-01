@@ -26,7 +26,8 @@ use apilogue_storage::{
     SnapshotResponseData, TrashEntry,
     SseSavedRequestData, SseSettingsData, SyncAuditEntry, SyncAuditFileOp, TrashKind,
     UpdateLogEntry, UpdateSettingsData, VariableData,
-    WebDavData, WebSocketSavedRequestData, WebSocketSettingsData, WorkspaceLayoutData,
+    WebDavData, WebSocketSavedRequestData, WebSocketSettingsData, WorkspaceData,
+    WorkspaceLayoutData,
     MAX_COOKIES, MAX_COLLECTION_VERSIONS_PER_COLLECTION, MAX_HISTORY,
     MAX_RESPONSE_EXAMPLES, MAX_SNAPSHOTS, MAX_TRASH, RUNNER_RECENT_RUNS_MAX,
     SYNC_AUDIT_MAX, UPDATE_LOG_MAX,
@@ -1210,6 +1211,27 @@ fn remote_folder_deletion_trash_entry(
         folders,
         requests,
     })
+}
+
+/// COL-01: validate a new / renamed workspace name.
+pub fn workspace_name_validation_error(
+    name: &str,
+    workspaces: &[WorkspaceData],
+    exclude_id: Option<&str>,
+) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Some("请输入工作区名称".into());
+    }
+    if name.chars().count() > 40 {
+        return Some("工作区名称不能超过 40 个字符".into());
+    }
+    if workspaces.iter().any(|workspace| {
+        Some(workspace.id.as_str()) != exclude_id && workspace.name.eq_ignore_ascii_case(name)
+    }) {
+        return Some(format!("已存在同名工作区「{name}」"));
+    }
+    None
 }
 
 /// RUN-14: compact UTC timestamp for recent runner run rows.
@@ -3987,6 +4009,14 @@ pub struct ApilogueApp {
     pub find_regex: bool,
     /// Feedback banner inside the find & replace modal (COL-14).
     pub find_feedback: Option<(bool, String)>,
+    /// COL-01: local workspaces and active workspace state.
+    pub workspaces: Vec<WorkspaceData>,
+    pub active_workspace_id: String,
+    pub show_workspace_manager: bool,
+    pub workspace_name_input: Entity<InputState>,
+    pub workspace_rename_target: Option<String>,
+    pub workspace_delete_confirm: Option<String>,
+    pub workspace_manager_feedback: Option<(bool, String)>,
     /// Right-click context menu in the collection tree (COL-05).
     pub context_menu: Option<ContextMenuState>,
     /// Path the response body was last saved to (shown in the response strip).
@@ -4459,6 +4489,8 @@ impl ApilogueApp {
             log_diag(DiagLevel::Warn, "crash", notice);
         }
         let saved = apilogue_storage::load_state(&data_dir).unwrap_or_default();
+        let saved_workspaces = saved.workspaces.clone();
+        let saved_active_workspace_id = saved.active_workspace_id.clone();
         // DATA-02 / UPD-19: one-shot migration result notice (backup path / failure).
         let pending_migration_notice = apilogue_storage::take_migration_notice(&data_dir);
         // DATA-09: one-shot notice when a corrupted state.json was restored
@@ -4486,7 +4518,7 @@ impl ApilogueApp {
         // Collections: seed examples on first launch (or when upgrading a state file
         // from before collections existed) and migrate the legacy workspace editor
         // content into the seeded "创建用户" request so nothing is lost.
-        let legacy_collections = saved.collections.is_empty();
+        let legacy_collections = saved_workspaces.is_empty() && saved.collections.is_empty();
         let mut collections = if legacy_collections {
             default_collections()
         } else {
@@ -5250,6 +5282,23 @@ impl ApilogueApp {
                 }
                 InputEvent::PressEnter { secondary, shift } if !*secondary && !*shift => {
                     this.apply_find_replace(window, cx)
+                }
+                _ => {}
+            },
+        );
+        let workspace_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("工作区名称（新建或重命名）")
+        });
+        let workspace_name_sub = cx.subscribe_in(
+            &workspace_name_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.workspace_manager_feedback = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { secondary, shift } if !*secondary && !*shift => {
+                    this.submit_workspace_name(window, cx)
                 }
                 _ => {}
             },
@@ -6265,6 +6314,7 @@ impl ApilogueApp {
             find_query_sub,
             find_replace_sub,
             tree_filter_sub,
+            workspace_name_sub,
         ];
         subscriptions.extend(script_subs);
         subscriptions.extend(graphql_subs);
@@ -6322,6 +6372,32 @@ impl ApilogueApp {
         } else {
             environments[0].id.clone()
         };
+        // COL-01: restore local workspaces, creating the default one for legacy
+        // states (or a fresh install) from the seeded data above.
+        let mut workspaces = saved_workspaces;
+        let mut active_workspace_id = saved_active_workspace_id;
+        if workspaces.is_empty() {
+            active_workspace_id = "ws-default".to_string();
+            workspaces.push(WorkspaceData {
+                id: active_workspace_id.clone(),
+                name: "个人工作区".to_string(),
+                collections: collections.clone(),
+                environments: environments.clone(),
+                globals: globals.clone(),
+                history: saved.history.clone(),
+                active_environment: active_environment.clone(),
+                open_tabs: open_tabs.clone(),
+                active_request: active_request.clone(),
+                collection_versions: collection_versions.clone(),
+                trash: saved.trash.clone(),
+                snapshots: saved.snapshots.clone(),
+            });
+        } else if !workspaces.iter().any(|w| w.id == active_workspace_id) {
+            active_workspace_id = workspaces
+                .first()
+                .map(|w| w.id.clone())
+                .unwrap_or_default();
+        }
         let window_placement =
             crate::window_state::placement_from_window_bounds(&window.window_bounds());
         let duplicate_send_policy = DuplicateSendPolicy::from_id(&saved.duplicate_send_policy);
@@ -6563,6 +6639,13 @@ impl ApilogueApp {
             find_case_sensitive: false,
             find_regex: false,
             find_feedback: None,
+            workspaces,
+            active_workspace_id,
+            show_workspace_manager: false,
+            workspace_name_input,
+            workspace_rename_target: None,
+            workspace_delete_confirm: None,
+            workspace_manager_feedback: None,
             context_menu: None,
             response_saved: None,
             environments,
@@ -14075,6 +14158,7 @@ impl ApilogueApp {
         self.show_examples = false;
         self.selected_example = None;
         self.confirm_dialog = None;
+        self.show_workspace_manager = false;
         self.show_search = true;
         self.search_selected = 0;
         self.search_scroll_handle.scroll_to_item(0);
@@ -23005,6 +23089,74 @@ impl ApilogueApp {
         }
     }
 
+    /// COL-01: display name of the active workspace.
+    pub fn active_workspace_name(&self) -> String {
+        self.workspaces
+            .iter()
+            .find(|workspace| workspace.id == self.active_workspace_id)
+            .map(|workspace| workspace.name.clone())
+            .or_else(|| self.workspaces.first().map(|workspace| workspace.name.clone()))
+            .unwrap_or_else(|| "个人工作区".to_string())
+    }
+
+    /// COL-01: snapshot the live workspace data (collections, environments,
+    /// globals, history, tabs, versions / trash / snapshots) for persistence
+    /// and workspace switching.
+    fn current_workspace_data(&self, cx: &App) -> WorkspaceData {
+        let active_id = if self
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.id == self.active_workspace_id)
+        {
+            self.active_workspace_id.clone()
+        } else {
+            self.workspaces
+                .first()
+                .map(|workspace| workspace.id.clone())
+                .unwrap_or_else(|| self.active_workspace_id.clone())
+        };
+        let mut environments = self.environments.clone();
+        let mut globals = self.globals.clone();
+        if self.viewing_global {
+            globals = self.current_env_variables(cx);
+        } else if let Some(env) = environments
+            .iter_mut()
+            .find(|e| e.id == self.active_environment)
+        {
+            env.variables = self.current_env_variables(cx);
+        }
+        WorkspaceData {
+            id: active_id,
+            name: self.active_workspace_name(),
+            collections: self.collections.clone(),
+            environments,
+            globals,
+            history: self.history.clone(),
+            active_environment: self.active_environment.clone(),
+            open_tabs: self.open_tabs.clone(),
+            active_request: self.active_request.clone(),
+            collection_versions: self.collection_versions.clone(),
+            trash: self.trash.clone(),
+            snapshots: self.snapshots.clone(),
+        }
+    }
+
+    /// Refresh the in-memory workspace entry for the active workspace from the
+    /// live app state (used by the workspace manager and before switching).
+    fn refresh_active_workspace_cache(&mut self, cx: &App) {
+        let snapshot = self.current_workspace_data(cx);
+        if let Some(slot) = self
+            .workspaces
+            .iter_mut()
+            .find(|workspace| workspace.id == snapshot.id)
+        {
+            *slot = snapshot;
+        } else {
+            self.active_workspace_id = snapshot.id.clone();
+            self.workspaces.push(snapshot);
+        }
+    }
+
     fn current_state_data(&mut self, cx: &App) -> AppStateData {
         self.sync_active_request_from_editor(cx);
         let mut runner_config = self.runner_config_snapshot(cx);
@@ -23016,16 +23168,19 @@ impl ApilogueApp {
         self.auto_backup = auto_backup.clone();
         let (mock_settings, _) = self.mock_setting(cx);
         self.mock = mock_settings.clone();
-        let mut environments = self.environments.clone();
-        let mut globals = self.globals.clone();
-        if self.viewing_global {
-            globals = self.current_env_variables(cx);
-        } else if let Some(env) = environments
+        let workspace_snapshot = self.current_workspace_data(cx);
+        if let Some(slot) = self
+            .workspaces
             .iter_mut()
-            .find(|e| e.id == self.active_environment)
+            .find(|workspace| workspace.id == workspace_snapshot.id)
         {
-            env.variables = self.current_env_variables(cx);
+            *slot = workspace_snapshot.clone();
+        } else {
+            self.active_workspace_id = workspace_snapshot.id.clone();
+            self.workspaces.push(workspace_snapshot.clone());
         }
+        let environments = workspace_snapshot.environments.clone();
+        let globals = workspace_snapshot.globals.clone();
         AppStateData {
             schema_version: apilogue_storage::STATE_SCHEMA_VERSION,
             theme: self.current_theme_id(),
@@ -23085,6 +23240,8 @@ impl ApilogueApp {
             shortcut_bindings: self.shortcut_bindings.clone(),
             mock: self.mock.clone(),
             onboarding_completed: self.onboarding_completed,
+            workspaces: self.workspaces.clone(),
+            active_workspace_id: self.active_workspace_id.clone(),
         }
     }
 
@@ -24358,6 +24515,7 @@ impl ApilogueApp {
     pub fn open_find_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_find_replace = true;
         self.find_feedback = None;
+        self.show_workspace_manager = false;
         self.show_cookies = false;
         self.show_snippets = false;
         self.show_search = false;
@@ -24416,6 +24574,7 @@ impl ApilogueApp {
         self.shortcut_recording.is_some()
             || self.show_update
             || self.show_onboarding
+            || self.show_workspace_manager
             || self.show_unsaved_prompt
             || self.confirm_dialog.is_some()
             || self.show_collection_scripts
@@ -24465,6 +24624,418 @@ impl ApilogueApp {
         };
         self.push_toast(ToastTone::Success, message, cx);
         cx.notify();
+    }
+
+    /* ----------------------------- workspaces (COL-01) ----------------------------- */
+
+    fn workspace_busy_reason(&self) -> Option<&'static str> {
+        if matches!(
+            self.runner_status,
+            RunnerStatus::Running | RunnerStatus::Paused
+        ) {
+            Some("集合运行中，暂时无法切换工作区")
+        } else if matches!(&self.sync_status, SyncStatus::Busy(_)) {
+            Some("WebDAV 同步进行中，暂时无法切换工作区")
+        } else if !self.active_request_runs.is_empty() {
+            Some("请求发送中，暂时无法切换工作区")
+        } else {
+            None
+        }
+    }
+
+    pub fn open_workspace_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_active_workspace_cache(cx);
+        self.show_workspace_manager = true;
+        self.workspace_rename_target = None;
+        self.workspace_delete_confirm = None;
+        self.workspace_manager_feedback = None;
+        self.show_tab_menu = false;
+        self.show_env_menu = false;
+        self.context_menu = None;
+        self.response_field_menu = None;
+        self.show_response_view = false;
+        self.var_completion = None;
+        self.workspace_name_input.update(cx, |state, cx| {
+            state.set_value(String::new(), window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn close_workspace_manager(&mut self, cx: &mut Context<Self>) {
+        self.show_workspace_manager = false;
+        self.workspace_rename_target = None;
+        self.workspace_delete_confirm = None;
+        self.workspace_manager_feedback = None;
+        cx.notify();
+    }
+
+    pub fn submit_workspace_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.workspace_name_input.read(cx).value().to_string();
+        let name = raw.trim().to_string();
+        let rename_id = self.workspace_rename_target.clone();
+        if let Some(error) = workspace_name_validation_error(
+            &name,
+            &self.workspaces,
+            rename_id.as_deref(),
+        ) {
+            self.workspace_manager_feedback = Some((false, error));
+            cx.notify();
+            return;
+        }
+        if let Some(target_id) = rename_id {
+            let Some(workspace) = self
+                .workspaces
+                .iter_mut()
+                .find(|workspace| workspace.id == target_id)
+            else {
+                self.workspace_manager_feedback =
+                    Some((false, "要重命名的工作区已不存在".into()));
+                self.workspace_rename_target = None;
+                cx.notify();
+                return;
+            };
+            let old_name = workspace.name.clone();
+            workspace.name = name.clone();
+            self.workspace_rename_target = None;
+            self.workspace_name_input.update(cx, |state, cx| {
+                state.set_value(String::new(), window, cx)
+            });
+            self.workspace_manager_feedback =
+                Some((true, format!("已重命名「{old_name}」为「{name}」")));
+            self.persist(cx);
+            self.push_toast(
+                ToastTone::Success,
+                format!("工作区已重命名为「{name}」"),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        if let Some(reason) = self.workspace_busy_reason() {
+            self.workspace_manager_feedback = Some((false, reason.to_string()));
+            self.push_toast(ToastTone::Info, reason, cx);
+            cx.notify();
+            return;
+        }
+        let id = new_id("ws");
+        let collections = default_collections();
+        let mut versions = Vec::new();
+        sync_collection_versions(&mut versions, &collections, now_unix_ms() as u64);
+        let environments = default_environments();
+        let globals = default_globals();
+        let active_environment = environments
+            .first()
+            .map(|env| env.id.clone())
+            .unwrap_or_default();
+        let open_tabs = default_open_tabs(&collections);
+        let active_request = Some("req-users-create".to_string())
+            .filter(|id| request_in(&collections, id).is_some())
+            .or_else(|| open_tabs.first().cloned());
+        let workspace = WorkspaceData {
+            id: id.clone(),
+            name: name.clone(),
+            collections,
+            environments,
+            globals,
+            history: Vec::new(),
+            active_environment,
+            open_tabs,
+            active_request,
+            collection_versions: versions,
+            trash: Vec::new(),
+            snapshots: Vec::new(),
+        };
+        self.workspaces.push(workspace);
+        self.workspace_name_input.update(cx, |state, cx| {
+            state.set_value(String::new(), window, cx)
+        });
+        self.workspace_manager_feedback = Some((true, format!("已新建工作区「{name}」")));
+        let toast = format!("已新建并切换到工作区「{name}」");
+        self.switch_workspace_internal(id, window, cx, Some(toast));
+    }
+
+    pub fn begin_rename_workspace(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        self.workspace_rename_target = Some(id);
+        self.workspace_delete_confirm = None;
+        self.workspace_manager_feedback = Some((
+            true,
+            format!(
+                "正在重命名工作区「{}」：修改名称后点击「保存重命名」或按 Enter",
+                workspace.name
+            ),
+        ));
+        self.workspace_name_input.update(cx, |state, cx| {
+            state.set_value(workspace.name.clone(), window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn cancel_workspace_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace_rename_target = None;
+        self.workspace_manager_feedback = None;
+        self.workspace_name_input.update(cx, |state, cx| {
+            state.set_value(String::new(), window, cx)
+        });
+        cx.notify();
+    }
+
+    pub fn request_delete_workspace(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(workspace) = self
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        if self.workspaces.len() <= 1 {
+            self.workspace_manager_feedback = Some((false, "至少保留一个工作区".into()));
+            cx.notify();
+            return;
+        }
+        if id == self.active_workspace_id {
+            if let Some(reason) = self.workspace_busy_reason() {
+                self.workspace_manager_feedback = Some((false, reason.to_string()));
+                cx.notify();
+                return;
+            }
+        }
+        self.workspace_rename_target = None;
+        self.workspace_delete_confirm = Some(id);
+        self.workspace_manager_feedback =
+            Some((true, format!("请确认是否删除工作区「{}」", workspace.name)));
+        cx.notify();
+    }
+
+    pub fn cancel_delete_workspace(&mut self, cx: &mut Context<Self>) {
+        self.workspace_delete_confirm = None;
+        self.workspace_manager_feedback = None;
+        cx.notify();
+    }
+
+    pub fn confirm_delete_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.workspace_delete_confirm.take() else {
+            return;
+        };
+        if self.workspaces.len() <= 1 {
+            self.workspace_manager_feedback = Some((false, "至少保留一个工作区".into()));
+            cx.notify();
+            return;
+        }
+        if id == self.active_workspace_id {
+            if let Some(reason) = self.workspace_busy_reason() {
+                self.workspace_manager_feedback = Some((false, reason.to_string()));
+                self.workspace_delete_confirm = Some(id);
+                cx.notify();
+                return;
+            }
+        }
+        let Some(pos) = self
+            .workspaces
+            .iter()
+            .position(|workspace| workspace.id == id)
+        else {
+            return;
+        };
+        let removed = self.workspaces.remove(pos);
+        if removed.id == self.active_workspace_id {
+            let Some(fallback) = self.workspaces.first().cloned() else {
+                return;
+            };
+            self.active_workspace_id = fallback.id.clone();
+            self.apply_workspace_data(&fallback, window, cx);
+            self.workspace_manager_feedback = Some((
+                true,
+                format!(
+                    "已删除工作区「{}」并切换到「{}」",
+                    removed.name, fallback.name
+                ),
+            ));
+            self.push_toast(
+                ToastTone::Info,
+                format!(
+                    "已删除工作区「{}」，已切换到「{}」",
+                    removed.name, fallback.name
+                ),
+                cx,
+            );
+            cx.notify();
+        } else {
+            self.persist(cx);
+            self.workspace_manager_feedback =
+                Some((true, format!("已删除工作区「{}」", removed.name)));
+            self.push_toast(
+                ToastTone::Info,
+                format!("已删除工作区「{}」", removed.name),
+                cx,
+            );
+            cx.notify();
+        }
+    }
+
+    pub fn switch_workspace(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_workspace_internal(id, window, cx, None);
+    }
+
+    fn switch_workspace_internal(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        toast: Option<String>,
+    ) -> bool {
+        if id == self.active_workspace_id {
+            self.show_workspace_manager = false;
+            cx.notify();
+            return false;
+        }
+        if let Some(reason) = self.workspace_busy_reason() {
+            self.workspace_manager_feedback = Some((false, reason.to_string()));
+            self.push_toast(ToastTone::Info, reason, cx);
+            cx.notify();
+            return false;
+        }
+        let Some(target) = self
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == id)
+            .cloned()
+        else {
+            return false;
+        };
+        self.sync_active_request_from_editor(cx);
+        self.refresh_active_workspace_cache(cx);
+        self.active_workspace_id = target.id.clone();
+        self.show_workspace_manager = false;
+        self.workspace_rename_target = None;
+        self.workspace_delete_confirm = None;
+        self.workspace_manager_feedback = None;
+        self.apply_workspace_data(&target, window, cx);
+        let name = target.name.clone();
+        self.push_toast(
+            ToastTone::Info,
+            toast.unwrap_or_else(|| format!("已切换到工作区「{name}」")),
+            cx,
+        );
+        cx.notify();
+        true
+    }
+
+    fn apply_workspace_data(
+        &mut self,
+        workspace: &WorkspaceData,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_workspace_id = workspace.id.clone();
+        self.collections = workspace.collections.clone();
+        self.environments = workspace.environments.clone();
+        if self.environments.is_empty() {
+            self.environments = default_environments();
+        }
+        self.globals = workspace.globals.clone();
+        self.history = workspace.history.clone();
+        self.collection_versions = workspace.collection_versions.clone();
+        self.trash = workspace.trash.clone();
+        self.snapshots = workspace.snapshots.clone();
+        self.active_environment = if self
+            .environments
+            .iter()
+            .any(|env| env.id == workspace.active_environment)
+        {
+            workspace.active_environment.clone()
+        } else {
+            self.environments
+                .first()
+                .map(|env| env.id.clone())
+                .unwrap_or_default()
+        };
+        let valid_request_ids: Vec<String> = self
+            .collections
+            .iter()
+            .flat_map(|collection| collection.requests.iter().map(|request| request.id.clone()))
+            .collect();
+        self.open_tabs = workspace
+            .open_tabs
+            .iter()
+            .filter(|id| valid_request_ids.contains(id))
+            .cloned()
+            .collect();
+        self.active_request = workspace
+            .active_request
+            .clone()
+            .filter(|id| valid_request_ids.contains(id))
+            .or_else(|| self.open_tabs.first().cloned())
+            .or_else(|| first_request_id(&self.collections));
+        if let Some(id) = &self.active_request {
+            if !self.open_tabs.contains(id) {
+                self.open_tabs.push(id.clone());
+            }
+        }
+        self.context_menu = None;
+        self.show_tab_menu = false;
+        self.show_env_menu = false;
+        self.show_response_view = false;
+        self.show_search = false;
+        self.show_find_replace = false;
+        self.show_unsaved_prompt = false;
+        self.pending_action = None;
+        self.confirm_dialog = None;
+        self.rename_target = None;
+        self.var_completion = None;
+        self.viewing_global = false;
+        self.tab_responses.clear();
+        self.active_request_runs.clear();
+        self.cancelled_request_runs.clear();
+        self.runner_status = RunnerStatus::Idle;
+        self.runner_running_request = None;
+        self.runner_lanes.clear();
+        self.runner_results.clear();
+        self.runner_logs.clear();
+        self.runner_retry_mode = false;
+        self.runner_retry_requests.clear();
+        self.runner_retry_iterations.clear();
+        self.runner_result_filter = RunnerResultFilter::All;
+        self.runner_collection_id = None;
+        self.dirty = false;
+        let request = self
+            .active_request
+            .as_deref()
+            .and_then(|id| request_in(&self.collections, id))
+            .cloned()
+            .unwrap_or_default();
+        self.load_request_into_editor(&request, window, cx);
+        if let Some(id) = self.active_request.clone() {
+            self.restore_tab_response(&id);
+        } else {
+            self.apply_tab_state_visible(TabResponseState::with_response(ResponseState::Sample));
+        }
+        self.rebuild_env_rows(window, cx);
+        self.warnings.clear();
+        if self.instance_lock.is_some() {
+            apilogue_storage::clear_draft(&self.data_dir);
+        }
+        self.persist(cx);
     }
 
     fn open_confirm(
@@ -28261,6 +28832,9 @@ impl ApilogueApp {
             .child(vline(&t, 16.))
             .child(
                 row()
+                    .id("tb-workspace")
+                    .role(Role::Button)
+                    .aria_label("切换或管理工作区")
                     .h(px(26.))
                     .px(px(8.))
                     .gap(px(6.))
@@ -28268,7 +28842,12 @@ impl ApilogueApp {
                     .border_1()
                     .border_color(t.line)
                     .bg(t.panel)
-                    .child(normal("个人工作区", 12., t.text_2))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.panel_2))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_workspace_manager(window, cx)
+                    }))
+                    .child(normal(self.active_workspace_name(), 12., t.text_2))
                     .child(icon(Ic::ChevDown, t.text_muted, 11.)),
             );
 
@@ -28888,6 +29467,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let workspace_manager = if self.show_workspace_manager {
+            Some(screens::workspace_manager::workspace_manager_modal(self, &t, cx))
+        } else {
+            None
+        };
         let toast_layer = if self.toasts.is_empty() {
             None
         } else {
@@ -29018,6 +29602,9 @@ impl Render for ApilogueApp {
                         if this.show_onboarding {
                             cx.stop_propagation();
                             this.finish_onboarding(cx);
+                        } else if this.show_workspace_manager {
+                            cx.stop_propagation();
+                            this.close_workspace_manager(cx);
                         } else if this.show_unsaved_prompt {
                             cx.stop_propagation();
                             this.cancel_unsaved(cx);
@@ -29227,6 +29814,9 @@ impl Render for ApilogueApp {
             root = root.child(modal);
         }
         if let Some(modal) = onboarding_modal {
+            root = root.child(modal);
+        }
+        if let Some(modal) = workspace_manager {
             root = root.child(modal);
         }
         if let Some(layer) = toast_layer {
@@ -34148,6 +34738,7 @@ mod tests {
         parse_runner_max_duration_ms, parse_runner_max_failures, parse_runner_concurrency,
         parse_runner_webhook_url, build_runner_completion_payload,
         failed_runner_retry_targets, RunnerResultFilter, RunnerRetryTarget,
+        workspace_name_validation_error, WorkspaceData,
         auto_body_mode_for_response, normalize_response_font_family, BodyMode,
         tree_button_a11y_label, RUNNER_MAX_CONCURRENCY, runner_job_delay_ms,
         runner_stop_limit_reason, runner_should_retry,
@@ -35024,6 +35615,34 @@ mod tests {
         assert!(!RunnerResultFilter::Skipped.matches(&failed));
         assert_eq!(RunnerResultFilter::Failed.label(), "失败");
         assert_eq!(RunnerResultFilter::Skipped.id(), "runner-filter-skipped");
+    }
+
+    #[test]
+    fn workspace_name_validation_rejects_empty_duplicate_and_long_names() {
+        let workspaces = vec![
+            WorkspaceData {
+                id: "ws-a".into(),
+                name: "个人工作区".into(),
+                ..Default::default()
+            },
+            WorkspaceData {
+                id: "ws-b".into(),
+                name: "Team API".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            workspace_name_validation_error("  ", &workspaces, None).as_deref(),
+            Some("请输入工作区名称")
+        );
+        assert_eq!(
+            workspace_name_validation_error(&"x".repeat(41), &workspaces, None).as_deref(),
+            Some("工作区名称不能超过 40 个字符")
+        );
+        assert!(workspace_name_validation_error("个人工作区", &workspaces, None).is_some());
+        assert!(workspace_name_validation_error("team api", &workspaces, None).is_some());
+        assert!(workspace_name_validation_error("个人工作区", &workspaces, Some("ws-a")).is_none());
+        assert!(workspace_name_validation_error("  新工作区  ", &workspaces, None).is_none());
     }
 
     #[test]

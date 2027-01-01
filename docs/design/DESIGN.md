@@ -199,6 +199,14 @@
 
 - **另存为请求（REQ-22）**：请求右键菜单在「复制请求」后新增「另存为…」（Save 图标）。620px 模态 `save_as_request_modal`：头部 Save 图标盒 +「另存为请求」+ 来源 `集合 / 请求` 副标题 + `save-as-close-x`；内容区「请求名称」输入框（默认 `原名 副本`，自动去重）、「目标集合」标题行右侧当前目标名、`save-as-collections-scroll`（最大高 112px）内 `save-as-collection-{id}` 集合 chips（选中 `accent_soft` + `accent_line` + Check，未选 `input` + `line`）、Info 提示同集合保留原文件夹 / 跨集合落根级并复制完整请求配置、红色错误反馈条；底部取消 + `save-as-submit` 主按钮「另存为请求」。Esc / 取消 / `×` 关闭。
 
+### 01m 多工作区（COL-01）
+
+- 标题栏左侧工作区切换按钮（`tb-workspace`，26px 高、`panel` 底 + `line` 边框 + 圆角 7，文本 `t.text_2` + ChevDown 图标）显示当前工作区名并可点击；点击后打开 720px 宽「工作区管理」模态（`workspace-manager-backdrop` 遮罩 + `panel` 圆角 14 面板，Esc / × / 关闭退出）。
+- 模态头部：Layers 图标盒 +「工作区管理」+ 副标题「当前：{name} · 本地多工作区（新建 / 重命名 / 切换 / 删除）」+ 右上 ×。
+- 新建 / 重命名行：`input` 底输入框（重命名态强调边框）+ 主按钮（`workspace-name-submit`，默认「+ 新建工作区」，重命名态「保存重命名」+ 次级「取消重命名」）+ Info 说明条；下方反馈条成功为 `ok_soft` / `accent_line` + Check，失败为 `danger_soft` / `danger` + Alert。
+- 工作区列表（`workspace-list-scroll`，最大高 330px）：每行 `workspace-row-{idx}` `panel_2` 底 + 圆角 9，当前行 `accent_soft` 底 + `accent_line` + Check 图标盒与「当前」tag；显示名称（当前为 `accent_text`）、统计「N 个集合 · M 个请求 · K 个环境 · H 条历史」及右侧按钮：非当前行 Soft「切换」（`workspace-switch-{idx}`）、Secondary「重命名」（`workspace-rename-{idx}`）、DangerSoft「删除」（`workspace-delete-{idx}`）。删除确认在行内展开 `danger_soft` 区域 + Alert 警告文案 + 「取消 / 确认删除」（`workspace-delete-cancel` / `workspace-delete-confirm`）。底部提示「按 Esc 或右上角关闭 · 至少保留一个工作区 · 主题 / 网络 / WebDAV 等应用设置全局共享」+ 关闭按钮。
+- 实机截图验证（预置个人工作区 / 团队工作区）：模态显示 2 行与当前标签；切换后主界面标题栏变为「团队工作区」、侧栏「团队集合 / 团队请求」、Toast「已切换到工作区「团队工作区」」；重命名后标题栏 / 模态即时显示「团队工作区 v2」并出现绿色反馈与 Toast；新建「新项目工作区」后自动切到内置 3 集合 / 9 请求示例；删除当前工作区确认后回到「个人工作区」并保留 2 行，重启后保持。
+
 ### 02 环境与变量（亮色）
 
 - 侧栏切到「环境」：3 个环境（开发/预发布/生产）+ 全局变量入口；当前环境高亮。
