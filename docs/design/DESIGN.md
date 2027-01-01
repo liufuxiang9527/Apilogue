@@ -319,6 +319,13 @@
 - 右列 360px：**运行概览**卡（键值行：状态 / 监听地址 127.0.0.1（仅本机）/ 端口（未运行时显示自动 +1..+20 或报错提示）/ 路由 / 环境 / 传输与 CORS / 默认延迟 + 本机不同步说明）；**请求日志**卡（`flex_1` 撑满剩余高度，头部 Clock 图标 +「请求日志」+ Ghost「刷新」「清空」小按钮；`mock-logs-scroll` 可滚动，空态引导；每条日志 `panel_2` 卡片：方法 + 单行路径（ellipsis）+ 状态码（2xx `ok_text` / 4xx `warn_text` / 5xx `danger_text`）+ 耗时 ms，次行 `note · 路由名` 或未匹配警告文案）。
 - 状态栏 Mock 页显示 Terminal 图标 +「Mock 服务未运行」或「Mock 运行中 · URL」（`ok_text`）与 WebDAV 同步状态。
 
+### 03s 主密码保护与锁定页（SEC-01，深色 / 亮色 token）
+
+- 数据与备份页在「单实例与写锁」卡与「清理策略」卡之间新增「主密码保护」卡（复用 `card` + `card_head`，Lock 图标 + 标题「主密码保护」+ 右侧状态「已启用 · PBKDF2 100000 次迭代 / 未启用」）：Shield 图标说明条 + 未启用时 Primary「设置主密码…」（`security-set-password`）；启用时 Soft「立即锁定」（`security-lock-now`）+ Secondary「修改主密码…」（`security-change-password`）+ DangerSoft「关闭主密码…」（`security-disable-password`）+ 本地保存说明。
+- 主密码模态（`master-password-backdrop`，宽 520px、圆角 14、`panel` 底）：Lock 图标盒 + 标题（设置主密码 / 修改主密码 / 关闭主密码保护）+ 副标题；按模式显示「当前主密码 / 新主密码（至少 8 个字符）/ 确认新主密码」掩码输入（`input` 底圆角 8，Lock 图标前缀）；底部说明 + 红/绿反馈条；右下「取消」（`master-password-cancel`）与主按钮（`master-password-submit`）；右上 × 关闭。
+- 锁定页（`app-lock-backdrop` 使用 `t.bg` 全屏不透明覆盖层，置于 toast 之后最顶层）：居中 440px `panel` 圆角 16 卡片，Lock 图标盒（`accent_soft`）、标题「Apilogue 已锁定」、副标题「请输入主密码解锁 · 主密码仅保存 PBKDF2 校验值」、带 Lock 图标的掩码输入框（聚焦）、红色错误反馈条、并排「退出应用」（`lock-quit` Secondary）与「解锁」（`lock-unlock` Primary）、底部提示「按 Enter 解锁 · 锁定期间不运行定时监控与自动更新检查」。
+- 实机截图验证：数据页卡片显示启用状态与三个按钮；设置模态输入主密码并确认后卡片变为已启用并弹成功 Toast；重启显示纯深色锁定页（应用侧栏/工作区完全被遮挡），错误密码显示红色「主密码不正确，请重试」，正确密码进入数据页并弹「已解锁 Apilogue」；「立即锁定」再次显示锁定页；关闭主密码模态验证后恢复未启用。
+
 ### 03c 数据与备份（深色 / 亮色 token）
 
 - 设置侧栏「数据与备份」激活（`nav-data`，Database 图标高亮 + 左侧 2px 薄荷绿标）；页面标题「数据与备份」+ 说明 + 右上「数据仅存本机」Ok 胶囊。

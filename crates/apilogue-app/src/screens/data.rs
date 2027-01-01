@@ -2,7 +2,7 @@
 
 use crate::app::{
     auto_backup_directory, format_backup_stamp, list_backup_files, ApilogueApp, MainScreen,
-    SettingsTab, View,
+    MasterPasswordMode, SettingsTab, View,
 };
 use crate::icons::{icon, Ic};
 use crate::screens::settings_common::{page_head, settings_page};
@@ -54,6 +54,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                                 .child(overview_card(app, &t, cx))
                                 .child(data_dir_card(app, &t, cx))
                                 .child(instance_lock_card(app, &t, cx))
+                                .child(security_card(app, &t, cx))
                                 .child(policy_card(app, &t, cx))
                                 .child(history_redact_card(app, &t, cx))
                                 .child(auto_backup_card(app, &t, cx))
@@ -75,6 +76,109 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
         );
 
     settings_page(&t, SettingsTab::Data, main.into_any_element(), cx)
+}
+
+fn security_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let t = *t;
+    let enabled = app.security.master_password_enabled;
+    let status = if enabled {
+        format!(
+            "已启用 · PBKDF2 {} 次迭代",
+            app.security.master_password_iterations
+        )
+    } else {
+        "未启用".to_string()
+    };
+    let mut body = col()
+        .px(px(16.))
+        .pt(px(10.))
+        .pb(px(14.))
+        .gap(px(10.))
+        .child(
+            row()
+                .items_start()
+                .gap(px(8.))
+                .child(div().mt(px(2.)).child(icon(Ic::Shield, t.text_muted, 13.)))
+                .child(
+                    div().flex_1().min_w(px(0.)).child(paragraph(
+                        "启用后启动 Apilogue 需要输入主密码解锁，并可在本卡片随时「立即锁定」。主密码只保存随机盐与 PBKDF2-HMAC-SHA256 校验值（100,000 次迭代），不以明文落盘；凭据本身继续由系统凭据保护加密（Windows DPAPI / 其他平台 AES-256-GCM）。",
+                        10.5,
+                        t.text_muted,
+                    )),
+                ),
+        );
+    if enabled {
+        body = body.child(
+            row()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(
+                    button(&t, BtnKind::Soft, Some(Ic::Lock), "立即锁定", 30., true)
+                        .id("security-lock-now")
+                        .on_click(cx.listener(|this, _, window, cx| this.lock_app(window, cx))),
+                )
+                .child(
+                    button(
+                        &t,
+                        BtnKind::Secondary,
+                        Some(Ic::Pencil),
+                        "修改主密码…",
+                        30.,
+                        true,
+                    )
+                    .id("security-change-password")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_master_password_modal(
+                            MasterPasswordMode::Change,
+                            window,
+                            cx,
+                        )
+                    })),
+                )
+                .child(
+                    button(
+                        &t,
+                        BtnKind::DangerSoft,
+                        Some(Ic::Trash),
+                        "关闭主密码…",
+                        30.,
+                        true,
+                    )
+                    .id("security-disable-password")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_master_password_modal(
+                            MasterPasswordMode::Disable,
+                            window,
+                            cx,
+                        )
+                    })),
+                ),
+        );
+    } else {
+        body = body.child(
+            row().child(
+                button(&t, BtnKind::Primary, Some(Ic::Lock), "设置主密码…", 30., true)
+                    .id("security-set-password")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_master_password_modal(
+                            MasterPasswordMode::Enable,
+                            window,
+                            cx,
+                        )
+                    })),
+            ),
+        );
+    }
+    body = body.child(normal(
+        "主密码为应用级锁定；配置仅保存在本机 state.json，不随数据包 / WebDAV / Git 镜像同步。",
+        10.,
+        t.text_faint,
+    ));
+    card(&t)
+        .flex_none()
+        .child(card_head(&t, Ic::Lock, "主密码保护", status))
+        .child(body)
+        .into_any_element()
 }
 
 fn card_head(t: &Tokens, ic: Ic, title: &'static str, right: impl Into<SharedString>) -> AnyElement {

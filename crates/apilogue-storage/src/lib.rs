@@ -18,8 +18,14 @@ mod bundle_crypto;
 mod bundle_zip;
 mod diagnostics;
 mod git_store;
+mod master_password;
 mod migrate;
 mod secrets;
+
+pub use master_password::{
+    create_security_settings, master_password_validation_error, verify_security_password,
+    MASTER_PASSWORD_DEFAULT_ITERATIONS, MASTER_PASSWORD_MAX_CHARS, MASTER_PASSWORD_MIN_CHARS,
+};
 
 pub use diagnostics::{
     crash_log_path, crash_marker_path, take_crash_notice, write_crash_report, CRASH_LOG_FILE,
@@ -1244,6 +1250,27 @@ pub struct CustomThemeData {
     pub syntax: std::collections::BTreeMap<String, String>,
 }
 
+/// SEC-01 optional master password settings (local only, never synced).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SecuritySettingsData {
+    pub master_password_enabled: bool,
+    pub master_password_salt: String,
+    pub master_password_hash: String,
+    pub master_password_iterations: u32,
+}
+
+impl Default for SecuritySettingsData {
+    fn default() -> Self {
+        Self {
+            master_password_enabled: false,
+            master_password_salt: String::new(),
+            master_password_hash: String::new(),
+            master_password_iterations: 100_000,
+        }
+    }
+}
+
 /// COL-01: one local workspace holding its own user data. App-level settings
 /// (theme, network, WebDAV, runner config, cookies, etc.) remain global.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1392,6 +1419,8 @@ pub struct AppStateData {
     pub install_id: String,
     /// UX-15: minimize to system tray when enabled (local only).
     pub tray_enabled: bool,
+    /// SEC-01: optional master password protection (local only).
+    pub security: SecuritySettingsData,
 }
 
 impl Default for AppStateData {
@@ -1459,6 +1488,7 @@ impl Default for AppStateData {
             active_workspace_id: String::new(),
             install_id: String::new(),
             tray_enabled: false,
+            security: SecuritySettingsData::default(),
         }
     }
 }

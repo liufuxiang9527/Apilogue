@@ -23,7 +23,7 @@ use apilogue_storage::{
     MockSettingsData, NetworkSettingsData,
     PathVarData, RequestData, RequestDraftData, ResponseExampleData, ResponseLayout,
     ResponseSnapshotData, ResponseViewData, RunnerConfigData, RunnerMonitorData,
-    RunnerRunRecord, SnapshotResponseData, TrashEntry,
+    RunnerRunRecord, SecuritySettingsData, SnapshotResponseData, TrashEntry,
     SseSavedRequestData, SseSettingsData, SyncAuditEntry, SyncAuditFileOp, TrashKind,
     UpdateLogEntry, UpdateSettingsData, VariableData,
     WebDavData, WebSocketSavedRequestData, WebSocketSettingsData, WorkspaceData,
@@ -243,6 +243,42 @@ impl UpdatePolicy {
             "download" => UpdatePolicy::Download,
             "download_on_exit" | "download_onexit" | "exit" => UpdatePolicy::DownloadOnExit,
             _ => UpdatePolicy::Notify,
+        }
+    }
+}
+
+/// SEC-01: master password modal mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MasterPasswordMode {
+    Enable,
+    Change,
+    Disable,
+}
+
+impl MasterPasswordMode {
+    pub fn title(self) -> &'static str {
+        match self {
+            MasterPasswordMode::Enable => "设置主密码",
+            MasterPasswordMode::Change => "修改主密码",
+            MasterPasswordMode::Disable => "关闭主密码保护",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            MasterPasswordMode::Enable => {
+                "主密码用于启动解锁与手动锁定；只保存随机盐与 PBKDF2-HMAC-SHA256 校验值"
+            }
+            MasterPasswordMode::Change => "验证当前主密码后设置新的主密码",
+            MasterPasswordMode::Disable => "验证当前主密码后关闭应用锁定保护",
+        }
+    }
+
+    pub fn confirm_label(self) -> &'static str {
+        match self {
+            MasterPasswordMode::Enable => "启用主密码",
+            MasterPasswordMode::Change => "保存新主密码",
+            MasterPasswordMode::Disable => "关闭主密码保护",
         }
     }
 }
@@ -4140,6 +4176,18 @@ pub struct ApilogueApp {
     sse_last_history_persist_ms: u128,
     /// UX-15: minimize to system tray when enabled (local only).
     pub tray_enabled: bool,
+    /// SEC-01: optional master password protection and app lock state.
+    pub security: SecuritySettingsData,
+    pub app_locked: bool,
+    pub show_master_password_modal: bool,
+    pub master_password_mode: MasterPasswordMode,
+    pub master_current_input: Entity<InputState>,
+    pub master_new_input: Entity<InputState>,
+    pub master_confirm_input: Entity<InputState>,
+    pub master_password_feedback: Option<(bool, String)>,
+    pub master_lock_input: Entity<InputState>,
+    pub master_lock_feedback: Option<(bool, String)>,
+    lock_focus_pending: bool,
     /// AUTO-04: keep a Git-friendly mirror under `<data_dir>/git/` on persist.
     pub git_friendly_store: bool,
     /// Last Git-friendly mirror write result (session only).
@@ -4522,6 +4570,8 @@ impl ApilogueApp {
         } else {
             saved.install_id.trim().to_string()
         };
+        let security = saved.security.clone();
+        let app_locked = security.master_password_enabled;
         // UPD-13: reconcile a pending update marker from a previous launch and
         // load the latest executable backup record (if any).
         let update_recovery = apilogue_update::reconcile_pending_update(&data_dir, APP_VERSION);
@@ -5389,6 +5439,82 @@ impl ApilogueApp {
                 }
                 InputEvent::PressEnter { secondary, shift } if !*secondary && !*shift => {
                     this.submit_runner_monitor(window, cx)
+                }
+                _ => {}
+            },
+        );
+        let master_lock_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入主密码解锁")
+                .masked(true)
+        });
+        let master_current_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("当前主密码")
+                .masked(true)
+        });
+        let master_new_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("新主密码（至少 8 个字符）")
+                .masked(true)
+        });
+        let master_confirm_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("确认新主密码")
+                .masked(true)
+        });
+        let master_lock_sub = cx.subscribe_in(
+            &master_lock_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.master_lock_feedback = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { secondary, shift } if !*secondary && !*shift => {
+                    this.unlock_app(window, cx)
+                }
+                _ => {}
+            },
+        );
+        let master_current_sub = cx.subscribe_in(
+            &master_current_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.master_password_feedback = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { secondary, shift } if !*secondary && !*shift => {
+                    this.submit_master_password(window, cx)
+                }
+                _ => {}
+            },
+        );
+        let master_new_sub = cx.subscribe_in(
+            &master_new_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.master_password_feedback = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { secondary, shift } if !*secondary && !*shift => {
+                    this.submit_master_password(window, cx)
+                }
+                _ => {}
+            },
+        );
+        let master_confirm_sub = cx.subscribe_in(
+            &master_confirm_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.master_password_feedback = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { secondary, shift } if !*secondary && !*shift => {
+                    this.submit_master_password(window, cx)
                 }
                 _ => {}
             },
@@ -6408,6 +6534,10 @@ impl ApilogueApp {
             monitor_name_sub,
             monitor_iterations_sub,
             monitor_interval_sub,
+            master_lock_sub,
+            master_current_sub,
+            master_new_sub,
+            master_confirm_sub,
         ];
         subscriptions.extend(script_subs);
         subscriptions.extend(graphql_subs);
@@ -6828,6 +6958,17 @@ impl ApilogueApp {
             sse_history_dirty: false,
             sse_last_history_persist_ms: 0,
             tray_enabled: saved.tray_enabled,
+            security,
+            app_locked,
+            show_master_password_modal: false,
+            master_password_mode: MasterPasswordMode::Enable,
+            master_current_input,
+            master_new_input,
+            master_confirm_input,
+            master_password_feedback: None,
+            master_lock_input,
+            master_lock_feedback: None,
+            lock_focus_pending: app_locked,
             git_friendly_store: saved.git_friendly_store,
             git_store_feedback: None,
             script_timeout_ms: saved.script_timeout_ms.clamp(50, 600_000),
@@ -7065,6 +7206,10 @@ impl ApilogueApp {
         app.update_display_metrics(window, cx);
         app.apply_update_recovery(update_recovery, cx);
         crate::tray::set_enabled(app.tray_enabled);
+        if app.app_locked {
+            let lock_input = app.master_lock_input.clone();
+            lock_input.update(cx, |state, cx| state.focus(window, cx));
+        }
         if let Some(notice) = pending_crash_notice {
             app.push_toast(ToastTone::Error, notice, cx);
         }
@@ -7168,6 +7313,8 @@ impl ApilogueApp {
                 let alive = this
                     .update_in(cx, |this, window, cx| {
                         this.maybe_auto_check_update(cx);
+                        // SEC-01: ensure the lock input receives focus after the window opens.
+                        this.maybe_focus_lock_input(window, cx);
                         // UX-15: minimize-to-tray polling when enabled.
                         this.maybe_hide_to_tray();
                         // RUN-10: scheduled runner monitors (skip while a run is active).
@@ -15334,7 +15481,8 @@ impl ApilogueApp {
     }
 
     fn maybe_run_runner_monitors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_onboarding
+        if self.app_locked
+            || self.show_onboarding
             || matches!(
                 self.runner_status,
                 RunnerStatus::Running | RunnerStatus::Paused
@@ -23751,6 +23899,7 @@ impl ApilogueApp {
             cleanup: cleanup_policy,
             auto_backup,
             tray_enabled: self.tray_enabled,
+            security: self.security.clone(),
             git_friendly_store: self.git_friendly_store,
             history_redact_sensitive: self.history_redact_sensitive,
             duplicate_send_policy: self.duplicate_send_policy.id().to_string(),
@@ -23931,6 +24080,191 @@ impl ApilogueApp {
         if crate::tray::hide_if_minimized(true) {
             log_diag(DiagLevel::Info, "tray", "窗口已最小化到系统托盘");
         }
+    }
+
+    /* ------------------------- SEC-01 master password ------------------------- */
+
+    fn clear_master_password_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for input in [
+            &self.master_current_input,
+            &self.master_new_input,
+            &self.master_confirm_input,
+        ] {
+            input.update(cx, |state, cx| {
+                state.set_value(String::new(), window, cx)
+            });
+        }
+    }
+
+    pub fn open_master_password_modal(
+        &mut self,
+        mode: MasterPasswordMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.app_locked {
+            return;
+        }
+        self.master_password_mode = mode;
+        self.show_master_password_modal = true;
+        self.master_password_feedback = None;
+        self.clear_master_password_inputs(window, cx);
+        if mode == MasterPasswordMode::Enable {
+            self.master_new_input
+                .update(cx, |state, cx| state.focus(window, cx));
+        } else {
+            self.master_current_input
+                .update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn close_master_password_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_master_password_modal = false;
+        self.master_password_feedback = None;
+        self.clear_master_password_inputs(window, cx);
+        cx.notify();
+    }
+
+    pub fn submit_master_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.show_master_password_modal {
+            return;
+        }
+        let current = self.master_current_input.read(cx).value().to_string();
+        let new_password = self.master_new_input.read(cx).value().to_string();
+        let confirm = self.master_confirm_input.read(cx).value().to_string();
+        match self.master_password_mode {
+            MasterPasswordMode::Enable => {
+                if let Some(err) =
+                    apilogue_storage::master_password_validation_error(&new_password, &confirm)
+                {
+                    self.master_password_feedback = Some((false, err));
+                    cx.notify();
+                    return;
+                }
+                match apilogue_storage::create_security_settings(&new_password) {
+                    Ok(settings) => {
+                        self.security = settings;
+                        self.show_master_password_modal = false;
+                        self.master_password_feedback = None;
+                        self.clear_master_password_inputs(window, cx);
+                        self.persist(cx);
+                        log_diag(
+                            DiagLevel::Info,
+                            "security",
+                            "已启用主密码保护（PBKDF2-HMAC-SHA256）",
+                        );
+                        self.push_toast(
+                            ToastTone::Success,
+                            "已启用主密码保护，下次启动需要输入主密码解锁",
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        self.master_password_feedback = Some((false, err));
+                    }
+                }
+            }
+            MasterPasswordMode::Change => {
+                if !apilogue_storage::verify_security_password(&self.security, &current) {
+                    self.master_password_feedback =
+                        Some((false, "当前主密码不正确".into()));
+                    cx.notify();
+                    return;
+                }
+                if let Some(err) =
+                    apilogue_storage::master_password_validation_error(&new_password, &confirm)
+                {
+                    self.master_password_feedback = Some((false, err));
+                    cx.notify();
+                    return;
+                }
+                match apilogue_storage::create_security_settings(&new_password) {
+                    Ok(settings) => {
+                        self.security = settings;
+                        self.show_master_password_modal = false;
+                        self.master_password_feedback = None;
+                        self.clear_master_password_inputs(window, cx);
+                        self.persist(cx);
+                        log_diag(
+                            DiagLevel::Info,
+                            "security",
+                            "已修改主密码（PBKDF2-HMAC-SHA256 校验值已更新）",
+                        );
+                        self.push_toast(ToastTone::Success, "主密码已更新", cx);
+                    }
+                    Err(err) => {
+                        self.master_password_feedback = Some((false, err));
+                    }
+                }
+            }
+            MasterPasswordMode::Disable => {
+                if !apilogue_storage::verify_security_password(&self.security, &current) {
+                    self.master_password_feedback =
+                        Some((false, "当前主密码不正确".into()));
+                    cx.notify();
+                    return;
+                }
+                self.security = SecuritySettingsData::default();
+                self.app_locked = false;
+                self.show_master_password_modal = false;
+                self.master_password_feedback = None;
+                self.clear_master_password_inputs(window, cx);
+                self.persist(cx);
+                log_diag(DiagLevel::Info, "security", "已关闭主密码保护");
+                self.push_toast(ToastTone::Info, "已关闭主密码保护", cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn maybe_focus_lock_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.app_locked && self.lock_focus_pending {
+            self.lock_focus_pending = false;
+            self.master_lock_input
+                .update(cx, |state, cx| state.focus(window, cx));
+        }
+    }
+
+    pub fn lock_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.security.master_password_enabled || self.app_locked {
+            return;
+        }
+        self.app_locked = true;
+        self.lock_focus_pending = false;
+        self.show_master_password_modal = false;
+        self.master_lock_feedback = None;
+        self.master_lock_input.update(cx, |state, cx| {
+            state.set_value(String::new(), window, cx);
+            state.focus(window, cx);
+        });
+        log_diag(DiagLevel::Info, "security", "应用已手动锁定");
+        cx.notify();
+    }
+
+    pub fn unlock_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.app_locked {
+            return;
+        }
+        let password = self.master_lock_input.read(cx).value().to_string();
+        if !apilogue_storage::verify_security_password(&self.security, &password) {
+            self.master_lock_feedback = Some((false, "主密码不正确，请重试".into()));
+            self.master_lock_input.update(cx, |state, cx| {
+                state.set_value(String::new(), window, cx);
+                state.focus(window, cx);
+            });
+            cx.notify();
+            return;
+        }
+        self.app_locked = false;
+        self.lock_focus_pending = false;
+        self.master_lock_feedback = None;
+        self.master_lock_input.update(cx, |state, cx| {
+            state.set_value(String::new(), window, cx)
+        });
+        log_diag(DiagLevel::Info, "security", "应用已解锁");
+        self.push_toast(ToastTone::Success, "已解锁 Apilogue", cx);
+        cx.notify();
     }
 
     /// UX-15: toggle minimize-to-tray behavior (Windows tray integration).
@@ -25124,6 +25458,8 @@ impl ApilogueApp {
     fn workspace_shortcuts_blocked(&self) -> bool {
         self.shortcut_recording.is_some()
             || self.show_update
+            || self.app_locked
+            || self.show_master_password_modal
             || self.show_onboarding
             || self.show_workspace_manager
             || self.show_runner_monitor
@@ -27887,7 +28223,11 @@ impl ApilogueApp {
     /// UPD-02: periodic / startup auto check trigger (called from the 250ms
     /// housekeeping loop).
     fn maybe_auto_check_update(&mut self, cx: &mut Context<Self>) {
-        if !self.update_auto_check || self.show_onboarding || self.update_phase.is_busy() {
+        if self.app_locked
+            || !self.update_auto_check
+            || self.show_onboarding
+            || self.update_phase.is_busy()
+        {
             return;
         }
         if matches!(
@@ -30493,6 +30833,16 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let master_password_modal = if self.show_master_password_modal {
+            Some(screens::master_password::master_password_modal(self, &t, cx))
+        } else {
+            None
+        };
+        let lock_screen = if self.app_locked {
+            Some(screens::master_password::lock_screen(self, &t, cx))
+        } else {
+            None
+        };
         let toast_layer = if self.toasts.is_empty() {
             None
         } else {
@@ -30512,6 +30862,12 @@ impl Render for ApilogueApp {
             .track_focus(&self.root_focus)
             .on_key_down(cx.listener(
                 |this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if this.app_locked {
+                        if event.keystroke.key.eq_ignore_ascii_case("escape") {
+                            cx.stop_propagation();
+                        }
+                        return;
+                    }
                     // UX-06: while recording a shortcut capture the next key-down
                     // before IME filtering or any other shortcut handling.
                     if this.shortcut_recording.is_some() {
@@ -30620,7 +30976,12 @@ impl Render for ApilogueApp {
                         cx.stop_propagation();
                         this.move_search_selection(1, cx);
                     } else if key == "escape" || key == "esc" {
-                        if this.show_onboarding {
+                        if this.app_locked {
+                            cx.stop_propagation();
+                        } else if this.show_master_password_modal {
+                            cx.stop_propagation();
+                            this.close_master_password_modal(window, cx);
+                        } else if this.show_onboarding {
                             cx.stop_propagation();
                             this.finish_onboarding(cx);
                         } else if this.show_workspace_manager {
@@ -30846,8 +31207,14 @@ impl Render for ApilogueApp {
         if let Some(modal) = runner_monitor_modal {
             root = root.child(modal);
         }
+        if let Some(modal) = master_password_modal {
+            root = root.child(modal);
+        }
         if let Some(layer) = toast_layer {
             root = root.child(layer);
+        }
+        if let Some(lock) = lock_screen {
+            root = root.child(lock);
         }
         root
     }
