@@ -326,6 +326,13 @@
 - 右列（352px）：**当前用量与上限**卡（历史 / 响应快照 / 回收站 / Runner 日志 / 同步日志 / Cookie Jar 六条 20 段进度条，正常填充 `accent`、满额 `warn_text`；保留天数说明）；**文件与目录**卡（右上 `data-copy-structure`「复制结构说明」小按钮（Copy 图标 + 10.5px 文案，24px 高 `panel_2` 底 + `line` 边框 + hover `accent_line`），下方 state.json / draft.json / layout.json / Git 镜像 / 崩溃日志 / 自动备份大小行，底部两行说明指向 `docs/DATA_DIRECTORY.md`）；**清理规则**卡（4 条 Info 图标说明：自动裁剪 / 旧数据保护 / 手动清空 / 备份建议）。
 - 状态栏在 Data 页显示 Database 图标 +「历史 N / max · 快照 M / max」与 WebDAV 同步状态。
 
+### 04m 定时监控（RUN-10，深色）
+
+- Runner 页「运行集合」chips 行末尾新增「定时监控」chip（`runner-monitor-open`，Clock 图标，26px 高 / 圆角 7 / `panel` 底 + `line` 边框；存在启用监控时切换为 `accent_soft` 底 + `accent_line` + 文字强调色并追加「N 启用」tag）。
+- 780px 宽「定时监控」模态（`runner-monitor-backdrop` + `panel` 圆角 14，Esc / × / 关闭退出）：头部 Clock 图标盒 +「定时监控」+ 副标题「当前工作区 {name} · 按间隔自动运行集合并通知 · 最多 10 个」；表单卡 `bg_2` + 圆角 10：名称输入（flex 1）+ 「迭代 [40px] 次」+「间隔 [48px] 分钟」输入组、集合 chips（选中 `accent_soft` + Check + `accent_text`）、Info 提示 + 主按钮「+ 添加监控」；反馈条绿 / 红与工作区管理一致。
+- 监控列表（`runner-monitor-scroll`，最大高 280）：每行 `panel_2` + 圆角 9，左侧 Clock 图标盒（启用 accent_soft / 停用 panel）、名称 + 启用中 / 已停用 tag、第二行「集合：… · 每 N 分钟 · M 次迭代」、第三行上次运行 UTC 时间 + 状态（通过绿 / 有失败红 / 已停止黄 / 错误红 / 等待运行灰）+ 摘要；右侧 Soft「立即运行」、Secondary「停用 / 启用」、DangerSoft「删除」。空态为 Clock 图标 +「尚无定时监控」引导。
+- 实机截图验证（755px 高问题修复后）：模态表单四行不挤压、添加后 250ms 自动触发并关闭模态，主界面出现「定时监控「监控演示 定时监控」完成：通过 2 / 失败 0 / 跳过 0」等 Toast；再次打开显示记录行「01-01 09:49:04 UTC · 通过 · 通过 2 / 失败 0 / 跳过 0 · 断言 2/2 · 105 ms」；点击「立即运行」后摘要更新为 91 ms；停用后标签变「已停用」、按钮变「启用」，重新启用后立即再运行；重启后保留记录。
+
 ### 04 集合运行器与测试结果（深色）
 
 - 顶部：进度「迭代 3 / 5」+ 62% 进度条 + 暂停/停止；配置行依次为「迭代」「间隔 ms」「重试 次」（0–10，RUN-08）与状态胶囊；指标卡：通过请求 9、失败 1、断言 18/20、平均耗时 86 ms。

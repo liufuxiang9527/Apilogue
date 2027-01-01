@@ -459,6 +459,62 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
             this.set_runner_collection(cid.clone(), cx)
         })));
     }
+    let monitor_count = app
+        .runner_monitors
+        .iter()
+        .filter(|monitor| {
+            (monitor.workspace_id.is_empty()
+                || monitor.workspace_id == app.active_workspace_id)
+                && monitor.enabled
+        })
+        .count();
+    chips = chips.child(
+        row()
+            .id("runner-monitor-open")
+            .h(px(26.))
+            .px(px(9.))
+            .gap(px(5.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(if monitor_count > 0 {
+                t.accent_line
+            } else {
+                t.line
+            })
+            .bg(if monitor_count > 0 {
+                t.accent_soft
+            } else {
+                t.panel
+            })
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.panel_2))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_runner_monitor_modal(window, cx)
+            }))
+            .child(icon(
+                Ic::Clock,
+                if monitor_count > 0 {
+                    t.accent_text
+                } else {
+                    t.text_muted
+                },
+                12.,
+            ))
+            .child(normal(
+                "定时监控",
+                11.5,
+                if monitor_count > 0 {
+                    t.accent_text
+                } else {
+                    t.text_muted
+                },
+            ))
+            .child(if monitor_count > 0 {
+                tag(&t, t.accent_text, t.accent_soft, format!("{monitor_count} 启用"))
+            } else {
+                div()
+            }),
+    );
 
     let data_input = Input::new(&app.runner_data_path_input)
         .appearance(false)

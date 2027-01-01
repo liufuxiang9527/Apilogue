@@ -966,6 +966,31 @@ impl Default for ResponseViewData {
 /// Maximum retained recent runner runs (RUN-14).
 pub const RUNNER_RECENT_RUNS_MAX: usize = 20;
 
+/// Maximum scheduled runner monitors (RUN-10).
+pub const RUNNER_MONITORS_MAX: usize = 10;
+
+/// RUN-10: one scheduled collection monitor (runs periodically while the app
+/// is open and records its latest result).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RunnerMonitorData {
+    pub id: String,
+    pub name: String,
+    /// Workspace that owns this monitor (empty = legacy / any workspace).
+    pub workspace_id: String,
+    pub collection_id: String,
+    /// Iterations per scheduled run (1–50).
+    pub iterations: usize,
+    /// Interval in minutes (1–1440).
+    pub interval_minutes: u32,
+    pub enabled: bool,
+    /// Unix milliseconds of the last triggered run (0 = due immediately).
+    pub last_run_ms: u64,
+    /// `""` / `"success"` / `"failed"` / `"stopped"` / `"error"`.
+    pub last_status: String,
+    pub last_summary: String,
+}
+
 /// RUN-14: one completed / stopped collection run shown in the runner's
 /// recent-run history (persisted locally in `state.json`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1038,6 +1063,9 @@ pub struct RunnerConfigData {
     /// RUN-14: recent run history (newest first, capped to
     /// [`RUNNER_RECENT_RUNS_MAX`]).
     pub recent_runs: Vec<RunnerRunRecord>,
+    /// RUN-10: scheduled collection monitors (capped to
+    /// [`RUNNER_MONITORS_MAX`]).
+    pub monitors: Vec<RunnerMonitorData>,
 }
 
 impl Default for RunnerConfigData {
@@ -1058,6 +1086,7 @@ impl Default for RunnerConfigData {
             reset_variables_each_iteration: false,
             keep_session_variables: true,
             recent_runs: Vec::new(),
+            monitors: Vec::new(),
         }
     }
 }
@@ -2194,6 +2223,9 @@ fn finalize_loaded_state(mut state: AppStateData, dir: &Path) -> AppStateData {
     if state.runner.recent_runs.len() > RUNNER_RECENT_RUNS_MAX {
         state.runner.recent_runs.truncate(RUNNER_RECENT_RUNS_MAX);
     }
+    if state.runner.monitors.len() > RUNNER_MONITORS_MAX {
+        state.runner.monitors.truncate(RUNNER_MONITORS_MAX);
+    }
     secrets::unprotect_state(&mut state, dir);
     state
 }
@@ -2399,6 +2431,9 @@ pub fn save_state(dir: &Path, state: &AppStateData) -> io::Result<()> {
     // RUN-14: keep the recent runner run history bounded.
     if data.runner.recent_runs.len() > RUNNER_RECENT_RUNS_MAX {
         data.runner.recent_runs.truncate(RUNNER_RECENT_RUNS_MAX);
+    }
+    if data.runner.monitors.len() > RUNNER_MONITORS_MAX {
+        data.runner.monitors.truncate(RUNNER_MONITORS_MAX);
     }
     // COL-01: keep the active workspace copy aligned with the top-level fields.
     sync_active_workspace_in_data(&mut data);
@@ -2824,6 +2859,18 @@ mod tests {
                     reset_variables_each_iteration: true,
                     keep_session_variables: false,
                 }],
+                monitors: vec![RunnerMonitorData {
+                    id: "mon-users".into(),
+                    name: "用户服务定时巡检".into(),
+                    workspace_id: "ws-default".into(),
+                    collection_id: "col-users".into(),
+                    iterations: 2,
+                    interval_minutes: 15,
+                    enabled: true,
+                    last_run_ms: 1_700_000_200_000,
+                    last_status: "success".into(),
+                    last_summary: "通过 8 / 失败 0 / 跳过 0 · 断言 12/12 · 320 ms".into(),
+                }],
             },
             update_channel: "beta".into(),
             ..Default::default()
@@ -3108,6 +3155,8 @@ mod tests {
         assert_eq!(loaded.runner.delay_ms, 250);
         assert_eq!(loaded.runner.recent_runs.len(), 1);
         assert_eq!(loaded.runner.recent_runs[0], state.runner.recent_runs[0]);
+        assert_eq!(loaded.runner.monitors.len(), 1);
+        assert_eq!(loaded.runner.monitors[0], state.runner.monitors[0]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3214,6 +3263,35 @@ mod tests {
         assert!(!raw.contains("workspace-secret-token"));
         assert!(!raw.contains("workspace-secret-env"));
         assert!(raw.contains("enc:v1:"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runner_monitors_truncate_to_limit() {
+        let dir = temp_dir("runner-monitors");
+        let mut state = sample_state();
+        state.runner.monitors = (0..(RUNNER_MONITORS_MAX + 5))
+            .map(|i| RunnerMonitorData {
+                id: format!("mon-{i}"),
+                name: format!("监控 {i}"),
+                collection_id: "col-users".into(),
+                iterations: 1,
+                interval_minutes: 5,
+                enabled: true,
+                ..Default::default()
+            })
+            .collect();
+        save_state(&dir, &state).unwrap();
+        let loaded = load_state(&dir).unwrap();
+        assert_eq!(loaded.runner.monitors.len(), RUNNER_MONITORS_MAX);
+        assert_eq!(loaded.runner.monitors[0].id, "mon-0");
+        assert_eq!(loaded.runner.monitors[RUNNER_MONITORS_MAX - 1].id, "mon-9");
+        let raw = fs::read_to_string(state_path(&dir)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            value["runner"]["monitors"].as_array().unwrap().len(),
+            RUNNER_MONITORS_MAX
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

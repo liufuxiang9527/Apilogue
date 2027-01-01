@@ -22,15 +22,15 @@ use apilogue_storage::{
     CollectionVersionData, CookieData, EnvironmentData, FolderData, FormFieldData, HistoryEntry, MockRuleData,
     MockSettingsData, NetworkSettingsData,
     PathVarData, RequestData, RequestDraftData, ResponseExampleData, ResponseLayout,
-    ResponseSnapshotData, ResponseViewData, RunnerConfigData, RunnerRunRecord,
-    SnapshotResponseData, TrashEntry,
+    ResponseSnapshotData, ResponseViewData, RunnerConfigData, RunnerMonitorData,
+    RunnerRunRecord, SnapshotResponseData, TrashEntry,
     SseSavedRequestData, SseSettingsData, SyncAuditEntry, SyncAuditFileOp, TrashKind,
     UpdateLogEntry, UpdateSettingsData, VariableData,
     WebDavData, WebSocketSavedRequestData, WebSocketSettingsData, WorkspaceData,
     WorkspaceLayoutData,
     MAX_COOKIES, MAX_COLLECTION_VERSIONS_PER_COLLECTION, MAX_HISTORY,
-    MAX_RESPONSE_EXAMPLES, MAX_SNAPSHOTS, MAX_TRASH, RUNNER_RECENT_RUNS_MAX,
-    SYNC_AUDIT_MAX, UPDATE_LOG_MAX,
+    MAX_RESPONSE_EXAMPLES, MAX_SNAPSHOTS, MAX_TRASH, RUNNER_MONITORS_MAX,
+    RUNNER_RECENT_RUNS_MAX, SYNC_AUDIT_MAX, UPDATE_LOG_MAX,
 };
 use base64::Engine as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -3900,6 +3900,15 @@ pub struct ApilogueApp {
     /// `RUNNER_RECENT_RUNS_MAX`) and per-run guard.
     pub runner_recent_runs: Vec<RunnerRunRecord>,
     runner_recorded_run_id: u64,
+    /// RUN-10: scheduled collection monitors and active-monitor modal state.
+    pub runner_monitors: Vec<RunnerMonitorData>,
+    pub show_runner_monitor: bool,
+    pub monitor_name_input: Entity<InputState>,
+    pub monitor_iterations_input: Entity<InputState>,
+    pub monitor_interval_input: Entity<InputState>,
+    pub monitor_collection_id: Option<String>,
+    pub monitor_feedback: Option<(bool, String)>,
+    runner_active_monitor_id: Option<String>,
     /// Request method, cycled by clicking the method selector.
     pub method: Method,
     pub request_tab: RequestTab,
@@ -5303,6 +5312,61 @@ impl ApilogueApp {
                 _ => {}
             },
         );
+        let monitor_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("监控名称（留空自动命名）")
+        });
+        let monitor_iterations_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("1")
+                .placeholder("1")
+        });
+        let monitor_interval_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("15")
+                .placeholder("15")
+        });
+        let monitor_name_sub = cx.subscribe_in(
+            &monitor_name_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.monitor_feedback = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { secondary, shift } if !*secondary && !*shift => {
+                    this.submit_runner_monitor(window, cx)
+                }
+                _ => {}
+            },
+        );
+        let monitor_iterations_sub = cx.subscribe_in(
+            &monitor_iterations_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.monitor_feedback = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { secondary, shift } if !*secondary && !*shift => {
+                    this.submit_runner_monitor(window, cx)
+                }
+                _ => {}
+            },
+        );
+        let monitor_interval_sub = cx.subscribe_in(
+            &monitor_interval_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.monitor_feedback = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { secondary, shift } if !*secondary && !*shift => {
+                    this.submit_runner_monitor(window, cx)
+                }
+                _ => {}
+            },
+        );
 
         let url_comp = url_input.clone();
         let url_sub = cx.subscribe_in(
@@ -6315,6 +6379,9 @@ impl ApilogueApp {
             find_replace_sub,
             tree_filter_sub,
             workspace_name_sub,
+            monitor_name_sub,
+            monitor_iterations_sub,
+            monitor_interval_sub,
         ];
         subscriptions.extend(script_subs);
         subscriptions.extend(graphql_subs);
@@ -6579,6 +6646,19 @@ impl ApilogueApp {
                 .cloned()
                 .collect(),
             runner_recorded_run_id: 0,
+            runner_monitors: saved_runner
+                .monitors
+                .iter()
+                .take(RUNNER_MONITORS_MAX)
+                .cloned()
+                .collect(),
+            show_runner_monitor: false,
+            monitor_name_input,
+            monitor_iterations_input,
+            monitor_interval_input,
+            monitor_collection_id: None,
+            monitor_feedback: None,
+            runner_active_monitor_id: None,
             method,
             request_tab: RequestTab::Body,
             response_tab: ResponseTab::Body,
@@ -7057,6 +7137,8 @@ impl ApilogueApp {
                 let alive = this
                     .update_in(cx, |this, window, cx| {
                         this.maybe_auto_check_update(cx);
+                        // RUN-10: scheduled runner monitors (skip while a run is active).
+                        this.maybe_run_runner_monitors(window, cx);
                         // DAV-10: scheduler tick for startup / debounce / periodic sync.
                         this.tick_auto_sync(window, cx);
                     })
@@ -14159,6 +14241,7 @@ impl ApilogueApp {
         self.selected_example = None;
         self.confirm_dialog = None;
         self.show_workspace_manager = false;
+        self.show_runner_monitor = false;
         self.show_search = true;
         self.search_selected = 0;
         self.search_scroll_handle.scroll_to_item(0);
@@ -14888,6 +14971,359 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    /* ----------------------------- RUN-10 monitors ----------------------------- */
+
+    fn monitor_in_active_workspace(&self, monitor: &RunnerMonitorData) -> bool {
+        monitor.workspace_id.is_empty() || monitor.workspace_id == self.active_workspace_id
+    }
+
+    pub fn open_runner_monitor_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_runner_monitor = true;
+        self.monitor_feedback = None;
+        self.show_tab_menu = false;
+        self.show_env_menu = false;
+        self.context_menu = None;
+        self.response_field_menu = None;
+        self.show_response_view = false;
+        self.var_completion = None;
+        self.show_workspace_manager = false;
+        let default_collection = self
+            .runner_collection_id
+            .clone()
+            .filter(|id| self.collections.iter().any(|collection| &collection.id == id))
+            .or_else(|| self.collections.first().map(|collection| collection.id.clone()));
+        self.monitor_collection_id = default_collection;
+        let default_iterations = self
+            .runner_iterations_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=50).contains(n))
+            .unwrap_or(1)
+            .to_string();
+        self.monitor_name_input.update(cx, |state, cx| {
+            state.set_value(String::new(), window, cx);
+            state.focus(window, cx);
+        });
+        self.monitor_iterations_input.update(cx, |state, cx| {
+            state.set_value(default_iterations, window, cx)
+        });
+        self.monitor_interval_input.update(cx, |state, cx| {
+            state.set_value("15".to_string(), window, cx)
+        });
+        cx.notify();
+    }
+
+    pub fn close_runner_monitor_modal(&mut self, cx: &mut Context<Self>) {
+        self.show_runner_monitor = false;
+        self.monitor_feedback = None;
+        cx.notify();
+    }
+
+    pub fn set_monitor_collection(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.collections.iter().any(|collection| collection.id == id) {
+            self.monitor_collection_id = Some(id);
+            self.monitor_feedback = None;
+            cx.notify();
+        }
+    }
+
+    pub fn submit_runner_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.runner_monitors.len() >= RUNNER_MONITORS_MAX {
+            self.monitor_feedback = Some((
+                false,
+                format!("最多保留 {RUNNER_MONITORS_MAX} 个定时监控，请先删除不用的监控"),
+            ));
+            cx.notify();
+            return;
+        }
+        let Some(collection) = self
+            .monitor_collection_id
+            .clone()
+            .and_then(|id| self.collections.iter().find(|collection| collection.id == id))
+            .cloned()
+        else {
+            self.monitor_feedback = Some((false, "请选择要监控的集合".into()));
+            cx.notify();
+            return;
+        };
+        let iterations = self
+            .monitor_iterations_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=50).contains(n));
+        let Some(iterations) = iterations else {
+            self.monitor_feedback = Some((false, "迭代次数需为 1–50 的整数".into()));
+            cx.notify();
+            return;
+        };
+        let interval = self
+            .monitor_interval_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|n| (1..=1440).contains(n));
+        let Some(interval_minutes) = interval else {
+            self.monitor_feedback = Some((false, "监控间隔需为 1–1440 分钟的整数".into()));
+            cx.notify();
+            return;
+        };
+        let name_raw = self.monitor_name_input.read(cx).value().trim().to_string();
+        let name = if name_raw.is_empty() {
+            format!("{} 定时监控", collection.name)
+        } else {
+            name_raw
+        };
+        if name.chars().count() > 40 {
+            self.monitor_feedback = Some((false, "监控名称不能超过 40 个字符".into()));
+            cx.notify();
+            return;
+        }
+        let monitor = RunnerMonitorData {
+            id: new_id("mon"),
+            name: name.clone(),
+            workspace_id: self.active_workspace_id.clone(),
+            collection_id: collection.id.clone(),
+            iterations,
+            interval_minutes,
+            enabled: true,
+            last_run_ms: 0,
+            last_status: "pending".into(),
+            last_summary: "等待首次运行".into(),
+        };
+        self.runner_monitors.push(monitor);
+        self.monitor_name_input.update(cx, |state, cx| {
+            state.set_value(String::new(), window, cx)
+        });
+        self.monitor_feedback = Some((
+            true,
+            format!("已添加定时监控「{name}」（每 {interval_minutes} 分钟 · {iterations} 次迭代）"),
+        ));
+        self.persist(cx);
+        self.push_toast(
+            ToastTone::Success,
+            format!("已添加定时监控「{name}」"),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_runner_monitor(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(monitor) = self.runner_monitors.get_mut(index) else {
+            return;
+        };
+        monitor.enabled = !monitor.enabled;
+        if monitor.enabled {
+            monitor.last_run_ms = 0;
+            monitor.last_status = "pending".into();
+            monitor.last_summary = "等待首次运行".into();
+        }
+        let enabled = monitor.enabled;
+        let name = monitor.name.clone();
+        self.monitor_feedback = Some((
+            true,
+            if enabled {
+                format!("已启用定时监控「{name}」，将立即执行一次并随后按间隔运行")
+            } else {
+                format!("已停用定时监控「{name}」")
+            },
+        ));
+        self.persist(cx);
+        self.push_toast(
+            ToastTone::Info,
+            if enabled {
+                format!("已启用定时监控「{name}」")
+            } else {
+                format!("已停用定时监控「{name}」")
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn delete_runner_monitor(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.runner_monitors.len() {
+            return;
+        }
+        let removed = self.runner_monitors.remove(index);
+        self.monitor_feedback = Some((true, format!("已删除定时监控「{}」", removed.name)));
+        self.persist(cx);
+        self.push_toast(
+            ToastTone::Info,
+            format!("已删除定时监控「{}」", removed.name),
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn run_runner_monitor_now(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.trigger_runner_monitor(index, window, cx);
+    }
+
+    fn record_monitor_error(&mut self, index: usize, message: &str, cx: &mut Context<Self>) {
+        let Some(monitor) = self.runner_monitors.get_mut(index) else {
+            return;
+        };
+        monitor.last_run_ms = now_unix_ms() as u64;
+        monitor.last_status = "error".into();
+        monitor.last_summary = message.to_string();
+        let name = monitor.name.clone();
+        self.persist(cx);
+        self.monitor_feedback = Some((
+            false,
+            format!("定时监控「{name}」失败：{message}"),
+        ));
+        self.push_toast(
+            ToastTone::Error,
+            format!("定时监控「{name}」失败：{message}"),
+            cx,
+        );
+        log_diag(
+            DiagLevel::Warn,
+            "runner",
+            format!("定时监控「{name}」失败：{message}"),
+        );
+        cx.notify();
+    }
+
+    fn trigger_runner_monitor(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if matches!(
+            self.runner_status,
+            RunnerStatus::Running | RunnerStatus::Paused
+        ) {
+            self.monitor_feedback =
+                Some((false, "集合运行中，暂时无法运行定时监控".into()));
+            cx.notify();
+            return false;
+        }
+        let Some(monitor) = self.runner_monitors.get(index).cloned() else {
+            return false;
+        };
+        if !self.monitor_in_active_workspace(&monitor) {
+            self.monitor_feedback =
+                Some((false, "该定时监控属于其他工作区，当前工作区无法运行".into()));
+            cx.notify();
+            return false;
+        }
+        let Some(collection) = self
+            .collections
+            .iter()
+            .find(|collection| collection.id == monitor.collection_id)
+            .cloned()
+        else {
+            self.record_monitor_error(
+                index,
+                &format!(
+                    "当前工作区中找不到集合「{}」",
+                    monitor.collection_id
+                ),
+                cx,
+            );
+            return false;
+        };
+        if collection.requests.is_empty() {
+            self.record_monitor_error(
+                index,
+                &format!("集合「{}」中没有可运行的请求", collection.name),
+                cx,
+            );
+            return false;
+        }
+        let iterations = monitor.iterations.clamp(1, 50);
+        let interval_minutes = monitor.interval_minutes.clamp(1, 1440);
+        self.runner_monitors[index].last_run_ms = now_unix_ms() as u64;
+        self.runner_collection_id = Some(collection.id.clone());
+        self.runner_iterations_input.update(cx, |state, cx| {
+            state.set_value(iterations.to_string(), window, cx)
+        });
+        self.runner_data_path_input.update(cx, |state, cx| {
+            state.set_value(String::new(), window, cx)
+        });
+        self.runner_data = None;
+        self.runner_data_info = None;
+        self.runner_active_monitor_id = Some(monitor.id.clone());
+        self.show_runner_monitor = false;
+        self.monitor_feedback = None;
+        self.start_runner(window, cx);
+        if matches!(
+            self.runner_status,
+            RunnerStatus::Running | RunnerStatus::Paused
+        ) {
+            self.push_runner_log(
+                RunnerLogKind::Info,
+                format!(
+                    "定时监控触发「{}」：集合 {} · 每 {} 分钟 · {} 次迭代",
+                    monitor.name, collection.name, interval_minutes, iterations
+                ),
+            );
+            self.push_toast(
+                ToastTone::Info,
+                format!("定时监控「{}」开始运行", monitor.name),
+                cx,
+            );
+            log_diag(
+                DiagLevel::Info,
+                "runner",
+                format!(
+                    "定时监控触发「{}」· 集合 {} · 迭代 {} · 间隔 {} 分钟",
+                    monitor.name, collection.name, iterations, interval_minutes
+                ),
+            );
+            self.persist(cx);
+            cx.notify();
+            true
+        } else {
+            self.runner_active_monitor_id = None;
+            self.record_monitor_error(
+                index,
+                "集合运行未能启动（请检查集合、数据文件或网络配置）",
+                cx,
+            );
+            false
+        }
+    }
+
+    fn maybe_run_runner_monitors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_onboarding
+            || matches!(
+                self.runner_status,
+                RunnerStatus::Running | RunnerStatus::Paused
+            )
+        {
+            return;
+        }
+        let now = now_unix_ms() as u64;
+        let Some(index) = self
+            .runner_monitors
+            .iter()
+            .enumerate()
+            .find(|(_, monitor)| {
+                self.monitor_in_active_workspace(monitor) && runner_monitor_due(monitor, now)
+            })
+            .map(|(index, _)| index)
+        else {
+            return;
+        };
+        let _ = self.trigger_runner_monitor(index, window, cx);
+    }
+
     pub fn pause_runner(&mut self, cx: &mut Context<Self>) {
         if self.runner_status != RunnerStatus::Running {
             return;
@@ -15089,8 +15525,45 @@ impl ApilogueApp {
             reset_variables_each_iteration: config.reset_variables_each_iteration,
             keep_session_variables: config.keep_session_variables,
         };
+        let finished_monitor = if let Some(monitor_id) = self.runner_active_monitor_id.take() {
+            if let Some(monitor) = self
+                .runner_monitors
+                .iter_mut()
+                .find(|monitor| monitor.id == monitor_id)
+            {
+                monitor.last_run_ms = record.finished_at_ms;
+                monitor.last_status = if status == "stopped" {
+                    "stopped"
+                } else if record.failed == 0 {
+                    "success"
+                } else {
+                    "failed"
+                }
+                .to_string();
+                monitor.last_summary = format!(
+                    "通过 {} / 失败 {} / 跳过 {} · 断言 {}/{} · {} ms",
+                    record.passed,
+                    record.failed,
+                    record.skipped,
+                    record.assertions_passed,
+                    record.assertions_total,
+                    record.duration_ms
+                );
+                Some(monitor.name.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         self.runner_recent_runs.insert(0, record);
         self.runner_recent_runs.truncate(RUNNER_RECENT_RUNS_MAX);
+        if let Some(name) = finished_monitor {
+            self.push_runner_log(
+                RunnerLogKind::Info,
+                format!("定时监控「{name}」运行结束（{status}）"),
+            );
+        }
         self.persist(cx);
     }
 
@@ -15861,13 +16334,22 @@ impl ApilogueApp {
         let passed = self.runner_results.iter().filter(|r| r.passed()).count();
         let skipped = self.runner_results.iter().filter(|r| r.skipped).count();
         let failed = self.runner_results.len().saturating_sub(passed + skipped);
+        let monitor_name = self.runner_active_monitor_id.as_ref().and_then(|id| {
+            self.runner_monitors
+                .iter()
+                .find(|monitor| &monitor.id == id)
+                .map(|monitor| monitor.name.clone())
+        });
+        let completion_prefix = monitor_name
+            .map(|name| format!("定时监控「{name}」完成"))
+            .unwrap_or_else(|| "集合运行完成".to_string());
         self.push_toast(
             if failed == 0 {
                 ToastTone::Success
             } else {
                 ToastTone::Error
             },
-            format!("集合运行完成：通过 {passed} / 失败 {failed} / 跳过 {skipped}"),
+            format!("{completion_prefix}：通过 {passed} / 失败 {failed} / 跳过 {skipped}"),
             cx,
         );
         let url_text = self.runner_webhook_input.read(cx).value().to_string();
@@ -23086,6 +23568,7 @@ impl ApilogueApp {
             reset_variables_each_iteration: self.runner_reset_variables,
             keep_session_variables: self.runner_keep_session_variables,
             recent_runs: Vec::new(),
+            monitors: self.runner_monitors.clone(),
         }
     }
 
@@ -24516,6 +24999,7 @@ impl ApilogueApp {
         self.show_find_replace = true;
         self.find_feedback = None;
         self.show_workspace_manager = false;
+        self.show_runner_monitor = false;
         self.show_cookies = false;
         self.show_snippets = false;
         self.show_search = false;
@@ -24575,6 +25059,7 @@ impl ApilogueApp {
             || self.show_update
             || self.show_onboarding
             || self.show_workspace_manager
+            || self.show_runner_monitor
             || self.show_unsaved_prompt
             || self.confirm_dialog.is_some()
             || self.show_collection_scripts
@@ -24649,6 +25134,7 @@ impl ApilogueApp {
         self.workspace_rename_target = None;
         self.workspace_delete_confirm = None;
         self.workspace_manager_feedback = None;
+        self.show_runner_monitor = false;
         self.show_tab_menu = false;
         self.show_env_menu = false;
         self.context_menu = None;
@@ -25017,6 +25503,9 @@ impl ApilogueApp {
         self.runner_retry_iterations.clear();
         self.runner_result_filter = RunnerResultFilter::All;
         self.runner_collection_id = None;
+        self.runner_active_monitor_id = None;
+        self.show_runner_monitor = false;
+        self.monitor_feedback = None;
         self.dirty = false;
         let request = self
             .active_request
@@ -29472,6 +29961,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let runner_monitor_modal = if self.show_runner_monitor {
+            Some(screens::runner_monitor::runner_monitor_modal(self, &t, cx))
+        } else {
+            None
+        };
         let toast_layer = if self.toasts.is_empty() {
             None
         } else {
@@ -29605,6 +30099,9 @@ impl Render for ApilogueApp {
                         } else if this.show_workspace_manager {
                             cx.stop_propagation();
                             this.close_workspace_manager(cx);
+                        } else if this.show_runner_monitor {
+                            cx.stop_propagation();
+                            this.close_runner_monitor_modal(cx);
                         } else if this.show_unsaved_prompt {
                             cx.stop_propagation();
                             this.cancel_unsaved(cx);
@@ -29819,6 +30316,9 @@ impl Render for ApilogueApp {
         if let Some(modal) = workspace_manager {
             root = root.child(modal);
         }
+        if let Some(modal) = runner_monitor_modal {
+            root = root.child(modal);
+        }
         if let Some(layer) = toast_layer {
             root = root.child(layer);
         }
@@ -29995,6 +30495,19 @@ pub fn resolve_runner_next(
 /// 1-based; `retries` is the configured number of additional attempts.
 pub fn runner_should_retry(result: &RunResult, attempt: u32, retries: u32) -> bool {
     !result.passed() && !result.skipped && retries > 0 && attempt <= retries
+}
+
+/// RUN-10: whether a scheduled monitor is due at `now_ms` (0 last-run means
+/// due immediately; interval clamped to 1–1440 minutes).
+pub fn runner_monitor_due(monitor: &RunnerMonitorData, now_ms: u64) -> bool {
+    if !monitor.enabled {
+        return false;
+    }
+    if monitor.last_run_ms == 0 {
+        return true;
+    }
+    let interval_ms = monitor.interval_minutes.clamp(1, 1440) as u64 * 60_000;
+    now_ms.saturating_sub(monitor.last_run_ms) >= interval_ms
 }
 
 fn runner_script_error(result: &RunResult) -> bool {
@@ -34738,7 +35251,7 @@ mod tests {
         parse_runner_max_duration_ms, parse_runner_max_failures, parse_runner_concurrency,
         parse_runner_webhook_url, build_runner_completion_payload,
         failed_runner_retry_targets, RunnerResultFilter, RunnerRetryTarget,
-        workspace_name_validation_error, WorkspaceData,
+        workspace_name_validation_error, WorkspaceData, runner_monitor_due, RunnerMonitorData,
         auto_body_mode_for_response, normalize_response_font_family, BodyMode,
         tree_button_a11y_label, RUNNER_MAX_CONCURRENCY, runner_job_delay_ms,
         runner_stop_limit_reason, runner_should_retry,
@@ -35643,6 +36156,33 @@ mod tests {
         assert!(workspace_name_validation_error("team api", &workspaces, None).is_some());
         assert!(workspace_name_validation_error("个人工作区", &workspaces, Some("ws-a")).is_none());
         assert!(workspace_name_validation_error("  新工作区  ", &workspaces, None).is_none());
+    }
+
+    #[test]
+    fn runner_monitor_due_respects_enabled_interval_and_first_run() {
+        let mut monitor = RunnerMonitorData {
+            enabled: false,
+            interval_minutes: 5,
+            last_run_ms: 0,
+            ..Default::default()
+        };
+        assert!(!runner_monitor_due(&monitor, 1_000));
+        monitor.enabled = true;
+        assert!(runner_monitor_due(&monitor, 0));
+        monitor.last_run_ms = 1_000_000;
+        assert!(!runner_monitor_due(&monitor, 1_000_000 + 4 * 60_000));
+        assert!(runner_monitor_due(&monitor, 1_000_000 + 5 * 60_000));
+        monitor.interval_minutes = 0;
+        assert!(runner_monitor_due(&monitor, 1_000_000 + 60_000));
+        monitor.interval_minutes = 9_999;
+        assert!(!runner_monitor_due(
+            &monitor,
+            1_000_000 + 1_440 * 60_000 - 1
+        ));
+        assert!(runner_monitor_due(
+            &monitor,
+            1_000_000 + 1_440 * 60_000
+        ));
     }
 
     #[test]
