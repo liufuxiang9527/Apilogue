@@ -46,6 +46,10 @@ use crate::sse::{
     parse_sse_max_event_bytes, parse_sse_retry_ms, sse_worker_main, SseLogEntry, SseStatus,
     SseWorkerEvent, SSE_MAX_EVENTS, SSE_STREAM_READ_TIMEOUT_MS,
 };
+use crate::graphql_ws::{
+    graphql_subscribe_payload, graphql_ws_url, GraphqlSubCommand, GraphqlSubEvent,
+    GraphqlSubLogEntry, GRAPHQL_SUB_MAX_LOGS, GRAPHQL_WS_SUBPROTOCOLS,
+};
 use apilogue_sse::SseConnectOptions;
 use apilogue_websocket::{WsConnectOptions, WsMessage};
 use std::collections::{BTreeMap, BTreeSet};
@@ -3195,6 +3199,14 @@ pub struct ApilogueApp {
     pub graphql_schema_loading: bool,
     pub graphql_schema_search_input: Entity<InputState>,
     graphql_schema_generation: u64,
+    /// PRO-11 GraphQL subscription session state (WebSocket worker).
+    pub graphql_sub_running: bool,
+    pub graphql_sub_protocol: Option<String>,
+    pub graphql_sub_feedback: Option<(bool, String)>,
+    pub graphql_sub_logs: Vec<GraphqlSubLogEntry>,
+    graphql_sub_control: Option<Sender<GraphqlSubCommand>>,
+    graphql_sub_rx: Option<Arc<Mutex<Receiver<GraphqlSubEvent>>>>,
+    graphql_sub_generation: u64,
     /// Request body kind (none / raw / form-data / urlencoded / binary / graphql).
     pub request_body_kind: RequestBodyKind,
     /// Editable form rows for form-data / urlencoded bodies.
@@ -5583,6 +5595,13 @@ impl ApilogueApp {
             graphql_schema_loading: false,
             graphql_schema_search_input,
             graphql_schema_generation: 0,
+            graphql_sub_running: false,
+            graphql_sub_protocol: None,
+            graphql_sub_feedback: None,
+            graphql_sub_logs: Vec::new(),
+            graphql_sub_control: None,
+            graphql_sub_rx: None,
+            graphql_sub_generation: 0,
             request_body_kind: saved_body_kind,
             form_rows: Vec::new(),
             binary_path_input,
@@ -18217,6 +18236,296 @@ impl ApilogueApp {
             });
         })
         .detach();
+    }
+
+    /// PRO-11: start / stop a GraphQL subscription over WebSocket
+    /// (`graphql-transport-ws` or legacy `graphql-ws`), reusing the current
+    /// request URL / Auth / Headers / variables / proxy / TLS settings.
+    pub fn graphql_subscribe_toggle(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.graphql_sub_running || self.graphql_sub_control.is_some() {
+            self.stop_graphql_subscription(cx);
+            return;
+        }
+        let raw_url = self.url_input.read(cx).value().to_string();
+        if raw_url.trim().is_empty() {
+            let message = "请先填写 GraphQL 端点 URL 再开始订阅".to_string();
+            self.graphql_sub_feedback = Some((false, message.clone()));
+            self.push_toast(ToastTone::Error, message, cx);
+            cx.notify();
+            return;
+        }
+        let query = self.graphql_query_input.read(cx).value().to_string();
+        let variables = self.graphql_variables_input.read(cx).value().to_string();
+        let payload = match graphql_subscribe_payload(&query, &variables) {
+            Ok(payload) => payload,
+            Err(err) => {
+                let message = format!("GraphQL 订阅错误：{err}");
+                self.graphql_sub_feedback = Some((false, message.clone()));
+                self.push_toast(ToastTone::Error, message, cx);
+                cx.notify();
+                return;
+            }
+        };
+        let headers_text = self.headers_input.read(cx).value().to_string();
+        let (mut headers, mut warnings) = parse_headers_text(&headers_text);
+        headers.retain(|h| !h.name.eq_ignore_ascii_case("content-type"));
+        let network = self.network_config(cx);
+        let (timeout_ms, timeout_warning) = self.timeout_setting(cx);
+        let (max_redirects, max_redirects_warning) = self.max_redirects_setting(cx);
+        let mut spec = RequestSpec::new(Method::Post, raw_url.clone());
+        spec.headers = headers;
+        spec.timeout_ms = Some(timeout_ms);
+        spec.follow_redirects = self.follow_redirects;
+        spec.max_redirects = max_redirects as usize;
+        let (effective_proxy, proxy_warning) =
+            effective_proxy_for_request(&network, &self.proxy_input.read(cx).value());
+        spec.verify_tls = self.verify_tls && network.verify_tls;
+        spec.proxy = effective_proxy;
+        spec.proxy_bypass = network_proxy_bypass(&network);
+        spec.http_version = self.http_version.id().to_string();
+        let active_cid = self.active_collection().map(|c| c.id.clone());
+        let mut vars = self.variable_map_for(active_cid.as_deref(), cx);
+        if let Ok(base) = std::env::var("APILOGUE_BASE_URL") {
+            let base = base.trim();
+            if !base.is_empty() {
+                vars.insert("base_url".to_string(), base.to_string());
+            }
+        }
+        for warning in [
+            timeout_warning,
+            max_redirects_warning,
+            proxy_warning,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            warnings.push(warning);
+        }
+        let path_values = self.current_path_values(cx);
+        spec.url = substitute_request_path_vars(&raw_url, &path_values, &vars, &mut warnings);
+        let effective_auth = self.effective_editor_auth(cx);
+        apply_auth(
+            &mut spec,
+            AuthKind::from_id(&effective_auth.kind),
+            AuthLocation::from_id(&effective_auth.api_key_in),
+            auth_applied_token(&effective_auth),
+            &effective_auth.username,
+            &effective_auth.password,
+            &effective_auth.api_key_name,
+            &effective_auth.api_key_value,
+            &vars,
+            &mut warnings,
+        );
+        let mut prepared = match apilogue_core::prepare(&spec, &vars) {
+            Ok((prepared, prepare_warnings)) => {
+                warnings.extend(prepare_warnings);
+                prepared
+            }
+            Err(err) => {
+                let mut message = format!("GraphQL 订阅错误：{err}");
+                if !warnings.is_empty() {
+                    message = format!("{message}\n{}", warnings.join("\n"));
+                }
+                self.graphql_sub_feedback = Some((false, message.clone()));
+                self.push_toast(ToastTone::Error, message, cx);
+                cx.notify();
+                return;
+            }
+        };
+        apply_network_tls(&mut prepared, &network);
+        if let Some(warning) = apply_network_pac(&network, &mut prepared) {
+            warnings.push(warning);
+        }
+        if self.cookie_jar_enabled {
+            apply_cookie_jar_to_headers(
+                &mut prepared.headers,
+                &self.cookies,
+                &prepared.url,
+                now_unix(),
+            );
+        }
+        let ws_url = match graphql_ws_url(&prepared.url) {
+            Ok(url) => url,
+            Err(message) => {
+                self.graphql_sub_feedback = Some((false, message.clone()));
+                self.push_toast(ToastTone::Error, message, cx);
+                cx.notify();
+                return;
+            }
+        };
+        let net = self.update_net_config(cx, &prepared.url);
+        let network = self.network_config(cx);
+        let client_cert_path = Some(network.client_cert_path.trim().to_string())
+            .filter(|path| !path.is_empty());
+        let client_cert_password = if client_cert_path.is_some() {
+            Some(network.client_cert_password.clone()).filter(|p| !p.is_empty())
+        } else {
+            None
+        };
+        let proxy = net
+            .proxy
+            .clone()
+            .or_else(|| (!net.direct).then(|| environment_socks_proxy(&ws_url)).flatten());
+        let options = WsConnectOptions {
+            url: ws_url.clone(),
+            headers: prepared.headers,
+            subprotocols: GRAPHQL_WS_SUBPROTOCOLS.to_string(),
+            connect_timeout_ms: 10_000,
+            max_message_bytes: 4 * 1024 * 1024,
+            verify_tls: net.verify_tls,
+            ca_cert_path: net.ca_cert_path,
+            client_cert_path,
+            client_cert_password,
+            proxy,
+            direct: net.direct,
+            ping_interval_ms: 0,
+            auto_reconnect: false,
+            permessage_deflate: true,
+        };
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        self.graphql_sub_generation = self.graphql_sub_generation.wrapping_add(1);
+        let generation = self.graphql_sub_generation;
+        self.graphql_sub_control = Some(cmd_tx);
+        let rx_arc = Arc::new(Mutex::new(evt_rx));
+        self.graphql_sub_rx = Some(rx_arc.clone());
+        self.graphql_sub_running = true;
+        self.graphql_sub_protocol = None;
+        self.graphql_sub_logs.clear();
+        self.graphql_sub_push_log("SYS", format!("正在连接 {ws_url}…"));
+        for warning in &warnings {
+            self.graphql_sub_push_log("WARN", warning.clone());
+        }
+        self.graphql_sub_feedback = Some((
+            true,
+            if warnings.is_empty() {
+                format!("正在连接 {ws_url}…")
+            } else {
+                format!("正在连接 {ws_url}…（{} 条警告）", warnings.len())
+            },
+        ));
+        std::thread::spawn(move || {
+            crate::graphql_ws::graphql_subscription_worker(options, payload, cmd_rx, evt_tx)
+        });
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(70))
+                .await;
+            let events: Vec<GraphqlSubEvent> = match rx_arc.lock() {
+                Ok(rx) => {
+                    let mut out = Vec::new();
+                    while let Ok(ev) = rx.try_recv() {
+                        out.push(ev);
+                    }
+                    out
+                }
+                Err(_) => Vec::new(),
+            };
+            if events.is_empty() {
+                let alive = this
+                    .update(cx, |this, _cx| {
+                        this.graphql_sub_generation == generation
+                            && this.graphql_sub_rx.is_some()
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+                continue;
+            }
+            let alive = this
+                .update(cx, |this, cx| {
+                    if this.graphql_sub_generation != generation {
+                        return false;
+                    }
+                    for event in events {
+                        this.graphql_sub_handle_event(event);
+                    }
+                    cx.notify();
+                    this.graphql_sub_rx.is_some()
+                })
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn stop_graphql_subscription(&mut self, cx: &mut Context<Self>) {
+        let Some(tx) = self.graphql_sub_control.take() else {
+            return;
+        };
+        let _ = tx.send(GraphqlSubCommand::Stop);
+        self.graphql_sub_feedback = Some((true, "正在停止订阅…".into()));
+        cx.notify();
+    }
+
+    fn graphql_sub_push_log(&mut self, kind: &'static str, text: String) {
+        if self.graphql_sub_logs.len() >= GRAPHQL_SUB_MAX_LOGS {
+            self.graphql_sub_logs.remove(0);
+        }
+        self.graphql_sub_logs.push(GraphqlSubLogEntry {
+            kind,
+            text: truncate_chars(&text, 4000),
+        });
+    }
+
+    pub fn graphql_sub_handle_event(&mut self, event: GraphqlSubEvent) {
+        match event {
+            GraphqlSubEvent::Connected { protocol } => {
+                self.graphql_sub_protocol = Some(protocol.clone());
+                let message = format!("已连接（{protocol}），等待 connection_ack…");
+                self.graphql_sub_push_log("SYS", message.clone());
+                self.graphql_sub_feedback = Some((true, message));
+            }
+            GraphqlSubEvent::Info(text) => {
+                self.graphql_sub_push_log("SYS", text.clone());
+                self.graphql_sub_feedback = Some((true, text));
+            }
+            GraphqlSubEvent::Data(text) => {
+                self.graphql_sub_push_log("NEXT", text);
+                let count = self
+                    .graphql_sub_logs
+                    .iter()
+                    .filter(|entry| entry.kind == "NEXT")
+                    .count();
+                self.graphql_sub_feedback = Some((true, format!("已收到 {count} 条订阅数据")));
+            }
+            GraphqlSubEvent::Error(text) => {
+                self.graphql_sub_push_log("ERROR", text.clone());
+                self.graphql_sub_feedback = Some((false, text));
+            }
+            GraphqlSubEvent::Complete => {
+                self.graphql_sub_push_log("DONE", "订阅已完成".into());
+                self.graphql_sub_feedback = Some((true, "订阅已完成".into()));
+            }
+            GraphqlSubEvent::Closed(reason) => {
+                self.graphql_sub_push_log("SYS", reason.clone());
+                if self
+                    .graphql_sub_feedback
+                    .as_ref()
+                    .is_none_or(|(ok, _)| *ok)
+                {
+                    self.graphql_sub_feedback = Some((true, reason));
+                }
+                self.graphql_sub_running = false;
+                self.graphql_sub_control = None;
+                self.graphql_sub_rx = None;
+            }
+            GraphqlSubEvent::Failed(reason) => {
+                self.graphql_sub_push_log("ERROR", reason.clone());
+                self.graphql_sub_feedback = Some((false, reason));
+                self.graphql_sub_running = false;
+                self.graphql_sub_control = None;
+                self.graphql_sub_rx = None;
+            }
+        }
     }
 
     /// Format the raw request body as JSON or XML (REQ-27). Invalid syntax keeps

@@ -2898,11 +2898,13 @@ fn graphql_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueA
             .into_any_element()
     };
     let mut right = col()
+        .id("graphql-right-scroll")
         .w(px(344.))
         .flex_none()
         .h_full()
         .min_h(px(0.))
         .gap(px(5.))
+        .overflow_y_scroll()
         .child(
             row()
                 .flex_none()
@@ -3016,14 +3018,15 @@ fn graphql_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueA
                 ),
         )
         .child(fetch_btn);
-    right = right.child(schema_head);
+    let mut schema_panel = col().flex_none().w_full().gap(px(4.));
+    schema_panel = schema_panel.child(schema_head);
     if let Some((ok, message)) = &app.graphql_schema_feedback {
         let (fg, bg) = if *ok {
             (t.ok_text, t.ok_soft)
         } else {
             (t.danger_text, t.danger_soft)
         };
-        right = right.child(
+        schema_panel = schema_panel.child(
             row()
                 .flex_none()
                 .px(px(7.))
@@ -3043,8 +3046,8 @@ fn graphql_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueA
         let hints = apilogue_core::graphql_all_field_hints(schema, &filter);
         let mut list = col()
             .id("graphql-schema-scroll")
-            .flex_1()
-            .min_h(px(0.))
+            .flex_none()
+            .h(px(150.))
             .w_full()
             .gap(px(2.))
             .overflow_y_scroll();
@@ -3083,12 +3086,12 @@ fn graphql_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueA
                 );
             }
         }
-        right = right.child(list);
+        schema_panel = schema_panel.child(list);
     } else {
-        right = right.child(
+        schema_panel = schema_panel.child(
             div()
-                .flex_1()
-                .min_h(px(0.))
+                .flex_none()
+                .h(px(86.))
                 .w_full()
                 .rounded(px(8.))
                 .bg(t.panel)
@@ -3112,6 +3115,117 @@ fn graphql_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueA
                 ),
         );
     }
+
+    // PRO-11: GraphQL subscription over WebSocket.
+    let sub_running = app.graphql_sub_running;
+    let sub_btn = button(
+        &t,
+        if sub_running {
+            BtnKind::DangerSoft
+        } else {
+            BtnKind::Soft
+        },
+        Some(if sub_running { Ic::Stop } else { Ic::Plug }),
+        if sub_running { "停止订阅" } else { "开始订阅" },
+        24.,
+        true,
+    )
+    .id("graphql-subscribe-toggle")
+    .on_click(cx.listener(|this, _, window, cx| {
+        this.graphql_subscribe_toggle(window, cx);
+    }));
+    let sub_title = match &app.graphql_sub_protocol {
+        Some(protocol) => format!("GraphQL 订阅 · {protocol}"),
+        None => "GraphQL 订阅".to_string(),
+    };
+    let mut sub_panel = col()
+        .flex_none()
+        .w_full()
+        .gap(px(4.))
+        .child(
+            row()
+                .flex_none()
+                .items_center()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .child(semibold(sub_title, 11., t.text_2)),
+                )
+                .child(div().flex_1())
+                .child(sub_btn),
+        );
+    if let Some((ok, message)) = &app.graphql_sub_feedback {
+        let (fg, bg) = if *ok {
+            (t.ok_text, t.ok_soft)
+        } else {
+            (t.danger_text, t.danger_soft)
+        };
+        sub_panel = sub_panel.child(
+            row()
+                .flex_none()
+                .px(px(7.))
+                .py(px(4.))
+                .rounded(px(6.))
+                .bg(bg)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(paragraph(message.clone(), 10., fg)),
+                ),
+        );
+    }
+    if !app.graphql_sub_logs.is_empty() {
+        let mut list = col()
+            .id("graphql-sub-logs")
+            .w_full()
+            .h(px(112.))
+            .gap(px(3.))
+            .p(px(6.))
+            .rounded(px(6.))
+            .bg(t.panel)
+            .border_1()
+            .border_color(t.line)
+            .overflow_y_scroll();
+        for entry in app.graphql_sub_logs.iter().rev().take(30) {
+            let (fg, bg) = match entry.kind {
+                "NEXT" => (t.accent_text, t.accent_soft),
+                "ERROR" => (t.danger_text, t.danger_soft),
+                "WARN" => (t.warn_text, t.warn_soft),
+                "DONE" => (t.ok_text, t.ok_soft),
+                _ => (t.text_muted, t.panel_2),
+            };
+            list = list.child(
+                row()
+                    .items_start()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(4.))
+                            .rounded(px(4.))
+                            .bg(bg)
+                            .child(mono(entry.kind, 8.5, fg, FontWeight::SEMIBOLD)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(paragraph(entry.text.clone(), 9.5, t.text_2)),
+                    ),
+            );
+        }
+        sub_panel = sub_panel.child(list);
+    } else if app.graphql_sub_feedback.is_none() {
+        sub_panel = sub_panel.child(paragraph(
+            "点击「开始订阅」通过 WebSocket 接收 subscription 事件（自动协商 graphql-transport-ws / graphql-ws）",
+            9.5,
+            t.text_faint,
+        ));
+    }
+    right = right.child(sub_panel).child(schema_panel);
 
     row()
         .flex_1()

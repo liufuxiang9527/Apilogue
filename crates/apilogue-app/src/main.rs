@@ -2,6 +2,7 @@ mod app;
 mod diag_log;
 mod docs;
 mod fonts;
+mod graphql_ws;
 mod icons;
 mod import_backup;
 mod launch;
