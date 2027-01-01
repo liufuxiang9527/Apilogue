@@ -58,6 +58,8 @@ pub const MAX_HISTORY: usize = 50;
 pub const MAX_TRASH: usize = 50;
 /// Maximum number of saved request / response snapshots (RES-16).
 pub const MAX_SNAPSHOTS: usize = 20;
+/// Maximum local version snapshots kept per collection (COL-13).
+pub const MAX_COLLECTION_VERSIONS_PER_COLLECTION: usize = 20;
 /// Maximum number of persistent cookies kept in the Cookie Jar (REQ-15).
 pub const MAX_COOKIES: usize = 300;
 /// Maximum saved response examples per request (MOCK-01 / MOCK-09).
@@ -354,6 +356,23 @@ pub struct CollectionData {
     pub requests: Vec<RequestData>,
     /// Pinned to the top of the sidebar collection tree (COL-03 收藏置顶).
     pub favorite: bool,
+}
+
+/// COL-13: one saved local snapshot of a collection for version history and
+/// diffing. Auth credentials and secret variables are encrypted at rest by
+/// `secrets::protect_state`, just like live collections.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CollectionVersionData {
+    pub id: String,
+    pub collection_id: String,
+    /// `初始快照` / `自动快照` / `手动快照` / `恢复自 …`.
+    pub label: String,
+    /// Human-readable UTC timestamp shown in the history list.
+    pub created_at: String,
+    /// Unix milliseconds when the snapshot was taken.
+    pub created_at_ms: u64,
+    pub collection: CollectionData,
 }
 
 /// WebDAV server configuration (local, never uploaded to the remote itself).
@@ -1198,6 +1217,8 @@ pub struct AppStateData {
     pub trash: Vec<TrashEntry>,
     /// Saved request / response snapshots (RES-16, newest first).
     pub snapshots: Vec<ResponseSnapshotData>,
+    /// COL-13 local collection version history (newest first, local only).
+    pub collection_versions: Vec<CollectionVersionData>,
     /// Persistent cookies in the local Cookie Jar (REQ-15, newest last).
     /// Session cookies stay in memory and are filtered out by `save_state`.
     pub cookies: Vec<CookieData>,
@@ -1289,6 +1310,7 @@ impl Default for AppStateData {
             response_view: ResponseViewData::default(),
             trash: Vec::new(),
             snapshots: Vec::new(),
+            collection_versions: Vec::new(),
             cookies: Vec::new(),
             cookie_jar_enabled: true,
             script_timeout_ms: 5_000,
@@ -3251,6 +3273,18 @@ mod tests {
             token: "history-token-secret".into(),
             ..AuthData::default()
         };
+        let mut version_collection = state.collections[0].clone();
+        version_collection.auth.password = "version-collection-secret".into();
+        version_collection.variables[0].value = "version-variable-secret".into();
+        version_collection.requests[0].auth.api_key_value = "version-request-secret".into();
+        state.collection_versions.push(CollectionVersionData {
+            id: "ver-1".into(),
+            collection_id: version_collection.id.clone(),
+            label: "手动快照".into(),
+            created_at: "2026-01-01 00:00:00 UTC".into(),
+            created_at_ms: 1_767_225_600_000,
+            collection: version_collection,
+        });
 
         save_state(&dir, &state).unwrap();
         let raw = fs::read_to_string(dir.join(STATE_FILE)).unwrap();
@@ -3264,6 +3298,9 @@ mod tests {
             "collection-secret-value",
             "api-key-secret-value",
             "history-token-secret",
+            "version-collection-secret",
+            "version-variable-secret",
+            "version-request-secret",
             "oauth-client-secret-value",
             "oauth-access-token-secret",
             "oauth-refresh-token-secret",

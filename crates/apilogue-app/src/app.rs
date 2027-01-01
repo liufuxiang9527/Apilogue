@@ -19,14 +19,14 @@ use apilogue_storage::{
     apply_bundle_with_selection, bundle_from_state, bundle_to_json, enforce_retention,
     parse_bundle_json, AppStateData, AuthData, AutoBackupData, BundleApplySummary, BundleData,
     BundleExportOptions, BundleImportMode, BundleSelection, CleanupPolicyData, CollectionData,
-    CookieData, EnvironmentData, FolderData, FormFieldData, HistoryEntry, MockRuleData,
+    CollectionVersionData, CookieData, EnvironmentData, FolderData, FormFieldData, HistoryEntry, MockRuleData,
     MockSettingsData, NetworkSettingsData,
     PathVarData, RequestData, RequestDraftData, ResponseExampleData, ResponseLayout,
     ResponseSnapshotData, ResponseViewData, RunnerConfigData, SnapshotResponseData, TrashEntry,
     SseSavedRequestData, SseSettingsData, SyncAuditEntry, SyncAuditFileOp, TrashKind,
     UpdateLogEntry, UpdateSettingsData, VariableData,
     WebDavData, WebSocketSavedRequestData, WebSocketSettingsData, WorkspaceLayoutData,
-    MAX_COOKIES, MAX_HISTORY,
+    MAX_COOKIES, MAX_COLLECTION_VERSIONS_PER_COLLECTION, MAX_HISTORY,
     MAX_RESPONSE_EXAMPLES, MAX_SNAPSHOTS, MAX_TRASH, SYNC_AUDIT_MAX, UPDATE_LOG_MAX,
 };
 use base64::Engine as _;
@@ -566,6 +566,7 @@ pub enum CollectionModalTab {
     Variables,
     Auth,
     Description,
+    Versions,
 }
 
 impl CollectionModalTab {
@@ -575,6 +576,7 @@ impl CollectionModalTab {
             CollectionModalTab::Variables => "变量",
             CollectionModalTab::Auth => "授权",
             CollectionModalTab::Description => "描述",
+            CollectionModalTab::Versions => "版本",
         }
     }
 }
@@ -998,6 +1000,122 @@ fn sync_diff_request_fields(
             remote.examples.len().to_string(),
         );
     }
+}
+
+/// COL-13: UTC display timestamp stored with collection version snapshots.
+pub fn format_collection_version_time(now_ms: u64) -> String {
+    let format = time::macros::format_description!(
+        "[year]-[month]-[day] [hour]:[minute]:[second] UTC"
+    );
+    time::OffsetDateTime::from_unix_timestamp((now_ms / 1000) as i64)
+        .ok()
+        .and_then(|dt| dt.format(format).ok())
+        .unwrap_or_else(|| format!("{now_ms} ms"))
+}
+
+fn collection_version_id(versions: &[CollectionVersionData], collection_id: &str, now_ms: u64) -> String {
+    let base = format!("ver-{collection_id}-{now_ms:x}");
+    if !versions.iter().any(|v| v.id == base) {
+        return base;
+    }
+    let mut suffix = 2u32;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if !versions.iter().any(|v| v.id == candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn trim_collection_versions(versions: &mut Vec<CollectionVersionData>, collection_id: &str) {
+    let mut kept = 0usize;
+    versions.retain(|version| {
+        if version.collection_id != collection_id {
+            return true;
+        }
+        if kept < MAX_COLLECTION_VERSIONS_PER_COLLECTION {
+            kept += 1;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+/// COL-13: prepend one snapshot for `collection` (newest first) and trim that
+/// collection's history to `MAX_COLLECTION_VERSIONS_PER_COLLECTION`.
+pub fn add_collection_version(
+    versions: &mut Vec<CollectionVersionData>,
+    collection: &CollectionData,
+    label: impl Into<String>,
+    now_ms: u64,
+) -> String {
+    let id = collection_version_id(versions, &collection.id, now_ms);
+    versions.insert(
+        0,
+        CollectionVersionData {
+            id: id.clone(),
+            collection_id: collection.id.clone(),
+            label: label.into(),
+            created_at: format_collection_version_time(now_ms),
+            created_at_ms: now_ms,
+            collection: collection.clone(),
+        },
+    );
+    trim_collection_versions(versions, &collection.id);
+    id
+}
+
+/// COL-13: ensure every collection has a current baseline snapshot and record
+/// an automatic snapshot whenever its content changed since the last one.
+/// Returns the number of snapshots added.
+pub fn sync_collection_versions(
+    versions: &mut Vec<CollectionVersionData>,
+    collections: &[CollectionData],
+    now_ms: u64,
+) -> usize {
+    let mut added = 0usize;
+    for collection in collections {
+        let latest = versions
+            .iter()
+            .find(|version| version.collection_id == collection.id);
+        match latest {
+            None => {
+                add_collection_version(versions, collection, "初始快照", now_ms);
+                added += 1;
+            }
+            Some(latest) if latest.collection != *collection => {
+                add_collection_version(versions, collection, "自动快照", now_ms);
+                added += 1;
+            }
+            Some(_) => {}
+        }
+    }
+    added
+}
+
+/// COL-13: field-level diff between the current collection and an older
+/// snapshot. Secret values are masked by the shared sync diff helpers.
+pub fn diff_collection_versions(
+    current: &CollectionData,
+    version: &CollectionData,
+) -> Vec<SyncDiffEntry> {
+    let mut current_snapshot = apilogue_sync::SyncSnapshot::default();
+    current_snapshot.collections = vec![current.clone()];
+    let mut version_snapshot = apilogue_sync::SyncSnapshot::default();
+    version_snapshot.collections = vec![version.clone()];
+    diff_sync_snapshots(
+        &current_snapshot,
+        &version_snapshot,
+        apilogue_sync::SyncScope {
+            collections: true,
+            environments: false,
+            globals: false,
+            settings: false,
+            history: false,
+        },
+    )
 }
 
 /// DAV-24: compute field-level differences between local and remote sync
@@ -3849,6 +3967,12 @@ pub struct ApilogueApp {
     pub trash: Vec<TrashEntry>,
     /// Saved request + response snapshots (RES-16, persisted, newest first).
     pub snapshots: Vec<ResponseSnapshotData>,
+    /// COL-13 local collection version snapshots (newest first, local only).
+    pub collection_versions: Vec<CollectionVersionData>,
+    /// Selected collection version inside the config modal's version tab.
+    pub selected_collection_version: Option<String>,
+    /// Inline feedback for manual snapshots / restore in the version tab.
+    pub collection_version_feedback: Option<(bool, String)>,
     /// Whether the snapshots modal is open (session only).
     pub show_snapshots: bool,
     /// Selected snapshot id inside the snapshots modal (session only).
@@ -4043,6 +4167,17 @@ impl ApilogueApp {
         } else {
             saved.collections.clone()
         };
+        // COL-13: keep an in-memory baseline for every collection so the very
+        // first later save has the pre-change state to diff / restore against.
+        let mut collection_versions = saved.collection_versions;
+        if legacy_collections {
+            collection_versions.clear();
+        }
+        sync_collection_versions(
+            &mut collection_versions,
+            &collections,
+            now_unix_ms() as u64,
+        );
         if legacy_collections {
             if let Some(req) = request_in_mut(&mut collections, "req-users-create") {
                 if let Some(m) = Method::from_name(&saved.method) {
@@ -6259,6 +6394,9 @@ impl ApilogueApp {
             collections,
             trash: saved.trash,
             snapshots: saved.snapshots,
+            collection_versions,
+            selected_collection_version: None,
+            collection_version_feedback: None,
             show_snapshots: false,
             selected_snapshot: None,
             snapshot_saved: false,
@@ -8903,6 +9041,7 @@ impl ApilogueApp {
         };
         let target = ScriptTarget::Collection(collection_id.to_string());
         self.collection_modal_tab = tab;
+        self.ensure_selected_collection_version(collection_id);
         self.load_script_modal(
             target,
             col.pre_request_script.clone(),
@@ -9202,6 +9341,8 @@ impl ApilogueApp {
         self.script_target = None;
         self.collection_var_rows.clear();
         self._collection_var_subscriptions.clear();
+        self.collection_version_feedback = None;
+        self.selected_collection_version = None;
         cx.notify();
     }
 
@@ -9216,7 +9357,202 @@ impl ApilogueApp {
         {
             return;
         }
+        if tab == CollectionModalTab::Versions {
+            if let Some(ScriptTarget::Collection(cid)) = self.script_target.clone() {
+                self.ensure_selected_collection_version(&cid);
+            }
+            self.collection_version_feedback = None;
+        }
         self.collection_modal_tab = tab;
+        cx.notify();
+    }
+
+    fn ensure_selected_collection_version(&mut self, collection_id: &str) {
+        let still_valid = self
+            .selected_collection_version
+            .as_ref()
+            .is_some_and(|id| {
+                self.collection_versions
+                    .iter()
+                    .any(|v| v.id == *id && v.collection_id == collection_id)
+            });
+        if !still_valid {
+            self.selected_collection_version = self
+                .collection_versions
+                .iter()
+                .find(|v| v.collection_id == collection_id)
+                .map(|v| v.id.clone());
+        }
+    }
+
+    /// COL-13: create a manual snapshot of the collection open in the config modal.
+    pub fn snapshot_collection_version(&mut self, cx: &mut Context<Self>) {
+        let Some(ScriptTarget::Collection(cid)) = self.script_target.clone() else {
+            return;
+        };
+        let Some(collection) = self.collections.iter().find(|c| c.id == cid).cloned() else {
+            return;
+        };
+        let now = now_unix_ms() as u64;
+        let id = add_collection_version(
+            &mut self.collection_versions,
+            &collection,
+            "手动快照",
+            now,
+        );
+        self.selected_collection_version = Some(id);
+        let count = self
+            .collection_versions
+            .iter()
+            .filter(|v| v.collection_id == cid)
+            .count();
+        self.collection_version_feedback = Some((
+            true,
+            format!(
+                "已保存当前版本快照（共 {count} 个，最近保留 {} 个）",
+                MAX_COLLECTION_VERSIONS_PER_COLLECTION
+            ),
+        ));
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn select_collection_version(
+        &mut self,
+        version_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .collection_versions
+            .iter()
+            .any(|v| v.id == version_id)
+        {
+            self.selected_collection_version = Some(version_id.to_string());
+            self.collection_version_feedback = None;
+            cx.notify();
+        }
+    }
+
+    /// COL-13: field-level diff (masked) between the current collection and one
+    /// historical snapshot.
+    pub fn collection_version_diff(&self, version_id: &str) -> Vec<SyncDiffEntry> {
+        let Some(ScriptTarget::Collection(cid)) = self.script_target.as_ref() else {
+            return Vec::new();
+        };
+        let Some(current) = self.collections.iter().find(|c| c.id == *cid) else {
+            return Vec::new();
+        };
+        let Some(version) = self
+            .collection_versions
+            .iter()
+            .find(|v| v.id == version_id && v.collection_id == *cid)
+        else {
+            return Vec::new();
+        };
+        diff_collection_versions(current, &version.collection)
+    }
+
+    /// COL-13: restore a collection snapshot, saving the pre-restore content as
+    /// a version first so the action can always be reverted.
+    pub fn restore_collection_version(
+        &mut self,
+        version_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ScriptTarget::Collection(cid)) = self.script_target.clone() else {
+            return;
+        };
+        let Some(version) = self
+            .collection_versions
+            .iter()
+            .find(|v| v.id == version_id && v.collection_id == cid)
+            .cloned()
+        else {
+            return;
+        };
+        self.sync_active_request_from_editor(cx);
+        let Some(pos) = self.collections.iter().position(|c| c.id == cid) else {
+            return;
+        };
+        let now = now_unix_ms() as u64;
+        let current_collection = self.collections[pos].clone();
+        if !self
+            .collection_versions
+            .iter()
+            .any(|v| v.collection_id == cid && v.collection == current_collection)
+        {
+            add_collection_version(
+                &mut self.collection_versions,
+                &current_collection,
+                "恢复前备份",
+                now,
+            );
+        }
+        let restored = version.collection.clone();
+        let old_folder_ids: Vec<String> = current_collection
+            .folders
+            .iter()
+            .map(|f| f.id.clone())
+            .collect();
+        self.collections[pos] = restored.clone();
+        self.collapsed_folders
+            .retain(|id| !old_folder_ids.contains(id) || restored.folders.iter().any(|f| f.id == *id));
+
+        // Close tabs whose requests disappeared in the restored version.
+        let gone_tabs: Vec<String> = self
+            .open_tabs
+            .iter()
+            .filter(|id| request_in(&self.collections, id).is_none())
+            .cloned()
+            .collect();
+        for gone in &gone_tabs {
+            self.discard_tab_state(gone);
+        }
+        self.open_tabs
+            .retain(|id| request_in(&self.collections, id).is_some());
+        let active_still_exists = self
+            .active_request
+            .as_ref()
+            .is_some_and(|id| request_in(&self.collections, id).is_some());
+        let next_id = if active_still_exists {
+            self.active_request.clone()
+        } else {
+            self.open_tabs
+                .first()
+                .cloned()
+                .or_else(|| restored.requests.first().map(|r| r.id.clone()))
+        };
+        match next_id {
+            Some(next_id) => {
+                if !self.open_tabs.contains(&next_id) {
+                    self.open_tabs.push(next_id.clone());
+                }
+                if let Some(req) = request_in(&self.collections, &next_id).cloned() {
+                    self.load_tab_into_editor(&req, window, cx);
+                }
+            }
+            None => {
+                self.active_request = None;
+                self.dirty = false;
+                self.restore_tab_response(DRAFT_TAB_KEY);
+            }
+        }
+
+        let label = format!("恢复自 {}", version.created_at);
+        let new_version_id =
+            add_collection_version(&mut self.collection_versions, &restored, label, now);
+        self.selected_collection_version = Some(new_version_id);
+        // Persist first so the sync helper sees the restored collection as
+        // current and does not add a duplicate automatic snapshot.
+        self.persist(cx);
+        let message = format!(
+            "已恢复到版本「{}」（{}）；恢复前状态已保留为历史快照",
+            version.label, version.created_at
+        );
+        self.push_toast(ToastTone::Success, message.clone(), cx);
+        self.open_collection_config(&cid, CollectionModalTab::Versions, window, cx);
+        self.collection_version_feedback = Some((true, message));
         cx.notify();
     }
 
@@ -10298,6 +10634,10 @@ impl ApilogueApp {
             return;
         };
         let entry = self.trash.remove(index);
+        if entry.kind == TrashKind::Collection && !entry.collection_id.is_empty() {
+            self.collection_versions
+                .retain(|version| version.collection_id != entry.collection_id);
+        }
         self.trash_feedback = Some((
             true,
             format!("已永久删除{}「{}」", entry.kind.label(), entry.name),
@@ -10326,7 +10666,19 @@ impl ApilogueApp {
             return;
         }
         let count = self.trash.len();
+        let trashed_collections: Vec<String> = self
+            .trash
+            .iter()
+            .filter(|entry| entry.kind == TrashKind::Collection)
+            .map(|entry| entry.collection_id.clone())
+            .filter(|id| !id.is_empty())
+            .collect();
         self.trash.clear();
+        if !trashed_collections.is_empty() {
+            self.collection_versions.retain(|version| {
+                !trashed_collections.contains(&version.collection_id)
+            });
+        }
         self.trash_feedback = Some((true, format!("已清空回收站（{count} 项）")));
         self.persist(cx);
         cx.notify();
@@ -20925,6 +21277,7 @@ impl ApilogueApp {
             mono_font: self.mono_font.id().to_string(),
             trash: self.trash.clone(),
             snapshots: self.snapshots.clone(),
+            collection_versions: self.collection_versions.clone(),
             cookies: self.cookies.clone(),
             cookie_jar_enabled: self.cookie_jar_enabled,
             script_timeout_ms: self.script_timeout_setting(cx).0,
@@ -21009,6 +21362,13 @@ impl ApilogueApp {
         if self.instance_lock.is_none() {
             return;
         }
+        // COL-13: record automatic collection snapshots before persisting so
+        // state.json contains the latest version history.
+        sync_collection_versions(
+            &mut self.collection_versions,
+            &self.collections,
+            now_unix_ms() as u64,
+        );
         let mut state = self.current_state_data(cx);
         // DATA-05: periodic local backup snapshots written on save.
         if self.auto_backup.enabled {
@@ -38303,6 +38663,177 @@ function FindProxyForURL(url, host) {
             ..SyncAuditEntry::default()
         };
         assert!(bare.files.is_empty());
+    }
+
+    #[test]
+    fn collection_version_history_baselines_auto_snapshots_and_caps_per_collection() {
+        use super::{add_collection_version, sync_collection_versions};
+        use apilogue_storage::{
+            CollectionVersionData, MAX_COLLECTION_VERSIONS_PER_COLLECTION,
+        };
+        let col_a = CollectionData {
+            id: "col-a".into(),
+            name: "集合 A".into(),
+            requests: vec![RequestData {
+                id: "req-a".into(),
+                name: "请求 A".into(),
+                method: "GET".into(),
+                url: "https://api.example.com/a".into(),
+                ..RequestData::default()
+            }],
+            ..CollectionData::default()
+        };
+        let col_b = CollectionData {
+            id: "col-b".into(),
+            name: "集合 B".into(),
+            ..CollectionData::default()
+        };
+        let mut versions: Vec<CollectionVersionData> = Vec::new();
+        let now = 1_700_000_000_000u64;
+        assert_eq!(
+            sync_collection_versions(&mut versions, &[col_a.clone(), col_b.clone()], now),
+            2
+        );
+        assert_eq!(versions.len(), 2);
+        let initial_a = versions
+            .iter()
+            .find(|v| v.collection_id == "col-a")
+            .expect("initial snapshot for A");
+        assert_eq!(initial_a.label, "初始快照");
+        assert_eq!(initial_a.collection, col_a);
+        assert_eq!(initial_a.created_at_ms, now);
+        assert!(initial_a.created_at.contains("UTC"));
+        // Unchanged collections are not snapshotted twice.
+        assert_eq!(
+            sync_collection_versions(&mut versions, &[col_a.clone(), col_b.clone()], now + 1),
+            0
+        );
+        assert_eq!(versions.len(), 2);
+
+        let mut changed = col_a.clone();
+        changed.name = "集合 A v2".into();
+        changed.requests[0].url = "https://api.example.com/a/v2".into();
+        assert_eq!(
+            sync_collection_versions(
+                &mut versions,
+                &[changed.clone(), col_b.clone()],
+                now + 2
+            ),
+            1
+        );
+        let latest_a = versions
+            .iter()
+            .find(|v| v.collection_id == "col-a")
+            .expect("latest A");
+        assert_eq!(latest_a.label, "自动快照");
+        assert_eq!(latest_a.collection, changed);
+        assert_eq!(latest_a.created_at_ms, now + 2);
+
+        // Manual snapshots are always recorded, even when identical.
+        let manual_id = add_collection_version(&mut versions, &changed, "手动快照", now + 3);
+        assert_eq!(versions[0].id, manual_id);
+        assert_eq!(versions[0].label, "手动快照");
+
+        for i in 0..25u64 {
+            changed.name = format!("集合 A v{}", i + 3);
+            sync_collection_versions(&mut versions, &[changed.clone()], now + 10 + i);
+        }
+        let a_versions: Vec<_> = versions
+            .iter()
+            .filter(|v| v.collection_id == "col-a")
+            .collect();
+        assert_eq!(
+            a_versions.len(),
+            MAX_COLLECTION_VERSIONS_PER_COLLECTION
+        );
+        assert_eq!(versions[0].collection, changed);
+        assert_eq!(
+            versions
+                .iter()
+                .filter(|v| v.collection_id == "col-b")
+                .count(),
+            1,
+            "trimming one collection must not drop another collection's history"
+        );
+    }
+
+    #[test]
+    fn collection_version_diff_reports_masked_changes_and_empty_for_same() {
+        use super::diff_collection_versions;
+        let base = CollectionData {
+            id: "col-v".into(),
+            name: "版本集合".into(),
+            description: "旧描述".into(),
+            auth: AuthData {
+                kind: "bearer".into(),
+                token: "old-version-secret-token".into(),
+                ..AuthData::default()
+            },
+            variables: vec![VariableData {
+                key: "api_key".into(),
+                value: "old-var-secret".into(),
+                secret: true,
+                enabled: true,
+                ..VariableData::default()
+            }],
+            requests: vec![RequestData {
+                id: "req-v".into(),
+                name: "请求一".into(),
+                method: "GET".into(),
+                url: "https://api.example.com/old?token=old-url-secret".into(),
+                headers_text: "Authorization: Bearer old-header-secret".into(),
+                body_text: "{\"secret\":\"old-body-secret\"}".into(),
+                ..RequestData::default()
+            }],
+            ..CollectionData::default()
+        };
+        assert!(diff_collection_versions(&base, &base).is_empty());
+
+        let mut current = base.clone();
+        current.name = "新版集合".into();
+        current.description = "新描述".into();
+        current.auth.token = "new-version-secret-token".into();
+        current.variables[0].value = "new-var-secret".into();
+        current.requests[0].method = "POST".into();
+        current.requests[0].url =
+            "https://api.example.com/new?token=new-url-secret".into();
+        current.requests[0].headers_text =
+            "Authorization: Bearer new-header-secret".into();
+        current.requests[0].body_text = "{\"secret\":\"new-body-secret\"}".into();
+        current.requests.push(RequestData {
+            id: "req-v2".into(),
+            name: "新增请求".into(),
+            method: "GET".into(),
+            url: "https://api.example.com/new".into(),
+            ..RequestData::default()
+        });
+
+        let diffs = diff_collection_versions(&current, &base);
+        assert!(!diffs.is_empty());
+        assert!(diffs
+            .iter()
+            .any(|d| d.category == "集合" && d.path.contains("名称") && d.kind == "字段不同"));
+        assert!(diffs
+            .iter()
+            .any(|d| d.kind == "本地独有" && d.category == "请求"));
+        assert!(diffs
+            .iter()
+            .any(|d| d.path.contains("方法") && d.local == "POST" && d.remote == "GET"));
+        let joined = format!("{diffs:?}");
+        for secret in [
+            "old-version-secret-token",
+            "new-version-secret-token",
+            "old-var-secret",
+            "new-var-secret",
+            "old-url-secret",
+            "new-url-secret",
+            "old-header-secret",
+            "new-header-secret",
+            "old-body-secret",
+            "new-body-secret",
+        ] {
+            assert!(!joined.contains(secret), "leaked {secret}: {joined}");
+        }
     }
 
     #[test]

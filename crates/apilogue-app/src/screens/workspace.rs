@@ -10000,7 +10000,7 @@ pub fn collection_scripts_modal(
     let subtitle = if is_folder {
         format!("{name} · 脚本 / 授权 / 描述 · 执行顺序：集合 → 文件夹 → 请求")
     } else {
-        format!("{name} · 脚本 / 变量 / 授权 / 描述")
+        format!("{name} · 脚本 / 变量 / 授权 / 描述 / 版本")
     };
     let header = row()
         .justify_between()
@@ -10047,6 +10047,7 @@ pub fn collection_scripts_modal(
                 CollectionModalTab::Variables,
                 CollectionModalTab::Auth,
                 CollectionModalTab::Description,
+                CollectionModalTab::Versions,
             ]
         };
         for tab in tab_list {
@@ -10055,6 +10056,25 @@ pub fn collection_scripts_modal(
                 CollectionModalTab::Variables if !app.collection_var_rows.is_empty() => {
                     format!("{} {}", tab.label(), app.collection_var_rows.len())
                 }
+                CollectionModalTab::Versions => {
+                    let cid = match app.script_target.as_ref() {
+                        Some(ScriptTarget::Collection(cid)) => Some(cid.as_str()),
+                        _ => None,
+                    };
+                    let count = cid
+                        .map(|cid| {
+                            app.collection_versions
+                                .iter()
+                                .filter(|version| version.collection_id == cid)
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    if count == 0 {
+                        tab.label().to_string()
+                    } else {
+                        format!("{} {}", tab.label(), count)
+                    }
+                }
                 _ => tab.label().to_string(),
             };
             let ic = match tab {
@@ -10062,6 +10082,7 @@ pub fn collection_scripts_modal(
                 CollectionModalTab::Variables => Ic::Braces,
                 CollectionModalTab::Auth => Ic::Shield,
                 CollectionModalTab::Description => Ic::File,
+                CollectionModalTab::Versions => Ic::History,
             };
             let base = row()
                 .id(SharedString::from(format!("coll-tab-{}", collection_tab_id(tab))))
@@ -10162,6 +10183,7 @@ pub fn collection_scripts_modal(
         CollectionModalTab::Variables => collection_variables_pane(app, &t, cx),
         CollectionModalTab::Auth => collection_auth_pane(app, &t, cx),
         CollectionModalTab::Description => collection_description_pane(app, &t),
+        CollectionModalTab::Versions => collection_versions_pane(app, &t, cx),
     };
 
     let note_text: &'static str = match active_tab {
@@ -10185,6 +10207,9 @@ pub fn collection_scripts_modal(
                 "集合描述保存在本地 state.json 中，随 WebDAV 同步与 .apilogue 数据包迁移，也可随 Postman 集合导出，并会汇总到集合文档预览 / Markdown / HTML 导出中。"
             }
         }
+        CollectionModalTab::Versions => {
+            "版本快照保存在本机 state.json（凭据加密，不随 WebDAV / 数据包 / Postman 导出同步）；每次保存修改自动记录快照，每个集合保留最近 20 个；恢复前会自动保留当前备份，差异中的凭据与敏感值自动掩码。"
+        }
     };
     let note = row()
         .mx(px(16.))
@@ -10204,22 +10229,36 @@ pub fn collection_scripts_modal(
     } else {
         "保存配置"
     };
-    let footer = row()
-        .justify_end()
-        .gap(px(8.))
-        .px(px(16.))
-        .pt(px(12.))
-        .pb(px(14.))
-        .child(
-            button(&t, BtnKind::Secondary, None, "取消", 32., false)
-                .id("coll-scripts-cancel")
-                .on_click(cx.listener(|this, _, _, cx| this.close_collection_scripts(cx))),
-        )
-        .child(
-            button(&t, BtnKind::Primary, Some(Ic::Check), save_label, 32., false)
-                .id("coll-scripts-save")
-                .on_click(cx.listener(|this, _, _, cx| this.save_collection_scripts(cx))),
-        );
+    let footer = if active_tab == CollectionModalTab::Versions {
+        row()
+            .justify_end()
+            .gap(px(8.))
+            .px(px(16.))
+            .pt(px(12.))
+            .pb(px(14.))
+            .child(
+                button(&t, BtnKind::Secondary, None, "关闭", 32., false)
+                    .id("coll-versions-close")
+                    .on_click(cx.listener(|this, _, _, cx| this.close_collection_scripts(cx))),
+            )
+    } else {
+        row()
+            .justify_end()
+            .gap(px(8.))
+            .px(px(16.))
+            .pt(px(12.))
+            .pb(px(14.))
+            .child(
+                button(&t, BtnKind::Secondary, None, "取消", 32., false)
+                    .id("coll-scripts-cancel")
+                    .on_click(cx.listener(|this, _, _, cx| this.close_collection_scripts(cx))),
+            )
+            .child(
+                button(&t, BtnKind::Primary, Some(Ic::Check), save_label, 32., false)
+                    .id("coll-scripts-save")
+                    .on_click(cx.listener(|this, _, _, cx| this.save_collection_scripts(cx))),
+            )
+    };
 
     let mut panel = col()
         .w(px(760.))
@@ -10263,6 +10302,7 @@ fn collection_tab_id(tab: CollectionModalTab) -> &'static str {
         CollectionModalTab::Variables => "variables",
         CollectionModalTab::Auth => "auth",
         CollectionModalTab::Description => "description",
+        CollectionModalTab::Versions => "versions",
     }
 }
 
@@ -11236,6 +11276,289 @@ fn collection_description_pane(app: &ApilogueApp, t: &Tokens) -> AnyElement {
                     ),
                 ),
         )
+        .into_any_element()
+}
+
+/// COL-13: local collection version history + field-level diff against the
+/// current collection.
+fn collection_versions_pane(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let Some(ScriptTarget::Collection(cid)) = app.script_target.clone() else {
+        return div().into_any_element();
+    };
+    let current = app.collections.iter().find(|c| c.id == cid);
+    let versions: Vec<_> = app
+        .collection_versions
+        .iter()
+        .filter(|version| version.collection_id == cid)
+        .collect();
+    let selected_id = app.selected_collection_version.clone();
+    let selected = selected_id
+        .as_deref()
+        .and_then(|id| versions.iter().find(|version| version.id == id).copied());
+    let diff = selected
+        .map(|version| app.collection_version_diff(&version.id))
+        .unwrap_or_default();
+
+    let header = row()
+        .justify_between()
+        .items_center()
+        .gap(px(10.))
+        .child(
+            col()
+                .gap(px(2.))
+                .child(semibold("集合版本历史", 12., t.text))
+                .child(normal(
+                    format!(
+                        "共 {} 个本地快照 · 每个集合保留最近 20 个 · 保存 / 导入 / 同步修改时自动记录",
+                        versions.len()
+                    ),
+                    10.3,
+                    t.text_faint,
+                )),
+        )
+        .child(
+            button(&t, BtnKind::Secondary, Some(Ic::Save), "快照当前版本", 30., false)
+                .id("collection-version-snapshot")
+                .on_click(cx.listener(|this, _, _, cx| this.snapshot_collection_version(cx))),
+        );
+
+    let mut pane = col()
+        .px(px(16.))
+        .pt(px(4.))
+        .gap(px(8.))
+        .child(header);
+
+    if let Some((ok, message)) = &app.collection_version_feedback {
+        let (fg, bg, ic) = if *ok {
+            (t.ok_text, t.ok_soft, Ic::Check)
+        } else {
+            (t.danger_text, t.danger_soft, Ic::Alert)
+        };
+        pane = pane.child(
+            row()
+                .w_full()
+                .px(px(9.))
+                .py(px(6.))
+                .gap(px(6.))
+                .items_center()
+                .rounded(px(7.))
+                .bg(bg)
+                .child(icon(ic, fg, 11.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(normal(message.clone(), 10.5, fg)),
+                ),
+        );
+    }
+
+    let mut list_col = col()
+        .id("collection-versions-scroll")
+        .w(px(232.))
+        .flex_none()
+        .h(px(240.))
+        .overflow_y_scroll()
+        .gap(px(5.));
+    if versions.is_empty() {
+        list_col = list_col.child(
+            row()
+                .h(px(120.))
+                .justify_center()
+                .child(normal("暂无版本快照", 11., t.text_faint)),
+        );
+    } else {
+        for version in &versions {
+            let vid = version.id.clone();
+            let active = selected_id.as_deref() == Some(version.id.as_str());
+            let is_current = current.is_some_and(|c| c == &version.collection);
+            let base = col()
+                .id(SharedString::from(format!(
+                    "collection-version-row-{}",
+                    version.id
+                )))
+                .w_full()
+                .px(px(8.))
+                .py(px(7.))
+                .gap(px(3.))
+                .rounded(px(8.))
+                .border_1()
+                .cursor_pointer()
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.select_collection_version(&vid, cx)),
+                );
+            let row_el = if active {
+                base.bg(t.accent_soft).border_color(t.accent_line)
+            } else {
+                base.bg(t.panel_2)
+                    .border_color(t.line)
+                    .hover(move |s| s.bg(t.bg_2))
+            };
+            let mut title_row = row()
+                .items_center()
+                .gap(px(5.))
+                .child(semibold(version.label.clone(), 11., t.text))
+                .child(div().flex_1());
+            if is_current {
+                title_row = title_row.child(tag(&t, t.ok_text, t.ok_soft, "当前"));
+            }
+            list_col = list_col.child(
+                row_el
+                    .child(title_row)
+                    .child(normal(version.created_at.clone(), 9.8, t.text_faint))
+                    .child(normal(
+                        format!(
+                            "{} 请求 · {} 文件夹",
+                            version.collection.requests.len(),
+                            version.collection.folders.len()
+                        ),
+                        9.8,
+                        t.text_faint,
+                    )),
+            );
+        }
+    }
+
+    let mut detail = col()
+        .flex_1()
+        .min_w(px(0.))
+        .h(px(240.))
+        .gap(px(6.));
+    match selected {
+        None => {
+            detail = detail.child(
+                row()
+                    .h(px(220.))
+                    .justify_center()
+                    .child(normal(
+                        "选择左侧历史版本查看与当前集合的字段级差异",
+                        11.,
+                        t.text_faint,
+                    )),
+            );
+        }
+        Some(version) => {
+            let same = current.is_some_and(|c| c == &version.collection);
+            let version_id = version.id.clone();
+            let action: AnyElement = if same {
+                tag(&t, t.ok_text, t.ok_soft, "当前内容").into_any_element()
+            } else {
+                button(&t, BtnKind::Secondary, Some(Ic::History), "恢复此版本", 28., false)
+                    .id("collection-version-restore")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.restore_collection_version(&version_id, window, cx);
+                    }))
+                    .into_any_element()
+            };
+            detail = detail.child(
+                row()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        col()
+                            .gap(px(2.))
+                            .child(semibold(
+                                format!("版本 · {}", version.created_at),
+                                11.5,
+                                t.text,
+                            ))
+                            .child(normal(
+                                if same {
+                                    "与当前集合内容完全一致".to_string()
+                                } else {
+                                    format!("与当前集合共有 {} 处字段级差异（敏感值已掩码）", diff.len())
+                                },
+                                10.,
+                                t.text_faint,
+                            )),
+                    )
+                    .child(action),
+            );
+            let mut diff_list = col()
+                .id("collection-version-diff-scroll")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .gap(px(5.));
+            if same {
+                diff_list = diff_list.child(
+                    row()
+                        .h(px(150.))
+                        .justify_center()
+                        .child(normal(
+                            "该版本与当前集合没有差异，可直接恢复或继续编辑当前集合。",
+                            11.,
+                            t.text_faint,
+                        )),
+                );
+            } else {
+                for entry in diff.iter().take(80) {
+                    let (kind_label, kind_color, kind_bg) = match entry.kind {
+                        "本地独有" => ("当前新增", t.ok_text, t.ok_soft),
+                        "远端独有" => ("版本独有", t.warn_text, t.warn_soft),
+                        _ => ("字段不同", t.accent_text, t.accent_soft),
+                    };
+                    diff_list = diff_list.child(
+                        col()
+                            .gap(px(2.))
+                            .child(
+                                row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(tag(&t, kind_color, kind_bg, kind_label))
+                                    .child(mono(
+                                        format!("[{}] {}", entry.category, entry.path),
+                                        10.,
+                                        t.text_muted,
+                                        FontWeight::NORMAL,
+                                    )),
+                            )
+                            .child(
+                                row()
+                                    .items_start()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .child(paragraph(
+                                                format!("当前：{}", entry.local),
+                                                10.5,
+                                                t.text_2,
+                                            )),
+                                    )
+                                    .child(icon(Ic::Swap, t.text_faint, 11.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .child(paragraph(
+                                                format!("该版本：{}", entry.remote),
+                                                10.5,
+                                                t.text_2,
+                                            )),
+                                    ),
+                            ),
+                    );
+                }
+                if diff.len() > 80 {
+                    diff_list = diff_list.child(normal(
+                        format!("仅展示前 80 处，共 {} 处字段级差异…", diff.len()),
+                        10.,
+                        t.text_faint,
+                    ));
+                }
+            }
+            detail = detail.child(diff_list);
+        }
+    }
+    pane.child(row().gap(px(10.)).child(list_col).child(detail))
         .into_any_element()
 }
 

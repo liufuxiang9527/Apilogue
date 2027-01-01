@@ -382,6 +382,10 @@ pub(crate) fn protect_state(state: &mut AppStateData, dir: &Path) -> Result<(), 
     for snapshot in &mut state.snapshots {
         protect_auth(&mut snapshot.request.auth, &vault)?;
     }
+    // COL-13: history snapshots carry full collection credentials / secrets.
+    for version in &mut state.collection_versions {
+        protect_collection(&mut version.collection, &vault)?;
+    }
     // REQ-15: cookie values can be bearer-like session tokens; encrypt them too.
     for cookie in &mut state.cookies {
         protect_value(&mut cookie.value, &vault)?;
@@ -439,6 +443,9 @@ pub(crate) fn unprotect_state(state: &mut AppStateData, dir: &Path) {
     }
     for snapshot in &mut state.snapshots {
         unprotect_auth(&mut snapshot.request.auth, &vault);
+    }
+    for version in &mut state.collection_versions {
+        unprotect_collection(&mut version.collection, &vault);
     }
     for cookie in &mut state.cookies {
         unprotect_value(&mut cookie.value, &vault);
