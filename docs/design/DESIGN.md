@@ -423,6 +423,11 @@
 - 右列（328px）：**连接设置卡**（Headers 多行输入、重连间隔 144px 与单条事件上限并排输入、自动重连开关 `sse-auto-reconnect-toggle`、自动滚动开关 `sse-auto-scroll-toggle`「自动滚动（已开启 / 已关闭）」+ 说明、代理 / TLS 说明）、**已保存的请求卡**（`sse-save-request`、载入 / 删除行与空态、`N / 50` 计数）。
 - 状态栏 SSE 分支：左侧 RSS 图标 +「SSE · 监听中/重连中…/未监听」，右侧「SSE · text/event-stream」+ WebDAV 同步状态。
 
+### 07b 系统托盘设置（UX-15）
+
+- 外观与语言 →「显示与语言」卡在等宽字体 / 界面语言行与显示器状态行之间新增 `display-tray-toggle` 勾选块（`panel_2` 圆角 9；启用时 `accent_soft` 底 + `accent_line` 边框 + `checkbox_box` 勾选 + 标题 `accent_text`）：标题「系统托盘（最小化到托盘）」，说明「启用后点击窗口最小化会隐藏到系统托盘：单击 / 双击托盘图标恢复窗口，右键菜单可『显示主窗口』或『退出 Apilogue』；关闭后最小化恢复正常行为。当前平台支持：Windows（其他平台为无操作占位）。」
+- 实机截图验证（深色、滚动至显示与语言卡）：启用后勾选块高亮，`state.json.tray_enabled=true`；最小化后窗口隐藏、托盘窗口 `ApilogueTrayWindow` 存在，左键恢复后回到原外观页并保持勾选状态。
+
 ### 07 外观与语言（主题设置）
 
 - 设置导航中「外观与语言」选中；页头右侧显示当前主题胶囊「当前：深邃午夜 · 深色」。

@@ -748,6 +748,38 @@ fn display_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
                         ),
                 )
                 .child({
+                    let enabled = app.tray_enabled;
+                    row()
+                        .id("display-tray-toggle")
+                        .items_start()
+                        .gap(px(9.))
+                        .p(px(9.))
+                        .rounded(px(9.))
+                        .bg(if enabled { t.accent_soft } else { t.panel_2 })
+                        .border_1()
+                        .border_color(if enabled { t.accent_line } else { t.line })
+                        .cursor_pointer()
+                        .hover(move |s| s.border_color(t.accent_line))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_tray_enabled(cx)))
+                        .child(checkbox_box(enabled, &t))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(3.))
+                                .child(semibold(
+                                    "系统托盘（最小化到托盘）",
+                                    11.5,
+                                    if enabled { t.accent_text } else { t.text },
+                                ))
+                                .child(paragraph(
+                                    "启用后点击窗口最小化会隐藏到系统托盘：单击 / 双击托盘图标恢复窗口，右键菜单可「显示主窗口」或「退出 Apilogue」；关闭后最小化恢复正常行为。当前平台支持：Windows（其他平台为无操作占位）。",
+                                    10.,
+                                    t.text_muted,
+                                )),
+                        )
+                })
+                .child({
                     let dpi =
                         crate::window_state::display_scale_percent(app.display_scale_factor);
                     let (dw, dh) = app.display_logical_size;

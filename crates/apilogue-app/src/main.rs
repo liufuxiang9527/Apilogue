@@ -13,6 +13,7 @@ mod script_snippets;
 mod shortcuts;
 mod sse;
 mod theme;
+mod tray;
 mod ui;
 mod window_state;
 mod ws;

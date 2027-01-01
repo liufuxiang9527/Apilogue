@@ -4138,6 +4138,8 @@ pub struct ApilogueApp {
     sse_generation: u64,
     sse_history_dirty: bool,
     sse_last_history_persist_ms: u128,
+    /// UX-15: minimize to system tray when enabled (local only).
+    pub tray_enabled: bool,
     /// AUTO-04: keep a Git-friendly mirror under `<data_dir>/git/` on persist.
     pub git_friendly_store: bool,
     /// Last Git-friendly mirror write result (session only).
@@ -6825,6 +6827,7 @@ impl ApilogueApp {
             sse_generation: 0,
             sse_history_dirty: false,
             sse_last_history_persist_ms: 0,
+            tray_enabled: saved.tray_enabled,
             git_friendly_store: saved.git_friendly_store,
             git_store_feedback: None,
             script_timeout_ms: saved.script_timeout_ms.clamp(50, 600_000),
@@ -7061,6 +7064,7 @@ impl ApilogueApp {
         app.refresh_graphql_validation(cx);
         app.update_display_metrics(window, cx);
         app.apply_update_recovery(update_recovery, cx);
+        crate::tray::set_enabled(app.tray_enabled);
         if let Some(notice) = pending_crash_notice {
             app.push_toast(ToastTone::Error, notice, cx);
         }
@@ -7164,6 +7168,8 @@ impl ApilogueApp {
                 let alive = this
                     .update_in(cx, |this, window, cx| {
                         this.maybe_auto_check_update(cx);
+                        // UX-15: minimize-to-tray polling when enabled.
+                        this.maybe_hide_to_tray();
                         // RUN-10: scheduled runner monitors (skip while a run is active).
                         this.maybe_run_runner_monitors(window, cx);
                         // DAV-10: scheduler tick for startup / debounce / periodic sync.
@@ -23744,6 +23750,7 @@ impl ApilogueApp {
             sse: self.sse_settings_snapshot(cx),
             cleanup: cleanup_policy,
             auto_backup,
+            tray_enabled: self.tray_enabled,
             git_friendly_store: self.git_friendly_store,
             history_redact_sensitive: self.history_redact_sensitive,
             duplicate_send_policy: self.duplicate_send_policy.id().to_string(),
@@ -23914,6 +23921,38 @@ impl ApilogueApp {
         if !self.suppress_auto_sync {
             self.webdav_auto_sync_dirty_since = Some(std::time::Instant::now());
         }
+    }
+
+    /// UX-15: hide the minimized main window to the system tray.
+    fn maybe_hide_to_tray(&mut self) {
+        if !self.tray_enabled {
+            return;
+        }
+        if crate::tray::hide_if_minimized(true) {
+            log_diag(DiagLevel::Info, "tray", "窗口已最小化到系统托盘");
+        }
+    }
+
+    /// UX-15: toggle minimize-to-tray behavior (Windows tray integration).
+    pub fn toggle_tray_enabled(&mut self, cx: &mut Context<Self>) {
+        self.tray_enabled = !self.tray_enabled;
+        crate::tray::set_enabled(self.tray_enabled);
+        self.persist(cx);
+        if self.tray_enabled {
+            log_diag(DiagLevel::Info, "tray", "已启用系统托盘（最小化到托盘）");
+            self.push_toast(
+                ToastTone::Success,
+                "已启用系统托盘：最小化窗口时隐藏到托盘",
+                cx,
+            );
+        } else {
+            self.push_toast(
+                ToastTone::Info,
+                "已关闭系统托盘（最小化恢复普通行为）",
+                cx,
+            );
+        }
+        cx.notify();
     }
 
     /// AUTO-04: toggle the Git-friendly workspace mirror (About → 本地数据).

@@ -1390,6 +1390,8 @@ pub struct AppStateData {
     /// UPD-17: stable local installation id used for staged-rollout bucketing
     /// (generated on first launch, local only, never synced / exported).
     pub install_id: String,
+    /// UX-15: minimize to system tray when enabled (local only).
+    pub tray_enabled: bool,
 }
 
 impl Default for AppStateData {
@@ -1456,6 +1458,7 @@ impl Default for AppStateData {
             workspaces: Vec::new(),
             active_workspace_id: String::new(),
             install_id: String::new(),
+            tray_enabled: false,
         }
     }
 }
@@ -2878,6 +2881,7 @@ mod tests {
             },
             update_channel: "beta".into(),
             install_id: "install-test-device".into(),
+            tray_enabled: true,
             ..Default::default()
         }
     }
@@ -2953,6 +2957,7 @@ mod tests {
         assert_eq!(AppStateData::default().code_font_size, 13);
         assert_eq!(AppStateData::default().mono_font, "consolas");
         assert!(AppStateData::default().update.auto_check);
+        assert!(!AppStateData::default().tray_enabled);
         assert_eq!(AppStateData::default().update.interval_minutes, 360);
         assert_eq!(UpdateSettingsData { interval_minutes: 1, ..Default::default() }.normalized().interval_minutes, 30);
         assert_eq!(UpdateSettingsData { interval_minutes: 99999, ..Default::default() }.normalized().interval_minutes, 10_080);
@@ -3163,6 +3168,7 @@ mod tests {
         assert_eq!(loaded.runner.monitors.len(), 1);
         assert_eq!(loaded.runner.monitors[0], state.runner.monitors[0]);
         assert_eq!(loaded.install_id, "install-test-device");
+        assert!(loaded.tray_enabled);
         let _ = fs::remove_dir_all(&dir);
     }
 
