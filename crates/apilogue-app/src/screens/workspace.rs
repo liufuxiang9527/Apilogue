@@ -4676,6 +4676,7 @@ fn auth_kind_chip(
         AuthKind::OAuth2 => "auth-oauth2",
         AuthKind::Digest => "auth-digest",
         AuthKind::Hawk => "auth-hawk",
+        AuthKind::Ntlm => "auth-ntlm",
         AuthKind::JwtBearer => "auth-jwt-bearer",
         AuthKind::OAuth1 => "auth-oauth1",
         AuthKind::AwsSigV4 => "auth-aws-sigv4",
@@ -4761,6 +4762,7 @@ fn auth_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::OAuth2, "OAuth 2.0"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::Digest, "Digest Auth"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::Hawk, "Hawk"))
+                .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::Ntlm, "NTLM"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::JwtBearer, "JWT Bearer"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::OAuth1, "OAuth 1.0a"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::AwsSigV4, "AWS SigV4")),
@@ -4919,6 +4921,34 @@ fn auth_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                 .child(hint_text(
                     &t,
                     "支持 {{变量}}；Header 方式追加到请求头，Query 方式追加到 URL 查询参数；若 Headers 中已存在同名头则跳过并提示。",
+                ));
+        }
+        AuthKind::Ntlm => {
+            form = form
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "用户名（DOMAIN\\user 或 user@domain）"))
+                                .child(form_input(&app.auth_user_input, &t, true)),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "密码"))
+                                .child(form_input(&app.auth_pass_input, &t, true)),
+                        ),
+                )
+                .child(hint_text(
+                    &t,
+                    "支持 {{变量}}；用户名可写 DOMAIN\\user 或 UPN user@domain；收到 401 WWW-Authenticate: NTLM 后自动完成 NTLMv2 握手（无凭据请求 → Type1 → Type2 质询 → Type3，最多 3 次请求），仅发送 Authorization: NTLM …；若 Headers 中已存在 Authorization 则跳过；流式文件上传暂不支持 NTLM。",
                 ));
         }
         AuthKind::Hawk => {
@@ -10566,6 +10596,7 @@ fn collection_auth_pane(
             .child(kind_chip(AuthKind::OAuth2, "OAuth 2.0"))
             .child(kind_chip(AuthKind::Digest, "Digest Auth"))
             .child(kind_chip(AuthKind::Hawk, "Hawk"))
+            .child(kind_chip(AuthKind::Ntlm, "NTLM"))
             .child(kind_chip(AuthKind::JwtBearer, "JWT Bearer"))
             .child(kind_chip(AuthKind::OAuth1, "OAuth 1.0a"))
             .child(kind_chip(AuthKind::AwsSigV4, "AWS SigV4")),
@@ -10659,6 +10690,34 @@ fn collection_auth_pane(
                 .child(hint_text(
                     &t,
                     "支持 {{变量}}；Header 方式追加到请求头，Query 方式追加到 URL 查询参数。",
+                ));
+        }
+        AuthKind::Ntlm => {
+            form = form
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "用户名（DOMAIN\\user 或 user@domain）"))
+                                .child(form_input(&app.collection_auth_user_input, &t, true)),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "密码"))
+                                .child(form_input(&app.collection_auth_pass_input, &t, true)),
+                        ),
+                )
+                .child(hint_text(
+                    &t,
+                    "支持 {{变量}}；用户名可写 DOMAIN\\user 或 user@domain；收到 401 NTLM 质询后自动完成 NTLMv2 握手（Type1 → Type2 → Type3）；流式文件上传暂不支持 NTLM。",
                 ));
         }
         AuthKind::Hawk => {

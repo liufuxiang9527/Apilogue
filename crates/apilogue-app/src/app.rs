@@ -496,6 +496,8 @@ pub enum AuthKind {
     JwtBearer,
     /// Hawk authentication (`hawk.1.header`, REQ-13).
     Hawk,
+    /// NTLMv2 authentication (`NTLMSSP` handshake, REQ-13).
+    Ntlm,
     /// OAuth 1.0a HMAC-SHA1 request signing (REQ-13).
     OAuth1,
     /// AWS Signature Version 4 request signing (REQ-13).
@@ -515,6 +517,7 @@ impl AuthKind {
             AuthKind::Digest => "digest",
             AuthKind::JwtBearer => "jwt_bearer",
             AuthKind::Hawk => "hawk",
+            AuthKind::Ntlm => "ntlm",
             AuthKind::OAuth1 => "oauth1",
             AuthKind::AwsSigV4 => "aws_sigv4",
             AuthKind::Inherit => "inherit",
@@ -530,6 +533,7 @@ impl AuthKind {
             "digest" | "digest_auth" | "digest-auth" => AuthKind::Digest,
             "jwt_bearer" | "jwt-bearer" | "jwt" => AuthKind::JwtBearer,
             "hawk" | "hawk_auth" | "hawk-auth" => AuthKind::Hawk,
+            "ntlm" | "ntlmv2" | "ntlm_v2" | "ntlm-v2" => AuthKind::Ntlm,
             "oauth1" | "oauth_1" | "oauth-1" => AuthKind::OAuth1,
             "aws_sigv4" | "aws-sigv4" | "sigv4" | "awsv4" => AuthKind::AwsSigV4,
             "inherit" => AuthKind::Inherit,
@@ -547,6 +551,7 @@ impl AuthKind {
             AuthKind::Digest => Some("Digest"),
             AuthKind::JwtBearer => Some("JWT"),
             AuthKind::Hawk => Some("Hawk"),
+            AuthKind::Ntlm => Some("NTLM"),
             AuthKind::OAuth1 => Some("OAuth 1.0a"),
             AuthKind::AwsSigV4 => Some("AWS SigV4"),
             AuthKind::Inherit => Some("继承"),
@@ -10843,7 +10848,11 @@ impl ApilogueApp {
             // AWS SigV4 / OAuth 1.0a / Digest / Hawk are applied at send /
             // preview time (they need final method / URL / body / timestamp or
             // a 401 challenge); cURL preview omits their dynamic Authorization.
-            AuthKind::AwsSigV4 | AuthKind::OAuth1 | AuthKind::Digest | AuthKind::Hawk => {}
+            AuthKind::AwsSigV4
+            | AuthKind::OAuth1
+            | AuthKind::Digest
+            | AuthKind::Hawk
+            | AuthKind::Ntlm => {}
         }
         let timeout_ms = self.timeout_setting(cx).0;
         apilogue_core::CurlRequest {
@@ -18764,6 +18773,7 @@ impl ApilogueApp {
         apply_jwt_bearer_config(&mut spec, &effective_auth, &vars, &mut warnings);
         apply_digest_config(&mut spec, &effective_auth, &vars, &mut warnings);
         apply_hawk_config(&mut spec, &effective_auth, &vars, &mut warnings);
+        apply_ntlm_config(&mut spec, &effective_auth, &vars, &mut warnings);
         let mut prepared = match apilogue_core::prepare(&spec, &vars) {
             Ok((prepared, prepare_warnings)) => {
                 warnings.extend(prepare_warnings);
@@ -18953,6 +18963,7 @@ impl ApilogueApp {
         apply_jwt_bearer_config(&mut spec, &effective_auth, &vars, &mut warnings);
         apply_digest_config(&mut spec, &effective_auth, &vars, &mut warnings);
         apply_hawk_config(&mut spec, &effective_auth, &vars, &mut warnings);
+        apply_ntlm_config(&mut spec, &effective_auth, &vars, &mut warnings);
         let mut prepared = match apilogue_core::prepare(&spec, &vars) {
             Ok((prepared, prepare_warnings)) => {
                 warnings.extend(prepare_warnings);
@@ -22769,6 +22780,7 @@ impl ApilogueApp {
         apply_jwt_bearer_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
         apply_digest_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
         apply_hawk_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
+        apply_ntlm_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
 
         match apilogue_core::prepare(&spec, &vars) {
             Ok((mut prepared, mut warnings)) => {
@@ -23183,6 +23195,7 @@ impl ApilogueApp {
         apply_jwt_bearer_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
         apply_digest_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
         apply_hawk_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
+        apply_ntlm_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
 
         match apilogue_core::prepare(&spec, &vars) {
             Ok((mut prepared, mut warnings)) => {
@@ -29804,6 +29817,7 @@ fn auth_reference_texts(auth: &AuthData) -> Vec<&str> {
             auth.hawk_algorithm.as_str(),
             auth.hawk_ext.as_str(),
         ],
+        AuthKind::Ntlm => vec![auth.username.as_str(), auth.password.as_str()],
         AuthKind::None | AuthKind::Inherit => Vec::new(),
     }
 }
@@ -30004,6 +30018,7 @@ pub fn describe_auth(auth: &AuthData) -> String {
             let algorithm = if algorithm.is_empty() { "sha256" } else { algorithm };
             format!("Hawk（{algorithm}）")
         }
+        AuthKind::Ntlm => "NTLM（NTLMv2）".to_string(),
         AuthKind::JwtBearer => {
             let prefix = auth.jwt_prefix.trim();
             let prefix = if prefix.is_empty() { "Bearer" } else { prefix };
@@ -30412,6 +30427,7 @@ fn build_snippet_request(
     apply_jwt_bearer_config(&mut spec, auth, vars, warnings);
     apply_digest_config(&mut spec, auth, vars, warnings);
     apply_hawk_config(&mut spec, auth, vars, warnings);
+    apply_ntlm_config(&mut spec, auth, vars, warnings);
     let headers: Vec<(String, String)> = spec
         .headers
         .iter()
@@ -30742,6 +30758,7 @@ fn execute_runner_request(
     apply_jwt_bearer_config(&mut spec, auth, &vars, &mut warnings);
     apply_digest_config(&mut spec, auth, &vars, &mut warnings);
     apply_hawk_config(&mut spec, auth, &vars, &mut warnings);
+    apply_ntlm_config(&mut spec, auth, &vars, &mut warnings);
     let prepared = match apilogue_core::prepare(&spec, &vars) {
         Ok((mut prepared, _)) => {
             prepared.ca_cert_path = ca_cert_path;
@@ -37449,6 +37466,83 @@ mod tests {
     }
 
     #[test]
+    fn ntlm_auth_resolves_credentials_and_populates_prepared_request() {
+        use super::{apply_auth, apply_ntlm_config, AuthKind, AuthLocation};
+        use apilogue_core::{KeyValue, Method, RequestSpec};
+        use apilogue_storage::AuthData;
+        use std::collections::BTreeMap;
+
+        let vars = BTreeMap::from([
+            ("user".to_string(), "alice".to_string()),
+            ("pass".to_string(), "Password123".to_string()),
+        ]);
+        assert_eq!(AuthKind::from_id("ntlm"), AuthKind::Ntlm);
+        assert_eq!(AuthKind::from_id("ntlmv2"), AuthKind::Ntlm);
+        assert_eq!(AuthKind::Ntlm.id(), "ntlm");
+        assert_eq!(AuthKind::Ntlm.badge(), Some("NTLM"));
+
+        let auth = AuthData {
+            kind: "ntlm".into(),
+            username: "DOMAIN\\{{user}}".into(),
+            password: "{{pass}}".into(),
+            ..AuthData::default()
+        };
+        let mut spec = RequestSpec::new(Method::Get, "https://example.com/ntlm");
+        let mut warnings = Vec::new();
+        apply_auth(
+            &mut spec,
+            AuthKind::Ntlm,
+            AuthLocation::Header,
+            "",
+            "",
+            "",
+            "",
+            "",
+            &vars,
+            &mut warnings,
+        );
+        apply_ntlm_config(&mut spec, &auth, &vars, &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let creds = spec.ntlm_auth.as_ref().expect("ntlm config");
+        assert_eq!(creds.username, "DOMAIN\\alice");
+        assert_eq!(creds.password, "Password123");
+        let (prepared, prepare_warnings) =
+            apilogue_core::prepare(&spec, &vars).expect("prepare");
+        assert!(prepare_warnings.is_empty(), "{prepare_warnings:?}");
+        let prepared_creds = prepared.ntlm_auth.as_ref().expect("prepared ntlm");
+        assert_eq!(prepared_creds.username, "DOMAIN\\alice");
+        assert_eq!(prepared_creds.password, "Password123");
+        assert!(prepared
+            .headers
+            .iter()
+            .all(|(name, _)| !name.eq_ignore_ascii_case("authorization")));
+
+        // Manual Authorization wins; missing variable / empty username skip.
+        let mut manual = RequestSpec::new(Method::Get, "https://example.com/");
+        manual
+            .headers
+            .push(KeyValue::new("Authorization", "Basic manual"));
+        let mut manual_warnings = Vec::new();
+        apply_ntlm_config(&mut manual, &auth, &vars, &mut manual_warnings);
+        assert!(manual.ntlm_auth.is_none());
+        assert!(manual_warnings.iter().any(|w| w.contains("NTLM")));
+
+        let mut missing = RequestSpec::new(Method::Get, "https://example.com/");
+        let mut missing_warnings = Vec::new();
+        apply_ntlm_config(&mut missing, &auth, &BTreeMap::new(), &mut missing_warnings);
+        assert!(missing.ntlm_auth.is_none());
+        assert!(missing_warnings.iter().any(|w| w.contains("未定义变量")));
+
+        let mut empty = auth.clone();
+        empty.username = "  ".into();
+        let mut empty_spec = RequestSpec::new(Method::Get, "https://example.com/");
+        let mut empty_warnings = Vec::new();
+        apply_ntlm_config(&mut empty_spec, &empty, &vars, &mut empty_warnings);
+        assert!(empty_spec.ntlm_auth.is_none());
+        assert!(empty_warnings.iter().any(|w| w.contains("用户名为空")));
+    }
+
+    #[test]
     fn network_tls_settings_copy_onto_prepared_request() {
         use super::apply_network_tls;
         use apilogue_storage::NetworkSettingsData;
@@ -40413,6 +40507,41 @@ fn apply_hawk_config(
     });
 }
 
+/// REQ-13: attach NTLMv2 credentials for the transport's 401 handshake when
+/// the resolved auth kind is `ntlm`. Manual Authorization headers take
+/// precedence. Username may be `DOMAIN\user` or a UPN.
+fn apply_ntlm_config(
+    spec: &mut RequestSpec,
+    auth: &AuthData,
+    vars: &BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
+) {
+    if AuthKind::from_id(&auth.kind) != AuthKind::Ntlm {
+        return;
+    }
+    if has_header(&spec.headers, "authorization") {
+        warnings.push("Headers 中已存在 Authorization，本次未应用 NTLM 授权配置".into());
+        return;
+    }
+    let (username, user_ok) =
+        resolve_field(&auth.username, "NTLM 用户名", vars, warnings);
+    let (password, pass_ok) =
+        resolve_field(&auth.password, "NTLM 密码", vars, warnings);
+    if !user_ok || !pass_ok {
+        warnings.push("NTLM 凭据存在未定义变量，未应用认证".into());
+        return;
+    }
+    let username = username.trim();
+    if username.is_empty() {
+        warnings.push("NTLM 用户名为空，未应用认证".into());
+        return;
+    }
+    spec.ntlm_auth = Some(apilogue_core::NtlmCredentials {
+        username: username.to_string(),
+        password,
+    });
+}
+
 /// Apply the Authorization tab configuration onto the request spec.
 /// Existing manual `Authorization` headers take precedence (with a warning).
 #[allow(clippy::too_many_arguments)]
@@ -40435,7 +40564,8 @@ fn apply_auth(
         | AuthKind::OAuth1
         | AuthKind::JwtBearer
         | AuthKind::Digest
-        | AuthKind::Hawk => {}
+        | AuthKind::Hawk
+        | AuthKind::Ntlm => {}
         AuthKind::Bearer => {
             let (token, complete) = resolve_field(token, "Bearer Token", vars, warnings);
             if !complete {

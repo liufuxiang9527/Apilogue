@@ -183,6 +183,8 @@ pub struct RequestSpec {
     pub oauth1: Option<crate::oauth1::OAuth1Config>,
     /// REQ-13: optional HTTP Digest credentials handled by the HTTP transport.
     pub digest_auth: Option<crate::digest::DigestCredentials>,
+    /// REQ-13: optional NTLMv2 credentials handled by the HTTP transport.
+    pub ntlm_auth: Option<crate::ntlm::NtlmCredentials>,
     /// REQ-13: optional Hawk authentication credentials applied by `prepare`.
     pub hawk_auth: Option<crate::hawk::HawkCredentials>,
 }
@@ -206,6 +208,7 @@ impl RequestSpec {
             aws_sigv4: None,
             oauth1: None,
             digest_auth: None,
+            ntlm_auth: None,
             hawk_auth: None,
         }
     }

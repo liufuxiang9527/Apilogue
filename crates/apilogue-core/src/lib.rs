@@ -18,6 +18,7 @@ mod har;
 mod hawk;
 mod markdown;
 mod model;
+mod ntlm;
 mod oauth;
 mod oauth1;
 mod openapi;
@@ -61,6 +62,10 @@ pub use markdown::{parse_inline, parse_markdown, InlineSpan, MarkdownBlock, Tabl
 pub use model::{
     guess_content_type, human_size, Body, FormField, KeyValue, Method, RequestSpec, StreamBody,
     StreamPart,
+};
+pub use ntlm::{
+    build_ntlm_type3, md4, ntlm_type1_message, ntlm_type3_message, parse_ntlm_type2,
+    split_ntlm_identity, NtlmChallenge, NtlmCredentials,
 };
 pub use oauth::{
     build_oauth_authorization_code_token_request,
@@ -137,6 +142,8 @@ pub struct PreparedRequest {
     pub client_cert_password: Option<String>,
     /// REQ-13: credentials for HTTP Digest 401 challenge retry.
     pub digest_auth: Option<DigestCredentials>,
+    /// REQ-13: credentials for NTLMv2 401 handshake handled by the transport.
+    pub ntlm_auth: Option<NtlmCredentials>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -557,6 +564,7 @@ pub fn prepare(
             client_cert_path: None,
             client_cert_password: None,
             digest_auth: request.digest_auth.clone(),
+            ntlm_auth: request.ntlm_auth.clone(),
         },
         warnings,
     ))

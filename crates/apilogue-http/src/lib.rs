@@ -4,6 +4,7 @@
 //! executor without needing a Tokio reactor on the UI thread.
 
 use apilogue_core::{PreparedRequest, StreamBody, StreamPart};
+use base64::Engine as _;
 use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
@@ -1210,6 +1211,8 @@ fn send_internal(
         // freshly computed `Authorization: Digest ...` header (up to 2 retries).
         let mut digest_attempts: u32 = 0;
         let mut digest_nc: u32 = 0;
+        let mut ntlm_attempts: u32 = 0;
+        let mut ntlm_stage: u8 = 0; // 0 = initial, 1 = Type1 sent, 2 = Type3 sent
         let response = loop {
             let elapsed = started.elapsed();
             if elapsed >= req.timeout {
@@ -1236,7 +1239,7 @@ fn send_internal(
                 builder =
                     builder.body(reqwest::blocking::Body::sized(reader, stream.total_len));
             }
-            let response = builder.send().map_err(|e| {
+            let mut response = builder.send().map_err(|e| {
                 if control
                     .as_ref()
                     .map(|control| control.is_cancelled())
@@ -1247,6 +1250,72 @@ fn send_internal(
                     map_reqwest_error(e)
                 }
             })?;
+            // REQ-13: NTLMv2 handshake (Type 1 → Type 2 challenge → Type 3).
+            if response.status().as_u16() == 401
+                && ntlm_attempts < 3
+                && !manual_auth_header
+                && stream_body.is_none()
+                && req.ntlm_auth.is_some()
+            {
+                let ntlm_token = response
+                    .headers()
+                    .get_all(reqwest::header::WWW_AUTHENTICATE)
+                    .iter()
+                    .filter_map(|value| value.to_str().ok())
+                    .find_map(|value| {
+                        let trimmed = value.trim();
+                        let lower = trimmed.to_ascii_lowercase();
+                        if lower == "ntlm" {
+                            Some(String::new())
+                        } else if lower.starts_with("ntlm ") {
+                            Some(trimmed[5..].trim().to_string())
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(token) = ntlm_token {
+                    let mut next_authorization: Option<String> = None;
+                    if token.is_empty() {
+                        if ntlm_stage == 0 {
+                            let type1 = apilogue_core::ntlm_type1_message();
+                            next_authorization = Some(format!(
+                                "NTLM {}",
+                                base64::engine::general_purpose::STANDARD.encode(type1)
+                            ));
+                            ntlm_stage = 1;
+                        }
+                    } else if let Ok(bytes) =
+                        base64::engine::general_purpose::STANDARD.decode(token.as_bytes())
+                    {
+                        if let Ok(challenge) = apilogue_core::parse_ntlm_type2(&bytes) {
+                            if let Some(credentials) = &req.ntlm_auth {
+                                if let Ok(type3) = apilogue_core::ntlm_type3_message(
+                                    &challenge,
+                                    &credentials.username,
+                                    &credentials.password,
+                                ) {
+                                    next_authorization = Some(format!(
+                                        "NTLM {}",
+                                        base64::engine::general_purpose::STANDARD
+                                            .encode(type3)
+                                    ));
+                                    ntlm_stage = 2;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(authorization) = next_authorization {
+                        let value = HeaderValue::from_str(&authorization).map_err(|err| {
+                            HttpError::RequestBuild(format!("NTLM Authorization 头无效：{err}"))
+                        })?;
+                        headers.insert(reqwest::header::AUTHORIZATION, value);
+                        ntlm_attempts += 1;
+                        // Drain the small 401 body so the connection can be reused.
+                        let _ = std::io::copy(&mut response, &mut std::io::sink());
+                        continue;
+                    }
+                }
+            }
             if response.status().as_u16() == 401
                 && digest_attempts < 2
                 && !manual_auth_header
@@ -1294,6 +1363,7 @@ fn send_internal(
                                 })?;
                             headers.insert(reqwest::header::AUTHORIZATION, value);
                             digest_attempts += 1;
+                            let _ = std::io::copy(&mut response, &mut std::io::sink());
                             drop(response);
                             continue;
                         }
@@ -1938,6 +2008,7 @@ mod tests {
             client_cert_path: None,
             client_cert_password: None,
             digest_auth: None,
+            ntlm_auth: None,
         }
     }
 
@@ -2042,6 +2113,99 @@ mod tests {
         assert!(auth.contains("response=\""), "{auth}");
         assert_eq!(res.status, 200);
         assert_eq!(res.body_text, "digest-ok");
+    }
+
+    #[test]
+    fn ntlm_handshake_sends_type1_then_type3_after_challenge() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let mut captured = Vec::new();
+            // 1. Initial request -> 401 NTLM (no token).
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                captured.push(read_request(&mut stream));
+                let response = raw_response(
+                    "HTTP/1.1 401 Unauthorized",
+                    &[("WWW-Authenticate", "NTLM")],
+                    b"auth required",
+                );
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+            // 2. Type 1 -> 401 with Type 2 challenge.
+            let type2 = {
+                let mut msg = Vec::new();
+                msg.extend_from_slice(b"NTLMSSP\0");
+                msg.extend_from_slice(&2u32.to_le_bytes());
+                msg.extend_from_slice(&0u16.to_le_bytes());
+                msg.extend_from_slice(&0u16.to_le_bytes());
+                msg.extend_from_slice(&48u32.to_le_bytes());
+                msg.extend_from_slice(&0x0088_8205u32.to_le_bytes());
+                msg.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+                msg.extend_from_slice(&[0u8; 8]);
+                msg.extend_from_slice(&0u16.to_le_bytes());
+                msg.extend_from_slice(&0u16.to_le_bytes());
+                msg.extend_from_slice(&48u32.to_le_bytes());
+                msg
+            };
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                let auth = request.header("authorization").unwrap_or("").to_string();
+                assert!(auth.starts_with("NTLM "), "{auth}");
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(auth[5..].trim())
+                    .unwrap();
+                assert_eq!(&decoded[..8], b"NTLMSSP\0");
+                assert_eq!(u32::from_le_bytes([decoded[8], decoded[9], decoded[10], decoded[11]]), 1);
+                captured.push(request);
+                let challenge = format!(
+                    "NTLM {}",
+                    base64::engine::general_purpose::STANDARD.encode(&type2)
+                );
+                let response = raw_response(
+                    "HTTP/1.1 401 Unauthorized",
+                    &[("WWW-Authenticate", challenge.as_str())],
+                    b"challenge",
+                );
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+            // 3. Type 3 -> 200.
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream);
+                let auth = request.header("authorization").unwrap_or("").to_string();
+                assert!(auth.starts_with("NTLM "), "{auth}");
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(auth[5..].trim())
+                    .unwrap();
+                assert_eq!(&decoded[..8], b"NTLMSSP\0");
+                assert_eq!(u32::from_le_bytes([decoded[8], decoded[9], decoded[10], decoded[11]]), 3);
+                captured.push(request);
+                let response = raw_response(
+                    "HTTP/1.1 200 OK",
+                    &[("Content-Type", "text/plain")],
+                    b"ntlm-ok",
+                );
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+            captured
+        });
+
+        let mut req = base_request(Method::Get, format!("http://{addr}/ntlm"));
+        req.ntlm_auth = Some(apilogue_core::NtlmCredentials {
+            username: "DOMAIN\\alice".into(),
+            password: "Password123".into(),
+        });
+        let res = send(&req).unwrap();
+        let captured = handle.join().unwrap();
+        assert_eq!(captured.len(), 3);
+        assert!(captured[0].header("authorization").is_none());
+        assert_eq!(res.status, 200);
+        assert_eq!(res.body_text, "ntlm-ok");
     }
 
     #[test]
