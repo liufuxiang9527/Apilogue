@@ -366,6 +366,7 @@ fn scrub_bundle_credentials(bundle: &mut BundleData) {
         }
     }
     bundle.settings.webdav.password.clear();
+    bundle.settings.webdav.e2e_password.clear();
     for env in &mut bundle.environments {
         for var in &mut env.variables {
             if var.secret {
@@ -789,6 +790,8 @@ mod tests {
                 remote_dir: "Apilogue".into(),
                 username: "alice".into(),
                 password: "dav-password".into(),
+                e2e_enabled: true,
+                e2e_password: "dav-e2e-password".into(),
                 ..WebDavData::default()
             },
             environments: vec![EnvironmentData {
@@ -904,6 +907,8 @@ mod tests {
         assert_eq!(bundle.settings.auth.token, "{{token}}");
         assert_eq!(bundle.settings.webdav.username, "alice");
         assert_eq!(bundle.settings.webdav.password, "");
+        assert_eq!(bundle.settings.webdav.e2e_password, "");
+        assert!(bundle.settings.webdav.e2e_enabled);
         let req_auth = &bundle.collections[0].requests[0].auth;
         assert_eq!(req_auth.username, "alice");
         assert_eq!(req_auth.password, "");
@@ -933,6 +938,7 @@ mod tests {
         assert_eq!(full.history.len(), 1);
         assert_eq!(full.environments[0].variables[1].value, "super-secret");
         assert_eq!(full.settings.webdav.password, "dav-password");
+        assert_eq!(full.settings.webdav.e2e_password, "dav-e2e-password");
         assert_eq!(full.collections[0].requests[0].auth.password, "request-password");
         assert_eq!(full.collections[0].auth.token, "collection-token");
         assert_eq!(full.collections[0].variables[1].value, "collection-secret-value");

@@ -49,6 +49,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                                 .w_full()
                                 .gap(px(12.))
                                 .child(connection_card(app, &t, cx))
+                                .child(e2e_card(app, &t, cx))
                                 .child(scope_card(app, &t, cx))
                                 .child(auto_sync_card(app, &t, cx))
                                 .child(layout_card(&t))
@@ -310,6 +311,78 @@ fn connection_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>)
                         ),
                 )
                 .child(status_row),
+        )
+        .into_any_element()
+}
+
+/// DAV-17: opt-in end-to-end encryption for WebDAV sync payloads.
+fn e2e_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyElement {
+    let t = *t;
+    let enabled = app.webdav_e2e_enabled;
+    let toggle = row()
+        .id("webdav-e2e-toggle")
+        .h(px(38.))
+        .px(px(10.))
+        .gap(px(8.))
+        .rounded(px(8.))
+        .bg(if enabled { t.accent_soft } else { t.input })
+        .border_1()
+        .border_color(if enabled { t.accent_line } else { t.line })
+        .cursor_pointer()
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_webdav_e2e(cx)))
+        .child(checkbox_box(enabled, &t))
+        .child(
+            col()
+                .flex_1()
+                .min_w(px(0.))
+                .gap(px(1.))
+                .child(normal(
+                    if enabled {
+                        "已启用端到端加密"
+                    } else {
+                        "启用端到端加密（推荐跨设备同步时开启）"
+                    },
+                    11.,
+                    if enabled { t.accent_text } else { t.text_2 },
+                ))
+                .child(normal(
+                    "同步前使用同步口令派生密钥（PBKDF2-HMAC-SHA256）并以 AES-256-GCM 加密整份快照，远端只保存密文文件与最小清单；多设备需填写相同口令。",
+                    10.5,
+                    t.text_faint,
+                )),
+        )
+        .child(icon(
+            Ic::Lock,
+            if enabled { t.accent_text } else { t.text_faint },
+            14.,
+        ));
+
+    card(&t)
+        .child(card_head(&t, Ic::Lock, "端到端加密", "DAV-17 · 可选 · 口令不落远端"))
+        .child(
+            col()
+                .px(px(16.))
+                .pt(px(10.))
+                .gap(px(10.))
+                .child(toggle)
+                .child(field(
+                    &t,
+                    "同步口令（端到端加密）",
+                    wd_input(&app.webdav_e2e_password_input, &t, false),
+                ))
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(6.))
+                        .child(icon(Ic::Info, t.text_faint, 11.))
+                        .child(
+                            div().flex_1().min_w(px(0.)).child(paragraph(
+                                "口令仅在本机 state.json 中以系统凭据加密保存，不会上传到远端；启用前若远端已有明文数据，请先清空远端目录（应用不会自动删除旧明文文件）。端到端加密模式下不提供明文远端版本快照。",
+                                10.5,
+                                t.text_faint,
+                            )),
+                        ),
+                ),
         )
         .into_any_element()
 }
@@ -1331,7 +1404,9 @@ fn remote_snapshots_card(
                     t.text_faint,
                 )),
         )
-        .child(
+        .child(if app.webdav_e2e_enabled {
+            tag(&t, t.accent_text, t.accent_soft, "端到端加密 · 密文模式").into_any_element()
+        } else {
             row()
                 .gap(px(6.))
                 .child(
@@ -1357,8 +1432,9 @@ fn remote_snapshots_card(
                     )
                     .id("webdav-snapshot-refresh")
                     .on_click(cx.listener(|this, _, _, cx| this.refresh_webdav_snapshots(cx))),
-                ),
-        );
+                )
+                .into_any_element()
+        });
 
     let mut body = col()
         .px(px(16.))
@@ -1389,7 +1465,21 @@ fn remote_snapshots_card(
                 ),
         );
     }
-    if app.webdav_snapshots.is_empty() {
+    if app.webdav_e2e_enabled {
+        body = body.child(
+            col()
+                .items_center()
+                .py(px(18.))
+                .gap(px(5.))
+                .child(icon(Ic::Lock, t.text_faint, 18.))
+                .child(normal("端到端加密模式下远端仅保存密文", 11.5, t.text_faint))
+                .child(normal(
+                    "同步清单与数据文件整体加密，不生成明文远端版本快照；关闭端到端加密后可恢复快照历史管理。",
+                    10.5,
+                    t.text_faint,
+                )),
+        );
+    } else if app.webdav_snapshots.is_empty() {
         body = body.child(
             col()
                 .items_center()

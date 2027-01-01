@@ -47,6 +47,10 @@ pub const SNAPSHOT_DIR: &str = "snapshots";
 pub const PARTS_DIR: &str = "parts";
 /// DAV-13: manifest `layout` value for split, incremental storage.
 pub const LAYOUT_SPLIT: &str = "split";
+/// DAV-17: manifest `layout` value for passphrase-encrypted remote storage.
+pub const LAYOUT_ENCRYPTED: &str = "encrypted";
+/// DAV-17: remote directory holding content-addressed encrypted snapshot payloads.
+pub const ENCRYPTED_DIR: &str = "encrypted";
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 6;
 
 /// DAV-18: remote directory holding named version snapshots (manifest copies).
@@ -789,6 +793,9 @@ pub enum SyncError {
     PreconditionFailed,
     /// DAV-15: HTTP 423 Locked — another client holds a WebDAV lock.
     Locked,
+    /// DAV-17: end-to-end encryption / decryption error (missing password,
+    /// wrong passphrase, unsupported encrypted remote layout, etc.).
+    Crypto(String),
     NoRemoteData,
     Conflict,
 }
@@ -813,6 +820,7 @@ impl fmt::Display for SyncError {
                 f,
                 "远端资源已被其他客户端锁定（HTTP 423）：请稍后重试或确认其他设备未在同步"
             ),
+            SyncError::Crypto(d) => write!(f, "端到端加密错误：{d}"),
             SyncError::NoRemoteData => write!(f, "远端还没有同步数据，请先上传到远端"),
             SyncError::Conflict => write!(
                 f,
@@ -1607,6 +1615,209 @@ pub fn upload_guarded(
     })
 }
 
+/// DAV-17: build an encrypted payload + manifest for `snapshot`. The manifest
+/// only carries metadata (layout `"encrypted"`, plaintext SHA-256/size and the
+/// content-addressed ciphertext file reference); all configuration data lives
+/// inside the AES-256-GCM / PBKDF2-HMAC-SHA256 envelope.
+fn build_encrypted_upload(
+    snapshot: &SyncSnapshot,
+    password: &str,
+) -> Result<(Manifest, String, String), SyncError> {
+    if password.trim().is_empty() {
+        return Err(SyncError::Crypto("请填写同步口令以启用端到端加密".into()));
+    }
+    let plain_bytes = snapshot_bytes(snapshot)?;
+    let plain_text = String::from_utf8(plain_bytes)
+        .map_err(|_| SyncError::InvalidManifest("同步快照不是合法 UTF-8".into()))?;
+    let plain_sha = sha256_hex(plain_text.as_bytes());
+    let envelope =
+        apilogue_storage::encrypt_bundle_json(&plain_text, password).map_err(SyncError::Crypto)?;
+    let cipher_sha = sha256_hex(envelope.as_bytes());
+    let path = format!("{ENCRYPTED_DIR}/{cipher_sha}.json");
+    let mut parts = BTreeMap::new();
+    parts.insert(
+        path.clone(),
+        PartMeta {
+            sha256: cipher_sha,
+            size: envelope.len(),
+        },
+    );
+    let manifest = Manifest {
+        schema_version: SNAPSHOT_SCHEMA_VERSION,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        updated_at: now_millis(),
+        device: device_name(),
+        sha256: plain_sha,
+        size: plain_text.len(),
+        layout: LAYOUT_ENCRYPTED.to_string(),
+        parts,
+    };
+    Ok((manifest, path, envelope))
+}
+
+/// DAV-17: upload a passphrase-encrypted snapshot using the same ETag /
+/// `If-Match` / `If-None-Match` / WebDAV lock protections as `upload_guarded`.
+/// Ciphertext files are content-addressed by their own SHA-256 and never
+/// overwrite data referenced by an older manifest.
+pub fn upload_encrypted_guarded(
+    client: &WebDavClient,
+    snapshot: &SyncSnapshot,
+    password: &str,
+    precondition: ManifestPrecondition<'_>,
+) -> Result<Manifest, SyncError> {
+    client.ensure_remote_dir()?;
+    let (manifest, path, envelope) = build_encrypted_upload(snapshot, password)?;
+    client.ensure_subdir(ENCRYPTED_DIR)?;
+    client.put(&path, envelope.as_bytes())?;
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| SyncError::InvalidManifest(e.to_string()))?;
+    let lock_token = client.acquire_manifest_lock()?;
+    let (if_match, if_none_match_star) = match precondition {
+        ManifestPrecondition::IfMatch(etag) => (Some(etag), false),
+        ManifestPrecondition::IfNoneMatch => (None, true),
+        ManifestPrecondition::None => (None, false),
+    };
+    let primary = client.put_with_headers(
+        MANIFEST_FILE,
+        &manifest_bytes,
+        if_match,
+        if_none_match_star,
+        lock_token.as_deref(),
+    );
+    if let Some(token) = &lock_token {
+        client.release_manifest_lock(token);
+    }
+    primary?;
+    client.put(MANIFEST_BACKUP_FILE, &manifest_bytes)?;
+    Ok(manifest)
+}
+
+/// DAV-17: fetch and decrypt an encrypted remote snapshot. Returns readable
+/// errors for missing/wrong passwords, plaintext remotes, tampered ciphertext
+/// and missing ciphertext backups.
+pub fn fetch_remote_encrypted(
+    client: &WebDavClient,
+    password: &str,
+) -> Result<Option<RemoteBundle>, SyncError> {
+    let Some((manifest, manifest_recovered, manifest_etag)) = read_remote_manifest(client)?
+    else {
+        return Ok(None);
+    };
+    check_manifest_schema(&manifest)?;
+    if manifest.layout != LAYOUT_ENCRYPTED {
+        return Err(SyncError::Crypto(
+            "远端已有明文同步数据（split / monolith 布局）；请先清空远端目录或关闭端到端加密，不会自动用密文覆盖明文远端"
+                .into(),
+        ));
+    }
+    if password.trim().is_empty() {
+        return Err(SyncError::Crypto(
+            "远端数据已端到端加密，请填写同步口令".into(),
+        ));
+    }
+    let prefix = format!("{ENCRYPTED_DIR}/");
+    let Some((payload_key, meta)) = manifest
+        .parts
+        .iter()
+        .find(|(key, _)| key.starts_with(&prefix))
+    else {
+        return Err(SyncError::Integrity(
+            "加密清单缺少 encrypted/ 密文文件引用；本地数据保持不变".into(),
+        ));
+    };
+    let bytes = client.get(payload_key)?.ok_or_else(|| {
+        SyncError::Integrity(format!(
+            "远端缺少密文文件 {payload_key}；本地数据保持不变"
+        ))
+    })?;
+    if !meta.sha256.is_empty() && sha256_hex(&bytes) != meta.sha256 {
+        return Err(SyncError::Integrity(format!(
+            "密文文件 {payload_key} 的 SHA-256 与 manifest 不一致；本地数据保持不变"
+        )));
+    }
+    let cipher_text = String::from_utf8(bytes)
+        .map_err(|_| SyncError::Crypto("远端密文文件不是合法 UTF-8".into()))?;
+    let plain = apilogue_storage::decrypt_bundle_json(&cipher_text, password)
+        .map_err(SyncError::Crypto)?;
+    let plain_bytes = plain.into_bytes();
+    if sha256_hex(&plain_bytes) != manifest.sha256 {
+        return Err(SyncError::Integrity(
+            "解密后的快照与 manifest 的 SHA-256 不一致；本地数据保持不变".into(),
+        ));
+    }
+    let snapshot: SyncSnapshot = serde_json::from_slice(&plain_bytes).map_err(|e| {
+        SyncError::Integrity(format!("解密后的快照解析失败（{e}）；本地数据保持不变"))
+    })?;
+    Ok(Some(RemoteBundle {
+        integrity: IntegrityReport {
+            manifest_recovered,
+            snapshot_recovered: false,
+            sha256: manifest.sha256.clone(),
+            recovered_parts: Vec::new(),
+        },
+        manifest_etag,
+        manifest,
+        snapshot,
+    }))
+}
+
+/// DAV-17: download an encrypted remote snapshot (errors when remote empty).
+pub fn download_encrypted_bundle(
+    client: &WebDavClient,
+    password: &str,
+) -> Result<RemoteBundle, SyncError> {
+    fetch_remote_encrypted(client, password)?.ok_or(SyncError::NoRemoteData)
+}
+
+/// DAV-17: bidirectional sync for an end-to-end encrypted remote. Mirrors
+/// `sync_auto_with_remote` while decrypting remote content and uploading
+/// ciphertext payloads.
+pub fn sync_auto_encrypted_with_remote(
+    client: &WebDavClient,
+    local: &SyncSnapshot,
+    local_modified_at: u64,
+    remote: Option<RemoteBundle>,
+    policy: ConflictPolicy,
+    password: &str,
+) -> Result<SyncOutcome, SyncError> {
+    let local_bytes = snapshot_bytes(local)?;
+    let local_hash = sha256_hex(&local_bytes);
+    let Some(remote) = remote else {
+        return upload_encrypted_guarded(
+            client,
+            local,
+            password,
+            ManifestPrecondition::IfNoneMatch,
+        )
+        .map(SyncOutcome::Uploaded);
+    };
+    if remote.manifest.sha256 == local_hash {
+        return Ok(SyncOutcome::UpToDate(remote.manifest));
+    }
+    let precondition = match &remote.manifest_etag {
+        Some(etag) => ManifestPrecondition::IfMatch(etag.as_str()),
+        None => ManifestPrecondition::None,
+    };
+    let upload = |client: &WebDavClient| {
+        upload_encrypted_guarded(client, local, password, precondition)
+            .map(SyncOutcome::Uploaded)
+    };
+    match policy {
+        ConflictPolicy::KeepNewer => {
+            if remote.manifest.updated_at > local_modified_at {
+                Ok(SyncOutcome::Downloaded(remote.snapshot))
+            } else if local_modified_at > remote.manifest.updated_at {
+                upload(client)
+            } else {
+                Err(SyncError::Conflict)
+            }
+        }
+        ConflictPolicy::LocalPriority => upload(client),
+        ConflictPolicy::RemotePriority => Ok(SyncOutcome::Downloaded(remote.snapshot)),
+        ConflictPolicy::KeepBoth => Ok(SyncOutcome::ConflictKept(remote.snapshot)),
+    }
+}
+
 /// Upload the local snapshot and a fresh manifest to the remote directory
 /// (full split upload; unchanged parts require `upload_tracked` with a previous
 /// manifest).
@@ -1798,6 +2009,12 @@ pub fn fetch_remote(client: &WebDavClient) -> Result<Option<RemoteBundle>, SyncE
         return Ok(None);
     };
     check_manifest_schema(&manifest)?;
+    if manifest.layout == LAYOUT_ENCRYPTED {
+        return Err(SyncError::Crypto(
+            "远端数据已启用端到端加密；请在 WebDAV 设置中开启端到端加密并填写相同的同步口令"
+                .into(),
+        ));
+    }
     if manifest.layout == LAYOUT_SPLIT {
         return fetch_split_snapshot(client, &manifest, manifest_recovered, manifest_etag)
             .map(Some);
@@ -3259,6 +3476,171 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
         let report5 = upload_tracked(&client, &fifth, Some(&report4.manifest)).unwrap();
         assert!(!report5.manifest.parts.contains_key("history.json"));
         assert_eq!(fetch_remote(&client).unwrap().unwrap().snapshot, fifth);
+    }
+
+    #[test]
+    fn dav17_encrypted_remote_hides_payload_and_requires_matching_passphrase() {
+        let dav = spawn_mock_dav(false);
+        let client = WebDavClient::new(&config(&dav.base_url, "", "")).unwrap();
+        let base = sample_snapshot("users");
+
+        // Empty passphrase is rejected before writing anything.
+        let err = upload_encrypted_guarded(
+            &client,
+            &base,
+            "   ",
+            ManifestPrecondition::IfNoneMatch,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("同步口令"), "{err}");
+        assert!(dav.state.lock().unwrap().is_empty());
+
+        let password = "correct horse battery staple";
+        let manifest = upload_encrypted_guarded(
+            &client,
+            &base,
+            password,
+            ManifestPrecondition::IfNoneMatch,
+        )
+        .unwrap();
+        assert_eq!(manifest.layout, LAYOUT_ENCRYPTED);
+        assert_eq!(manifest.parts.len(), 1);
+        assert!(manifest.parts.keys().all(|key| key.starts_with("encrypted/")));
+        {
+            let state = dav.state.lock().unwrap();
+            let keys: Vec<&String> = state.keys().collect();
+            assert!(keys
+                .iter()
+                .any(|key| key.contains("/encrypted/") && key.ends_with(".json")));
+            assert!(keys.iter().any(|key| key.ends_with("/manifest.json")));
+            assert!(keys.iter().any(|key| key.ends_with("/manifest.backup.json")));
+            assert!(!keys.iter().any(|key| key.ends_with("/workspace.json")));
+            assert!(!keys.iter().any(|key| key.contains("/collections/")));
+            assert!(!keys.iter().any(|key| key.contains("/environments/")));
+            // No plaintext snapshot fields or secrets appear anywhere remotely.
+            for bytes in state.values() {
+                let text = String::from_utf8_lossy(bytes);
+                for marker in [
+                    "用户服务",
+                    "开发环境",
+                    "林知夏",
+                    "/v1/users",
+                    "base_url",
+                    "Accept: application/json",
+                ] {
+                    assert!(
+                        !text.contains(marker),
+                        "plaintext marker `{marker}` leaked to remote: {text}"
+                    );
+                }
+            }
+        }
+
+        // Plaintext fetch API refuses encrypted remotes with a hint.
+        let err = fetch_remote(&client).unwrap_err();
+        assert!(err.to_string().contains("端到端加密"), "{err}");
+        // Wrong passphrase fails with a readable error.
+        let err = fetch_remote_encrypted(&client, "wrong password").unwrap_err();
+        assert!(
+            err.to_string().contains("密码错误")
+                || err.to_string().contains("无法解密"),
+            "{err}"
+        );
+        // Empty password is rejected before attempting decryption.
+        let err = fetch_remote_encrypted(&client, "").unwrap_err();
+        assert!(err.to_string().contains("同步口令"), "{err}");
+
+        let bundle = fetch_remote_encrypted(&client, password)
+            .unwrap()
+            .expect("encrypted remote bundle");
+        assert_eq!(bundle.snapshot, base);
+        assert!(bundle.integrity.is_intact());
+        assert_eq!(bundle.manifest, manifest);
+        let downloaded = download_encrypted_bundle(&client, password).unwrap();
+        assert_eq!(downloaded.snapshot, base);
+
+        // Identical content is UpToDate without re-uploading a new ciphertext.
+        let before_uploads = dav
+            .state
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|key| key.contains("/encrypted/"))
+            .count();
+        let up_to_date = sync_auto_encrypted_with_remote(
+            &client,
+            &base,
+            bundle.manifest.updated_at + 10,
+            Some(bundle.clone()),
+            ConflictPolicy::KeepNewer,
+            password,
+        )
+        .unwrap();
+        assert!(matches!(up_to_date, SyncOutcome::UpToDate(_)));
+        assert_eq!(
+            dav.state
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|key| key.contains("/encrypted/"))
+                .count(),
+            before_uploads
+        );
+
+        // Local newer content uploads a fresh encrypted payload (new random
+        // salt/nonce => new content-addressed ciphertext file).
+        let mut updated = base.clone();
+        updated.collections[0].name = "加密后的用户服务".into();
+        updated.collections[0].requests[0].name = "创建用户 v2".into();
+        let outcome = sync_auto_encrypted_with_remote(
+            &client,
+            &updated,
+            bundle.manifest.updated_at + 20,
+            Some(bundle),
+            ConflictPolicy::KeepNewer,
+            password,
+        )
+        .unwrap();
+        let new_manifest = match outcome {
+            SyncOutcome::Uploaded(m) => m,
+            other => panic!("expected upload, got {other:?}"),
+        };
+        assert_eq!(new_manifest.layout, LAYOUT_ENCRYPTED);
+        assert_eq!(fetch_remote_encrypted(&client, password).unwrap().unwrap().snapshot, updated);
+        assert_eq!(
+            dav.state
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|key| key.contains("/encrypted/"))
+                .count(),
+            before_uploads + 1,
+            "old ciphertext copy should be kept for older manifests"
+        );
+
+        // Tampering with the ciphertext is rejected.
+        let cipher_path = dav
+            .state
+            .lock()
+            .unwrap()
+            .keys()
+            .find(|key| key.contains("/encrypted/"))
+            .cloned()
+            .expect("ciphertext path");
+        {
+            let mut state = dav.state.lock().unwrap();
+            let bytes = state.get_mut(&cipher_path).unwrap();
+            bytes[0] ^= 0x5a;
+        }
+        assert!(fetch_remote_encrypted(&client, password).is_err());
+
+        // A plaintext remote cannot be read in encrypted mode (no silent
+        // overwrite of existing unencrypted data).
+        let dav_plain = spawn_mock_dav(false);
+        let plain_client = WebDavClient::new(&config(&dav_plain.base_url, "", "")).unwrap();
+        upload_tracked(&plain_client, &base, None).unwrap();
+        let err = fetch_remote_encrypted(&plain_client, password).unwrap_err();
+        assert!(err.to_string().contains("明文同步数据"), "{err}");
     }
 
     #[test]

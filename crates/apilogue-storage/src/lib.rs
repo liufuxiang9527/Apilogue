@@ -411,6 +411,11 @@ pub struct WebDavData {
     pub auto_sync_on_startup: bool,
     /// DAV-10: temporarily pause automatic sync (local only).
     pub auto_sync_paused: bool,
+    /// DAV-17: opt-in end-to-end encryption for remote sync data (AES-256-GCM
+    /// with PBKDF2-HMAC-SHA256 derived from the shared sync passphrase).
+    pub e2e_enabled: bool,
+    /// DAV-17: shared sync passphrase (encrypted at rest by `secrets`).
+    pub e2e_password: String,
 }
 
 impl Default for WebDavData {
@@ -433,6 +438,8 @@ impl Default for WebDavData {
             auto_sync_interval_minutes: 15,
             auto_sync_on_startup: true,
             auto_sync_paused: false,
+            e2e_enabled: false,
+            e2e_password: String::new(),
         }
     }
 }
@@ -2528,6 +2535,8 @@ mod tests {
                 auto_sync_interval_minutes: 45,
                 auto_sync_on_startup: false,
                 auto_sync_paused: true,
+                e2e_enabled: false,
+                e2e_password: String::new(),
             },
             collections: vec![CollectionData {
                 id: "col-users".into(),
@@ -3220,6 +3229,7 @@ mod tests {
             ..AuthData::default()
         };
         state.webdav.password = "webdav-plain-password".into();
+        state.webdav.e2e_password = "webdav-e2e-pass-secret".into();
         state.network.proxy_password = "network-proxy-plain-password".into();
         state.environments[0].variables[1].value = "env-secret-value".into();
         state.globals.push(VariableData {
@@ -3291,6 +3301,7 @@ mod tests {
         for secret in [
             "literal-bearer-token",
             "webdav-plain-password",
+            "webdav-e2e-pass-secret",
             "network-proxy-plain-password",
             "env-secret-value",
             "global-secret-value",

@@ -3856,6 +3856,9 @@ pub struct ApilogueApp {
     pub webdav_dir_input: Entity<InputState>,
     pub webdav_user_input: Entity<InputState>,
     pub webdav_pass_input: Entity<InputState>,
+    /// DAV-17: shared end-to-end encryption sync passphrase input.
+    pub webdav_e2e_password_input: Entity<InputState>,
+    pub webdav_e2e_enabled: bool,
     /// DAV-16: optional path to a PEM root CA certificate for self-signed servers.
     pub webdav_ca_input: Entity<InputState>,
     /// DAV-16: explicit opt-in for plain `http://` (default false = HTTPS only).
@@ -5274,6 +5277,11 @@ impl ApilogueApp {
                 .default_value(saved_webdav.password.clone())
                 .placeholder("密码 / 应用专用密码")
         });
+        let webdav_e2e_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_webdav.e2e_password.clone())
+                .placeholder("端到端加密同步口令（多设备需一致）")
+        });
         let webdav_ca_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_webdav.ca_cert_path.clone())
@@ -5629,6 +5637,7 @@ impl ApilogueApp {
             &webdav_dir_input,
             &webdav_user_input,
             &webdav_pass_input,
+            &webdav_e2e_password_input,
             &webdav_ca_input,
             &network_proxy_host_input,
             &network_proxy_port_input,
@@ -6315,6 +6324,8 @@ impl ApilogueApp {
             webdav_dir_input,
             webdav_user_input,
             webdav_pass_input,
+            webdav_e2e_password_input,
+            webdav_e2e_enabled: saved_webdav.e2e_enabled,
             webdav_ca_input,
             webdav_allow_insecure: saved_webdav.allow_insecure_http,
             webdav_initial_sync_confirmed: saved_webdav.initial_sync_confirmed,
@@ -13367,6 +13378,10 @@ impl ApilogueApp {
                     .update(cx, |s, cx| s.set_value(webdav.username, window, cx));
                 self.webdav_pass_input
                     .update(cx, |s, cx| s.set_value(webdav.password, window, cx));
+                self.webdav_e2e_password_input.update(cx, |s, cx| {
+                    s.set_value(webdav.e2e_password.clone(), window, cx)
+                });
+                self.webdav_e2e_enabled = webdav.e2e_enabled;
                 self.webdav_ca_input.update(cx, |s, cx| {
                     s.set_value(webdav.ca_cert_path.clone(), window, cx)
                 });
@@ -16578,6 +16593,8 @@ impl ApilogueApp {
             },
             username: self.webdav_user_input.read(cx).value().trim().to_string(),
             password: self.webdav_pass_input.read(cx).value().to_string(),
+            e2e_enabled: self.webdav_e2e_enabled,
+            e2e_password: self.webdav_e2e_password_input.read(cx).value().to_string(),
             sync_collections: self.sync_scope_collections,
             sync_environments: self.sync_scope_environments,
             sync_globals: self.sync_scope_globals,
@@ -16938,6 +16955,17 @@ impl ApilogueApp {
     /// DAV-16: toggle the explicit opt-in for plain HTTP WebDAV connections.
     pub fn toggle_webdav_allow_insecure(&mut self, cx: &mut Context<Self>) {
         self.webdav_allow_insecure = !self.webdav_allow_insecure;
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// DAV-17: toggle end-to-end encryption for WebDAV sync data.
+    pub fn toggle_webdav_e2e(&mut self, cx: &mut Context<Self>) {
+        self.webdav_e2e_enabled = !self.webdav_e2e_enabled;
+        if self.webdav_e2e_enabled {
+            self.webdav_snapshots.clear();
+            self.webdav_snapshot_feedback = None;
+        }
         self.persist(cx);
         cx.notify();
     }
@@ -17648,6 +17676,15 @@ impl ApilogueApp {
         if cfg.base_url.trim().is_empty() {
             return;
         }
+        if cfg.e2e_enabled {
+            self.webdav_snapshots.clear();
+            self.webdav_snapshot_feedback = Some((
+                false,
+                "端到端加密模式仅保存密文，不支持明文远端版本快照".into(),
+            ));
+            cx.notify();
+            return;
+        }
         let proxy_cfg = self.webdav_proxy_config(cx, &cfg.base_url);
         self.webdav_snapshots_loading = true;
         cx.notify();
@@ -17686,6 +17723,14 @@ impl ApilogueApp {
             return;
         }
         let cfg = self.webdav_config(cx);
+        if cfg.e2e_enabled {
+            self.webdav_snapshot_feedback = Some((
+                false,
+                "端到端加密模式仅保存密文，不支持创建明文远端版本快照".into(),
+            ));
+            cx.notify();
+            return;
+        }
         let proxy_cfg = self.webdav_proxy_config(cx, &cfg.base_url);
         let now_ms = now_unix_ms() as u64;
         self.webdav_snapshots_loading = true;
@@ -17750,6 +17795,14 @@ impl ApilogueApp {
             return;
         }
         let cfg = self.webdav_config(cx);
+        if cfg.e2e_enabled {
+            self.webdav_snapshot_feedback = Some((
+                false,
+                "端到端加密模式仅保存密文，不支持明文远端版本快照回滚".into(),
+            ));
+            cx.notify();
+            return;
+        }
         let proxy_cfg = self.webdav_proxy_config(cx, &cfg.base_url);
         let started = std::time::Instant::now();
         let remote_url = cfg.base_url.clone();
@@ -18024,7 +18077,11 @@ impl ApilogueApp {
             let client = apilogue_sync::WebDavClient::new_with_proxy(&cfg, proxy_cfg)?;
             // Merge unselected modules from the remote first so a scoped
             // upload never clobbers data owned by other devices (DAV-04).
-            let remote = apilogue_sync::fetch_remote(&client)?;
+            let remote = if cfg.e2e_enabled {
+                apilogue_sync::fetch_remote_encrypted(&client, &cfg.e2e_password)?
+            } else {
+                apilogue_sync::fetch_remote(&client)?
+            };
             let integrity = remote
                 .as_ref()
                 .map(|b| b.integrity.clone())
@@ -18040,21 +18097,25 @@ impl ApilogueApp {
             );
             let summary = apilogue_sync::summarize_snapshot_diff(&base, &merged, scope);
             let had_remote = remote.is_some();
-            // DAV-18: snapshot the remote state before it is overwritten.
+            // DAV-18: snapshot the remote state before it is overwritten
+            // (plaintext split layout only; encrypted mode stores ciphertext
+            // snapshots differently and skips remote version snapshots).
             let mut snapshot_entries = Vec::new();
             let mut snapshot_warnings = Vec::new();
-            if let Some(bundle) = remote.as_ref() {
-                match apilogue_sync::create_remote_snapshot_if_new(
-                    &client,
-                    &bundle.manifest,
-                    "同步前自动快照",
-                    snapshot_now,
-                    apilogue_sync::VERSION_SNAPSHOT_MAX,
-                ) {
-                    Ok(Some(entry)) => snapshot_entries.push(entry),
-                    Ok(None) => {}
-                    Err(err) => snapshot_warnings
-                        .push(format!("同步前自动快照失败：{err}")),
+            if !cfg.e2e_enabled {
+                if let Some(bundle) = remote.as_ref() {
+                    match apilogue_sync::create_remote_snapshot_if_new(
+                        &client,
+                        &bundle.manifest,
+                        "同步前自动快照",
+                        snapshot_now,
+                        apilogue_sync::VERSION_SNAPSHOT_MAX,
+                    ) {
+                        Ok(Some(entry)) => snapshot_entries.push(entry),
+                        Ok(None) => {}
+                        Err(err) => snapshot_warnings
+                            .push(format!("同步前自动快照失败：{err}")),
+                    }
                 }
             }
             // DAV-14 / DAV-15: guard the manifest PUT with the fetched ETag and
@@ -18067,26 +18128,47 @@ impl ApilogueApp {
                     .unwrap_or(apilogue_sync::ManifestPrecondition::None),
                 None => apilogue_sync::ManifestPrecondition::IfNoneMatch,
             };
-            let report = apilogue_sync::upload_guarded(
-                &client,
-                &merged,
-                remote.as_ref().map(|b| &b.manifest),
-                precondition,
-            )?;
+            let report = if cfg.e2e_enabled {
+                let manifest = apilogue_sync::upload_encrypted_guarded(
+                    &client,
+                    &merged,
+                    &cfg.e2e_password,
+                    precondition,
+                )?;
+                let uploaded: Vec<String> = manifest.parts.keys().cloned().collect();
+                apilogue_sync::UploadReport {
+                    manifest,
+                    uploaded,
+                    reused: 0,
+                }
+            } else {
+                apilogue_sync::upload_guarded(
+                    &client,
+                    &merged,
+                    remote.as_ref().map(|b| &b.manifest),
+                    precondition,
+                )?
+            };
             // DAV-18: record the newly uploaded state as a named snapshot too,
             // so every remote revision remains selectable for rollback.
-            match apilogue_sync::create_remote_snapshot_if_new(
-                &client,
-                &report.manifest,
-                "自动快照",
-                snapshot_now.saturating_add(1),
-                apilogue_sync::VERSION_SNAPSHOT_MAX,
-            ) {
-                Ok(Some(entry)) => snapshot_entries.push(entry),
-                Ok(None) => {}
-                Err(err) => snapshot_warnings.push(format!("上传后自动快照失败：{err}")),
+            if !cfg.e2e_enabled {
+                match apilogue_sync::create_remote_snapshot_if_new(
+                    &client,
+                    &report.manifest,
+                    "自动快照",
+                    snapshot_now.saturating_add(1),
+                    apilogue_sync::VERSION_SNAPSHOT_MAX,
+                ) {
+                    Ok(Some(entry)) => snapshot_entries.push(entry),
+                    Ok(None) => {}
+                    Err(err) => snapshot_warnings.push(format!("上传后自动快照失败：{err}")),
+                }
             }
-            let snapshots = apilogue_sync::list_remote_snapshots(&client).ok();
+            let snapshots = if cfg.e2e_enabled {
+                None
+            } else {
+                apilogue_sync::list_remote_snapshots(&client).ok()
+            };
             Ok::<_, apilogue_sync::SyncError>((
                 report,
                 summary,
@@ -18272,7 +18354,11 @@ impl ApilogueApp {
         cx.notify();
         let task = cx.background_spawn(async move {
             let client = apilogue_sync::WebDavClient::new_with_proxy(&cfg, proxy_cfg)?;
-            apilogue_sync::download_bundle(&client)
+            if cfg.e2e_enabled {
+                apilogue_sync::download_encrypted_bundle(&client, &cfg.e2e_password)
+            } else {
+                apilogue_sync::download_bundle(&client)
+            }
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -18408,7 +18494,11 @@ impl ApilogueApp {
         cx.notify();
         let task = cx.background_spawn(async move {
             let client = apilogue_sync::WebDavClient::new_with_proxy(&cfg, proxy_cfg)?;
-            let remote = apilogue_sync::fetch_remote(&client)?;
+            let remote = if cfg.e2e_enabled {
+                apilogue_sync::fetch_remote_encrypted(&client, &cfg.e2e_password)?
+            } else {
+                apilogue_sync::fetch_remote(&client)?
+            };
             let integrity = remote
                 .as_ref()
                 .map(|b| b.integrity.clone())
@@ -18427,18 +18517,20 @@ impl ApilogueApp {
             // overwrite it (deduplicated by snapshot SHA-256).
             let mut snapshot_entries = Vec::new();
             let mut snapshot_warnings = Vec::new();
-            if let Some(bundle) = remote.as_ref() {
-                match apilogue_sync::create_remote_snapshot_if_new(
-                    &client,
-                    &bundle.manifest,
-                    "同步前自动快照",
-                    snapshot_now,
-                    apilogue_sync::VERSION_SNAPSHOT_MAX,
-                ) {
-                    Ok(Some(entry)) => snapshot_entries.push(entry),
-                    Ok(None) => {}
-                    Err(err) => snapshot_warnings
-                        .push(format!("同步前自动快照失败：{err}")),
+            if !cfg.e2e_enabled {
+                if let Some(bundle) = remote.as_ref() {
+                    match apilogue_sync::create_remote_snapshot_if_new(
+                        &client,
+                        &bundle.manifest,
+                        "同步前自动快照",
+                        snapshot_now,
+                        apilogue_sync::VERSION_SNAPSHOT_MAX,
+                    ) {
+                        Ok(Some(entry)) => snapshot_entries.push(entry),
+                        Ok(None) => {}
+                        Err(err) => snapshot_warnings
+                            .push(format!("同步前自动快照失败：{err}")),
+                    }
                 }
             }
             // DAV-06: when both sides already hold data and differ, the first
@@ -18450,7 +18542,11 @@ impl ApilogueApp {
                 .unwrap_or(true);
             if merge_wizard_required(confirmed, remote_present, same_content) {
                 let bundle = remote.expect("checked present");
-                let snapshots = apilogue_sync::list_remote_snapshots(&client).ok();
+                let snapshots = if cfg.e2e_enabled {
+                    None
+                } else {
+                    apilogue_sync::list_remote_snapshots(&client).ok()
+                };
                 return Ok((
                     SyncRunOutcome::NeedsMergeWizard(bundle),
                     integrity,
@@ -18460,25 +18556,38 @@ impl ApilogueApp {
                     snapshots,
                 ));
             }
-            let outcome = apilogue_sync::sync_auto_with_remote(
-                &client,
-                &merged,
-                local_mtime,
-                remote,
-                policy,
-            )?;
-            if let apilogue_sync::SyncOutcome::Uploaded(manifest) = &outcome {
-                match apilogue_sync::create_remote_snapshot_if_new(
+            let outcome = if cfg.e2e_enabled {
+                apilogue_sync::sync_auto_encrypted_with_remote(
                     &client,
-                    manifest,
-                    "自动快照",
-                    snapshot_now.saturating_add(1),
-                    apilogue_sync::VERSION_SNAPSHOT_MAX,
-                ) {
-                    Ok(Some(entry)) => snapshot_entries.push(entry),
-                    Ok(None) => {}
-                    Err(err) => snapshot_warnings
-                        .push(format!("同步后自动快照失败：{err}")),
+                    &merged,
+                    local_mtime,
+                    remote,
+                    policy,
+                    &cfg.e2e_password,
+                )?
+            } else {
+                apilogue_sync::sync_auto_with_remote(
+                    &client,
+                    &merged,
+                    local_mtime,
+                    remote,
+                    policy,
+                )?
+            };
+            if !cfg.e2e_enabled {
+                if let apilogue_sync::SyncOutcome::Uploaded(manifest) = &outcome {
+                    match apilogue_sync::create_remote_snapshot_if_new(
+                        &client,
+                        manifest,
+                        "自动快照",
+                        snapshot_now.saturating_add(1),
+                        apilogue_sync::VERSION_SNAPSHOT_MAX,
+                    ) {
+                        Ok(Some(entry)) => snapshot_entries.push(entry),
+                        Ok(None) => {}
+                        Err(err) => snapshot_warnings
+                            .push(format!("同步后自动快照失败：{err}")),
+                    }
                 }
             }
             let changed_parts: Vec<String> = match (&outcome, &previous_manifest) {
@@ -18504,7 +18613,11 @@ impl ApilogueApp {
                 }
                 _ => apilogue_sync::SyncChangeSummary::default(),
             };
-            let snapshots = apilogue_sync::list_remote_snapshots(&client).ok();
+            let snapshots = if cfg.e2e_enabled {
+                None
+            } else {
+                apilogue_sync::list_remote_snapshots(&client).ok()
+            };
             Ok((
                 SyncRunOutcome::Done(outcome, summary, remote_present),
                 integrity,
