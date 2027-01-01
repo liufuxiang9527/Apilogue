@@ -16,6 +16,7 @@ mod har;
 mod markdown;
 mod model;
 mod oauth;
+mod oauth1;
 mod openapi;
 mod paste;
 mod path;
@@ -60,6 +61,9 @@ pub use oauth::{
     parse_oauth_token_response, resolve_oauth_redirect_port, OAuthDeviceAuthorization,
     OAuthDeviceTokenPoll, OAuthPkce, OAuthTokenData, OAuthTokenRequest,
     OAUTH_DEFAULT_REDIRECT_PORT, OAUTH_DEVICE_CODE_GRANT_TYPE,
+};
+pub use oauth1::{
+    oauth1_nonce, oauth1_timestamp_now, sign_oauth1, OAuth1Config,
 };
 pub use openapi::parse_openapi_document;
 pub use paste::{
@@ -136,6 +140,8 @@ pub enum PrepareError {
     InvalidGraphQL { message: String },
     /// AWS Signature Version 4 signing failed (REQ-13).
     InvalidAwsSigV4 { message: String },
+    /// OAuth 1.0a signing failed (REQ-13).
+    InvalidOAuth1 { message: String },
 }
 
 impl fmt::Display for PrepareError {
@@ -164,6 +170,9 @@ impl fmt::Display for PrepareError {
             }
             PrepareError::InvalidAwsSigV4 { message } => {
                 write!(f, "AWS SigV4 签名错误：{message}")
+            }
+            PrepareError::InvalidOAuth1 { message } => {
+                write!(f, "OAuth 1.0a 签名错误：{message}")
             }
         }
     }
@@ -456,6 +465,25 @@ pub fn prepare(
             &timestamp,
         )
         .map_err(|message| PrepareError::InvalidAwsSigV4 { message })?;
+    }
+    if let Some(config) = &request.oauth1 {
+        if stream_body.is_some() {
+            return Err(PrepareError::InvalidOAuth1 {
+                message: "流式上传请求体暂不支持 OAuth 1.0a 签名".into(),
+            });
+        }
+        let timestamp = oauth1_timestamp_now();
+        let nonce = oauth1_nonce();
+        sign_oauth1(
+            request.method.as_str(),
+            parsed.as_str(),
+            &mut headers,
+            body.as_deref(),
+            config,
+            &timestamp,
+            &nonce,
+        )
+        .map_err(|message| PrepareError::InvalidOAuth1 { message })?;
     }
 
     Ok((

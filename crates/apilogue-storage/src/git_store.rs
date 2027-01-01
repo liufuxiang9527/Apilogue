@@ -66,6 +66,9 @@ fn scrub_auth(auth: &mut AuthData) {
         &mut auth.oauth_refresh_token,
         &mut auth.aws_secret_access_key,
         &mut auth.aws_session_token,
+        &mut auth.oauth1_consumer_secret,
+        &mut auth.oauth1_token,
+        &mut auth.oauth1_token_secret,
     ] {
         if !field.trim().is_empty() && !is_template_value(field) {
             field.clear();

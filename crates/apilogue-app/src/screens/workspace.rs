@@ -4634,6 +4634,7 @@ fn auth_kind_chip(
         AuthKind::Basic => "auth-basic",
         AuthKind::ApiKey => "auth-apikey",
         AuthKind::OAuth2 => "auth-oauth2",
+        AuthKind::OAuth1 => "auth-oauth1",
         AuthKind::AwsSigV4 => "auth-aws-sigv4",
         AuthKind::Inherit => "auth-inherit",
     };
@@ -4714,6 +4715,7 @@ fn auth_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::Basic, "Basic Auth"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::ApiKey, "API Key"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::OAuth2, "OAuth 2.0"))
+                .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::OAuth1, "OAuth 1.0a"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::AwsSigV4, "AWS SigV4")),
         );
 
@@ -4870,6 +4872,66 @@ fn auth_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                 .child(hint_text(
                     &t,
                     "支持 {{变量}}；Header 方式追加到请求头，Query 方式追加到 URL 查询参数；若 Headers 中已存在同名头则跳过并提示。",
+                ));
+        }
+        AuthKind::OAuth1 => {
+            form = form
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Consumer Key"))
+                                .child(form_input(&app.auth_oauth1_consumer_key_input, &t, true)),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Consumer Secret"))
+                                .child(form_input(
+                                    &app.auth_oauth1_consumer_secret_input,
+                                    &t,
+                                    true,
+                                )),
+                        ),
+                )
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Access Token"))
+                                .child(form_input(&app.auth_oauth1_token_input, &t, true)),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Token Secret"))
+                                .child(form_input(&app.auth_oauth1_token_secret_input, &t, true)),
+                        ),
+                )
+                .child(
+                    col()
+                        .w(px(240.))
+                        .gap(px(6.))
+                        .child(field_label(&t, "Realm（可选）"))
+                        .child(form_input(&app.auth_oauth1_realm_input, &t, true)),
+                )
+                .child(hint_text(
+                    &t,
+                    "支持 {{变量}}；OAuth 1.0a HMAC-SHA1 签名（RFC 5849），自动添加 Authorization: OAuth …（含 oauth_signature）；Query 参数与 application/x-www-form-urlencoded 请求体参数参与签名；若 Headers 中已包含 Authorization 则跳过并提示。",
                 ));
         }
         AuthKind::AwsSigV4 => {
@@ -10352,6 +10414,7 @@ fn collection_auth_pane(
             .child(kind_chip(AuthKind::Basic, "Basic Auth"))
             .child(kind_chip(AuthKind::ApiKey, "API Key"))
             .child(kind_chip(AuthKind::OAuth2, "OAuth 2.0"))
+            .child(kind_chip(AuthKind::OAuth1, "OAuth 1.0a"))
             .child(kind_chip(AuthKind::AwsSigV4, "AWS SigV4")),
     );
 
@@ -10443,6 +10506,82 @@ fn collection_auth_pane(
                 .child(hint_text(
                     &t,
                     "支持 {{变量}}；Header 方式追加到请求头，Query 方式追加到 URL 查询参数。",
+                ));
+        }
+        AuthKind::OAuth1 => {
+            form = form
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Consumer Key"))
+                                .child(form_input(
+                                    &app.collection_auth_oauth1_consumer_key_input,
+                                    &t,
+                                    true,
+                                )),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Consumer Secret"))
+                                .child(form_input(
+                                    &app.collection_auth_oauth1_consumer_secret_input,
+                                    &t,
+                                    true,
+                                )),
+                        ),
+                )
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Access Token"))
+                                .child(form_input(
+                                    &app.collection_auth_oauth1_token_input,
+                                    &t,
+                                    true,
+                                )),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Token Secret"))
+                                .child(form_input(
+                                    &app.collection_auth_oauth1_token_secret_input,
+                                    &t,
+                                    true,
+                                )),
+                        ),
+                )
+                .child(
+                    col()
+                        .w(px(240.))
+                        .gap(px(6.))
+                        .child(field_label(&t, "Realm（可选）"))
+                        .child(form_input(
+                            &app.collection_auth_oauth1_realm_input,
+                            &t,
+                            true,
+                        )),
+                )
+                .child(hint_text(
+                    &t,
+                    "支持 {{变量}}；OAuth 1.0a HMAC-SHA1 签名（RFC 5849），签名覆盖请求方法 / URL Query / application/x-www-form-urlencoded 请求体参数，自动添加 Authorization: OAuth … 头。",
                 ));
         }
         AuthKind::AwsSigV4 => {

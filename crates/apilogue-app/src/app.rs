@@ -490,6 +490,8 @@ pub enum AuthKind {
     ApiKey,
     /// OAuth 2.0 client-credentials / refresh-token token cache (SEC-06).
     OAuth2,
+    /// OAuth 1.0a HMAC-SHA1 request signing (REQ-13).
+    OAuth1,
     /// AWS Signature Version 4 request signing (REQ-13).
     AwsSigV4,
     /// Use the owning collection's auth (COL-06).
@@ -504,6 +506,7 @@ impl AuthKind {
             AuthKind::Basic => "basic",
             AuthKind::ApiKey => "api_key",
             AuthKind::OAuth2 => "oauth2",
+            AuthKind::OAuth1 => "oauth1",
             AuthKind::AwsSigV4 => "aws_sigv4",
             AuthKind::Inherit => "inherit",
         }
@@ -515,6 +518,7 @@ impl AuthKind {
             "basic" => AuthKind::Basic,
             "api_key" => AuthKind::ApiKey,
             "oauth2" | "oauth_2" | "oauth" => AuthKind::OAuth2,
+            "oauth1" | "oauth_1" | "oauth-1" => AuthKind::OAuth1,
             "aws_sigv4" | "aws-sigv4" | "sigv4" | "awsv4" => AuthKind::AwsSigV4,
             "inherit" => AuthKind::Inherit,
             _ => AuthKind::None,
@@ -528,6 +532,7 @@ impl AuthKind {
             AuthKind::Basic => Some("Basic"),
             AuthKind::ApiKey => Some("API Key"),
             AuthKind::OAuth2 => Some("OAuth2"),
+            AuthKind::OAuth1 => Some("OAuth 1.0a"),
             AuthKind::AwsSigV4 => Some("AWS SigV4"),
             AuthKind::Inherit => Some("继承"),
         }
@@ -638,6 +643,16 @@ fn sync_diff_auth_summary(auth: &AuthData) -> String {
             sync_diff_clip(&auth.aws_access_key_id),
             sync_diff_auth_value(&auth.aws_secret_access_key),
             sync_diff_auth_value(&auth.aws_session_token),
+        );
+    }
+    if AuthKind::from_id(&auth.kind) == AuthKind::OAuth1 {
+        return format!(
+            "oauth1 · consumer_key={} · consumer_secret={} · token={} · token_secret={} · realm={}",
+            sync_diff_clip(&auth.oauth1_consumer_key),
+            sync_diff_auth_value(&auth.oauth1_consumer_secret),
+            sync_diff_auth_value(&auth.oauth1_token),
+            sync_diff_auth_value(&auth.oauth1_token_secret),
+            sync_diff_clip(&auth.oauth1_realm),
         );
     }
     format!(
@@ -3277,6 +3292,12 @@ pub struct ApilogueApp {
     pub collection_auth_aws_session_token_input: Entity<InputState>,
     pub collection_auth_aws_region_input: Entity<InputState>,
     pub collection_auth_aws_service_input: Entity<InputState>,
+    /// REQ-13 collection / folder-level OAuth 1.0a fields.
+    pub collection_auth_oauth1_consumer_key_input: Entity<InputState>,
+    pub collection_auth_oauth1_consumer_secret_input: Entity<InputState>,
+    pub collection_auth_oauth1_token_input: Entity<InputState>,
+    pub collection_auth_oauth1_token_secret_input: Entity<InputState>,
+    pub collection_auth_oauth1_realm_input: Entity<InputState>,
     /// Editable collection variable rows inside the config modal (COL-06).
     pub collection_var_rows: Vec<EnvVarRow>,
     /// MOCK-04 / MOCK-05: collection documentation preview modal + feedback.
@@ -3623,6 +3644,12 @@ pub struct ApilogueApp {
     pub auth_aws_session_token_input: Entity<InputState>,
     pub auth_aws_region_input: Entity<InputState>,
     pub auth_aws_service_input: Entity<InputState>,
+    /// REQ-13 OAuth 1.0a auth fields.
+    pub auth_oauth1_consumer_key_input: Entity<InputState>,
+    pub auth_oauth1_consumer_secret_input: Entity<InputState>,
+    pub auth_oauth1_token_input: Entity<InputState>,
+    pub auth_oauth1_token_secret_input: Entity<InputState>,
+    pub auth_oauth1_realm_input: Entity<InputState>,
     /// REQ-29 OAuth interactive flow modal state (session only).
     pub show_oauth_flow: bool,
     pub oauth_flow_kind: OAuthFlowKind,
@@ -4307,6 +4334,21 @@ impl ApilogueApp {
         let collection_auth_aws_service_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Service，例如 execute-api / s3 / ec2")
         });
+        let collection_auth_oauth1_consumer_key_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("OAuth 1.0a Consumer Key")
+        });
+        let collection_auth_oauth1_consumer_secret_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("OAuth 1.0a Consumer Secret")
+        });
+        let collection_auth_oauth1_token_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("OAuth 1.0a Access Token")
+        });
+        let collection_auth_oauth1_token_secret_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("OAuth 1.0a Token Secret")
+        });
+        let collection_auth_oauth1_realm_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Realm（可选）")
+        });
         let mut collection_field_subs = Vec::new();
         collection_field_subs.push(cx.subscribe_in(
             &collection_description_input,
@@ -4335,6 +4377,11 @@ impl ApilogueApp {
             &collection_auth_aws_session_token_input,
             &collection_auth_aws_region_input,
             &collection_auth_aws_service_input,
+            &collection_auth_oauth1_consumer_key_input,
+            &collection_auth_oauth1_consumer_secret_input,
+            &collection_auth_oauth1_token_input,
+            &collection_auth_oauth1_token_secret_input,
+            &collection_auth_oauth1_realm_input,
         ] {
             collection_field_subs.push(cx.subscribe_in(
                 input,
@@ -4899,6 +4946,31 @@ impl ApilogueApp {
             InputState::new(window, cx)
                 .default_value(saved_auth.aws_service.clone())
                 .placeholder("Service，例如 execute-api / s3 / ec2")
+        });
+        let auth_oauth1_consumer_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_auth.oauth1_consumer_key.clone())
+                .placeholder("OAuth 1.0a Consumer Key")
+        });
+        let auth_oauth1_consumer_secret_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_auth.oauth1_consumer_secret.clone())
+                .placeholder("OAuth 1.0a Consumer Secret")
+        });
+        let auth_oauth1_token_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_auth.oauth1_token.clone())
+                .placeholder("OAuth 1.0a Access Token")
+        });
+        let auth_oauth1_token_secret_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_auth.oauth1_token_secret.clone())
+                .placeholder("OAuth 1.0a Token Secret")
+        });
+        let auth_oauth1_realm_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_auth.oauth1_realm.clone())
+                .placeholder("Realm（可选）")
         });
         let oauth_flow_code_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -5716,6 +5788,11 @@ impl ApilogueApp {
             collection_auth_aws_session_token_input,
             collection_auth_aws_region_input,
             collection_auth_aws_service_input,
+            collection_auth_oauth1_consumer_key_input,
+            collection_auth_oauth1_consumer_secret_input,
+            collection_auth_oauth1_token_input,
+            collection_auth_oauth1_token_secret_input,
+            collection_auth_oauth1_realm_input,
             collection_oauth_access_token: String::new(),
             collection_oauth_refresh_token: String::new(),
             collection_oauth_expires_at_ms: 0,
@@ -5947,6 +6024,11 @@ impl ApilogueApp {
             auth_aws_session_token_input,
             auth_aws_region_input,
             auth_aws_service_input,
+            auth_oauth1_consumer_key_input,
+            auth_oauth1_consumer_secret_input,
+            auth_oauth1_token_input,
+            auth_oauth1_token_secret_input,
+            auth_oauth1_realm_input,
             oauth_flow_code_input,
             oauth_access_token: saved_auth.oauth_access_token.clone(),
             oauth_refresh_token: saved_auth.oauth_refresh_token.clone(),
@@ -7404,6 +7486,15 @@ impl ApilogueApp {
             aws_session_token: self.auth_aws_session_token_input.read(cx).value().to_string(),
             aws_region: self.auth_aws_region_input.read(cx).value().to_string(),
             aws_service: self.auth_aws_service_input.read(cx).value().to_string(),
+            oauth1_consumer_key: self.auth_oauth1_consumer_key_input.read(cx).value().to_string(),
+            oauth1_consumer_secret: self
+                .auth_oauth1_consumer_secret_input
+                .read(cx)
+                .value()
+                .to_string(),
+            oauth1_token: self.auth_oauth1_token_input.read(cx).value().to_string(),
+            oauth1_token_secret: self.auth_oauth1_token_secret_input.read(cx).value().to_string(),
+            oauth1_realm: self.auth_oauth1_realm_input.read(cx).value().to_string(),
         }
     }
 
@@ -7469,6 +7560,21 @@ impl ApilogueApp {
         });
         self.auth_aws_service_input.update(cx, |s, cx| {
             s.set_value(auth.aws_service.clone(), window, cx)
+        });
+        self.auth_oauth1_consumer_key_input.update(cx, |s, cx| {
+            s.set_value(auth.oauth1_consumer_key.clone(), window, cx)
+        });
+        self.auth_oauth1_consumer_secret_input.update(cx, |s, cx| {
+            s.set_value(auth.oauth1_consumer_secret.clone(), window, cx)
+        });
+        self.auth_oauth1_token_input.update(cx, |s, cx| {
+            s.set_value(auth.oauth1_token.clone(), window, cx)
+        });
+        self.auth_oauth1_token_secret_input.update(cx, |s, cx| {
+            s.set_value(auth.oauth1_token_secret.clone(), window, cx)
+        });
+        self.auth_oauth1_realm_input.update(cx, |s, cx| {
+            s.set_value(auth.oauth1_realm.clone(), window, cx)
         });
         self.oauth_access_token = auth.oauth_access_token.clone();
         self.oauth_refresh_token = auth.oauth_refresh_token.clone();
@@ -8739,6 +8845,23 @@ impl ApilogueApp {
         self.collection_auth_aws_service_input.update(cx, |s, cx| {
             s.set_value(auth.aws_service.clone(), window, cx)
         });
+        self.collection_auth_oauth1_consumer_key_input.update(cx, |s, cx| {
+            s.set_value(auth.oauth1_consumer_key.clone(), window, cx)
+        });
+        self.collection_auth_oauth1_consumer_secret_input
+            .update(cx, |s, cx| {
+                s.set_value(auth.oauth1_consumer_secret.clone(), window, cx)
+            });
+        self.collection_auth_oauth1_token_input.update(cx, |s, cx| {
+            s.set_value(auth.oauth1_token.clone(), window, cx)
+        });
+        self.collection_auth_oauth1_token_secret_input
+            .update(cx, |s, cx| {
+                s.set_value(auth.oauth1_token_secret.clone(), window, cx)
+            });
+        self.collection_auth_oauth1_realm_input.update(cx, |s, cx| {
+            s.set_value(auth.oauth1_realm.clone(), window, cx)
+        });
         self.collection_oauth_access_token = auth.oauth_access_token.clone();
         self.collection_oauth_refresh_token = auth.oauth_refresh_token.clone();
         self.collection_oauth_expires_at_ms = auth.oauth_expires_at_ms;
@@ -8825,6 +8948,31 @@ impl ApilogueApp {
                 .to_string(),
             aws_service: self
                 .collection_auth_aws_service_input
+                .read(cx)
+                .value()
+                .to_string(),
+            oauth1_consumer_key: self
+                .collection_auth_oauth1_consumer_key_input
+                .read(cx)
+                .value()
+                .to_string(),
+            oauth1_consumer_secret: self
+                .collection_auth_oauth1_consumer_secret_input
+                .read(cx)
+                .value()
+                .to_string(),
+            oauth1_token: self
+                .collection_auth_oauth1_token_input
+                .read(cx)
+                .value()
+                .to_string(),
+            oauth1_token_secret: self
+                .collection_auth_oauth1_token_secret_input
+                .read(cx)
+                .value()
+                .to_string(),
+            oauth1_realm: self
+                .collection_auth_oauth1_realm_input
                 .read(cx)
                 .value()
                 .to_string(),
@@ -10506,9 +10654,10 @@ impl ApilogueApp {
                     }
                 }
             }
-            // AWS SigV4 is applied at send / preview time by `prepare` (needs
-            // the final method / URL / body timestamp); cURL preview omits it.
-            AuthKind::AwsSigV4 => {}
+            // AWS SigV4 / OAuth 1.0a are applied at send / preview time by
+            // `prepare` (they need the final method / URL / body / timestamp);
+            // cURL preview omits their dynamic Authorization headers.
+            AuthKind::AwsSigV4 | AuthKind::OAuth1 => {}
         }
         let timeout_ms = self.timeout_setting(cx).0;
         apilogue_core::CurlRequest {
@@ -18290,6 +18439,7 @@ impl ApilogueApp {
             &mut warnings,
         );
         apply_aws_sigv4_config(&mut spec, &effective_auth, &vars, &mut warnings);
+        apply_oauth1_config(&mut spec, &effective_auth, &vars, &mut warnings);
         let mut prepared = match apilogue_core::prepare(&spec, &vars) {
             Ok((prepared, prepare_warnings)) => {
                 warnings.extend(prepare_warnings);
@@ -18475,6 +18625,7 @@ impl ApilogueApp {
             &mut warnings,
         );
         apply_aws_sigv4_config(&mut spec, &effective_auth, &vars, &mut warnings);
+        apply_oauth1_config(&mut spec, &effective_auth, &vars, &mut warnings);
         let mut prepared = match apilogue_core::prepare(&spec, &vars) {
             Ok((prepared, prepare_warnings)) => {
                 warnings.extend(prepare_warnings);
@@ -22250,6 +22401,7 @@ impl ApilogueApp {
             &mut pre_warnings,
         );
         apply_aws_sigv4_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
+        apply_oauth1_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
 
         match apilogue_core::prepare(&spec, &vars) {
             Ok((mut prepared, mut warnings)) => {
@@ -22660,6 +22812,7 @@ impl ApilogueApp {
             &mut pre_warnings,
         );
         apply_aws_sigv4_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
+        apply_oauth1_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
 
         match apilogue_core::prepare(&spec, &vars) {
             Ok((mut prepared, mut warnings)) => {
@@ -29247,6 +29400,13 @@ fn auth_reference_texts(auth: &AuthData) -> Vec<&str> {
             auth.aws_region.as_str(),
             auth.aws_service.as_str(),
         ],
+        AuthKind::OAuth1 => vec![
+            auth.oauth1_consumer_key.as_str(),
+            auth.oauth1_consumer_secret.as_str(),
+            auth.oauth1_token.as_str(),
+            auth.oauth1_token_secret.as_str(),
+            auth.oauth1_realm.as_str(),
+        ],
         AuthKind::None | AuthKind::Inherit => Vec::new(),
     }
 }
@@ -29440,6 +29600,7 @@ pub fn describe_auth(auth: &AuthData) -> String {
                 (true, true) => "AWS SigV4".to_string(),
             }
         }
+        AuthKind::OAuth1 => "OAuth 1.0a（HMAC-SHA1）".to_string(),
         AuthKind::None | AuthKind::Inherit => "无授权".to_string(),
     }
 }
@@ -29839,6 +30000,7 @@ fn build_snippet_request(
         warnings,
     );
     apply_aws_sigv4_config(&mut spec, auth, vars, warnings);
+    apply_oauth1_config(&mut spec, auth, vars, warnings);
     let headers: Vec<(String, String)> = spec
         .headers
         .iter()
@@ -30165,6 +30327,7 @@ fn execute_runner_request(
         &mut warnings,
     );
     apply_aws_sigv4_config(&mut spec, auth, &vars, &mut warnings);
+    apply_oauth1_config(&mut spec, auth, &vars, &mut warnings);
     let prepared = match apilogue_core::prepare(&spec, &vars) {
         Ok((mut prepared, _)) => {
             prepared.ca_cert_path = ca_cert_path;
@@ -36471,6 +36634,106 @@ mod tests {
     }
 
     #[test]
+    fn oauth1_auth_resolves_credentials_and_signs_in_prepare() {
+        use super::{apply_auth, apply_oauth1_config, AuthKind, AuthLocation};
+        use apilogue_core::{Body, KeyValue, Method, RequestSpec};
+        use apilogue_storage::AuthData;
+        use std::collections::BTreeMap;
+
+        let vars = BTreeMap::from([
+            ("ck".to_string(), "consumer-key".to_string()),
+            ("cs".to_string(), "consumer-secret".to_string()),
+            ("tok".to_string(), "access-token".to_string()),
+            ("ts".to_string(), "token-secret".to_string()),
+        ]);
+        assert_eq!(AuthKind::from_id("oauth1"), AuthKind::OAuth1);
+        assert_eq!(AuthKind::from_id("oauth_1"), AuthKind::OAuth1);
+        assert_eq!(AuthKind::OAuth1.id(), "oauth1");
+        assert_eq!(AuthKind::OAuth1.badge(), Some("OAuth 1.0a"));
+
+        let auth = AuthData {
+            kind: "oauth1".into(),
+            oauth1_consumer_key: "{{ck}}".into(),
+            oauth1_consumer_secret: "{{cs}}".into(),
+            oauth1_token: "{{tok}}".into(),
+            oauth1_token_secret: "{{ts}}".into(),
+            oauth1_realm: "Example".into(),
+            ..AuthData::default()
+        };
+        let mut spec = RequestSpec::new(
+            Method::Post,
+            "https://api.example.com/update.json?include_entities=true",
+        );
+        spec.headers = vec![KeyValue::new(
+            "Content-Type",
+            "application/x-www-form-urlencoded",
+        )];
+        spec.body = Some(Body::Raw {
+            content_type: "application/x-www-form-urlencoded".into(),
+            content: "status=Hello%20Ladies%20%2B%20Gentlemen".into(),
+        });
+        let mut warnings = Vec::new();
+        apply_auth(
+            &mut spec,
+            AuthKind::OAuth1,
+            AuthLocation::Header,
+            "",
+            "",
+            "",
+            "",
+            "",
+            &vars,
+            &mut warnings,
+        );
+        apply_oauth1_config(&mut spec, &auth, &vars, &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let config = spec.oauth1.as_ref().expect("oauth1 config");
+        assert_eq!(config.consumer_key, "consumer-key");
+        assert_eq!(config.consumer_secret, "consumer-secret");
+        assert_eq!(config.token, "access-token");
+        assert_eq!(config.token_secret, "token-secret");
+        assert_eq!(config.realm, "Example");
+
+        let (prepared, prepare_warnings) =
+            apilogue_core::prepare(&spec, &vars).expect("prepare");
+        assert!(prepare_warnings.is_empty(), "{prepare_warnings:?}");
+        let auth_header = prepared
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map(|(_, value)| value.as_str())
+            .expect("Authorization header");
+        assert!(auth_header.starts_with("OAuth realm=\"Example\", "), "{auth_header}");
+        assert!(auth_header.contains("oauth_consumer_key=\"consumer-key\""));
+        assert!(auth_header.contains("oauth_token=\"access-token\""));
+        assert!(auth_header.contains("oauth_signature_method=\"HMAC-SHA1\""));
+        assert!(auth_header.contains("oauth_version=\"1.0\""));
+        assert!(auth_header.contains("oauth_signature=\""));
+
+        // Manual Authorization headers take precedence over signing.
+        let mut manual = RequestSpec::new(Method::Get, "https://example.com/");
+        manual
+            .headers
+            .push(KeyValue::new("Authorization", "Token manual"));
+        let mut manual_warnings = Vec::new();
+        apply_oauth1_config(&mut manual, &auth, &vars, &mut manual_warnings);
+        assert!(manual.oauth1.is_none());
+        assert!(manual_warnings.iter().any(|w| w.contains("OAuth 1.0a")));
+
+        // Missing template variables skip signing with a warning.
+        let mut missing_spec = RequestSpec::new(Method::Get, "https://example.com/");
+        let mut missing_warnings = Vec::new();
+        apply_oauth1_config(
+            &mut missing_spec,
+            &auth,
+            &BTreeMap::new(),
+            &mut missing_warnings,
+        );
+        assert!(missing_spec.oauth1.is_none());
+        assert!(missing_warnings.iter().any(|w| w.contains("OAuth 1.0a")));
+    }
+
+    #[test]
     fn network_tls_settings_copy_onto_prepared_request() {
         use super::apply_network_tls;
         use apilogue_storage::NetworkSettingsData;
@@ -39250,6 +39513,72 @@ fn apply_aws_sigv4_config(
     });
 }
 
+/// REQ-13: attach OAuth 1.0a signing credentials for `prepare` when the resolved
+/// auth kind is `oauth1`. Manual Authorization headers take precedence.
+fn apply_oauth1_config(
+    spec: &mut RequestSpec,
+    auth: &AuthData,
+    vars: &BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
+) {
+    if AuthKind::from_id(&auth.kind) != AuthKind::OAuth1 {
+        return;
+    }
+    if has_header(&spec.headers, "authorization") {
+        warnings.push("Headers 中已存在 Authorization，本次未应用 OAuth 1.0a 授权配置".into());
+        return;
+    }
+    let (consumer_key, ck_ok) = resolve_field(
+        &auth.oauth1_consumer_key,
+        "OAuth 1.0a Consumer Key",
+        vars,
+        warnings,
+    );
+    let (consumer_secret, cs_ok) = resolve_field(
+        &auth.oauth1_consumer_secret,
+        "OAuth 1.0a Consumer Secret",
+        vars,
+        warnings,
+    );
+    let (token, token_ok) = resolve_field(
+        &auth.oauth1_token,
+        "OAuth 1.0a Access Token",
+        vars,
+        warnings,
+    );
+    let (token_secret, ts_ok) = resolve_field(
+        &auth.oauth1_token_secret,
+        "OAuth 1.0a Token Secret",
+        vars,
+        warnings,
+    );
+    let (realm, realm_ok) = resolve_field(
+        &auth.oauth1_realm,
+        "OAuth 1.0a Realm",
+        vars,
+        warnings,
+    );
+    if !ck_ok || !cs_ok || !token_ok || !ts_ok || !realm_ok {
+        warnings.push("OAuth 1.0a 凭据存在未定义变量，未应用签名".into());
+        return;
+    }
+    if consumer_key.trim().is_empty() {
+        warnings.push("OAuth 1.0a Consumer Key 为空，未应用签名".into());
+        return;
+    }
+    if consumer_secret.trim().is_empty() {
+        warnings.push("OAuth 1.0a Consumer Secret 为空，未应用签名".into());
+        return;
+    }
+    spec.oauth1 = Some(apilogue_core::OAuth1Config {
+        consumer_key: consumer_key.trim().to_string(),
+        consumer_secret: consumer_secret.trim().to_string(),
+        token: token.trim().to_string(),
+        token_secret: token_secret.trim().to_string(),
+        realm: realm.trim().to_string(),
+    });
+}
+
 /// Apply the Authorization tab configuration onto the request spec.
 /// Existing manual `Authorization` headers take precedence (with a warning).
 #[allow(clippy::too_many_arguments)]
@@ -39266,7 +39595,7 @@ fn apply_auth(
     warnings: &mut Vec<String>,
 ) {
     match kind {
-        AuthKind::None | AuthKind::Inherit | AuthKind::AwsSigV4 => {}
+        AuthKind::None | AuthKind::Inherit | AuthKind::AwsSigV4 | AuthKind::OAuth1 => {}
         AuthKind::Bearer => {
             let (token, complete) = resolve_field(token, "Bearer Token", vars, warnings);
             if !complete {

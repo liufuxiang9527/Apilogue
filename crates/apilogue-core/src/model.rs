@@ -179,6 +179,8 @@ pub struct RequestSpec {
     pub stream_files: bool,
     /// REQ-13: optional AWS Signature Version 4 credentials applied by `prepare`.
     pub aws_sigv4: Option<crate::sigv4::AwsSigV4Config>,
+    /// REQ-13: optional OAuth 1.0a HMAC-SHA1 credentials applied by `prepare`.
+    pub oauth1: Option<crate::oauth1::OAuth1Config>,
 }
 
 impl RequestSpec {
@@ -198,6 +200,7 @@ impl RequestSpec {
             allow_dangerous_protocols: false,
             stream_files: false,
             aws_sigv4: None,
+            oauth1: None,
         }
     }
 

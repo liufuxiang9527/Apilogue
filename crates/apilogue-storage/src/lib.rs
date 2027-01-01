@@ -801,6 +801,16 @@ pub struct AuthData {
     pub aws_region: String,
     /// REQ-13 AWS service signing name (e.g. `s3`, `execute-api`, `ec2`).
     pub aws_service: String,
+    /// REQ-13 OAuth 1.0a consumer key.
+    pub oauth1_consumer_key: String,
+    /// REQ-13 OAuth 1.0a consumer secret (encrypted at rest).
+    pub oauth1_consumer_secret: String,
+    /// REQ-13 OAuth 1.0a access token (encrypted at rest).
+    pub oauth1_token: String,
+    /// REQ-13 OAuth 1.0a token secret (encrypted at rest).
+    pub oauth1_token_secret: String,
+    /// REQ-13 OAuth 1.0a optional realm header parameter.
+    pub oauth1_realm: String,
 }
 
 impl Default for AuthData {
@@ -828,6 +838,11 @@ impl Default for AuthData {
             aws_session_token: String::new(),
             aws_region: "us-east-1".into(),
             aws_service: "execute-api".into(),
+            oauth1_consumer_key: String::new(),
+            oauth1_consumer_secret: String::new(),
+            oauth1_token: String::new(),
+            oauth1_token_secret: String::new(),
+            oauth1_realm: String::new(),
         }
     }
 }
@@ -3145,6 +3160,11 @@ mod tests {
             aws_session_token: "aws-session-token-value".into(),
             aws_region: "us-west-2".into(),
             aws_service: "s3".into(),
+            oauth1_consumer_key: "oauth1-consumer-key".into(),
+            oauth1_consumer_secret: "oauth1-consumer-secret".into(),
+            oauth1_token: "oauth1-access-token".into(),
+            oauth1_token_secret: "oauth1-token-secret".into(),
+            oauth1_realm: "Example".into(),
             ..AuthData::default()
         };
         state.webdav.password = "webdav-plain-password".into();
@@ -3219,6 +3239,9 @@ mod tests {
             "oauth-refresh-token-secret",
             "aws-secret-key-value",
             "aws-session-token-value",
+            "oauth1-consumer-secret",
+            "oauth1-access-token",
+            "oauth1-token-secret",
         ] {
             assert!(!raw.contains(secret), "plaintext secret leaked: {secret}");
         }
