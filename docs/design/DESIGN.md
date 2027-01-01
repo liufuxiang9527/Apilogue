@@ -197,6 +197,8 @@
 
 - **集合版本历史（COL-13）**：集合配置弹窗顶部标签新增「版本 N」（`coll-tab-versions`，History 图标，仅集合配置显示，N 为当前集合快照数）；内容区左侧 232px 可滚动版本列表（`collection-versions-scroll`，行 `collection-version-row-{id}`：标签如「初始快照 / 自动快照 / 手动快照 / 恢复自 …」、当前内容绿色「当前」标签、UTC 时间与「N 请求 · M 文件夹」，选中态 `accent_soft` + `accent_line`），右侧字段级差异面板（标题「版本 · 时间」+「与当前集合内容完全一致 / 共 N 处字段级差异（敏感值已掩码）」、右上 `collection-version-restore`「恢复此版本」Secondary 按钮或绿色「当前内容」标签、`collection-version-diff-scroll` 差异列表：类型标签「当前新增 / 版本独有 / 字段不同」+ `[分类] 路径` + 「当前：… / 该版本：…」双列对比，最多 80 处）；上方标题行右侧 `collection-version-snapshot`「快照当前版本」按钮与成功 / 失败反馈条，底部 footer 仅保留「关闭」。说明条声明快照仅本机 `state.json` 保存（凭据加密、不随同步 / 导出）、自动记录保存修改、每集合保留最近 20 个、恢复前自动备份、差异敏感值掩码。
 
+- **另存为请求（REQ-22）**：请求右键菜单在「复制请求」后新增「另存为…」（Save 图标）。620px 模态 `save_as_request_modal`：头部 Save 图标盒 +「另存为请求」+ 来源 `集合 / 请求` 副标题 + `save-as-close-x`；内容区「请求名称」输入框（默认 `原名 副本`，自动去重）、「目标集合」标题行右侧当前目标名、`save-as-collections-scroll`（最大高 112px）内 `save-as-collection-{id}` 集合 chips（选中 `accent_soft` + `accent_line` + Check，未选 `input` + `line`）、Info 提示同集合保留原文件夹 / 跨集合落根级并复制完整请求配置、红色错误反馈条；底部取消 + `save-as-submit` 主按钮「另存为请求」。Esc / 取消 / `×` 关闭。
+
 ### 02 环境与变量（亮色）
 
 - 侧栏切到「环境」：3 个环境（开发/预发布/生产）+ 全局变量入口；当前环境高亮。

@@ -9985,6 +9985,229 @@ pub fn curl_import_modal(
         .into_any_element()
 }
 
+/// REQ-22: save the current request as a new named request in a chosen
+/// collection.
+pub fn save_as_request_modal(
+    app: &ApilogueApp,
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let source_label = app.save_as_source_label();
+    let header = row()
+        .justify_between()
+        .px(px(16.))
+        .pt(px(14.))
+        .pb(px(10.))
+        .child(
+            row()
+                .gap(px(10.))
+                .child(icon_box(Ic::Save, t.accent_text, 16., 32., 9., t.accent_soft))
+                .child(
+                    col()
+                        .gap(px(2.))
+                        .child(bold("另存为请求", 14., t.text))
+                        .child(normal(
+                            format!("将「{source_label}」另存为新请求，原请求保持不变"),
+                            11.,
+                            t.text_muted,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .id("save-as-close-x")
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.close_save_as_request(cx)))
+                .child(icon_btn(Ic::Close, t.text_muted, 12., 24., t.panel_2)),
+        );
+
+    let name_input = row()
+        .h(px(34.))
+        .px(px(9.))
+        .rounded(px(8.))
+        .bg(t.input)
+        .border_1()
+        .border_color(t.line)
+        .child(
+            div().flex_1().min_w(px(0.)).child(
+                Input::new(&app.save_as_name_input)
+                    .appearance(false)
+                    .bordered(false)
+                    .focus_bordered(false)
+                    .h(px(24.))
+                    .w_full()
+                    .text_size(px(12.))
+                    .text_color(t.text),
+            ),
+        );
+
+    let target = app
+        .collections
+        .iter()
+        .find(|collection| collection.id == app.save_as_collection_id)
+        .map(|collection| collection.name.clone())
+        .unwrap_or_else(|| "请选择目标集合".to_string());
+    let preserve_folder = app
+        .save_as_source_request_id
+        .as_deref()
+        .and_then(|id| {
+            app.collections.iter().find_map(|collection| {
+                collection
+                    .requests
+                    .iter()
+                    .find(|request| request.id == id)
+                    .map(|_| collection.id.as_str())
+            })
+        })
+        .is_some_and(|source_cid| source_cid == app.save_as_collection_id);
+    let folder_note = if preserve_folder {
+        "目标与来源集合相同，将保留原文件夹位置"
+    } else {
+        "目标为其他集合，新请求将保存在目标集合根级"
+    };
+
+    let mut chips = row().flex_wrap().gap(px(6.));
+    for collection in &app.collections {
+        let cid = collection.id.clone();
+        let active = collection.id == app.save_as_collection_id;
+        let base = row()
+            .id(SharedString::from(format!(
+                "save-as-collection-{}",
+                collection.id
+            )))
+            .h(px(28.))
+            .px(px(9.))
+            .gap(px(5.))
+            .rounded(px(7.))
+            .border_1()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.set_save_as_collection(&cid, cx)
+            }));
+        let chip = if active {
+            base.bg(t.accent_soft)
+                .border_color(t.accent_line)
+                .child(icon(Ic::Check, t.accent_text, 11.))
+                .child(semibold(collection.name.clone(), 11., t.text))
+        } else {
+            base.bg(t.input)
+                .border_color(t.line)
+                .hover(move |s| s.bg(t.panel_2))
+                .child(normal(collection.name.clone(), 11., t.text_muted))
+        };
+        chips = chips.child(chip);
+    }
+
+    let feedback: Option<AnyElement> = app.save_as_feedback.as_ref().map(|message| {
+        row()
+            .w_full()
+            .px(px(9.))
+            .py(px(6.))
+            .gap(px(6.))
+            .items_center()
+            .rounded(px(7.))
+            .bg(t.danger_soft)
+            .child(icon(Ic::Alert, t.danger_text, 11.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(normal(message.clone(), 10.5, t.danger_text)),
+            )
+            .into_any_element()
+    });
+
+    let footer = row()
+        .justify_end()
+        .gap(px(8.))
+        .px(px(16.))
+        .pt(px(14.))
+        .pb(px(14.))
+        .child(
+            button(&t, BtnKind::Secondary, None, "取消", 32., false)
+                .id("save-as-cancel")
+                .on_click(cx.listener(|this, _, _, cx| this.close_save_as_request(cx))),
+        )
+        .child(
+            button(&t, BtnKind::Primary, Some(Ic::Save), "另存为请求", 32., false)
+                .id("save-as-submit")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.submit_save_as_request(window, cx)
+                })),
+        );
+
+    let mut body = col()
+        .px(px(16.))
+        .gap(px(10.))
+        .child(
+            col()
+                .gap(px(5.))
+                .child(normal("请求名称", 11., t.text_muted))
+                .child(name_input),
+        )
+        .child(
+            col()
+                .gap(px(6.))
+                .child(
+                    row()
+                        .justify_between()
+                        .items_center()
+                        .child(normal("目标集合", 11., t.text_muted))
+                        .child(normal(format!("当前：{target}"), 10.5, t.text_faint)),
+                )
+                .child(
+                    div()
+                        .id("save-as-collections-scroll")
+                        .max_h(px(112.))
+                        .overflow_y_scroll()
+                        .child(chips),
+                ),
+        )
+        .child(
+            row()
+                .items_start()
+                .gap(px(6.))
+                .child(icon(Ic::Info, t.text_faint, 11.))
+                .child(
+                    div().flex_1().min_w(px(0.)).child(paragraph(
+                        format!(
+                            "{folder_note}；请求 URL、Headers、Body、授权、脚本与描述等完整配置会一并复制，并生成新的请求 id。"
+                        ),
+                        10.5,
+                        t.text_faint,
+                    )),
+                ),
+        );
+    if let Some(feedback) = feedback {
+        body = body.child(feedback);
+    }
+
+    div()
+        .id("save-as-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x040912a6))
+        .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, _| {}))
+        .on_mouse_down(MouseButton::Right, cx.listener(|_, _, _, _| {}))
+        .child(
+            col()
+                .w(px(620.))
+                .rounded(px(14.))
+                .bg(t.panel)
+                .border_1()
+                .border_color(t.line)
+                .overflow_hidden()
+                .child(header)
+                .child(body)
+                .child(footer),
+        )
+        .into_any_element()
+}
+
 /// Modal for collection configuration (COL-06: scripts / variables / auth /
 /// description) and folder-level scripts (SCR-02).
 pub fn collection_scripts_modal(

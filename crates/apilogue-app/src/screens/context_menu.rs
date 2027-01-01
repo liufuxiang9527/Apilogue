@@ -29,6 +29,7 @@ enum MenuAction {
     DeleteFolder(String),
     OpenRequest(String),
     DuplicateRequest(String),
+    SaveAsRequest(String),
     CopyRequestCurl(String),
     DeleteRequest(String),
     CloseTab(String),
@@ -186,6 +187,12 @@ fn build_items(target: &ContextMenuTarget, app: &ApilogueApp) -> Vec<MenuItem> {
                 Ic::Copy,
                 "复制请求",
                 MenuAction::DuplicateRequest(rid.clone()),
+                false,
+            ),
+            item(
+                Ic::Save,
+                "另存为…",
+                MenuAction::SaveAsRequest(rid.clone()),
                 false,
             ),
             item(
@@ -347,6 +354,7 @@ fn perform_action(
         MenuAction::DeleteFolder(fid) => app.delete_folder(&fid, window, cx),
         MenuAction::OpenRequest(rid) => app.open_request(rid, window, cx),
         MenuAction::DuplicateRequest(rid) => app.duplicate_request(&rid, window, cx),
+        MenuAction::SaveAsRequest(rid) => app.open_save_as_request(&rid, window, cx),
         MenuAction::CopyRequestCurl(rid) => app.copy_request_curl(&rid, window, cx),
         MenuAction::DeleteRequest(rid) => app.delete_request(&rid, window, cx),
         MenuAction::CloseTab(rid) => app.close_tab(&rid, window, cx),

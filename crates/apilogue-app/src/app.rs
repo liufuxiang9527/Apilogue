@@ -1002,6 +1002,34 @@ fn sync_diff_request_fields(
     }
 }
 
+/// REQ-22: default name for "另存为请求" — `"<name> 副本"`, appending a numeric
+/// suffix when that name is already taken in the target collection.
+pub fn unique_save_as_request_name(
+    source_name: &str,
+    target_collection: &CollectionData,
+) -> String {
+    let base = format!("{source_name} 副本");
+    if !target_collection
+        .requests
+        .iter()
+        .any(|request| request.name == base)
+    {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base} {n}");
+        if !target_collection
+            .requests
+            .iter()
+            .any(|request| request.name == candidate)
+        {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 /// DAV-11: derive compact deletion tombstones from the local recycle bin for
 /// the WebDAV sync snapshot (newest first, bounded by `SYNC_TOMBSTONE_LIMIT`).
 pub fn sync_tombstones_from_trash(
@@ -4175,6 +4203,12 @@ pub struct ApilogueApp {
     pub show_curl_import: bool,
     pub curl_input: Entity<TextareaState>,
     pub curl_error: Option<String>,
+    /// REQ-22: "另存为请求" modal state (session only).
+    pub show_save_as_request: bool,
+    pub save_as_name_input: Entity<InputState>,
+    pub save_as_collection_id: String,
+    pub save_as_source_request_id: Option<String>,
+    pub save_as_feedback: Option<String>,
     /// Whether "复制为 cURL" was just used (toolbar hint).
     pub curl_copied: bool,
     /// Code snippet modal state (REQ-20, session only).
@@ -5958,6 +5992,21 @@ impl ApilogueApp {
             },
         );
         form_subs.push(curl_sub);
+        let save_as_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("另存为请求名称")
+        });
+        let save_as_sub = cx.subscribe_in(
+            &save_as_name_input,
+            window,
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    this.save_as_feedback = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+        form_subs.push(save_as_sub);
         let env_batch_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(14)
@@ -6582,6 +6631,11 @@ impl ApilogueApp {
             show_curl_import: false,
             curl_input,
             curl_error: None,
+            show_save_as_request: false,
+            save_as_name_input,
+            save_as_collection_id: String::new(),
+            save_as_source_request_id: None,
+            save_as_feedback: None,
             curl_copied: false,
             show_snippets: false,
             snippet_language: SnippetLanguage::RustReqwest,
@@ -11224,6 +11278,210 @@ impl ApilogueApp {
         copy.name = format!("{} 副本", copy.name);
         self.collections[ci].requests.insert(ri + 1, copy);
         self.open_request(new_id, window, cx);
+    }
+
+    /// REQ-22: open the "另存为请求" modal for a request. The active request
+    /// uses the current editor snapshot (including unsaved edits); other
+    /// requests use their persisted definition.
+    pub fn open_save_as_request(
+        &mut self,
+        request_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source_col) = self
+            .collections
+            .iter()
+            .find(|collection| collection.requests.iter().any(|r| r.id == request_id))
+        else {
+            return;
+        };
+        let source_col_id = source_col.id.clone();
+        let source_request = if self.active_request.as_deref() == Some(request_id) {
+            self.editor_request_snapshot(cx)
+        } else {
+            match request_in(&self.collections, request_id) {
+                Some(request) => request.clone(),
+                None => return,
+            }
+        };
+        let default_name = unique_save_as_request_name(&source_request.name, source_col);
+        self.context_menu = None;
+        self.response_field_menu = None;
+        self.show_curl_import = false;
+        self.show_save_as_request = true;
+        self.save_as_source_request_id = Some(request_id.to_string());
+        self.save_as_collection_id = source_col_id;
+        self.save_as_feedback = None;
+        self.save_as_name_input.update(cx, |state, cx| {
+            state.set_value(default_name, window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn close_save_as_request(&mut self, cx: &mut Context<Self>) {
+        self.show_save_as_request = false;
+        self.save_as_source_request_id = None;
+        self.save_as_feedback = None;
+        cx.notify();
+    }
+
+    pub fn set_save_as_collection(&mut self, collection_id: &str, cx: &mut Context<Self>) {
+        if self
+            .collections
+            .iter()
+            .any(|collection| collection.id == collection_id)
+        {
+            self.save_as_collection_id = collection_id.to_string();
+            self.save_as_feedback = None;
+            cx.notify();
+        }
+    }
+
+    /// Display label (`集合 / 请求`) for the request being saved as.
+    pub fn save_as_source_label(&self) -> String {
+        let Some(source_id) = self.save_as_source_request_id.as_deref() else {
+            return String::new();
+        };
+        let name = if self.active_request.as_deref() == Some(source_id) {
+            self.active_request_names()
+                .map(|(_, name)| name)
+                .unwrap_or_else(|| "当前请求".to_string())
+        } else {
+            request_in(&self.collections, source_id)
+                .map(|request| request.name.clone())
+                .unwrap_or_else(|| "请求".to_string())
+        };
+        let collection = self
+            .collections
+            .iter()
+            .find(|collection| collection.requests.iter().any(|r| r.id == source_id))
+            .map(|collection| collection.name.clone())
+            .unwrap_or_default();
+        if collection.is_empty() {
+            name
+        } else {
+            format!("{collection} / {name}")
+        }
+    }
+
+    /// REQ-22: save the source request (current editor snapshot for the active
+    /// request) as a new named request in the selected collection.
+    pub fn submit_save_as_request(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(source_id) = self.save_as_source_request_id.clone() else {
+            self.close_save_as_request(cx);
+            return;
+        };
+        let name = self
+            .save_as_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            self.save_as_feedback = Some("请输入请求名称".into());
+            cx.notify();
+            return;
+        }
+        let Some(target_index) = self
+            .collections
+            .iter()
+            .position(|collection| collection.id == self.save_as_collection_id)
+        else {
+            self.save_as_feedback = Some("请选择目标集合".into());
+            cx.notify();
+            return;
+        };
+        let source_collection_id = self.collections.iter().find_map(|collection| {
+            collection
+                .requests
+                .iter()
+                .any(|request| request.id == source_id)
+                .then(|| collection.id.clone())
+        });
+        let source_request = if self.active_request.as_deref() == Some(source_id.as_str()) {
+            Some(self.editor_request_snapshot(cx))
+        } else {
+            request_in(&self.collections, &source_id).cloned()
+        };
+        let Some(mut copy) = source_request else {
+            self.save_as_feedback = Some("来源请求不存在，无法另存为".into());
+            cx.notify();
+            return;
+        };
+        let target_id = self.collections[target_index].id.clone();
+        let target_name = self.collections[target_index].name.clone();
+        let source_in_target = source_collection_id.as_deref() == Some(target_id.as_str());
+        let insert_after = source_in_target.then(|| {
+            self.collections[target_index]
+                .requests
+                .iter()
+                .position(|request| request.id == source_id)
+        }).flatten();
+        let new_id = new_id("req");
+        copy.id = new_id.clone();
+        copy.name = name.clone();
+        copy.favorite = false;
+        if !source_in_target {
+            copy.folder_id = None;
+        }
+        let editor_request = copy.clone();
+        let source_is_active = self.active_request.as_deref() == Some(source_id.as_str());
+        // Editor edits mirror into the active collection item via `mark_dirty`;
+        // restore the last saved definition of the source so Save As leaves the
+        // original request unchanged while the new request keeps all edits.
+        let saved_original = if source_is_active {
+            self.clean_request_snapshot
+                .clone()
+                .filter(|request| request.id == source_id)
+        } else {
+            None
+        };
+        let target = &mut self.collections[target_index];
+        match insert_after {
+            Some(pos) if pos < target.requests.len() => target.requests.insert(pos + 1, copy),
+            _ => target.requests.push(copy),
+        }
+        self.show_save_as_request = false;
+        self.save_as_source_request_id = None;
+        self.save_as_feedback = None;
+        self.save_as_collection_id.clear();
+        if let Some(original) = saved_original {
+            'revert_source: for collection in &mut self.collections {
+                if let Some(pos) = collection
+                    .requests
+                    .iter()
+                    .position(|request| request.id == source_id)
+                {
+                    collection.requests[pos] = original;
+                    break 'revert_source;
+                }
+            }
+        }
+        if !source_is_active && self.dirty {
+            // Preserve unsaved edits of an unrelated active request (saves it
+            // through the normal editor→collection sync before switching).
+            let state = self.current_state_data(cx);
+            if let Err(err) = apilogue_storage::save_state(&self.data_dir, &state) {
+                eprintln!("apilogue: failed to save active request before save-as: {err}");
+            }
+        }
+        // Switch directly to the new request without persisting the old active
+        // editor first: for Save As from the active request, the original keeps
+        // its last saved definition while the new request captures all edits.
+        self.load_tab_into_editor(&editor_request, window, cx);
+        if !self.open_tabs.contains(&new_id) {
+            self.open_tabs.push(new_id);
+        }
+        self.dirty = false;
+        self.persist(cx);
+        self.push_toast(
+            ToastTone::Success,
+            format!("已另存为请求「{name}」到集合「{target_name}」"),
+            cx,
+        );
+        cx.notify();
     }
 
     /* ----------------------------- curl import / export ----------------------------- */
@@ -23401,6 +23659,7 @@ impl ApilogueApp {
             || self.show_collection_docs
             || self.show_examples
             || self.show_curl_import
+            || self.show_save_as_request
             || self.show_oauth_flow
             || self.show_search
             || self.show_find_replace
@@ -24691,6 +24950,9 @@ impl ApilogueApp {
         self.show_collection_docs = false;
         self.docs_collection_id = None;
         self.docs_feedback = None;
+        self.show_save_as_request = false;
+        self.save_as_source_request_id = None;
+        self.save_as_feedback = None;
         self.show_examples = false;
         self.selected_example = None;
         self.show_onboarding = false;
@@ -27578,6 +27840,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let save_as_modal = if self.show_save_as_request {
+            Some(screens::workspace::save_as_request_modal(self, &t, cx))
+        } else {
+            None
+        };
         let collection_scripts = if self.show_collection_scripts {
             Some(screens::workspace::collection_scripts_modal(self, &t, cx))
         } else {
@@ -27862,6 +28129,9 @@ impl Render for ApilogueApp {
                         } else if this.show_examples {
                             cx.stop_propagation();
                             this.close_examples(cx);
+                        } else if this.show_save_as_request {
+                            cx.stop_propagation();
+                            this.close_save_as_request(cx);
                         } else if this.show_batch_export {
                             cx.stop_propagation();
                             this.close_batch_export(cx);
@@ -27963,6 +28233,9 @@ impl Render for ApilogueApp {
             root = root.child(update);
         }
         if let Some(modal) = curl_import {
+            root = root.child(modal);
+        }
+        if let Some(modal) = save_as_modal {
             root = root.child(modal);
         }
         if let Some(modal) = collection_scripts {
@@ -39436,6 +39709,48 @@ function FindProxyForURL(url, host) {
             ..SyncAuditEntry::default()
         };
         assert!(bare.files.is_empty());
+    }
+
+    #[test]
+    fn save_as_request_default_name_appends_numbered_suffix_on_conflict() {
+        use super::unique_save_as_request_name;
+        let mut collection = CollectionData {
+            id: "col-1".into(),
+            name: "集合".into(),
+            requests: vec![RequestData {
+                id: "req-1".into(),
+                name: "请求".into(),
+                ..RequestData::default()
+            }],
+            ..CollectionData::default()
+        };
+        assert_eq!(
+            unique_save_as_request_name("请求", &collection),
+            "请求 副本"
+        );
+        collection.requests.push(RequestData {
+            id: "req-2".into(),
+            name: "请求 副本".into(),
+            ..RequestData::default()
+        });
+        assert_eq!(
+            unique_save_as_request_name("请求", &collection),
+            "请求 副本 2"
+        );
+        collection.requests.push(RequestData {
+            id: "req-3".into(),
+            name: "请求 副本 2".into(),
+            ..RequestData::default()
+        });
+        assert_eq!(
+            unique_save_as_request_name("请求", &collection),
+            "请求 副本 3"
+        );
+        collection.requests.clear();
+        assert_eq!(
+            unique_save_as_request_name("空", &collection),
+            "空 副本"
+        );
     }
 
     #[test]
