@@ -11315,7 +11315,11 @@ impl ApilogueApp {
                             ImportJobOutcome::Canceled
                         } else {
                             bg_control.set_stage(ImportJobStage::Parsing, 28);
-                            let parsed = parse_import_document_text(source, &text);
+                            let parsed = parse_import_document_text_with_base(
+                                source,
+                                &text,
+                                std::path::Path::new(&bg_path).parent(),
+                            );
                             if bg_control.is_canceled() {
                                 ImportJobOutcome::Canceled
                             } else {
@@ -32719,6 +32723,58 @@ mod tests {
     }
 
     #[test]
+    fn openapi_import_resolves_external_refs_relative_to_file_directory() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "apilogue-app-openapi-extref-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("schemas")).unwrap();
+        std::fs::write(
+            dir.join("schemas/user.yaml"),
+            "User:\n  type: object\n  properties:\n    id:\n      type: string\n      example: ext-user-42\n    name:\n      type: string\n      example: 林知夏\n",
+        )
+        .unwrap();
+        let main = r#"
+openapi: 3.0.3
+info: { title: ExtRef Collection, version: 1.0.0 }
+servers:
+  - url: https://api.example.com
+paths:
+  /users:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './schemas/user.yaml#/User'
+      responses:
+        '200':
+          description: ok
+"#;
+        let collection = super::parse_import_document_text_with_base(
+            ImportSource::OpenApi,
+            main,
+            Some(&dir),
+        )
+        .unwrap();
+        assert_eq!(collection.name, "ExtRef Collection");
+        assert_eq!(collection.requests.len(), 1);
+        let body = format!("{:?}", collection.requests[0].body);
+        assert!(body.contains("ext-user-42"), "{body}");
+        assert!(body.contains("林知夏"), "{body}");
+        assert!(!collection
+            .warnings
+            .iter()
+            .any(|w| w.contains("无法解析")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn update_phase_labels_pending_flags_and_default_channels() {
         assert_eq!(UpdatePhase::Idle.status_label(), "尚未检查更新");
         assert!(!UpdatePhase::Idle.is_busy());
@@ -39204,6 +39260,14 @@ fn parse_import_document_text(
     source: ImportSource,
     text: &str,
 ) -> Result<PostmanCollection, String> {
+    parse_import_document_text_with_base(source, text, None)
+}
+
+fn parse_import_document_text_with_base(
+    source: ImportSource,
+    text: &str,
+    base_dir: Option<&std::path::Path>,
+) -> Result<PostmanCollection, String> {
     match source {
         ImportSource::Postman => apilogue_core::parse_postman_collection(text).map_err(|err| {
             if apilogue_core::looks_like_postman_dump(text) {
@@ -39216,17 +39280,23 @@ fn parse_import_document_text(
                 err
             }
         }),
-        ImportSource::OpenApi => apilogue_core::parse_openapi_document(text).map_err(|err| {
-            if apilogue_core::looks_like_postman_dump(text) {
-                format!("{err}（检测到 Postman 数据备份文件，请切换到「Postman 备份」标签后再读取）")
-            } else if looks_like_postman_collection(text) {
-                format!("{err}（检测到 Postman Collection，请切换到「Postman Collection」标签后再读取）")
-            } else if apilogue_core::looks_like_har(text) {
-                format!("{err}（检测到 HAR 抓包文件，请切换到「HAR 抓包」标签后再读取）")
-            } else {
-                err
-            }
-        }),
+        ImportSource::OpenApi => {
+            let resolved = base_dir.and_then(|dir| {
+                apilogue_core::resolve_openapi_external_refs(text, dir).ok()
+            });
+            let effective = resolved.as_deref().unwrap_or(text);
+            apilogue_core::parse_openapi_document(effective).map_err(|err| {
+                if apilogue_core::looks_like_postman_dump(text) {
+                    format!("{err}（检测到 Postman 数据备份文件，请切换到「Postman 备份」标签后再读取）")
+                } else if looks_like_postman_collection(text) {
+                    format!("{err}（检测到 Postman Collection，请切换到「Postman Collection」标签后再读取）")
+                } else if apilogue_core::looks_like_har(text) {
+                    format!("{err}（检测到 HAR 抓包文件，请切换到「HAR 抓包」标签后再读取）")
+                } else {
+                    err
+                }
+            })
+        }
         ImportSource::Har => apilogue_core::parse_har_document(text).map_err(|err| {
             if apilogue_core::looks_like_postman_dump(text) {
                 format!("{err}（检测到 Postman 数据备份文件，请切换到「Postman 备份」标签后再读取）")

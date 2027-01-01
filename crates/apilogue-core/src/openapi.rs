@@ -20,26 +20,182 @@ use crate::postman::{
     PostmanVariable,
 };
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 const HTTP_METHODS: [&str; 7] = ["get", "post", "put", "patch", "delete", "head", "options"];
+
+fn parse_openapi_value(trimmed: &str) -> Result<Value, String> {
+    if trimmed.is_empty() {
+        return Err("文件内容为空".into());
+    }
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        match serde_json::from_str(trimmed) {
+            Ok(v) => Ok(v),
+            Err(json_err) => serde_yaml::from_str(trimmed).map_err(|yaml_err| {
+                format!("解析 JSON/YAML 失败：JSON: {json_err}；YAML: {yaml_err}")
+            }),
+        }
+    } else {
+        serde_yaml::from_str(trimmed).map_err(|e| format!("解析 YAML 失败：{e}"))
+    }
+}
+
+fn lookup_ref_value<'a>(doc: &'a Value, reference: &str) -> Option<&'a Value> {
+    if reference.is_empty() || reference == "#" {
+        return Some(doc);
+    }
+    resolve_pointer(doc, reference)
+}
+
+fn inline_external_refs_value(
+    value: &Value,
+    doc_root: &Value,
+    doc_file: &Path,
+    is_root_doc: bool,
+    cache: &mut BTreeMap<PathBuf, Value>,
+    stack: &mut Vec<String>,
+    depth: usize,
+) -> Value {
+    if depth > 48 {
+        return value.clone();
+    }
+    if let Some(obj) = value.as_object() {
+        if let Some(reference) = obj.get("$ref").and_then(Value::as_str) {
+            let reference = reference.trim();
+            if reference.starts_with("#/") || reference == "#" {
+                let key = format!("{}#{}", doc_file.display(), reference);
+                if stack.iter().any(|existing| existing == &key) {
+                    return if is_root_doc {
+                        value.clone()
+                    } else {
+                        Value::Object(Map::new())
+                    };
+                }
+                if let Some(target) = lookup_ref_value(doc_root, reference) {
+                    stack.push(key);
+                    let resolved = inline_external_refs_value(
+                        target,
+                        doc_root,
+                        doc_file,
+                        is_root_doc,
+                        cache,
+                        stack,
+                        depth + 1,
+                    );
+                    stack.pop();
+                    return resolved;
+                }
+                return value.clone();
+            }
+            let lower = reference.to_ascii_lowercase();
+            if lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("data:")
+            {
+                return value.clone();
+            }
+            let (file_part, fragment) = match reference.split_once('#') {
+                Some((file, frag)) => (file, format!("#{frag}")),
+                None => (reference, String::new()),
+            };
+            let raw_path = Path::new(file_part);
+            let candidate = if raw_path.is_absolute() {
+                raw_path.to_path_buf()
+            } else {
+                doc_file
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(raw_path)
+            };
+            let canonical = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+            let key = format!("{}#{}", canonical.display(), fragment);
+            if stack.iter().any(|existing| existing == &key) {
+                return Value::Object(Map::new());
+            }
+            let external_doc = if let Some(cached) = cache.get(&canonical) {
+                cached.clone()
+            } else {
+                let Ok(content) = std::fs::read_to_string(&canonical) else {
+                    // Leave the original `$ref` so the parser reports a warning.
+                    return value.clone();
+                };
+                let Ok(parsed) = parse_openapi_value(content.trim()) else {
+                    return value.clone();
+                };
+                cache.insert(canonical.clone(), parsed.clone());
+                parsed
+            };
+            let target = if fragment.is_empty() || fragment == "#" {
+                Some(&external_doc)
+            } else {
+                lookup_ref_value(&external_doc, &fragment)
+            };
+            let Some(target) = target else {
+                return value.clone();
+            };
+            stack.push(key);
+            let resolved = inline_external_refs_value(
+                target,
+                &external_doc,
+                &canonical,
+                false,
+                cache,
+                stack,
+                depth + 1,
+            );
+            stack.pop();
+            return resolved;
+        }
+    }
+    match value {
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| {
+                    inline_external_refs_value(
+                        item, doc_root, doc_file, is_root_doc, cache, stack, depth,
+                    )
+                })
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (key, item) in map {
+                out.insert(
+                    key.clone(),
+                    inline_external_refs_value(
+                        item, doc_root, doc_file, is_root_doc, cache, stack, depth,
+                    ),
+                );
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// IO-07: inline external file `$ref` values relative to `base_dir` (JSON or
+/// YAML fragments such as `schemas.yaml#/components/schemas/User`). Local
+/// `#/...` refs inside external files are resolved against their own document;
+/// HTTP(S) refs and unreadable files are left untouched so the regular parser
+/// can emit warnings; cyclic external refs become empty objects.
+pub fn resolve_openapi_external_refs(text: &str, base_dir: &Path) -> Result<String, String> {
+    let value = parse_openapi_value(text.trim())?;
+    let root_file = base_dir.join("__root_openapi__");
+    let mut cache = BTreeMap::new();
+    let mut stack = Vec::new();
+    let resolved = inline_external_refs_value(
+        &value, &value, &root_file, true, &mut cache, &mut stack, 0,
+    );
+    serde_json::to_string(&resolved)
+        .map_err(|err| format!("序列化解析后的 OpenAPI 文档失败：{err}"))
+}
 
 /// Parse an OpenAPI 3.x or Swagger 2.0 document (YAML or JSON).
 pub fn parse_openapi_document(text: &str) -> Result<PostmanCollection, String> {
     let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err("文件内容为空".into());
-    }
-    let value: Value = if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(json_err) => serde_yaml::from_str(trimmed).map_err(|yaml_err| {
-                format!("解析 JSON/YAML 失败：JSON: {json_err}；YAML: {yaml_err}")
-            })?,
-        }
-    } else {
-        serde_yaml::from_str(trimmed).map_err(|e| format!("解析 YAML 失败：{e}"))?
-    };
+    let value = parse_openapi_value(trimmed)?;
     let Some(root) = value.as_object() else {
         return Err("不是有效的 OpenAPI / Swagger 文档：顶层应为对象".into());
     };
@@ -1937,4 +2093,130 @@ fn response_test_script(op: &Map<String, Value>) -> String {
     format!(
         "pm.test(\"Status code is {code}\", () => {{\n  pm.expect(pm.response.code).to.equal({code});\n}});"
     )
+}
+
+#[cfg(test)]
+mod external_ref_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "apilogue-openapi-extref-{label}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolves_external_refs_nested_local_refs_and_cycles() {
+        let dir = temp_dir("resolve");
+        std::fs::create_dir_all(dir.join("schemas")).unwrap();
+        std::fs::write(
+            dir.join("schemas/user.yaml"),
+            r#"
+User:
+  type: object
+  required: [id, name, address]
+  properties:
+    id:
+      type: string
+      example: u-1
+    name:
+      type: string
+    address:
+      $ref: '#/Address'
+Address:
+  type: object
+  properties:
+    city:
+      type: string
+      example: "上海"
+"#,
+        )
+        .unwrap();
+        let main = r#"
+openapi: 3.0.3
+info:
+  title: External Refs
+  version: 1.0.0
+servers:
+  - url: https://api.example.com
+paths:
+  /users:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './schemas/user.yaml#/User'
+      responses:
+        '200':
+          description: ok
+"#;
+        let resolved = resolve_openapi_external_refs(main, &dir).unwrap();
+        assert!(resolved.contains("\"city\""), "{resolved}");
+        assert!(resolved.contains("上海"), "{resolved}");
+        let collection = parse_openapi_document(&resolved).unwrap();
+        assert_eq!(collection.requests.len(), 1);
+        let body = format!("{:?}", collection.requests[0].body);
+        assert!(body.contains("u-1"), "{body}");
+        assert!(body.contains("city") || body.contains("上海"), "{body}");
+
+        // Missing external file stays unresolved and yields a parser warning.
+        let missing = r#"
+openapi: 3.0.3
+info: { title: Missing, version: 1.0.0 }
+paths:
+  /x:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './missing.yaml#/X'
+      responses:
+        '200':
+          description: ok
+"#;
+        let resolved_missing = resolve_openapi_external_refs(missing, &dir).unwrap();
+        assert!(resolved_missing.contains("./missing.yaml#/X"));
+        let collection = parse_openapi_document(&resolved_missing).unwrap();
+        assert!(collection
+            .warnings
+            .iter()
+            .any(|w| w.contains("无法解析") && w.contains("./missing.yaml#/X")));
+
+        // Cyclic external refs terminate with an empty object.
+        std::fs::write(
+            dir.join("cycle.yaml"),
+            "Node:\n  type: object\n  properties:\n    next:\n      $ref: './cycle.yaml#/Node'\n",
+        )
+        .unwrap();
+        let cyclic = r#"
+openapi: 3.0.3
+info: { title: Cycle, version: 1.0.0 }
+paths:
+  /c:
+    get:
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: './cycle.yaml#/Node'
+"#;
+        let resolved_cycle = resolve_openapi_external_refs(cyclic, &dir).unwrap();
+        assert!(resolved_cycle.contains("next"), "{resolved_cycle}");
+        assert!(parse_openapi_document(&resolved_cycle).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

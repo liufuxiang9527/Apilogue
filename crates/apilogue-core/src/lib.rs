@@ -82,7 +82,7 @@ pub use oauth::{
 pub use oauth1::{
     oauth1_nonce, oauth1_timestamp_now, sign_oauth1, OAuth1Config,
 };
-pub use openapi::parse_openapi_document;
+pub use openapi::{parse_openapi_document, resolve_openapi_external_refs};
 pub use paste::{
     detect_pasted_request, looks_like_curl_command, looks_like_http_message, PasteSource,
     PastedBody, PastedRequest,
