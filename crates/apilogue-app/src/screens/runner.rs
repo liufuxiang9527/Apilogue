@@ -1,6 +1,8 @@
 //! 04 · 集合运行器与测试（顺序执行集合请求 + 脚本/断言 + 实时结果）
 
-use crate::app::{ApilogueApp, MainScreen, RunResult, RunnerLogKind, RunnerStatus, View};
+use crate::app::{
+    ApilogueApp, MainScreen, RunResult, RunnerLogKind, RunnerResultFilter, RunnerStatus, View,
+};
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
 use crate::ui::*;
@@ -179,12 +181,16 @@ fn header(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> AnyEl
         .runner_data_info
         .as_ref()
         .filter(|info| info.error.is_none());
-    let run_mode_text = match data_ok {
-        Some(info) => format!(
-            "数据文件 {}（{} 行，每行 1 次迭代）",
-            info.file_name, info.rows
-        ),
-        None => format!("迭代 {iterations} 次"),
+    let run_mode_text = if app.runner_retry_mode {
+        format!("失败重跑 · {} 个失败项", app.runner_total)
+    } else {
+        match data_ok {
+            Some(info) => format!(
+                "数据文件 {}（{} 行，每行 1 次迭代）",
+                info.file_name, info.rows
+            ),
+            None => format!("迭代 {iterations} 次"),
+        }
     };
 
     let (tone, status_text) = match app.runner_status {
@@ -1082,18 +1088,6 @@ fn queue_footer_text(app: &ApilogueApp, current_iteration: usize, running: bool)
 
 /* ----------------------------- results ----------------------------- */
 
-fn fchip(t: &Tokens, label: &'static str, count: String, dot_color: Option<Rgba>, active: bool) -> Div {
-    let mut el = row().h(px(24.)).px(px(8.)).gap(px(5.)).rounded(px(6.));
-    if active {
-        el = el.bg(t.panel_2);
-    }
-    if let Some(c) = dot_color {
-        el = el.child(dot(5., c));
-    }
-    el.child(normal(label, 11., if active { t.text } else { t.text_muted }))
-        .child(mono(count, 10., if active { t.text } else { t.text_faint }, FontWeight::SEMIBOLD))
-}
-
 fn result_row(t: &Tokens, result: &RunResult) -> AnyElement {
     let skipped = result.skipped;
     let pass = result.passed();
@@ -1244,6 +1238,31 @@ fn results_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
     let passed = app.runner_results.iter().filter(|r| r.passed()).count();
     let skipped = app.runner_results.iter().filter(|r| r.skipped).count();
     let failed = total.saturating_sub(passed + skipped);
+    let running = matches!(
+        app.runner_status,
+        RunnerStatus::Running | RunnerStatus::Paused
+    );
+    let rerun_action: AnyElement = if failed > 0 && !running {
+        row()
+            .id("runner-rerun-failed")
+            .h(px(24.))
+            .px(px(8.))
+            .gap(px(4.))
+            .rounded(px(6.))
+            .bg(t.danger_soft)
+            .border_1()
+            .border_color(t.danger)
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.danger_soft))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.rerun_failed_runner(window, cx)
+            }))
+            .child(icon(Ic::Refresh, t.danger_text, 11.))
+            .child(normal("重跑失败", 11., t.danger_text))
+            .into_any_element()
+    } else {
+        div().into_any_element()
+    };
     let export_actions: AnyElement = if total == 0 {
         row()
             .h(px(24.))
@@ -1317,6 +1336,11 @@ fn results_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
             )
             .into_any_element()
     };
+    let filtered: Vec<&RunResult> = app
+        .runner_results
+        .iter()
+        .filter(|result| app.runner_result_filter.matches(result))
+        .collect();
     let body: AnyElement = if total == 0 {
         col()
             .items_center()
@@ -1327,9 +1351,26 @@ fn results_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
             .child(normal("尚无运行结果", 11.5, t.text_muted))
             .child(normal("选择集合并点击「开始运行」执行请求与断言", 10.5, t.text_faint))
             .into_any_element()
+    } else if filtered.is_empty() {
+        col()
+            .items_center()
+            .pt(px(54.))
+            .pb(px(40.))
+            .gap(px(6.))
+            .child(icon(Ic::Shield, t.text_faint, 20.))
+            .child(normal(
+                format!(
+                    "当前筛选「{}」没有结果",
+                    app.runner_result_filter.label()
+                ),
+                11.5,
+                t.text_muted,
+            ))
+            .child(normal("切换筛选条件查看其他运行结果", 10.5, t.text_faint))
+            .into_any_element()
     } else {
         let mut list = col().px(px(8.)).pt(px(6.)).pb(px(8.)).gap(px(2.)).w_full();
-        for result in &app.runner_results {
+        for result in filtered {
             list = list.child(result_row(&t, result));
         }
         div()
@@ -1340,6 +1381,60 @@ fn results_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
             .child(list)
             .into_any_element()
     };
+
+    let count_for = |filter: RunnerResultFilter| -> usize {
+        app.runner_results
+            .iter()
+            .filter(|result| filter.matches(result))
+            .count()
+    };
+    let mut filter_row = row().gap(px(4.)).items_center();
+    for filter in RunnerResultFilter::ALL {
+        let count = count_for(filter);
+        if filter == RunnerResultFilter::Skipped && count == 0 {
+            continue;
+        }
+        let active = app.runner_result_filter == filter;
+        let dot_color = match filter {
+            RunnerResultFilter::All => Some(t.text_faint),
+            RunnerResultFilter::Passed => Some(t.ok),
+            RunnerResultFilter::Failed => Some(t.danger),
+            RunnerResultFilter::Skipped => Some(t.text_muted),
+        };
+        let mut chip = row()
+            .id(filter.id())
+            .h(px(24.))
+            .px(px(8.))
+            .gap(px(5.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if active { t.line_3 } else { t.line })
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.panel_2));
+        if active {
+            chip = chip.bg(t.panel_2);
+        }
+        if let Some(color) = dot_color {
+            chip = chip.child(dot(5., color));
+        }
+        chip = chip
+            .child(normal(
+                filter.label(),
+                11.,
+                if active { t.text } else { t.text_muted },
+            ))
+            .child(mono(
+                count.to_string(),
+                10.,
+                if active { t.text } else { t.text_faint },
+                FontWeight::SEMIBOLD,
+            ))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.runner_result_filter = filter;
+                cx.notify();
+            }));
+        filter_row = filter_row.child(chip);
+    }
 
     card(&t)
         .flex_1()
@@ -1363,15 +1458,9 @@ fn results_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
                 .child(
                     row()
                         .gap(px(4.))
+                        .child(rerun_action)
                         .child(export_actions)
-                        .child(fchip(&t, "全部", total.to_string(), Some(t.text_faint), true))
-                        .child(fchip(&t, "通过", passed.to_string(), Some(t.ok), false))
-                        .child(fchip(&t, "失败", failed.to_string(), Some(t.danger), false))
-                        .child(if skipped > 0 {
-                            fchip(&t, "跳过", skipped.to_string(), Some(t.text_muted), false).into_any_element()
-                        } else {
-                            div().into_any_element()
-                        }),
+                        .child(filter_row),
                 ),
         )
         .child(body)

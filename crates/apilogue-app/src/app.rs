@@ -2210,6 +2210,80 @@ pub enum RunnerStatus {
     Stopped,
 }
 
+/// RUN-07: filter applied to the runner result list (session only).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RunnerResultFilter {
+    #[default]
+    All,
+    Passed,
+    Failed,
+    Skipped,
+}
+
+impl RunnerResultFilter {
+    pub const ALL: [RunnerResultFilter; 4] = [
+        RunnerResultFilter::All,
+        RunnerResultFilter::Passed,
+        RunnerResultFilter::Failed,
+        RunnerResultFilter::Skipped,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            RunnerResultFilter::All => "runner-filter-all",
+            RunnerResultFilter::Passed => "runner-filter-passed",
+            RunnerResultFilter::Failed => "runner-filter-failed",
+            RunnerResultFilter::Skipped => "runner-filter-skipped",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RunnerResultFilter::All => "全部",
+            RunnerResultFilter::Passed => "通过",
+            RunnerResultFilter::Failed => "失败",
+            RunnerResultFilter::Skipped => "跳过",
+        }
+    }
+
+    pub fn matches(self, result: &RunResult) -> bool {
+        match self {
+            RunnerResultFilter::All => true,
+            RunnerResultFilter::Passed => result.passed(),
+            RunnerResultFilter::Failed => !result.skipped && !result.passed(),
+            RunnerResultFilter::Skipped => result.skipped,
+        }
+    }
+}
+
+/// RUN-07: one failed request/iteration pair queued for "重跑失败项".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunnerRetryTarget {
+    pub request_id: String,
+    pub iteration: usize,
+}
+
+/// RUN-07: pick the final outcome of each request/iteration pair (runner
+/// results are newest first) and return failed pairs in chronological order.
+pub fn failed_runner_retry_targets(results: &[RunResult]) -> Vec<RunnerRetryTarget> {
+    let mut seen: BTreeSet<(String, usize)> = BTreeSet::new();
+    let mut targets = Vec::new();
+    for result in results {
+        let key = (result.request_id.clone(), result.iteration);
+        if !seen.insert(key) {
+            continue;
+        }
+        if !result.skipped && !result.passed() {
+            targets.push(RunnerRetryTarget {
+                request_id: result.request_id.clone(),
+                iteration: result.iteration,
+            });
+        }
+    }
+    targets.reverse();
+    targets
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RunnerLogKind {
     Info,
@@ -3782,6 +3856,11 @@ pub struct ApilogueApp {
     pub runner_running_request: Option<String>,
     pub runner_results: Vec<RunResult>,
     pub runner_logs: Vec<RunnerLog>,
+    /// RUN-07: result list filter and failed-only retry queue (session only).
+    pub runner_result_filter: RunnerResultFilter,
+    pub runner_retry_mode: bool,
+    runner_retry_requests: Vec<RequestData>,
+    runner_retry_iterations: Vec<usize>,
     /// Request method, cycled by clicking the method selector.
     pub method: Method,
     pub request_tab: RequestTab,
@@ -6396,6 +6475,10 @@ impl ApilogueApp {
             runner_running_request: None,
             runner_results: Vec::new(),
             runner_logs: Vec::new(),
+            runner_result_filter: RunnerResultFilter::All,
+            runner_retry_mode: false,
+            runner_retry_requests: Vec::new(),
+            runner_retry_iterations: Vec::new(),
             method,
             request_tab: RequestTab::Body,
             response_tab: ResponseTab::Body,
@@ -14287,6 +14370,10 @@ impl ApilogueApp {
         ) {
             return;
         }
+        self.runner_retry_mode = false;
+        self.runner_retry_requests.clear();
+        self.runner_retry_iterations.clear();
+        self.runner_result_filter = RunnerResultFilter::All;
         let Some(cid) = self.runner_active_collection_id() else {
             self.runner_results.clear();
             self.runner_logs.clear();
@@ -14461,6 +14548,138 @@ impl ApilogueApp {
         }
     }
 
+    /// RUN-07: rerun only failed request/iteration pairs from the latest result
+    /// set, preserving their original iteration (for CSV/JSON data rows).
+    pub fn rerun_failed_runner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(
+            self.runner_status,
+            RunnerStatus::Running | RunnerStatus::Paused
+        ) {
+            return;
+        }
+        let targets = failed_runner_retry_targets(&self.runner_results);
+        if targets.is_empty() {
+            self.push_runner_log(RunnerLogKind::Info, "当前没有可重跑的失败请求");
+            self.push_toast(ToastTone::Info, "当前没有可重跑的失败请求", cx);
+            cx.notify();
+            return;
+        }
+        let Some(cid) = self.runner_active_collection_id() else {
+            self.push_runner_log(RunnerLogKind::Info, "还没有集合，无法重跑失败请求");
+            cx.notify();
+            return;
+        };
+        let Some(collection) = self
+            .collections
+            .iter()
+            .find(|c| c.id == cid)
+            .cloned()
+        else {
+            return;
+        };
+        // Keep collection order and sort iterations within each request.
+        let mut requests = Vec::new();
+        let mut iterations = Vec::new();
+        for request in &collection.requests {
+            let mut its: Vec<usize> = targets
+                .iter()
+                .filter(|target| target.request_id == request.id)
+                .map(|target| target.iteration)
+                .collect();
+            its.sort_unstable();
+            its.dedup();
+            for iteration in its {
+                requests.push(request.clone());
+                iterations.push(iteration);
+            }
+        }
+        if requests.is_empty() {
+            self.push_runner_log(
+                RunnerLogKind::Info,
+                "上次失败的请求已从当前集合移除，无法重跑失败项",
+            );
+            self.push_toast(
+                ToastTone::Info,
+                "上次失败的请求已从当前集合移除，无法重跑失败项",
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        let data_path = self
+            .runner_data_path_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        self.load_runner_data_file(&data_path);
+        if let Some(err) = self
+            .runner_data_info
+            .as_ref()
+            .and_then(|info| info.error.clone())
+        {
+            self.push_runner_log(RunnerLogKind::Fail, format!("数据文件错误：{err}"));
+            self.push_toast(ToastTone::Error, "数据文件错误，无法重跑失败项", cx);
+            cx.notify();
+            return;
+        }
+        let retry_count = requests.len();
+        let delay_ms = parse_runner_delay(&self.runner_delay_input.read(cx).value());
+        let delay_random_raw =
+            parse_runner_delay(&self.runner_delay_random_input.read(cx).value());
+        let delay_random_max = if delay_random_raw > delay_ms {
+            delay_random_raw
+        } else {
+            0
+        };
+        let max_failures =
+            parse_runner_max_failures(&self.runner_max_failures_input.read(cx).value());
+        let max_duration_ms =
+            parse_runner_max_duration_ms(&self.runner_max_duration_input.read(cx).value());
+        let retries = parse_runner_retries(&self.runner_retries_input.read(cx).value());
+        self.runner_collection_id = Some(cid);
+        self.runner_results.clear();
+        self.runner_logs.clear();
+        self.runner_result_filter = RunnerResultFilter::All;
+        self.runner_retry_mode = true;
+        self.runner_retry_requests = requests;
+        self.runner_retry_iterations = iterations;
+        self.runner_delay_ms = delay_ms;
+        self.runner_delay_random_max_ms = delay_random_max;
+        self.runner_max_failures = max_failures;
+        self.runner_max_duration_ms = max_duration_ms;
+        self.runner_failed_count = 0;
+        self.runner_started_at = Some(std::time::Instant::now());
+        self.runner_retries = retries;
+        self.runner_current_attempt = 1;
+        self.runner_concurrency = 1;
+        self.runner_lanes.clear();
+        self.runner_next_lane_id = 1;
+        self.runner_next_iteration = 1;
+        self.runner_var_baseline = Some(self.capture_runner_var_baseline());
+        self.runner_reset_applied_iteration = 0;
+        self.runner_local_vars.clear();
+        self.runner_local_iteration = 0;
+        self.runner_run_id = self.runner_run_id.wrapping_add(1);
+        self.runner_iterations = 1;
+        self.runner_total = retry_count;
+        self.runner_done = 0;
+        self.runner_current_index = 0;
+        self.runner_iteration = 1;
+        self.runner_running_request = None;
+        self.runner_status = RunnerStatus::Running;
+        self.persist(cx);
+        self.push_runner_log(
+            RunnerLogKind::Info,
+            format!(
+                "失败重跑开始 · {} · 仅执行 {retry_count} 个失败请求/迭代项 · 顺序执行",
+                collection.name
+            ),
+        );
+        cx.notify();
+        self.run_next_runner_job(window, cx);
+    }
+
     pub fn pause_runner(&mut self, cx: &mut Context<Self>) {
         if self.runner_status != RunnerStatus::Running {
             return;
@@ -14619,6 +14838,11 @@ impl ApilogueApp {
         } else {
             String::new()
         };
+        let prefix = if self.runner_retry_mode {
+            "失败重跑完成"
+        } else {
+            "运行完成"
+        };
         self.push_runner_log(
             if failed == 0 {
                 RunnerLogKind::Ok
@@ -14626,7 +14850,7 @@ impl ApilogueApp {
                 RunnerLogKind::Fail
             },
             format!(
-                "运行完成：{} 通过 / {} 失败{} · 断言 {}/{}",
+                "{prefix}：{} 通过 / {} 失败{} · 断言 {}/{}",
                 passed, failed, skipped_part, passed_asserts, total_tests
             ),
         );
@@ -14669,7 +14893,7 @@ impl ApilogueApp {
             self.runner_status = RunnerStatus::Stopped;
             return;
         };
-        let Some(collection) = self
+        let Some(mut collection) = self
             .collections
             .iter()
             .find(|c| c.id == cid)
@@ -14677,13 +14901,24 @@ impl ApilogueApp {
         else {
             return;
         };
+        if self.runner_retry_mode {
+            collection.requests = self.runner_retry_requests.clone();
+        }
         if collection.requests.is_empty()
+            || (self.runner_retry_mode
+                && self.runner_current_index >= collection.requests.len())
             || self.runner_iteration == 0
             || self.runner_iteration > self.runner_iterations
             || self.runner_done >= RUNNER_MAX_JOBS
         {
             self.runner_status = RunnerStatus::Finished;
             self.runner_running_request = None;
+            if self.runner_retry_mode {
+                self.push_runner_summary_log();
+                self.notify_runner_completion("finished", window, cx);
+                self.runner_started_at = None;
+                self.restore_runner_vars_if_needed(window, cx);
+            }
             cx.notify();
             return;
         }
@@ -14691,9 +14926,15 @@ impl ApilogueApp {
             self.runner_status = RunnerStatus::Stopped;
             return;
         }
-        // RUN-15: `pm.variables` local scope is isolated per iteration.
-        if self.runner_local_iteration != self.runner_iteration {
-            self.runner_local_iteration = self.runner_iteration;
+        // RUN-15: `pm.variables` local scope is isolated per iteration (each
+        // failed-retry target gets its own isolated local scope).
+        let runner_local_scope = if self.runner_retry_mode {
+            self.runner_current_index + 1
+        } else {
+            self.runner_iteration
+        };
+        if self.runner_local_iteration != runner_local_scope {
+            self.runner_local_iteration = runner_local_scope;
             self.runner_local_vars.clear();
         }
         // RUN-04: reset script-modified variables once at the start of each new
@@ -14713,7 +14954,14 @@ impl ApilogueApp {
             );
         }
         let req_index = self.runner_current_index.min(collection.requests.len() - 1);
-        let job_iteration = self.runner_iteration;
+        let job_iteration = if self.runner_retry_mode {
+            self.runner_retry_iterations
+                .get(req_index)
+                .copied()
+                .unwrap_or(1)
+        } else {
+            self.runner_iteration
+        };
         let mut request = collection.requests[req_index].clone();
         request.auth = effective_request_auth(&collection, &request);
         // SEC-02 / SEC-03: apply global proxy / TLS defaults to runner requests;
@@ -15068,19 +15316,31 @@ impl ApilogueApp {
                     );
                     return;
                 }
-                let requests: Vec<RequestData> = this
-                    .collections
-                    .iter()
-                    .find(|c| c.id == mutation_cid)
-                    .map(|c| c.requests.clone())
-                    .unwrap_or_default();
-                match resolve_runner_next(
-                    &requests,
-                    req_index,
-                    job_iteration,
-                    this.runner_iterations,
-                    next_request.as_ref(),
-                ) {
+                let advance = if this.runner_retry_mode {
+                    if req_index + 1 >= this.runner_retry_requests.len() {
+                        RunnerAdvance::Finished
+                    } else {
+                        RunnerAdvance::Next {
+                            index: req_index + 1,
+                            iteration: 1,
+                        }
+                    }
+                } else {
+                    let requests: Vec<RequestData> = this
+                        .collections
+                        .iter()
+                        .find(|c| c.id == mutation_cid)
+                        .map(|c| c.requests.clone())
+                        .unwrap_or_default();
+                    resolve_runner_next(
+                        &requests,
+                        req_index,
+                        job_iteration,
+                        this.runner_iterations,
+                        next_request.as_ref(),
+                    )
+                };
+                match advance {
                     RunnerAdvance::Next { index, iteration } => {
                         this.runner_current_index = index;
                         this.runner_iteration = iteration;
@@ -33685,6 +33945,7 @@ mod tests {
         normalized_sidebar_width, parse_headers_text, parse_runner_delay, parse_runner_retries,
         parse_runner_max_duration_ms, parse_runner_max_failures, parse_runner_concurrency,
         parse_runner_webhook_url, build_runner_completion_payload,
+        failed_runner_retry_targets, RunnerResultFilter, RunnerRetryTarget,
         auto_body_mode_for_response, normalize_response_font_family, BodyMode,
         tree_button_a11y_label, RUNNER_MAX_CONCURRENCY, runner_job_delay_ms,
         runner_stop_limit_reason, runner_should_retry,
@@ -34492,6 +34753,75 @@ mod tests {
             ..failed.clone()
         };
         assert!(!runner_should_retry(&skipped, 1, 2));
+    }
+
+    #[test]
+    fn failed_runner_retry_targets_use_final_attempt_and_result_filter_matches() {
+        let make = |request_id: &str, iteration: usize, attempt: u32, ok: bool, skipped: bool| {
+            RunResult {
+                iteration,
+                attempt,
+                request_id: request_id.into(),
+                request_name: request_id.into(),
+                method: "GET".into(),
+                url: "https://example.com".into(),
+                status: Some(if ok { 200 } else { 500 }),
+                status_text: if ok { "OK".into() } else { "Error".into() },
+                elapsed_ms: Some(1),
+                ok: true,
+                skipped,
+                error: if ok || skipped { None } else { Some("failed".into()) },
+                tests: Vec::new(),
+                logs: Vec::new(),
+                response: None,
+            }
+        };
+        // Newest first: r2 eventually passed on attempt 2 (no retry target);
+        // r3 iteration 2, r5 iteration 2 and r6 iteration 1 failed; r1 passed;
+        // r4 skipped. Older failed attempts for the same pair are ignored.
+        let results = vec![
+            make("r6", 1, 1, false, false),
+            make("r5", 2, 2, false, false),
+            make("r5", 2, 1, false, false),
+            make("r3", 2, 1, false, false),
+            make("r3", 1, 1, true, false),
+            make("r2", 1, 2, true, false),
+            make("r2", 1, 1, false, false),
+            make("r4", 1, 1, false, true),
+            make("r1", 1, 1, true, false),
+        ];
+        let targets = failed_runner_retry_targets(&results);
+        assert_eq!(
+            targets,
+            vec![
+                RunnerRetryTarget {
+                    request_id: "r3".into(),
+                    iteration: 2,
+                },
+                RunnerRetryTarget {
+                    request_id: "r5".into(),
+                    iteration: 2,
+                },
+                RunnerRetryTarget {
+                    request_id: "r6".into(),
+                    iteration: 1,
+                },
+            ]
+        );
+
+        let failed = make("f", 1, 1, false, false);
+        let passed = make("p", 1, 1, true, false);
+        let skipped = make("s", 1, 1, false, true);
+        assert!(RunnerResultFilter::All.matches(&failed));
+        assert!(RunnerResultFilter::Passed.matches(&passed));
+        assert!(!RunnerResultFilter::Passed.matches(&failed));
+        assert!(RunnerResultFilter::Failed.matches(&failed));
+        assert!(!RunnerResultFilter::Failed.matches(&passed));
+        assert!(!RunnerResultFilter::Failed.matches(&skipped));
+        assert!(RunnerResultFilter::Skipped.matches(&skipped));
+        assert!(!RunnerResultFilter::Skipped.matches(&failed));
+        assert_eq!(RunnerResultFilter::Failed.label(), "失败");
+        assert_eq!(RunnerResultFilter::Skipped.id(), "runner-filter-skipped");
     }
 
     #[test]
