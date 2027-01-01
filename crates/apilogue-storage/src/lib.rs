@@ -791,6 +791,16 @@ pub struct AuthData {
     pub oauth_device_authorization_url: String,
     /// REQ-29 loopback redirect port (0 = default 53682; auto-increments when busy).
     pub oauth_redirect_port: u32,
+    /// REQ-13 AWS Signature Version 4 access key id.
+    pub aws_access_key_id: String,
+    /// REQ-13 AWS Secret Access Key (encrypted at rest).
+    pub aws_secret_access_key: String,
+    /// REQ-13 AWS temporary session token (encrypted at rest; optional).
+    pub aws_session_token: String,
+    /// REQ-13 AWS region (default `us-east-1`).
+    pub aws_region: String,
+    /// REQ-13 AWS service signing name (e.g. `s3`, `execute-api`, `ec2`).
+    pub aws_service: String,
 }
 
 impl Default for AuthData {
@@ -813,6 +823,11 @@ impl Default for AuthData {
             oauth_authorization_url: String::new(),
             oauth_device_authorization_url: String::new(),
             oauth_redirect_port: 0,
+            aws_access_key_id: String::new(),
+            aws_secret_access_key: String::new(),
+            aws_session_token: String::new(),
+            aws_region: "us-east-1".into(),
+            aws_service: "execute-api".into(),
         }
     }
 }
@@ -3125,6 +3140,11 @@ mod tests {
             oauth_access_token: "oauth-access-token-secret".into(),
             oauth_refresh_token: "oauth-refresh-token-secret".into(),
             oauth_expires_at_ms: 1_800_000_000_000,
+            aws_access_key_id: "AKIAEXAMPLE".into(),
+            aws_secret_access_key: "aws-secret-key-value".into(),
+            aws_session_token: "aws-session-token-value".into(),
+            aws_region: "us-west-2".into(),
+            aws_service: "s3".into(),
             ..AuthData::default()
         };
         state.webdav.password = "webdav-plain-password".into();
@@ -3197,6 +3217,8 @@ mod tests {
             "oauth-client-secret-value",
             "oauth-access-token-secret",
             "oauth-refresh-token-secret",
+            "aws-secret-key-value",
+            "aws-session-token-value",
         ] {
             assert!(!raw.contains(secret), "plaintext secret leaked: {secret}");
         }

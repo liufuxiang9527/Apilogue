@@ -250,6 +250,8 @@ fn protect_auth(auth: &mut crate::AuthData, vault: &platform::Vault) -> Result<(
         &mut auth.oauth_client_secret,
         &mut auth.oauth_access_token,
         &mut auth.oauth_refresh_token,
+        &mut auth.aws_secret_access_key,
+        &mut auth.aws_session_token,
     ] {
         protect_value(field, vault)?;
     }
@@ -264,6 +266,8 @@ fn unprotect_auth(auth: &mut crate::AuthData, vault: &platform::Vault) {
         &mut auth.oauth_client_secret,
         &mut auth.oauth_access_token,
         &mut auth.oauth_refresh_token,
+        &mut auth.aws_secret_access_key,
+        &mut auth.aws_session_token,
     ] {
         unprotect_value(field, vault);
     }

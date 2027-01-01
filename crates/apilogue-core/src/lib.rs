@@ -24,6 +24,7 @@ mod postman_dump;
 mod postman_env;
 mod query;
 mod runner_data;
+mod sigv4;
 mod snippets;
 mod template;
 
@@ -80,6 +81,9 @@ pub use runner_data::{
     parse_runner_data, parse_runner_data_file, RunnerData, RUNNER_DATA_MAX_ROWS,
 };
 pub use query::{build_url_with_query, parse_query, split_url};
+pub use sigv4::{
+    aws_sigv4_timestamp_now, sign_aws_sigv4, AwsSigV4Config,
+};
 pub use snippets::{generate_snippet, SnippetBody, SnippetLanguage, SnippetRequest};
 pub use template::{dynamic_value, resolve_template, TemplateResult};
 
@@ -130,6 +134,8 @@ pub enum PrepareError {
     FileRead { path: String, reason: String },
     /// A GraphQL query or variables payload failed validation.
     InvalidGraphQL { message: String },
+    /// AWS Signature Version 4 signing failed (REQ-13).
+    InvalidAwsSigV4 { message: String },
 }
 
 impl fmt::Display for PrepareError {
@@ -155,6 +161,9 @@ impl fmt::Display for PrepareError {
             }
             PrepareError::InvalidGraphQL { message } => {
                 write!(f, "GraphQL 请求错误：{message}")
+            }
+            PrepareError::InvalidAwsSigV4 { message } => {
+                write!(f, "AWS SigV4 签名错误：{message}")
             }
         }
     }
@@ -429,6 +438,24 @@ pub fn prepare(
     let timeout_ms = request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
     if timeout_ms == 0 {
         return Err(PrepareError::InvalidTimeout);
+    }
+
+    if let Some(config) = &request.aws_sigv4 {
+        if stream_body.is_some() {
+            return Err(PrepareError::InvalidAwsSigV4 {
+                message: "流式上传请求体暂不支持 AWS SigV4 签名".into(),
+            });
+        }
+        let timestamp = aws_sigv4_timestamp_now();
+        sign_aws_sigv4(
+            request.method.as_str(),
+            parsed.as_str(),
+            &mut headers,
+            body.as_deref().unwrap_or(&[]),
+            config,
+            &timestamp,
+        )
+        .map_err(|message| PrepareError::InvalidAwsSigV4 { message })?;
     }
 
     Ok((

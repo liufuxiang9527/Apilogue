@@ -4634,6 +4634,7 @@ fn auth_kind_chip(
         AuthKind::Basic => "auth-basic",
         AuthKind::ApiKey => "auth-apikey",
         AuthKind::OAuth2 => "auth-oauth2",
+        AuthKind::AwsSigV4 => "auth-aws-sigv4",
         AuthKind::Inherit => "auth-inherit",
     };
     let base = row()
@@ -4712,7 +4713,8 @@ fn auth_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::Bearer, "Bearer Token"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::Basic, "Basic Auth"))
                 .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::ApiKey, "API Key"))
-                .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::OAuth2, "OAuth 2.0")),
+                .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::OAuth2, "OAuth 2.0"))
+                .child(auth_kind_chip(&t, cx, app.auth_kind, AuthKind::AwsSigV4, "AWS SigV4")),
         );
 
     match app.auth_kind {
@@ -4868,6 +4870,61 @@ fn auth_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> 
                 .child(hint_text(
                     &t,
                     "支持 {{变量}}；Header 方式追加到请求头，Query 方式追加到 URL 查询参数；若 Headers 中已存在同名头则跳过并提示。",
+                ));
+        }
+        AuthKind::AwsSigV4 => {
+            form = form
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Access Key ID"))
+                                .child(form_input(&app.auth_aws_access_key_input, &t, true)),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Secret Access Key"))
+                                .child(form_input(&app.auth_aws_secret_key_input, &t, true)),
+                        ),
+                )
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Region"))
+                                .child(form_input(&app.auth_aws_region_input, &t, true)),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Service"))
+                                .child(form_input(&app.auth_aws_service_input, &t, true)),
+                        ),
+                )
+                .child(
+                    col()
+                        .gap(px(6.))
+                        .child(field_label(&t, "Session Token（可选）"))
+                        .child(form_input(&app.auth_aws_session_token_input, &t, true)),
+                )
+                .child(hint_text(
+                    &t,
+                    "支持 {{变量}}；发送前按 AWS Signature Version 4 对方法 / URL / Headers / 请求体签名，自动添加 X-Amz-Date 与 Authorization（S3 追加 X-Amz-Content-Sha256，临时凭据追加 X-Amz-Security-Token）；流式文件上传暂不支持签名；若 Headers 中已包含 Authorization 则跳过并提示。",
                 ));
         }
         AuthKind::OAuth2 => {
@@ -10294,7 +10351,8 @@ fn collection_auth_pane(
             .child(kind_chip(AuthKind::Bearer, "Bearer Token"))
             .child(kind_chip(AuthKind::Basic, "Basic Auth"))
             .child(kind_chip(AuthKind::ApiKey, "API Key"))
-            .child(kind_chip(AuthKind::OAuth2, "OAuth 2.0")),
+            .child(kind_chip(AuthKind::OAuth2, "OAuth 2.0"))
+            .child(kind_chip(AuthKind::AwsSigV4, "AWS SigV4")),
     );
 
     match app.collection_auth_kind {
@@ -10385,6 +10443,81 @@ fn collection_auth_pane(
                 .child(hint_text(
                     &t,
                     "支持 {{变量}}；Header 方式追加到请求头，Query 方式追加到 URL 查询参数。",
+                ));
+        }
+        AuthKind::AwsSigV4 => {
+            form = form
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Access Key ID"))
+                                .child(form_input(
+                                    &app.collection_auth_aws_access_key_input,
+                                    &t,
+                                    true,
+                                )),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Secret Access Key"))
+                                .child(form_input(
+                                    &app.collection_auth_aws_secret_key_input,
+                                    &t,
+                                    true,
+                                )),
+                        ),
+                )
+                .child(
+                    row()
+                        .items_start()
+                        .gap(px(12.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Region"))
+                                .child(form_input(
+                                    &app.collection_auth_aws_region_input,
+                                    &t,
+                                    true,
+                                )),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .gap(px(6.))
+                                .child(field_label(&t, "Service"))
+                                .child(form_input(
+                                    &app.collection_auth_aws_service_input,
+                                    &t,
+                                    true,
+                                )),
+                        ),
+                )
+                .child(
+                    col()
+                        .gap(px(6.))
+                        .child(field_label(&t, "Session Token（可选）"))
+                        .child(form_input(
+                            &app.collection_auth_aws_session_token_input,
+                            &t,
+                            true,
+                        )),
+                )
+                .child(hint_text(
+                    &t,
+                    "支持 {{变量}}；发送前按 AWS Signature Version 4 签名并复用当前请求 URL / Headers / 请求体；S3 追加 X-Amz-Content-Sha256，临时凭据追加 X-Amz-Security-Token。",
                 ));
         }
         AuthKind::OAuth2 => {

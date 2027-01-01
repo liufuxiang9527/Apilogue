@@ -177,6 +177,8 @@ pub struct RequestSpec {
     /// loading the whole file into `PreparedRequest.body` (default `false`,
     /// keeping in-memory behavior for preview / snippet callers).
     pub stream_files: bool,
+    /// REQ-13: optional AWS Signature Version 4 credentials applied by `prepare`.
+    pub aws_sigv4: Option<crate::sigv4::AwsSigV4Config>,
 }
 
 impl RequestSpec {
@@ -195,6 +197,7 @@ impl RequestSpec {
             http_version: "auto".to_string(),
             allow_dangerous_protocols: false,
             stream_files: false,
+            aws_sigv4: None,
         }
     }
 

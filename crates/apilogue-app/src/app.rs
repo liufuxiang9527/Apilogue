@@ -490,6 +490,8 @@ pub enum AuthKind {
     ApiKey,
     /// OAuth 2.0 client-credentials / refresh-token token cache (SEC-06).
     OAuth2,
+    /// AWS Signature Version 4 request signing (REQ-13).
+    AwsSigV4,
     /// Use the owning collection's auth (COL-06).
     Inherit,
 }
@@ -502,6 +504,7 @@ impl AuthKind {
             AuthKind::Basic => "basic",
             AuthKind::ApiKey => "api_key",
             AuthKind::OAuth2 => "oauth2",
+            AuthKind::AwsSigV4 => "aws_sigv4",
             AuthKind::Inherit => "inherit",
         }
     }
@@ -512,6 +515,7 @@ impl AuthKind {
             "basic" => AuthKind::Basic,
             "api_key" => AuthKind::ApiKey,
             "oauth2" | "oauth_2" | "oauth" => AuthKind::OAuth2,
+            "aws_sigv4" | "aws-sigv4" | "sigv4" | "awsv4" => AuthKind::AwsSigV4,
             "inherit" => AuthKind::Inherit,
             _ => AuthKind::None,
         }
@@ -524,6 +528,7 @@ impl AuthKind {
             AuthKind::Basic => Some("Basic"),
             AuthKind::ApiKey => Some("API Key"),
             AuthKind::OAuth2 => Some("OAuth2"),
+            AuthKind::AwsSigV4 => Some("AWS SigV4"),
             AuthKind::Inherit => Some("继承"),
         }
     }
@@ -624,6 +629,16 @@ fn sync_diff_auth_summary(auth: &AuthData) -> String {
     }
     if auth.kind == "inherit" {
         return "继承文件夹 / 集合".to_string();
+    }
+    if AuthKind::from_id(&auth.kind) == AuthKind::AwsSigV4 {
+        return format!(
+            "aws_sigv4 · region={} · service={} · access_key={} · secret={} · session={}",
+            sync_diff_clip(&auth.aws_region),
+            sync_diff_clip(&auth.aws_service),
+            sync_diff_clip(&auth.aws_access_key_id),
+            sync_diff_auth_value(&auth.aws_secret_access_key),
+            sync_diff_auth_value(&auth.aws_session_token),
+        );
     }
     format!(
         "{} · {} · token={} · 用户名={} · 密码={} · key={} / {}",
@@ -3256,6 +3271,12 @@ pub struct ApilogueApp {
     pub collection_oauth_authorization_url_input: Entity<InputState>,
     pub collection_oauth_device_authorization_url_input: Entity<InputState>,
     pub collection_oauth_redirect_port_input: Entity<InputState>,
+    /// REQ-13 collection / folder-level AWS SigV4 fields.
+    pub collection_auth_aws_access_key_input: Entity<InputState>,
+    pub collection_auth_aws_secret_key_input: Entity<InputState>,
+    pub collection_auth_aws_session_token_input: Entity<InputState>,
+    pub collection_auth_aws_region_input: Entity<InputState>,
+    pub collection_auth_aws_service_input: Entity<InputState>,
     /// Editable collection variable rows inside the config modal (COL-06).
     pub collection_var_rows: Vec<EnvVarRow>,
     /// MOCK-04 / MOCK-05: collection documentation preview modal + feedback.
@@ -3596,6 +3617,12 @@ pub struct ApilogueApp {
     pub oauth_authorization_url_input: Entity<InputState>,
     pub oauth_device_authorization_url_input: Entity<InputState>,
     pub oauth_redirect_port_input: Entity<InputState>,
+    /// REQ-13 AWS Signature Version 4 auth fields.
+    pub auth_aws_access_key_input: Entity<InputState>,
+    pub auth_aws_secret_key_input: Entity<InputState>,
+    pub auth_aws_session_token_input: Entity<InputState>,
+    pub auth_aws_region_input: Entity<InputState>,
+    pub auth_aws_service_input: Entity<InputState>,
     /// REQ-29 OAuth interactive flow modal state (session only).
     pub show_oauth_flow: bool,
     pub oauth_flow_kind: OAuthFlowKind,
@@ -4265,6 +4292,21 @@ impl ApilogueApp {
         let collection_oauth_redirect_port_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("回调端口，例如 53682（留空 = 默认 53682）")
         });
+        let collection_auth_aws_access_key_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("AWS Access Key ID，例如 AKIA…")
+        });
+        let collection_auth_aws_secret_key_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("AWS Secret Access Key，支持 {{变量}}")
+        });
+        let collection_auth_aws_session_token_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Session Token（可选，临时凭据）")
+        });
+        let collection_auth_aws_region_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Region，例如 us-east-1")
+        });
+        let collection_auth_aws_service_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Service，例如 execute-api / s3 / ec2")
+        });
         let mut collection_field_subs = Vec::new();
         collection_field_subs.push(cx.subscribe_in(
             &collection_description_input,
@@ -4288,6 +4330,11 @@ impl ApilogueApp {
             &collection_oauth_authorization_url_input,
             &collection_oauth_device_authorization_url_input,
             &collection_oauth_redirect_port_input,
+            &collection_auth_aws_access_key_input,
+            &collection_auth_aws_secret_key_input,
+            &collection_auth_aws_session_token_input,
+            &collection_auth_aws_region_input,
+            &collection_auth_aws_service_input,
         ] {
             collection_field_subs.push(cx.subscribe_in(
                 input,
@@ -4827,6 +4874,31 @@ impl ApilogueApp {
                     port.to_string()
                 })
                 .placeholder("回调端口，例如 53682（留空 = 默认 53682）")
+        });
+        let auth_aws_access_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_auth.aws_access_key_id.clone())
+                .placeholder("AWS Access Key ID，例如 AKIA…")
+        });
+        let auth_aws_secret_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_auth.aws_secret_access_key.clone())
+                .placeholder("AWS Secret Access Key，支持 {{变量}}")
+        });
+        let auth_aws_session_token_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_auth.aws_session_token.clone())
+                .placeholder("Session Token（可选，临时凭据）")
+        });
+        let auth_aws_region_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_auth.aws_region.clone())
+                .placeholder("Region，例如 us-east-1")
+        });
+        let auth_aws_service_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_auth.aws_service.clone())
+                .placeholder("Service，例如 execute-api / s3 / ec2")
         });
         let oauth_flow_code_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -5639,6 +5711,11 @@ impl ApilogueApp {
             collection_oauth_authorization_url_input,
             collection_oauth_device_authorization_url_input,
             collection_oauth_redirect_port_input,
+            collection_auth_aws_access_key_input,
+            collection_auth_aws_secret_key_input,
+            collection_auth_aws_session_token_input,
+            collection_auth_aws_region_input,
+            collection_auth_aws_service_input,
             collection_oauth_access_token: String::new(),
             collection_oauth_refresh_token: String::new(),
             collection_oauth_expires_at_ms: 0,
@@ -5865,6 +5942,11 @@ impl ApilogueApp {
             oauth_authorization_url_input,
             oauth_device_authorization_url_input,
             oauth_redirect_port_input,
+            auth_aws_access_key_input,
+            auth_aws_secret_key_input,
+            auth_aws_session_token_input,
+            auth_aws_region_input,
+            auth_aws_service_input,
             oauth_flow_code_input,
             oauth_access_token: saved_auth.oauth_access_token.clone(),
             oauth_refresh_token: saved_auth.oauth_refresh_token.clone(),
@@ -7317,6 +7399,11 @@ impl ApilogueApp {
                 .trim()
                 .parse::<u32>()
                 .unwrap_or(0),
+            aws_access_key_id: self.auth_aws_access_key_input.read(cx).value().to_string(),
+            aws_secret_access_key: self.auth_aws_secret_key_input.read(cx).value().to_string(),
+            aws_session_token: self.auth_aws_session_token_input.read(cx).value().to_string(),
+            aws_region: self.auth_aws_region_input.read(cx).value().to_string(),
+            aws_service: self.auth_aws_service_input.read(cx).value().to_string(),
         }
     }
 
@@ -7367,6 +7454,21 @@ impl ApilogueApp {
                 window,
                 cx,
             )
+        });
+        self.auth_aws_access_key_input.update(cx, |s, cx| {
+            s.set_value(auth.aws_access_key_id.clone(), window, cx)
+        });
+        self.auth_aws_secret_key_input.update(cx, |s, cx| {
+            s.set_value(auth.aws_secret_access_key.clone(), window, cx)
+        });
+        self.auth_aws_session_token_input.update(cx, |s, cx| {
+            s.set_value(auth.aws_session_token.clone(), window, cx)
+        });
+        self.auth_aws_region_input.update(cx, |s, cx| {
+            s.set_value(auth.aws_region.clone(), window, cx)
+        });
+        self.auth_aws_service_input.update(cx, |s, cx| {
+            s.set_value(auth.aws_service.clone(), window, cx)
         });
         self.oauth_access_token = auth.oauth_access_token.clone();
         self.oauth_refresh_token = auth.oauth_refresh_token.clone();
@@ -8622,6 +8724,21 @@ impl ApilogueApp {
                 cx,
             )
         });
+        self.collection_auth_aws_access_key_input.update(cx, |s, cx| {
+            s.set_value(auth.aws_access_key_id.clone(), window, cx)
+        });
+        self.collection_auth_aws_secret_key_input.update(cx, |s, cx| {
+            s.set_value(auth.aws_secret_access_key.clone(), window, cx)
+        });
+        self.collection_auth_aws_session_token_input.update(cx, |s, cx| {
+            s.set_value(auth.aws_session_token.clone(), window, cx)
+        });
+        self.collection_auth_aws_region_input.update(cx, |s, cx| {
+            s.set_value(auth.aws_region.clone(), window, cx)
+        });
+        self.collection_auth_aws_service_input.update(cx, |s, cx| {
+            s.set_value(auth.aws_service.clone(), window, cx)
+        });
         self.collection_oauth_access_token = auth.oauth_access_token.clone();
         self.collection_oauth_refresh_token = auth.oauth_refresh_token.clone();
         self.collection_oauth_expires_at_ms = auth.oauth_expires_at_ms;
@@ -8686,6 +8803,31 @@ impl ApilogueApp {
                 .trim()
                 .parse::<u32>()
                 .unwrap_or(0),
+            aws_access_key_id: self
+                .collection_auth_aws_access_key_input
+                .read(cx)
+                .value()
+                .to_string(),
+            aws_secret_access_key: self
+                .collection_auth_aws_secret_key_input
+                .read(cx)
+                .value()
+                .to_string(),
+            aws_session_token: self
+                .collection_auth_aws_session_token_input
+                .read(cx)
+                .value()
+                .to_string(),
+            aws_region: self
+                .collection_auth_aws_region_input
+                .read(cx)
+                .value()
+                .to_string(),
+            aws_service: self
+                .collection_auth_aws_service_input
+                .read(cx)
+                .value()
+                .to_string(),
         }
     }
 
@@ -10364,6 +10506,9 @@ impl ApilogueApp {
                     }
                 }
             }
+            // AWS SigV4 is applied at send / preview time by `prepare` (needs
+            // the final method / URL / body timestamp); cURL preview omits it.
+            AuthKind::AwsSigV4 => {}
         }
         let timeout_ms = self.timeout_setting(cx).0;
         apilogue_core::CurlRequest {
@@ -18144,6 +18289,7 @@ impl ApilogueApp {
             &vars,
             &mut warnings,
         );
+        apply_aws_sigv4_config(&mut spec, &effective_auth, &vars, &mut warnings);
         let mut prepared = match apilogue_core::prepare(&spec, &vars) {
             Ok((prepared, prepare_warnings)) => {
                 warnings.extend(prepare_warnings);
@@ -18328,6 +18474,7 @@ impl ApilogueApp {
             &vars,
             &mut warnings,
         );
+        apply_aws_sigv4_config(&mut spec, &effective_auth, &vars, &mut warnings);
         let mut prepared = match apilogue_core::prepare(&spec, &vars) {
             Ok((prepared, prepare_warnings)) => {
                 warnings.extend(prepare_warnings);
@@ -22102,6 +22249,7 @@ impl ApilogueApp {
             &vars,
             &mut pre_warnings,
         );
+        apply_aws_sigv4_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
 
         match apilogue_core::prepare(&spec, &vars) {
             Ok((mut prepared, mut warnings)) => {
@@ -22511,6 +22659,7 @@ impl ApilogueApp {
             &vars,
             &mut pre_warnings,
         );
+        apply_aws_sigv4_config(&mut spec, &effective_auth, &vars, &mut pre_warnings);
 
         match apilogue_core::prepare(&spec, &vars) {
             Ok((mut prepared, mut warnings)) => {
@@ -29091,6 +29240,13 @@ fn auth_reference_texts(auth: &AuthData) -> Vec<&str> {
             auth.oauth_client_secret.as_str(),
             auth.oauth_scope.as_str(),
         ],
+        AuthKind::AwsSigV4 => vec![
+            auth.aws_access_key_id.as_str(),
+            auth.aws_secret_access_key.as_str(),
+            auth.aws_session_token.as_str(),
+            auth.aws_region.as_str(),
+            auth.aws_service.as_str(),
+        ],
         AuthKind::None | AuthKind::Inherit => Vec::new(),
     }
 }
@@ -29272,6 +29428,16 @@ pub fn describe_auth(auth: &AuthData) -> String {
                 "OAuth2（令牌已过期）".to_string()
             } else {
                 "OAuth2（已缓存令牌）".to_string()
+            }
+        }
+        AuthKind::AwsSigV4 => {
+            let region = auth.aws_region.trim();
+            let service = auth.aws_service.trim();
+            match (service.is_empty(), region.is_empty()) {
+                (false, false) => format!("AWS SigV4（{service} · {region}）"),
+                (false, true) => format!("AWS SigV4（{service}）"),
+                (true, false) => format!("AWS SigV4（{region}）"),
+                (true, true) => "AWS SigV4".to_string(),
             }
         }
         AuthKind::None | AuthKind::Inherit => "无授权".to_string(),
@@ -29672,6 +29838,7 @@ fn build_snippet_request(
         vars,
         warnings,
     );
+    apply_aws_sigv4_config(&mut spec, auth, vars, warnings);
     let headers: Vec<(String, String)> = spec
         .headers
         .iter()
@@ -29997,6 +30164,7 @@ fn execute_runner_request(
         &vars,
         &mut warnings,
     );
+    apply_aws_sigv4_config(&mut spec, auth, &vars, &mut warnings);
     let prepared = match apilogue_core::prepare(&spec, &vars) {
         Ok((mut prepared, _)) => {
             prepared.ca_cert_path = ca_cert_path;
@@ -36213,6 +36381,96 @@ mod tests {
     }
 
     #[test]
+    fn aws_sigv4_auth_resolves_credentials_and_signs_in_prepare() {
+        use super::{apply_auth, apply_aws_sigv4_config, AuthKind, AuthLocation};
+        use apilogue_core::{KeyValue, Method, RequestSpec};
+        use apilogue_storage::AuthData;
+        use std::collections::BTreeMap;
+
+        let vars = BTreeMap::from([
+            ("aws_ak".to_string(), "AKIAEXAMPLE".to_string()),
+            ("aws_sk".to_string(), "test-secret-key".to_string()),
+            ("aws_token".to_string(), "session-token-123".to_string()),
+        ]);
+        assert_eq!(AuthKind::from_id("aws_sigv4"), AuthKind::AwsSigV4);
+        assert_eq!(AuthKind::from_id("sigv4"), AuthKind::AwsSigV4);
+        assert_eq!(AuthKind::AwsSigV4.id(), "aws_sigv4");
+        assert_eq!(AuthKind::AwsSigV4.badge(), Some("AWS SigV4"));
+
+        let auth = AuthData {
+            kind: "aws_sigv4".into(),
+            aws_access_key_id: "{{aws_ak}}".into(),
+            aws_secret_access_key: "{{aws_sk}}".into(),
+            aws_session_token: "{{aws_token}}".into(),
+            aws_region: "ap-southeast-1".into(),
+            aws_service: "execute-api".into(),
+            ..AuthData::default()
+        };
+        let mut spec = RequestSpec::new(Method::Post, "https://example.com/v1/items?b=2&a=1");
+        spec.headers = vec![KeyValue::new("Content-Type", "application/json")];
+        let mut warnings = Vec::new();
+        apply_auth(
+            &mut spec,
+            AuthKind::AwsSigV4,
+            AuthLocation::Header,
+            "",
+            "",
+            "",
+            "",
+            "",
+            &vars,
+            &mut warnings,
+        );
+        apply_aws_sigv4_config(&mut spec, &auth, &vars, &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let config = spec.aws_sigv4.as_ref().expect("sigv4 config");
+        assert_eq!(config.access_key, "AKIAEXAMPLE");
+        assert_eq!(config.secret_key, "test-secret-key");
+        assert_eq!(config.session_token, "session-token-123");
+        assert_eq!(config.region, "ap-southeast-1");
+        assert_eq!(config.service, "execute-api");
+
+        let (prepared, prepare_warnings) =
+            apilogue_core::prepare(&spec, &vars).expect("prepare");
+        assert!(prepare_warnings.is_empty(), "{prepare_warnings:?}");
+        let auth_header = prepared
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map(|(_, value)| value.as_str())
+            .expect("Authorization header");
+        assert!(auth_header.starts_with("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/"));
+        assert!(auth_header.contains("/ap-southeast-1/execute-api/aws4_request"));
+        assert!(auth_header.contains("SignedHeaders=content-type;host;x-amz-date;x-amz-security-token"));
+        assert!(prepared
+            .headers
+            .iter()
+            .any(|(name, value)| name.eq_ignore_ascii_case("x-amz-date") && value.len() == 16));
+        assert!(prepared.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("x-amz-security-token") && value == "session-token-123"
+        }));
+
+        // Manual Authorization headers take precedence over signing.
+        let mut manual = RequestSpec::new(Method::Get, "https://example.com/");
+        manual
+            .headers
+            .push(KeyValue::new("Authorization", "Token manual"));
+        let mut manual_warnings = Vec::new();
+        apply_aws_sigv4_config(&mut manual, &auth, &vars, &mut manual_warnings);
+        assert!(manual.aws_sigv4.is_none());
+        assert!(manual_warnings
+            .iter()
+            .any(|w| w.contains("AWS SigV4")));
+
+        // Missing template variables skip signing with a warning.
+        let mut missing_spec = RequestSpec::new(Method::Get, "https://example.com/");
+        let mut missing_warnings = Vec::new();
+        apply_aws_sigv4_config(&mut missing_spec, &auth, &BTreeMap::new(), &mut missing_warnings);
+        assert!(missing_spec.aws_sigv4.is_none());
+        assert!(missing_warnings.iter().any(|w| w.contains("AWS SigV4")));
+    }
+
+    #[test]
     fn network_tls_settings_copy_onto_prepared_request() {
         use super::apply_network_tls;
         use apilogue_storage::NetworkSettingsData;
@@ -38926,6 +39184,72 @@ fn fetch_oauth_token_for(
     Ok(())
 }
 
+/// REQ-13: attach AWS SigV4 signing credentials for `prepare` when the resolved
+/// auth kind is `aws_sigv4`. Manual Authorization headers take precedence.
+fn apply_aws_sigv4_config(
+    spec: &mut RequestSpec,
+    auth: &AuthData,
+    vars: &BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
+) {
+    if AuthKind::from_id(&auth.kind) != AuthKind::AwsSigV4 {
+        return;
+    }
+    if has_header(&spec.headers, "authorization") {
+        warnings.push("Headers 中已存在 Authorization，本次未应用 AWS SigV4 授权配置".into());
+        return;
+    }
+    let (access, access_ok) =
+        resolve_field(&auth.aws_access_key_id, "AWS Access Key ID", vars, warnings);
+    let (secret, secret_ok) = resolve_field(
+        &auth.aws_secret_access_key,
+        "AWS Secret Access Key",
+        vars,
+        warnings,
+    );
+    let (session, session_ok) = resolve_field(
+        &auth.aws_session_token,
+        "AWS Session Token",
+        vars,
+        warnings,
+    );
+    let (region, region_ok) =
+        resolve_field(&auth.aws_region, "AWS Region", vars, warnings);
+    let (service, service_ok) =
+        resolve_field(&auth.aws_service, "AWS Service", vars, warnings);
+    if !access_ok || !secret_ok || !session_ok || !region_ok || !service_ok {
+        warnings.push("AWS SigV4 凭据存在未定义变量，未应用签名".into());
+        return;
+    }
+    let access = access.trim();
+    let secret = secret.trim();
+    let region = region.trim();
+    let service = service.trim();
+    if access.is_empty() {
+        warnings.push("AWS Access Key ID 为空，未应用 AWS SigV4 签名".into());
+        return;
+    }
+    if secret.is_empty() {
+        warnings.push("AWS Secret Access Key 为空，未应用 AWS SigV4 签名".into());
+        return;
+    }
+    if region.is_empty() {
+        warnings.push("AWS SigV4 Region 为空，未应用签名".into());
+        return;
+    }
+    if service.is_empty() {
+        warnings.push("AWS SigV4 Service 为空，未应用签名".into());
+        return;
+    }
+    spec.aws_sigv4 = Some(apilogue_core::AwsSigV4Config {
+        access_key: access.to_string(),
+        secret_key: secret.to_string(),
+        session_token: session.trim().to_string(),
+        region: region.to_string(),
+        service: service.to_string(),
+    });
+}
+
 /// Apply the Authorization tab configuration onto the request spec.
 /// Existing manual `Authorization` headers take precedence (with a warning).
 #[allow(clippy::too_many_arguments)]
@@ -38942,7 +39266,7 @@ fn apply_auth(
     warnings: &mut Vec<String>,
 ) {
     match kind {
-        AuthKind::None | AuthKind::Inherit => {}
+        AuthKind::None | AuthKind::Inherit | AuthKind::AwsSigV4 => {}
         AuthKind::Bearer => {
             let (token, complete) = resolve_field(token, "Bearer Token", vars, warnings);
             if !complete {
