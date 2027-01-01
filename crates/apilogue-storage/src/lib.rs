@@ -536,6 +536,10 @@ pub struct UpdateSettingsData {
     pub skipped_version: String,
     /// Unix ms timestamp of the last automatic check attempt.
     pub last_check_ms: u64,
+    /// UPD-11: behavior when a new version is found (`notify` |
+    /// `download` = auto-download then prompt install | `download_on_exit` =
+    /// auto-download and install when the app exits).
+    pub auto_policy: String,
     /// UPD-15: recent check / download / verify / install / rollback events
     /// (newest first, truncated to [`UPDATE_LOG_MAX`], local only).
     #[serde(default)]
@@ -551,6 +555,7 @@ impl Default for UpdateSettingsData {
             mirror_url: String::new(),
             skipped_version: String::new(),
             last_check_ms: 0,
+            auto_policy: "notify".into(),
             log: Vec::new(),
         }
     }
@@ -568,6 +573,13 @@ impl UpdateSettingsData {
             mirror_url: self.mirror_url.trim().to_string(),
             skipped_version: self.skipped_version.trim().trim_start_matches(['v', 'V']).to_string(),
             last_check_ms: self.last_check_ms,
+            auto_policy: match self.auto_policy.trim().to_ascii_lowercase().as_str() {
+                "download" => "download".to_string(),
+                "download_on_exit" | "download_onexit" | "exit" => {
+                    "download_on_exit".to_string()
+                }
+                _ => "notify".to_string(),
+            },
             log: self.log,
         }
     }
@@ -2790,6 +2802,7 @@ mod tests {
             mirror_url: "https://mirror.example/app/".into(),
             skipped_version: "0.7.0".into(),
             last_check_ms: 1_700_000_000_000,
+            auto_policy: "download_on_exit".into(),
             log: vec![UpdateLogEntry {
                 timestamp_ms: 1_700_000_000_123,
                 kind: "check".into(),

@@ -1,8 +1,8 @@
 //! 设置 · 关于 Apilogue（版本、构建信息、更新通道与第三方开源许可，UX-16）
 
 use crate::app::{
-    format_backup_stamp, ApilogueApp, SettingsTab, UpdateChannel, APP_BRANCH, APP_BUILD_NUMBER,
-    APP_BUILT_AT_RAW, APP_COMMIT, APP_VERSION,
+    format_backup_stamp, ApilogueApp, SettingsTab, UpdateChannel, UpdatePolicy, APP_BRANCH,
+    APP_BUILD_NUMBER, APP_BUILT_AT_RAW, APP_COMMIT, APP_VERSION,
 };
 use crate::icons::{icon, Ic};
 use crate::screens::settings_common::{page_head, settings_page};
@@ -323,6 +323,50 @@ fn update_channel_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueA
                     ),
                 ),
         )
+        .child({
+            let active_policy = app.update_policy;
+            let mut chips = row().flex_wrap().gap(px(5.));
+            for policy in UpdatePolicy::ALL {
+                let selected = active_policy == policy;
+                let base = row()
+                    .id(SharedString::from(format!("update-policy-{}", policy.id())))
+                    .h(px(28.))
+                    .px(px(9.))
+                    .gap(px(5.))
+                    .items_center()
+                    .rounded(px(7.))
+                    .border_1()
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(t.accent_line))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_update_policy(policy, cx)
+                    }));
+                let chip = if selected {
+                    base.bg(t.accent_soft)
+                        .border_color(t.accent_line)
+                        .child(icon(Ic::Check, t.accent_text, 11.))
+                        .child(semibold(policy.label(), 11., t.accent_text))
+                } else {
+                    base.bg(t.panel_2)
+                        .border_color(t.line)
+                        .child(normal(policy.label(), 11., t.text_muted))
+                };
+                chips = chips.child(chip);
+            }
+            col()
+                .w_full()
+                .gap(px(5.))
+                .child(normal("自动更新策略（UPD-11）", 10.5, t.text_faint))
+                .child(chips)
+                .child(paragraph(
+                    format!(
+                        "{}。仅在自动检查发现新版本时按策略执行；自动检查关闭后策略不触发，仍可手动检查并下载。",
+                        active_policy.description()
+                    ),
+                    10.,
+                    t.text_faint,
+                ))
+        })
         .child(
             row()
                 .items_start()

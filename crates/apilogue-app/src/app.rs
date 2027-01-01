@@ -194,6 +194,56 @@ impl UpdateChannel {
     }
 }
 
+/// UPD-11: automatic update policy once a newer version is discovered.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UpdatePolicy {
+    Notify,
+    Download,
+    DownloadOnExit,
+}
+
+impl UpdatePolicy {
+    pub const ALL: [UpdatePolicy; 3] = [
+        UpdatePolicy::Notify,
+        UpdatePolicy::Download,
+        UpdatePolicy::DownloadOnExit,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            UpdatePolicy::Notify => "notify",
+            UpdatePolicy::Download => "download",
+            UpdatePolicy::DownloadOnExit => "download_on_exit",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            UpdatePolicy::Notify => "仅提示",
+            UpdatePolicy::Download => "自动下载并询问安装",
+            UpdatePolicy::DownloadOnExit => "自动下载，退出时安装",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            UpdatePolicy::Notify => "发现新版本时仅提示，由你决定是否下载安装",
+            UpdatePolicy::Download => "发现新版本后自动后台下载并校验，完成后弹窗询问是否安装",
+            UpdatePolicy::DownloadOnExit => {
+                "发现新版本后自动后台下载并校验，退出 Apilogue 时自动启动安装包（也可提前手动安装）"
+            }
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "download" => UpdatePolicy::Download,
+            "download_on_exit" | "download_onexit" | "exit" => UpdatePolicy::DownloadOnExit,
+            _ => UpdatePolicy::Notify,
+        }
+    }
+}
+
 /// M16 online update UI / async state (session only).
 #[derive(Clone, Debug)]
 pub enum UpdatePhase {
@@ -3879,6 +3929,8 @@ pub struct ApilogueApp {
     pub update_channel: UpdateChannel,
     /// M16 online update settings (auto check / interval / manifest / mirror).
     pub update_auto_check: bool,
+    /// UPD-11: automatic update policy (notify / auto-download / install on exit).
+    pub update_policy: UpdatePolicy,
     pub update_interval_input: Entity<InputState>,
     pub update_manifest_input: Entity<InputState>,
     pub update_mirror_input: Entity<InputState>,
@@ -3893,6 +3945,8 @@ pub struct ApilogueApp {
     update_check_generation: u64,
     update_download_generation: u64,
     update_download_control: Option<Arc<UpdateDownloadControl>>,
+    /// UPD-11: guard so the downloaded installer is launched once on exit.
+    pub update_exit_install_launched: bool,
     /// PRO-04 / PRO-09 WebSocket debugger state (session + persisted input/saved).
     pub ws_url_input: Entity<InputState>,
     pub ws_headers_input: Entity<TextareaState>,
@@ -6120,6 +6174,21 @@ impl ApilogueApp {
         subscriptions.extend(graphql_subs);
         subscriptions.extend(form_subs);
         subscriptions.extend(collection_field_subs);
+        // UPD-11: on app quit, launch the downloaded installer when the user's
+        // update policy is "自动下载，退出时安装". Both the window-close hook
+        // (the normal Windows/Linux path) and `on_app_quit` (explicit quit)
+        // call the guarded helper so the installer launches at most once.
+        let quit_install_handle = cx.weak_entity();
+        window.on_window_should_close(cx, move |_window, cx| {
+            let _ = quit_install_handle.update(cx, |this, cx| {
+                this.install_pending_update_on_exit(cx);
+            });
+            true
+        });
+        subscriptions.push(cx.on_app_quit(|this, cx| {
+            this.install_pending_update_on_exit(cx);
+            async {}
+        }));
         // UX-09: remember window size / position / maximized state.
         subscriptions.push(cx.observe_window_bounds(window, |this, window, cx| {
             this.on_window_bounds_changed(window, cx);
@@ -6411,6 +6480,7 @@ impl ApilogueApp {
             http_version: saved_http_version,
             update_channel: UpdateChannel::from_id(&saved.update_channel),
             update_auto_check: saved_update.auto_check,
+            update_policy: UpdatePolicy::from_id(&saved_update.auto_policy),
             update_interval_input,
             update_manifest_input,
             update_mirror_input,
@@ -6422,6 +6492,7 @@ impl ApilogueApp {
             update_check_generation: 0,
             update_download_generation: 0,
             update_download_control: None,
+            update_exit_install_launched: false,
             ws_url_input,
             ws_headers_input,
             ws_subprotocol_input,
@@ -25735,6 +25806,7 @@ impl ApilogueApp {
                 .to_string(),
             skipped_version: self.update_skipped_version.clone(),
             last_check_ms: self.update_last_check_ms,
+            auto_policy: self.update_policy.id().to_string(),
             log: self.update_log.clone(),
         }
         .normalized()
@@ -25818,6 +25890,87 @@ impl ApilogueApp {
             self.push_toast(ToastTone::Info, "已关闭自动检查更新（仍可手动检查）", cx);
         }
         cx.notify();
+    }
+
+    /// UPD-11: choose how discovered updates are handled automatically.
+    pub fn set_update_policy(&mut self, policy: UpdatePolicy, cx: &mut Context<Self>) {
+        if self.update_policy == policy {
+            return;
+        }
+        self.update_policy = policy;
+        self.record_update_log(
+            "check",
+            "info",
+            "",
+            format!("自动更新策略切换为「{}」", policy.label()),
+            cx,
+        );
+        self.persist_update_fields(cx);
+        self.push_toast(
+            ToastTone::Info,
+            format!("自动更新策略已切换为「{}」", policy.label()),
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// UPD-11: invoked from `Context::on_app_quit`; launches the downloaded
+    /// installer when the active policy is "自动下载，退出时安装".
+    pub(crate) fn install_pending_update_on_exit(&mut self, cx: &mut Context<Self>) {
+        if self.update_policy != UpdatePolicy::DownloadOnExit
+            || self.update_exit_install_launched
+        {
+            return;
+        }
+        let Some((version, path)) = (match &self.update_phase {
+            UpdatePhase::Downloaded {
+                manifest, path, ..
+            } => Some((manifest.version.clone(), path.clone())),
+            _ => None,
+        }) else {
+            return;
+        };
+        self.update_exit_install_launched = true;
+        log_diag(
+            DiagLevel::Info,
+            "update",
+            format!(
+                "应用退出：更新策略为「{}」，已下载更新包 v{version}（{}）",
+                self.update_policy.label(),
+                path.display()
+            ),
+        );
+        if !path.is_file() {
+            self.record_update_log(
+                "install",
+                "error",
+                &version,
+                format!("退出时自动安装失败：更新包不存在：{}", path.display()),
+                cx,
+            );
+            self.persist_update_fields(cx);
+            return;
+        }
+        // Persist the intent before launching so the quit handler stays well
+        // within GPUI's short shutdown budget even if process creation blocks.
+        self.record_update_log(
+            "install",
+            "info",
+            &version,
+            format!("退出时尝试启动更新安装包：{}", path.display()),
+            cx,
+        );
+        self.persist_update_fields(cx);
+        if let Err(err) = launch_installer_file(&path) {
+            self.record_update_log(
+                "install",
+                "error",
+                &version,
+                format!("退出时自动安装失败：{err}"),
+                cx,
+            );
+            self.persist_update_fields(cx);
+        }
     }
 
     pub fn clear_skipped_update_version(&mut self, cx: &mut Context<Self>) {
@@ -25983,6 +26136,19 @@ impl ApilogueApp {
                             format!("发现新版本 v{version}"),
                             cx,
                         );
+                        if !manual && this.update_policy != UpdatePolicy::Notify {
+                            this.record_update_log(
+                                "download",
+                                "info",
+                                &version,
+                                format!(
+                                    "按自动更新策略「{}」开始自动下载",
+                                    this.update_policy.label()
+                                ),
+                                cx,
+                            );
+                            this.start_update_download(cx);
+                        }
                     }
                     Ok(apilogue_update::CheckResult::Skipped { manifest }) => {
                         let version = manifest.version.clone();
@@ -26298,18 +26464,53 @@ impl ApilogueApp {
                             bytes: done.bytes,
                             sha256: done.sha256.clone(),
                         };
-                        this.update_feedback = Some((
-                            true,
-                            format!(
-                                "更新包已通过 SHA-256 与 Ed25519 签名校验：{}",
-                                done.path.display()
-                            ),
-                        ));
-                        this.push_toast(
-                            ToastTone::Success,
-                            "更新包已下载并通过 SHA-256 与 Ed25519 校验",
-                            cx,
+                        let base_feedback = format!(
+                            "更新包已通过 SHA-256 与 Ed25519 签名校验：{}",
+                            done.path.display()
                         );
+                        match this.update_policy {
+                            UpdatePolicy::Notify => {
+                                this.update_feedback = Some((true, base_feedback));
+                                this.push_toast(
+                                    ToastTone::Success,
+                                    "更新包已下载并通过 SHA-256 与 Ed25519 校验",
+                                    cx,
+                                );
+                            }
+                            UpdatePolicy::Download => {
+                                this.update_feedback = Some((
+                                    true,
+                                    format!("{base_feedback}；请点击「安装更新」启动安装包"),
+                                ));
+                                this.push_toast(
+                                    ToastTone::Success,
+                                    "更新包已自动下载并通过校验，请确认安装",
+                                    cx,
+                                );
+                                this.show_update = true;
+                            }
+                            UpdatePolicy::DownloadOnExit => {
+                                this.update_exit_install_launched = false;
+                                this.update_feedback = Some((
+                                    true,
+                                    format!(
+                                        "{base_feedback}；将在退出 Apilogue 时自动启动安装包（也可立即手动安装）"
+                                    ),
+                                ));
+                                this.push_toast(
+                                    ToastTone::Success,
+                                    "更新包已就绪，将在退出 Apilogue 时自动安装",
+                                    cx,
+                                );
+                                this.record_update_log(
+                                    "install",
+                                    "info",
+                                    &version,
+                                    "已安排在退出 Apilogue 时自动启动更新安装包",
+                                    cx,
+                                );
+                            }
+                        }
                     }
                     Err(apilogue_update::UpdateError::Cancelled) => {
                         this.record_update_log(
@@ -39953,6 +40154,32 @@ function FindProxyForURL(url, host) {
             ..SyncAuditEntry::default()
         };
         assert!(bare.files.is_empty());
+    }
+
+    #[test]
+    fn update_policy_roundtrips_ids_labels_and_descriptions() {
+        use super::UpdatePolicy;
+        assert_eq!(UpdatePolicy::ALL.len(), 3);
+        for policy in UpdatePolicy::ALL {
+            assert_eq!(UpdatePolicy::from_id(policy.id()), policy);
+            assert!(!policy.label().is_empty());
+            assert!(!policy.description().is_empty());
+        }
+        assert_eq!(UpdatePolicy::from_id("download_on_exit"), UpdatePolicy::DownloadOnExit);
+        assert_eq!(UpdatePolicy::from_id("DOWNLOAD"), UpdatePolicy::Download);
+        assert_eq!(UpdatePolicy::from_id("exit"), UpdatePolicy::DownloadOnExit);
+        assert_eq!(UpdatePolicy::from_id("unknown"), UpdatePolicy::Notify);
+        assert_eq!(UpdatePolicy::from_id(""), UpdatePolicy::Notify);
+        let settings = apilogue_storage::UpdateSettingsData {
+            auto_policy: "download_on_exit".into(),
+            ..Default::default()
+        };
+        assert_eq!(settings.normalized().auto_policy, "download_on_exit");
+        let invalid = apilogue_storage::UpdateSettingsData {
+            auto_policy: "something-else".into(),
+            ..Default::default()
+        };
+        assert_eq!(invalid.normalized().auto_policy, "notify");
     }
 
     #[test]
