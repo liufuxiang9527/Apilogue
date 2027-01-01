@@ -515,6 +515,13 @@ docs/design/
 - 导入页 Postman 备份（IO-05）：来源标签栏在「HAR 抓包」后新增 `Postman 备份`（`import-src-postman-backup`，`Ic::Package`）；来源卡标题「Postman 备份 / 数据目录（Export Data 全量备份）」，说明文字自动换行，按钮行新增「选择目录…」（`import-pick-dir`）；预览摘要下新增薄荷绿摘要卡 `backup_summary`（Package 图标 + 「Postman 备份：N 个集合 · M 个环境 · K 个全局变量块（共 R 个请求）」+ 导入规则），右侧「将导入的内容」增加「环境」「全局变量块」行并把「新集合」显示为备份中的集合数，footer 主按钮为「导入备份（R 个请求）」，完成页显示「备份中的环境（首个「…」）已追加到环境列表，全局变量已按 key 合并到全局作用域；当前激活环境保持不变…」；页面副标题改为自动换行并提及 Postman 备份 / 数据目录；来源卡底部提示改为 `paragraph` 自动换行不再被右侧裁切。
 - 关于页（UX-16，`screens/about.rs`）：沿用设置页 226px 侧栏（「关于 Apilogue」`nav-about` 激活态左侧 2px 薄荷绿标 + `sel` 背景）与 `page_head`；主区 `about-scroll` 纵向滚动、左宽右 330px 双列——hero 卡（52px `accent_soft` Terminal 图标 + 标题 / 版本 / 本地优先胶囊 + 构建号 / commit / 分支 / 构建时间中性胶囊）、**更新通道与更新源卡**（`update_channel_card`：30px 通道 chips，选中 `accent_soft` + Check，右侧 Primary「检查更新」按钮；副标题显示当前通道说明；反馈条展示最近检查 / 下载结果；分隔线后为自动检查更新开关 `about-update-auto-toggle`（`accent_soft` 底 + `checkbox_box` + 说明 + 右侧间隔胶囊）、检查间隔输入（110px）与自定义清单 URL 输入（等宽，留空使用通道默认 GitHub Releases）、下载镜像源输入、`bg_2` 等宽「当前生效清单 URL」块、状态 / 最近检查时间 / 清单来源 / 镜像配置标签；已跳过版本时显示琥珀色提示条与「清除跳过」按钮 `about-update-clear-skip`；底部说明更新遵循全局代理 / PAC / TLS 与自定义 CA，仅允许 HTTPS（本机回环用于本地 Mock），下载后强制校验 SHA-256 与 Ed25519）、开源许可卡（28px 双列行：等宽组件名 / 许可摘要）、右侧构建信息卡（30px 键值行）与本地数据卡（`bg_2` 等宽自动换行路径 + 分隔线 + Git 友好存储开关：未启用 `panel_2` 底、启用 `accent_soft` 底 + `accent_line`，`checkbox_box` + 标题 + 10px 脱敏/稳定输出说明；启用后追加 `git/` 路径块、绿色/红色反馈条与 28px Secondary「立即写入镜像」按钮）；尚未单独出稿，视觉沿用设置页卡片与胶囊体系。
 
+### gRPC 调试页（PRO-06 / PRO-10）
+
+- 沿用 WebSocket / SSE 调试页的双列布局与卡片体系：页头标题「gRPC 调试」+ 说明 + 阶段状态胶囊（未调用 / 调用中… / 流已打开 / 调用成功 / 调用失败）+ 清空记录按钮。
+- 左列：**连接与 Schema** 卡（服务器地址等宽输入 + `TLS / 明文 h2c` 与 `校验证书 / 跳过校验` 两个切换芯片；Proto 文件路径 + 选择 / 加载 Proto / 服务反射按钮；导入路径 + Deadline ms 输入；`Metadata` 等宽多行文本域；反馈条；已选方法胶囊 + 输入 → 输出类型）；**请求消息（JSON）** 卡（等宽多行编辑区，Unary / Server Streaming 提供「填充示例 / 开始调用」，流式请求进行中切换为「发送消息 / 结束发送 / 取消调用」并显示琥珀色进行中胶囊）；**调用日志** 卡（最新在前，每条含时间 / 方向标签 SEND·RECV·SYS / 字节数与等宽多行 JSON / 状态详情）。
+- 右列：**方法浏览** 卡（按 service 分组的方法行，选中为 `accent_soft` 底 + `accent_line` 描边，类型胶囊：Unary 中性、Server/Client Stream 绿色、Bidi Stream 琥珀）；**调用状态与错误详情** 卡（状态码胶囊 + message + `grpc-status-details-bin` 解码 JSON 滚动块）；**说明** 卡（反射、Metadata `-bin`、TLS/mTLS 与 well-known types 提示）。
+- 图标沿用 `Ic::Layers`（标题栏 `tb-grpc` 与卡片标题）；不新增设计稿，遵循 `DESIGN.md` Token 与卡片圆角 / 边框约定。英文长标签在窄列中允许换行，保持 I18N-07 兼容。
+
 ## 8. 范围说明
 
 - 已出具 **P0/MVP 相关全部核心界面**（主工作区、环境与变量、WebDAV 同步、导入迁移、外观与主题）以及 P1 中视觉信息量最大的 Runner/测试与在线更新（06 弹窗已实现检查 / 下载进度 / 校验结果 / 跳过 / 重试的动态状态，关于页提供更新源与自动检查配置）。

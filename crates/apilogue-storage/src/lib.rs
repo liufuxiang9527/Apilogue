@@ -674,6 +674,59 @@ pub struct SseEventData {
 /// PRO-12: maximum persisted SSE events kept in `state.json`.
 pub const SSE_HISTORY_MAX: usize = 500;
 
+/// PRO-06 / PRO-10 gRPC debugger settings (local only).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct GrpcSettingsData {
+    /// `host:port` or `http(s)://host:port` (gRPC target).
+    pub target: String,
+    /// Main `.proto` file path.
+    pub proto_path: String,
+    /// Extra proto import directories (one per line).
+    pub import_paths: String,
+    /// Metadata lines `name: value` (`-bin` accepts base64 or raw text).
+    pub metadata_text: String,
+    /// Request message JSON for unary / server streaming / initial message.
+    pub request_json: String,
+    pub use_tls: bool,
+    pub verify_tls: bool,
+    pub deadline_ms: u64,
+    /// Last selected method full path (`/package.Service/Method`).
+    pub selected_method: String,
+}
+
+impl Default for GrpcSettingsData {
+    fn default() -> Self {
+        Self {
+            target: String::new(),
+            proto_path: String::new(),
+            import_paths: String::new(),
+            metadata_text: String::new(),
+            request_json: "{\n}\n".into(),
+            use_tls: true,
+            verify_tls: true,
+            deadline_ms: 30_000,
+            selected_method: String::new(),
+        }
+    }
+}
+
+impl GrpcSettingsData {
+    pub fn normalized(self) -> Self {
+        Self {
+            target: self.target.trim().to_string(),
+            proto_path: self.proto_path.trim().to_string(),
+            import_paths: self.import_paths.trim().to_string(),
+            metadata_text: self.metadata_text.trim_end().to_string(),
+            request_json: self.request_json.trim_end().to_string(),
+            use_tls: self.use_tls,
+            verify_tls: self.verify_tls,
+            deadline_ms: self.deadline_ms.clamp(100, 3_600_000),
+            selected_method: self.selected_method.trim().to_string(),
+        }
+    }
+}
+
 /// PRO-05 / PRO-12 SSE debugger settings (local only).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -1380,6 +1433,8 @@ pub struct AppStateData {
     pub websocket: WebSocketSettingsData,
     /// PRO-05 / PRO-12 SSE debugger settings and saved requests.
     pub sse: SseSettingsData,
+    /// PRO-06 / PRO-10 gRPC debugger settings.
+    pub grpc: GrpcSettingsData,
     /// DATA-12 storage cleanup policy (limits / retention days / log caps).
     pub cleanup: CleanupPolicyData,
     /// DATA-05 automatic local backup snapshots (`.apilogue` files).
@@ -1476,6 +1531,7 @@ impl Default for AppStateData {
             update: UpdateSettingsData::default(),
             websocket: WebSocketSettingsData::default(),
             sse: SseSettingsData::default(),
+            grpc: GrpcSettingsData::default(),
             cleanup: CleanupPolicyData::default(),
             auto_backup: AutoBackupData::default(),
             git_friendly_store: false,
@@ -2919,6 +2975,17 @@ mod tests {
             tray_enabled: true,
             language: "en-US".into(),
             follow_system_language: true,
+            grpc: GrpcSettingsData {
+                target: "127.0.0.1:50051".into(),
+                proto_path: "proto/demo.proto".into(),
+                import_paths: "protos\ncommon".into(),
+                metadata_text: "authorization: Bearer {{token}}".into(),
+                request_json: "{\"message\":\"hi\"}".into(),
+                use_tls: false,
+                verify_tls: true,
+                deadline_ms: 12_345,
+                selected_method: "/demo.Echo/Say".into(),
+            },
             ..Default::default()
         }
     }
@@ -3210,6 +3277,11 @@ mod tests {
         assert!(loaded.follow_system_language);
         assert_eq!(AppStateData::default().language, "zh-CN");
         assert!(!AppStateData::default().follow_system_language);
+        assert_eq!(loaded.grpc, state.grpc);
+        assert_eq!(loaded.grpc.deadline_ms, 12_345);
+        assert!(!loaded.grpc.use_tls);
+        assert_eq!(GrpcSettingsData::default().deadline_ms, 30_000);
+        assert!(GrpcSettingsData::default().use_tls);
         let _ = fs::remove_dir_all(&dir);
     }
 

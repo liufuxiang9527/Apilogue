@@ -20,7 +20,7 @@ use apilogue_storage::{
     apply_bundle_with_selection, bundle_from_state, bundle_to_json, enforce_retention,
     parse_bundle_json, AppStateData, AuthData, AutoBackupData, BundleApplySummary, BundleData,
     BundleExportOptions, BundleImportMode, BundleSelection, CleanupPolicyData, CollectionData,
-    CollectionVersionData, CookieData, EnvironmentData, FolderData, FormFieldData, HistoryEntry, MockRuleData,
+    CollectionVersionData, CookieData, EnvironmentData, FolderData, FormFieldData, HistoryEntry, GrpcSettingsData, MockRuleData,
     MockSettingsData, NetworkSettingsData,
     PathVarData, RequestData, RequestDraftData, ResponseExampleData, ResponseLayout,
     ResponseSnapshotData, ResponseViewData, RunnerConfigData, RunnerMonitorData,
@@ -50,6 +50,15 @@ use crate::sse::{
     parse_sse_max_event_bytes, parse_sse_retry_ms, sse_history_from_logs, sse_logs_from_history,
     sse_worker_main, SseLogEntry, SseStatus, SseWorkerEvent, SSE_MAX_EVENTS,
     SSE_STREAM_READ_TIMEOUT_MS,
+};
+use crate::grpc::{
+    grpc_methods_from_schema, grpc_schema_summary, grpc_status_summary, parse_grpc_deadline_ms,
+    parse_grpc_import_paths, parse_grpc_metadata, GrpcCallPhase, GrpcLogDirection, GrpcLogEntry,
+    GRPC_DEFAULT_DEADLINE_MS, GRPC_MAX_LOGS,
+};
+use apilogue_grpc::{
+    GrpcCallConfig, GrpcCallKind, GrpcCommand, GrpcEndpoint, GrpcEvent, GrpcMethodInfo, GrpcSchema,
+    GrpcStatus,
 };
 use crate::graphql_ws::{
     graphql_subscribe_payload, graphql_ws_url, GraphqlSubCommand, GraphqlSubEvent,
@@ -397,6 +406,7 @@ pub enum MainScreen {
     Import,
     WebSocket,
     Sse,
+    Grpc,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -4175,6 +4185,28 @@ pub struct ApilogueApp {
     sse_generation: u64,
     sse_history_dirty: bool,
     sse_last_history_persist_ms: u128,
+    /// PRO-06 / PRO-10 gRPC debugger state.
+    pub grpc_target_input: Entity<InputState>,
+    pub grpc_proto_input: Entity<InputState>,
+    pub grpc_import_paths_input: Entity<InputState>,
+    pub grpc_deadline_input: Entity<InputState>,
+    pub grpc_metadata_input: Entity<TextareaState>,
+    pub grpc_request_input: Entity<TextareaState>,
+    pub grpc_use_tls: bool,
+    pub grpc_verify_tls: bool,
+    pub grpc_schema: Option<GrpcSchema>,
+    pub grpc_methods: Vec<GrpcMethodInfo>,
+    pub grpc_selected_method: Option<String>,
+    pub grpc_schema_summary: Option<String>,
+    pub grpc_feedback: Option<(bool, String)>,
+    pub grpc_phase: GrpcCallPhase,
+    pub grpc_call_kind: Option<GrpcCallKind>,
+    pub grpc_last_status: Option<GrpcStatus>,
+    pub grpc_logs: Vec<GrpcLogEntry>,
+    grpc_control_tx: Option<Sender<GrpcCommand>>,
+    grpc_event_rx: Option<Arc<Mutex<Receiver<GrpcEvent>>>>,
+    grpc_generation: u64,
+    grpc_reflect_generation: u64,
     /// UX-15: minimize to system tray when enabled (local only).
     pub tray_enabled: bool,
     /// M17: UI language and optional follow-system-language preference.
@@ -4528,6 +4560,7 @@ impl ApilogueApp {
             "about" => View::Settings(SettingsTab::About),
             "websocket" | "ws" => View::Main(MainScreen::WebSocket),
             "sse" | "eventsource" => View::Main(MainScreen::Sse),
+            "grpc" => View::Main(MainScreen::Grpc),
             _ => View::Main(MainScreen::Workspace),
         };
         let (data_dir, data_dir_mode) = apilogue_storage::default_data_dir_with_mode();
@@ -6035,6 +6068,40 @@ impl ApilogueApp {
         let sse_filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(crate::i18n::tr("筛选事件（类型 / id / 内容）"))
         });
+        // PRO-06 / PRO-10 gRPC debugger inputs.
+        let saved_grpc = saved.grpc.normalized();
+        let grpc_target_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_grpc.target.clone())
+                .placeholder(crate::i18n::tr("gRPC 服务器地址，例如 127.0.0.1:50051 或 https://api.example.com"))
+        });
+        let grpc_proto_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_grpc.proto_path.clone())
+                .placeholder(crate::i18n::tr("proto 文件路径，例如 proto/demo.proto"))
+        });
+        let grpc_import_paths_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_grpc.import_paths.clone())
+                .placeholder(crate::i18n::tr("额外导入目录（每行一个，例如 protos）"))
+        });
+        let grpc_deadline_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_grpc.deadline_ms.to_string())
+                .placeholder(crate::i18n::tr("Deadline ms（100–3600000，默认 30000）"))
+        });
+        let grpc_metadata_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(3)
+                .default_value(saved_grpc.metadata_text.clone())
+                .placeholder(crate::i18n::tr("每行一个 Metadata：key: value（-bin 可填 Base64 或原始文本，支持 {{变量}}）"))
+        });
+        let grpc_request_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(8)
+                .default_value(saved_grpc.request_json.clone())
+                .placeholder(crate::i18n::tr("请求消息 JSON（支持 {{变量}}），例如 {\"message\":\"hello\"}"))
+        });
 
         // MOCK-02/03/07/08 local Mock Server inputs.
         let saved_mock = saved.mock.normalized();
@@ -6358,6 +6425,33 @@ impl ApilogueApp {
                 _ => {}
             },
         ));
+        for input in [
+            &grpc_target_input,
+            &grpc_proto_input,
+            &grpc_import_paths_input,
+            &grpc_deadline_input,
+        ] {
+            form_subs.push(cx.subscribe_in(
+                input,
+                window,
+                |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::Blur => this.persist_grpc_fields(cx),
+                    _ => {}
+                },
+            ));
+        }
+        for input in [&grpc_metadata_input, &grpc_request_input] {
+            form_subs.push(cx.subscribe_in(
+                input,
+                window,
+                |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::Blur => this.persist_grpc_fields(cx),
+                    _ => {}
+                },
+            ));
+        }
         let tree_filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(crate::i18n::tr("筛选集合 / 请求 / 方法 / URL…"))
         });
@@ -6968,6 +7062,31 @@ impl ApilogueApp {
             sse_generation: 0,
             sse_history_dirty: false,
             sse_last_history_persist_ms: 0,
+            grpc_target_input,
+            grpc_proto_input,
+            grpc_import_paths_input,
+            grpc_deadline_input,
+            grpc_metadata_input,
+            grpc_request_input,
+            grpc_use_tls: saved_grpc.use_tls,
+            grpc_verify_tls: saved_grpc.verify_tls,
+            grpc_schema: None,
+            grpc_methods: Vec::new(),
+            grpc_selected_method: if saved_grpc.selected_method.trim().is_empty() {
+                None
+            } else {
+                Some(saved_grpc.selected_method.clone())
+            },
+            grpc_schema_summary: None,
+            grpc_feedback: None,
+            grpc_phase: GrpcCallPhase::Idle,
+            grpc_call_kind: None,
+            grpc_last_status: None,
+            grpc_logs: Vec::new(),
+            grpc_control_tx: None,
+            grpc_event_rx: None,
+            grpc_generation: 0,
+            grpc_reflect_generation: 0,
             tray_enabled: saved.tray_enabled,
             language,
             follow_system_language,
@@ -23909,6 +24028,7 @@ impl ApilogueApp {
             update: self.update_settings_snapshot(cx),
             websocket: self.websocket_settings_snapshot(cx),
             sse: self.sse_settings_snapshot(cx),
+            grpc: self.grpc_settings_snapshot(cx),
             cleanup: cleanup_policy,
             auto_backup,
             tray_enabled: self.tray_enabled,
@@ -29290,6 +29410,708 @@ impl ApilogueApp {
         }
     }
 
+    /* ------------------------------ gRPC debugger (PRO-06 / PRO-10) ------------------------------ */
+
+    /// Persisted snapshot of the gRPC debugger inputs.
+    pub fn grpc_settings_snapshot(&self, cx: &App) -> GrpcSettingsData {
+        let deadline_raw = self.grpc_deadline_input.read(cx).value();
+        let (deadline_ms, _) = parse_grpc_deadline_ms(&deadline_raw, GRPC_DEFAULT_DEADLINE_MS);
+        GrpcSettingsData {
+            target: self.grpc_target_input.read(cx).value().trim().to_string(),
+            proto_path: self.grpc_proto_input.read(cx).value().trim().to_string(),
+            import_paths: self
+                .grpc_import_paths_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
+            metadata_text: self.grpc_metadata_input.read(cx).value().trim_end().to_string(),
+            request_json: self.grpc_request_input.read(cx).value().trim_end().to_string(),
+            use_tls: self.grpc_use_tls,
+            verify_tls: self.grpc_verify_tls,
+            deadline_ms,
+            selected_method: self.grpc_selected_method.clone().unwrap_or_default(),
+        }
+        .normalized()
+    }
+
+    /// Persist only the gRPC section of `state.json`.
+    pub fn persist_grpc_fields(&mut self, cx: &App) {
+        if self.instance_lock.is_none() {
+            return;
+        }
+        let grpc = self.grpc_settings_snapshot(cx);
+        let mut state = apilogue_storage::load_state(&self.data_dir)
+            .unwrap_or_else(|| self.current_state_data(cx));
+        state.grpc = grpc;
+        if let Err(err) = apilogue_storage::save_state(&self.data_dir, &state) {
+            eprintln!("apilogue: failed to save gRPC settings: {err}");
+        }
+    }
+
+    pub fn toggle_grpc_use_tls(&mut self, cx: &mut Context<Self>) {
+        self.grpc_use_tls = !self.grpc_use_tls;
+        self.persist_grpc_fields(cx);
+        self.push_toast(
+            ToastTone::Info,
+            if self.grpc_use_tls {
+                "已开启 gRPC TLS（ALPN h2）"
+            } else {
+                "已关闭 gRPC TLS（明文 HTTP/2）"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_grpc_verify_tls(&mut self, cx: &mut Context<Self>) {
+        self.grpc_verify_tls = !self.grpc_verify_tls;
+        self.persist_grpc_fields(cx);
+        self.push_toast(
+            ToastTone::Info,
+            if self.grpc_verify_tls {
+                "已开启 gRPC TLS 证书校验"
+            } else {
+                "已关闭 gRPC TLS 证书校验（仅限本地调试）"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn grpc_endpoint(&self, cx: &App) -> Result<GrpcEndpoint, String> {
+        let target = self.grpc_target_input.read(cx).value().trim().to_string();
+        if target.is_empty() {
+            return Err("请先填写 gRPC 服务器地址（例如 127.0.0.1:50051）".into());
+        }
+        let deadline_raw = self.grpc_deadline_input.read(cx).value();
+        let (deadline_ms, _) = parse_grpc_deadline_ms(&deadline_raw, GRPC_DEFAULT_DEADLINE_MS);
+        let network = self.network_config(cx);
+        let ca_cert_path = Some(network.ca_cert_path.trim().to_string())
+            .filter(|p| !p.is_empty());
+        let client_cert_path = Some(network.client_cert_path.trim().to_string())
+            .filter(|p| !p.is_empty());
+        let client_cert_password = if client_cert_path.is_some() {
+            Some(network.client_cert_password.clone()).filter(|p| !p.is_empty())
+        } else {
+            None
+        };
+        Ok(GrpcEndpoint {
+            target,
+            tls: self.grpc_use_tls,
+            verify_tls: self.grpc_verify_tls && network.verify_tls,
+            ca_cert_path,
+            client_cert_path,
+            client_cert_password,
+            connect_timeout_ms: 10_000,
+            default_deadline_ms: deadline_ms,
+            max_message_bytes: 16 * 1024 * 1024,
+        })
+    }
+
+    fn grpc_append_log(
+        &mut self,
+        direction: GrpcLogDirection,
+        label: impl Into<String>,
+        text: impl Into<String>,
+        bytes: usize,
+    ) {
+        self.grpc_logs.insert(
+            0,
+            GrpcLogEntry::new(now_hms(), direction, label, text, bytes),
+        );
+        self.grpc_logs.truncate(GRPC_MAX_LOGS);
+    }
+
+    pub fn grpc_clear_logs(&mut self, cx: &mut Context<Self>) {
+        self.grpc_logs.clear();
+        self.grpc_feedback = None;
+        self.grpc_last_status = None;
+        cx.notify();
+    }
+
+    pub fn grpc_pick_proto_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择 proto 文件".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let Some(path) = paths.into_iter().next() else {
+                    return;
+                };
+                let text = path.to_string_lossy().to_string();
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.grpc_proto_input
+                        .update(cx, |state, cx| state.set_value(text, window, cx));
+                    this.persist_grpc_fields(cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn grpc_apply_schema(&mut self, schema: GrpcSchema, source: &str, cx: &mut Context<Self>) {
+        let methods = grpc_methods_from_schema(&schema);
+        let count = methods.len();
+        let previous = self.grpc_selected_method.clone();
+        let selected = previous
+            .filter(|path| methods.iter().any(|m| &m.full_path == path))
+            .or_else(|| methods.first().map(|m| m.full_path.clone()));
+        self.grpc_selected_method = selected;
+        self.grpc_methods = methods;
+        let summary = grpc_schema_summary(&schema);
+        self.grpc_schema = Some(schema);
+        self.grpc_schema_summary = Some(summary.clone());
+        self.grpc_feedback = Some((true, format!("{source}：{summary}（{count} 个方法）")));
+        self.grpc_append_log(
+            GrpcLogDirection::System,
+            "SCHEMA",
+            format!("{source}：{summary}"),
+            0,
+        );
+        self.persist_grpc_fields(cx);
+        cx.notify();
+    }
+
+    pub fn grpc_load_proto(&mut self, cx: &mut Context<Self>) {
+        let raw_path = self.grpc_proto_input.read(cx).value().trim().to_string();
+        if raw_path.is_empty() {
+            let message = "请先填写 proto 文件路径".to_string();
+            self.grpc_feedback = Some((false, message.clone()));
+            self.grpc_append_log(GrpcLogDirection::System, "ERROR", message, 0);
+            cx.notify();
+            return;
+        }
+        let paths = parse_grpc_import_paths(&self.grpc_import_paths_input.read(cx).value());
+        let proto_files: Vec<&str> = raw_path
+            .split(';')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .collect();
+        let mut combined: Option<GrpcSchema> = None;
+        for file in &proto_files {
+            match apilogue_grpc::load_proto_schema(Path::new(file), &paths) {
+                Ok(schema) => match combined.as_mut() {
+                    Some(existing) => existing.merge(schema),
+                    None => combined = Some(schema),
+                },
+                Err(err) => {
+                    let message = format!("加载 proto 失败（{file}）：{err}");
+                    self.grpc_feedback = Some((false, message.clone()));
+                    self.grpc_append_log(GrpcLogDirection::System, "ERROR", message, 0);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        let Some(schema) = combined else {
+            let message = "请先填写 proto 文件路径".to_string();
+            self.grpc_feedback = Some((false, message.clone()));
+            self.grpc_append_log(GrpcLogDirection::System, "ERROR", message, 0);
+            cx.notify();
+            return;
+        };
+        self.grpc_apply_schema(schema, "已加载 Proto", cx);
+        let toast = if proto_files.len() > 1 {
+            format!("已加载 {} 个 proto 文件", proto_files.len())
+        } else {
+            format!("已加载 proto：{raw_path}")
+        };
+        self.push_toast(ToastTone::Success, toast, cx);
+    }
+
+    pub fn grpc_reflect(&mut self, cx: &mut Context<Self>) {
+        let endpoint = match self.grpc_endpoint(cx) {
+            Ok(endpoint) => endpoint,
+            Err(message) => {
+                self.grpc_feedback = Some((false, message.clone()));
+                self.grpc_append_log(GrpcLogDirection::System, "ERROR", message, 0);
+                cx.notify();
+                return;
+            }
+        };
+        self.grpc_reflect_generation = self.grpc_reflect_generation.wrapping_add(1);
+        let generation = self.grpc_reflect_generation;
+        self.grpc_feedback = Some((true, "正在通过服务反射读取描述符…".into()));
+        self.grpc_append_log(
+            GrpcLogDirection::System,
+            "REFLECT",
+            format!("服务反射请求：{}", endpoint.target),
+            0,
+        );
+        let task = cx.background_spawn(async move {
+            apilogue_grpc::reflection_fetch_schema(&endpoint)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.grpc_reflect_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(schema) => {
+                        this.grpc_apply_schema(schema, "服务反射", cx);
+                        this.push_toast(ToastTone::Success, "服务反射已加载描述符", cx);
+                    }
+                    Err(err) => {
+                        let message = format!("服务反射失败：{err}");
+                        this.grpc_feedback = Some((false, message.clone()));
+                        this.grpc_append_log(
+                            GrpcLogDirection::System,
+                            "ERROR",
+                            message,
+                            0,
+                        );
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn grpc_select_method(&mut self, full_path: String, cx: &mut Context<Self>) {
+        if self.grpc_phase.is_active() {
+            let message = "调用进行中，无法切换方法；请先取消当前调用".to_string();
+            self.grpc_feedback = Some((false, message.clone()));
+            self.grpc_append_log(GrpcLogDirection::System, "WARN", message, 0);
+            cx.notify();
+            return;
+        }
+        self.grpc_selected_method = Some(full_path);
+        self.grpc_feedback = None;
+        self.persist_grpc_fields(cx);
+        cx.notify();
+    }
+
+    pub fn grpc_fill_example(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(schema) = self.grpc_schema.as_ref() else {
+            self.grpc_feedback = Some((false, "请先加载 proto 或执行服务反射".into()));
+            cx.notify();
+            return;
+        };
+        let Some(method) = self.grpc_selected_method.clone() else {
+            self.grpc_feedback = Some((false, "请先选择要调用的方法".into()));
+            cx.notify();
+            return;
+        };
+        match apilogue_grpc::example_json(schema, &method) {
+            Ok(value) => {
+                let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into());
+                self.grpc_request_input
+                    .update(cx, |state, cx| state.set_value(text, window, cx));
+                self.grpc_feedback = Some((true, "已按消息定义填充示例 JSON".into()));
+                self.persist_grpc_fields(cx);
+                cx.notify();
+            }
+            Err(err) => {
+                let message = format!("生成示例失败：{err}");
+                self.grpc_feedback = Some((false, message.clone()));
+                self.grpc_append_log(GrpcLogDirection::System, "ERROR", message, 0);
+                cx.notify();
+            }
+        }
+    }
+
+    fn grpc_selected_method_info(&self) -> Option<GrpcMethodInfo> {
+        let path = self.grpc_selected_method.as_deref()?;
+        self.grpc_methods
+            .iter()
+            .find(|m| m.full_path == path)
+            .cloned()
+    }
+
+    fn grpc_encode_request_json(
+        &self,
+        cx: &App,
+        schema: &GrpcSchema,
+        method_path: &str,
+    ) -> Result<(serde_json::Value, String, Vec<u8>), String> {
+        let raw = self.grpc_request_input.read(cx).value().to_string();
+        let vars = self.active_variable_map(cx);
+        let resolved = apilogue_core::resolve_template(&raw, &vars).text;
+        let trimmed = resolved.trim();
+        if trimmed.is_empty() {
+            return Err("请求消息 JSON 不能为空（请输入 {} 表示空消息）".into());
+        }
+        let value: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("请求消息 JSON 解析失败：{e}"))?;
+        let bytes = apilogue_grpc::encode_request(schema, method_path, &value)
+            .map_err(|e| format!("请求消息编码失败：{e}"))?;
+        let pretty = serde_json::to_string_pretty(&value).unwrap_or_else(|_| trimmed.to_string());
+        Ok((value, pretty, bytes))
+    }
+
+    fn grpc_parse_metadata(&self, cx: &App) -> Result<Vec<(String, String)>, String> {
+        let raw = self.grpc_metadata_input.read(cx).value().to_string();
+        let vars = self.active_variable_map(cx);
+        let resolved = apilogue_core::resolve_template(&raw, &vars).text;
+        parse_grpc_metadata(&resolved)
+    }
+
+    pub fn grpc_start_call(&mut self, cx: &mut Context<Self>) {
+        if self.grpc_phase.is_active() {
+            let message = "已有 gRPC 调用进行中；请先取消或等待完成".to_string();
+            self.grpc_feedback = Some((false, message.clone()));
+            self.grpc_append_log(GrpcLogDirection::System, "WARN", message, 0);
+            cx.notify();
+            return;
+        }
+        let Some(schema) = self.grpc_schema.clone() else {
+            let message = "请先加载 proto 或执行服务反射".to_string();
+            self.grpc_feedback = Some((false, message.clone()));
+            self.grpc_append_log(GrpcLogDirection::System, "ERROR", message, 0);
+            cx.notify();
+            return;
+        };
+        let Some(method_path) = self.grpc_selected_method.clone() else {
+            let message = "请先选择要调用的方法".to_string();
+            self.grpc_feedback = Some((false, message.clone()));
+            self.grpc_append_log(GrpcLogDirection::System, "ERROR", message, 0);
+            cx.notify();
+            return;
+        };
+        let Some(method) = schema.method_by_path(&method_path).cloned() else {
+            let message = format!("未找到已选方法 {method_path}");
+            self.grpc_feedback = Some((false, message.clone()));
+            self.grpc_append_log(GrpcLogDirection::System, "ERROR", message, 0);
+            cx.notify();
+            return;
+        };
+        let endpoint = match self.grpc_endpoint(cx) {
+            Ok(ep) => ep,
+            Err(message) => {
+                self.grpc_feedback = Some((false, message.clone()));
+                self.grpc_append_log(GrpcLogDirection::System, "ERROR", message, 0);
+                cx.notify();
+                return;
+            }
+        };
+        let metadata = match self.grpc_parse_metadata(cx) {
+            Ok(meta) => meta,
+            Err(message) => {
+                self.grpc_feedback = Some((false, message.clone()));
+                self.grpc_append_log(GrpcLogDirection::System, "ERROR", message, 0);
+                cx.notify();
+                return;
+            }
+        };
+        let deadline_raw = self.grpc_deadline_input.read(cx).value();
+        let (deadline_ms, deadline_warn) =
+            parse_grpc_deadline_ms(&deadline_raw, GRPC_DEFAULT_DEADLINE_MS);
+        let kind = method.call_kind();
+        let initial_message = if kind.request_streaming() {
+            None
+        } else {
+            match self.grpc_encode_request_json(cx, &schema, &method_path) {
+                Ok((_, pretty, bytes)) => {
+                    self.grpc_append_log(
+                        GrpcLogDirection::Outgoing,
+                        "SEND",
+                        pretty,
+                        bytes.len(),
+                    );
+                    Some(bytes)
+                }
+                Err(message) => {
+                    self.grpc_feedback = Some((false, message.clone()));
+                    self.grpc_append_log(GrpcLogDirection::System, "ERROR", message, 0);
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        if let Some(warn) = deadline_warn {
+            self.grpc_append_log(GrpcLogDirection::System, "WARN", warn, 0);
+        }
+        let config = GrpcCallConfig {
+            method_path: method_path.clone(),
+            request_streaming: kind.request_streaming(),
+            response_streaming: kind.response_streaming(),
+            metadata,
+            initial_message,
+            deadline_ms,
+            schema: Some(Arc::new(schema)),
+        };
+        match apilogue_grpc::start_call(endpoint.clone(), config) {
+            Ok((cmd_tx, evt_rx)) => {
+                self.grpc_generation = self.grpc_generation.wrapping_add(1);
+                let generation = self.grpc_generation;
+                self.grpc_control_tx = Some(cmd_tx);
+                let rx_arc = Arc::new(Mutex::new(evt_rx));
+                self.grpc_event_rx = Some(rx_arc.clone());
+                self.grpc_phase = if kind.request_streaming() {
+                    GrpcCallPhase::Open
+                } else {
+                    GrpcCallPhase::Starting
+                };
+                self.grpc_call_kind = Some(kind);
+                self.grpc_last_status = None;
+                self.grpc_feedback = None;
+                self.grpc_append_log(
+                    GrpcLogDirection::System,
+                    "CALL",
+                    format!(
+                        "调用 {method_path}（{}，deadline {} ms，{} 条 Metadata{}）",
+                        kind.label(),
+                        deadline_ms,
+                        self.grpc_metadata_input
+                            .read(cx)
+                            .value()
+                            .lines()
+                            .filter(|l| {
+                                let t = l.trim();
+                                !t.is_empty() && !t.starts_with('#') && !t.starts_with("//")
+                            })
+                            .count(),
+                        if endpoint.tls { "，TLS" } else { "，明文" }
+                    ),
+                    0,
+                );
+                cx.spawn(async move |this, cx| loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(70))
+                        .await;
+                    let (events, disconnected): (Vec<GrpcEvent>, bool) =
+                        match rx_arc.lock() {
+                            Ok(rx) => {
+                                let mut out = Vec::new();
+                                let mut disc = false;
+                                loop {
+                                    match rx.try_recv() {
+                                        Ok(ev) => out.push(ev),
+                                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                            disc = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                (out, disc)
+                            }
+                            Err(_) => (Vec::new(), true),
+                        };
+                    if events.is_empty() && !disconnected {
+                        let alive = this
+                            .update(cx, |this, _cx| {
+                                this.grpc_generation == generation
+                                    && this.grpc_control_tx.is_some()
+                            })
+                            .unwrap_or(false);
+                        if !alive {
+                            break;
+                        }
+                        continue;
+                    }
+                    let alive = this
+                        .update(cx, |this, cx| {
+                            if this.grpc_generation != generation {
+                                return false;
+                            }
+                            for event in events {
+                                this.grpc_handle_event(event);
+                            }
+                            if disconnected {
+                                if this.grpc_phase.is_active() {
+                                    this.grpc_phase = GrpcCallPhase::Error;
+                                }
+                                this.grpc_control_tx = None;
+                                this.grpc_event_rx = None;
+                            }
+                            cx.notify();
+                            this.grpc_generation == generation
+                                && this.grpc_control_tx.is_some()
+                        })
+                        .unwrap_or(false);
+                    if !alive {
+                        break;
+                    }
+                })
+                .detach();
+                cx.notify();
+            }
+            Err(err) => {
+                let message = format!("启动 gRPC 调用失败：{err}");
+                self.grpc_phase = GrpcCallPhase::Error;
+                self.grpc_feedback = Some((false, message.clone()));
+                self.grpc_append_log(GrpcLogDirection::System, "ERROR", message, 0);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn grpc_send_message(&mut self, cx: &mut Context<Self>) {
+        let Some(tx) = self.grpc_control_tx.clone() else {
+            self.grpc_feedback = Some((false, "请先开始一个客户端流 / 双向流调用".into()));
+            cx.notify();
+            return;
+        };
+        let Some(kind) = self.grpc_call_kind else {
+            self.grpc_feedback = Some((false, "当前没有进行中的流式调用".into()));
+            cx.notify();
+            return;
+        };
+        if !kind.request_streaming() || !self.grpc_phase.is_active() {
+            self.grpc_feedback =
+                Some((false, "当前方法不是客户端流 / 双向流，或调用已结束".into()));
+            cx.notify();
+            return;
+        }
+        let (schema, method_path) = match (
+            self.grpc_schema.clone(),
+            self.grpc_selected_method.clone(),
+        ) {
+            (Some(schema), Some(path)) => (schema, path),
+            _ => {
+                self.grpc_feedback = Some((false, "请先加载 proto 并选择方法".into()));
+                cx.notify();
+                return;
+            }
+        };
+        match self.grpc_encode_request_json(cx, &schema, &method_path) {
+            Ok((_, pretty, bytes)) => {
+                let size = bytes.len();
+                self.grpc_append_log(GrpcLogDirection::Outgoing, "SEND", pretty, size);
+                if tx.send(GrpcCommand::Send { bytes }).is_err() {
+                    let message = "发送失败：gRPC 调用已结束".to_string();
+                    self.grpc_feedback = Some((false, message.clone()));
+                    self.grpc_append_log(GrpcLogDirection::System, "ERROR", message, 0);
+                    self.grpc_control_tx = None;
+                }
+                self.persist_grpc_fields(cx);
+                cx.notify();
+            }
+            Err(message) => {
+                self.grpc_feedback = Some((false, message.clone()));
+                self.grpc_append_log(GrpcLogDirection::System, "ERROR", message, 0);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn grpc_half_close(&mut self, cx: &mut Context<Self>) {
+        let Some(kind) = self.grpc_call_kind else {
+            return;
+        };
+        if !kind.request_streaming() {
+            return;
+        }
+        if let Some(tx) = self.grpc_control_tx.as_ref() {
+            let _ = tx.send(GrpcCommand::HalfClose);
+            self.grpc_append_log(
+                GrpcLogDirection::System,
+                "HALF-CLOSE",
+                "已结束请求流发送（等待服务端响应）",
+                0,
+            );
+            cx.notify();
+        }
+    }
+
+    pub fn grpc_cancel_call(&mut self, cx: &mut Context<Self>) {
+        if !self.grpc_phase.is_active() {
+            return;
+        }
+        if let Some(tx) = self.grpc_control_tx.as_ref() {
+            let _ = tx.send(GrpcCommand::Cancel);
+        } else {
+            self.grpc_phase = GrpcCallPhase::Error;
+        }
+        cx.notify();
+    }
+
+    fn grpc_handle_event(&mut self, event: GrpcEvent) {
+        match event {
+            GrpcEvent::Headers {
+                http_status,
+                content_type,
+                metadata,
+            } => {
+                let mut text = format!("HTTP {http_status} · content-type: {content_type}");
+                if !metadata.is_empty() {
+                    let lines: Vec<String> = metadata
+                        .iter()
+                        .map(|(k, v)| format!("  {k}: {v}"))
+                        .collect();
+                    text.push('\n');
+                    text.push_str(&lines.join("\n"));
+                }
+                self.grpc_append_log(GrpcLogDirection::System, "HEADERS", text, 0);
+                if self.grpc_phase == GrpcCallPhase::Starting {
+                    self.grpc_phase = GrpcCallPhase::Open;
+                }
+            }
+            GrpcEvent::Message { bytes } => {
+                let size = bytes.len();
+                let (text, ok) = match (
+                    self.grpc_schema.as_ref(),
+                    self.grpc_selected_method.as_deref(),
+                ) {
+                    (Some(schema), Some(method)) => {
+                        match apilogue_grpc::decode_response(schema, method, &bytes) {
+                            Ok(value) => (
+                                serde_json::to_string_pretty(&value)
+                                    .unwrap_or_else(|_| value.to_string()),
+                                true,
+                            ),
+                            Err(err) => (
+                                format!(
+                                    "（响应解码失败：{err}）\nhex: {}",
+                                    hex_preview(&bytes)
+                                ),
+                                false,
+                            ),
+                        }
+                    }
+                    _ => (hex_preview(&bytes), false),
+                };
+                self.grpc_append_log(
+                    GrpcLogDirection::Incoming,
+                    if ok { "RECV" } else { "RECV?" },
+                    text,
+                    size,
+                );
+            }
+            GrpcEvent::Status { status } => {
+                let ok = status.is_ok();
+                self.grpc_phase = if ok {
+                    GrpcCallPhase::Ok
+                } else {
+                    GrpcCallPhase::Error
+                };
+                self.grpc_feedback = Some((ok, grpc_status_summary(&status)));
+                let mut text = grpc_status_summary(&status);
+                if let Some(details) = &status.details {
+                    if let Ok(pretty) = serde_json::to_string_pretty(details) {
+                        text.push('\n');
+                        text.push_str(&pretty);
+                    }
+                }
+                self.grpc_append_log(
+                    GrpcLogDirection::System,
+                    if ok { "STATUS" } else { "ERROR" },
+                    text,
+                    0,
+                );
+                self.grpc_last_status = Some(status);
+                self.grpc_control_tx = None;
+                self.grpc_event_rx = None;
+            }
+            GrpcEvent::Error { message } => {
+                self.grpc_feedback = Some((false, message.clone()));
+                self.grpc_append_log(GrpcLogDirection::System, "ERROR", message, 0);
+                if !self.grpc_phase.is_active() {
+                    self.grpc_phase = GrpcCallPhase::Error;
+                }
+            }
+        }
+    }
+
     /* ----------------------------- WebSocket debugger (PRO-04 / PRO-09) ----------------------------- */
 
     /// Persisted snapshot of the WebSocket debugger inputs + saved requests.
@@ -30287,6 +31109,7 @@ impl ApilogueApp {
         let settings_active = self.is_settings();
         let ws_active = matches!(self.view, View::Main(MainScreen::WebSocket));
         let sse_active = matches!(self.view, View::Main(MainScreen::Sse));
+        let grpc_active = matches!(self.view, View::Main(MainScreen::Grpc));
         let (sync_dot, sync_text) = match &self.sync_status {
             SyncStatus::Idle => (t.text_faint, "WebDAV 未同步".to_string()),
             SyncStatus::Busy(_) => (t.accent, "正在同步…".to_string()),
@@ -30340,6 +31163,22 @@ impl ApilogueApp {
                     .child(icon_btn(
                         Ic::Rss,
                         if sse_active { t.accent_text } else { t.text_muted },
+                        15.,
+                        28.,
+                        t.panel_2,
+                    )),
+            )
+            .child(
+                div()
+                    .id("tb-grpc")
+                    .role(Role::Button)
+                    .aria_label(crate::i18n::tr("gRPC 调试"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.go(View::Main(MainScreen::Grpc), cx)
+                    }))
+                    .child(icon_btn(
+                        Ic::Layers,
+                        if grpc_active { t.accent_text } else { t.text_muted },
                         15.,
                         28.,
                         t.panel_2,
@@ -30491,6 +31330,21 @@ impl ApilogueApp {
                     .child(icon(Ic::Rss, sse_dot, 11.))
                     .child(normal(format!("SSE · {sse_text}"), 11., muted));
             }
+            View::Main(MainScreen::Grpc) => {
+                let dot_color = match self.grpc_phase {
+                    GrpcCallPhase::Idle => faint,
+                    GrpcCallPhase::Starting | GrpcCallPhase::Open => t.warn,
+                    GrpcCallPhase::Ok => t.ok,
+                    GrpcCallPhase::Error => t.danger,
+                };
+                left = left
+                    .child(icon(Ic::Layers, dot_color, 11.))
+                    .child(normal(
+                        format!("gRPC · {}", self.grpc_phase.label()),
+                        11.,
+                        muted,
+                    ));
+            }
             _ => {
                 left = left
                     .child(icon(Ic::Shield, faint, 11.))
@@ -30535,6 +31389,15 @@ impl ApilogueApp {
             View::Main(MainScreen::Sse) => {
                 right = right
                     .child(self.status_item(Some(Ic::Rss), "SSE · text/event-stream", faint))
+                    .child(sync_chip());
+            }
+            View::Main(MainScreen::Grpc) => {
+                right = right
+                    .child(self.status_item(
+                        Some(Ic::Layers),
+                        if self.grpc_use_tls { "gRPC · TLS/h2" } else { "gRPC · h2c" },
+                        faint,
+                    ))
                     .child(sync_chip());
             }
             View::Settings(SettingsTab::Network) => {
@@ -30698,6 +31561,7 @@ impl ApilogueApp {
             View::Settings(SettingsTab::About) => screens::about::render(self, &t, cx),
             View::Main(MainScreen::WebSocket) => screens::websocket::render(self, &t, cx),
             View::Main(MainScreen::Sse) => screens::sse::render(self, &t, cx),
+            View::Main(MainScreen::Grpc) => screens::grpc::render(self, &t, cx),
         }
     }
 }

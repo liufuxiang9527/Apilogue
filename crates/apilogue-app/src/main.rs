@@ -3,6 +3,7 @@ mod diag_log;
 mod docs;
 mod fonts;
 mod graphql_ws;
+mod grpc;
 mod i18n;
 mod icons;
 mod import_backup;

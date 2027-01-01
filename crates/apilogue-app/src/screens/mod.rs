@@ -9,6 +9,7 @@ pub mod docs;
 pub mod environment;
 pub mod examples;
 pub mod find_replace;
+pub mod grpc;
 pub mod import;
 pub mod master_password;
 pub mod mock;

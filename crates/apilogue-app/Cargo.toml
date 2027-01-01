@@ -8,6 +8,7 @@ build = "build.rs"
 [dependencies]
 apilogue-core = { path = "../apilogue-core" }
 apilogue-http = { path = "../apilogue-http" }
+apilogue-grpc = { path = "../apilogue-grpc" }
 apilogue-mock = { path = "../apilogue-mock" }
 apilogue-storage = { path = "../apilogue-storage" }
 apilogue-sync = { path = "../apilogue-sync" }

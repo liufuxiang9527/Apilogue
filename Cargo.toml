@@ -6,6 +6,7 @@ members = [
     "crates/apilogue-core",
     "crates/apilogue-mock",
     "crates/apilogue-http",
+    "crates/apilogue-grpc",
     "crates/apilogue-storage",
     "crates/apilogue-sync",
     "crates/apilogue-script",
