@@ -611,6 +611,21 @@ pub struct SseSavedRequestData {
     pub headers_text: String,
 }
 
+/// PRO-12: one persisted SSE event (newest first in [`SseSettingsData::events`]).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct SseEventData {
+    pub time: String,
+    pub event: String,
+    pub data: String,
+    pub id: Option<String>,
+    pub retry_ms: Option<u64>,
+    pub bytes: usize,
+}
+
+/// PRO-12: maximum persisted SSE events kept in `state.json`.
+pub const SSE_HISTORY_MAX: usize = 500;
+
 /// PRO-05 / PRO-12 SSE debugger settings (local only).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -622,6 +637,8 @@ pub struct SseSettingsData {
     pub retry_ms: u64,
     pub max_event_bytes: usize,
     pub saved: Vec<SseSavedRequestData>,
+    /// PRO-12 persisted event history (newest first, max [`SSE_HISTORY_MAX`]).
+    pub events: Vec<SseEventData>,
 }
 
 impl Default for SseSettingsData {
@@ -633,6 +650,7 @@ impl Default for SseSettingsData {
             retry_ms: 0,
             max_event_bytes: 1024 * 1024,
             saved: Vec::new(),
+            events: Vec::new(),
         }
     }
 }
@@ -646,6 +664,7 @@ impl SseSettingsData {
             retry_ms: self.retry_ms.min(600_000),
             max_event_bytes: self.max_event_bytes.clamp(1024, 16 * 1024 * 1024),
             saved: self.saved.into_iter().take(50).collect(),
+            events: self.events.into_iter().take(SSE_HISTORY_MAX).collect(),
         }
     }
 }
@@ -2632,6 +2651,13 @@ mod tests {
         assert_eq!(sse_default.retry_ms, 0);
         assert_eq!(sse_default.max_event_bytes, 1024 * 1024);
         assert!(sse_default.saved.is_empty());
+        assert!(sse_default.events.is_empty());
+        let capped = SseSettingsData {
+            events: vec![SseEventData::default(); SSE_HISTORY_MAX + 5],
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(capped.events.len(), SSE_HISTORY_MAX);
         state.sse = SseSettingsData {
             url: "http://127.0.0.1:9002/events".into(),
             headers_text: "Authorization: Bearer demo".into(),
@@ -2643,6 +2669,14 @@ mod tests {
                 name: "通知流".into(),
                 url: "http://127.0.0.1:9002/events".into(),
                 headers_text: "Authorization: Bearer demo".into(),
+            }],
+            events: vec![SseEventData {
+                time: "12:34:56".into(),
+                event: "message".into(),
+                data: "hello history".into(),
+                id: Some("evt-1".into()),
+                retry_ms: Some(1500),
+                bytes: 11,
             }],
         };
         state.websocket = WebSocketSettingsData {

@@ -43,8 +43,9 @@ use crate::ws::{
     WsStatus, WS_MAX_LOGS,
 };
 use crate::sse::{
-    parse_sse_max_event_bytes, parse_sse_retry_ms, sse_worker_main, SseLogEntry, SseStatus,
-    SseWorkerEvent, SSE_MAX_EVENTS, SSE_STREAM_READ_TIMEOUT_MS,
+    parse_sse_max_event_bytes, parse_sse_retry_ms, sse_history_from_logs, sse_logs_from_history,
+    sse_worker_main, SseLogEntry, SseStatus, SseWorkerEvent, SSE_MAX_EVENTS,
+    SSE_STREAM_READ_TIMEOUT_MS,
 };
 use crate::graphql_ws::{
     graphql_subscribe_payload, graphql_ws_url, GraphqlSubCommand, GraphqlSubEvent,
@@ -3544,6 +3545,8 @@ pub struct ApilogueApp {
     pub sse_retry_input: Entity<InputState>,
     pub sse_max_event_input: Entity<InputState>,
     pub sse_auto_reconnect: bool,
+    /// PRO-12: pause appending incoming events to the list (connection stays open).
+    pub sse_paused: bool,
     pub sse_filter_input: Entity<InputState>,
     pub sse_status: SseStatus,
     pub sse_events: Vec<SseLogEntry>,
@@ -3553,6 +3556,8 @@ pub struct ApilogueApp {
     sse_cancel: Option<Arc<AtomicBool>>,
     sse_event_rx: Option<Arc<Mutex<Receiver<SseWorkerEvent>>>>,
     sse_generation: u64,
+    sse_history_dirty: bool,
+    sse_last_history_persist_ms: u128,
     /// AUTO-04: keep a Git-friendly mirror under `<data_dir>/git/` on persist.
     pub git_friendly_store: bool,
     /// Last Git-friendly mirror write result (session only).
@@ -5824,15 +5829,18 @@ impl ApilogueApp {
             sse_retry_input,
             sse_max_event_input,
             sse_auto_reconnect: saved_sse.auto_reconnect,
+            sse_paused: false,
             sse_filter_input,
             sse_status: SseStatus::Disconnected,
-            sse_events: Vec::new(),
+            sse_events: sse_logs_from_history(&saved_sse.events, SSE_MAX_EVENTS),
             sse_feedback: None,
             sse_last_event_id: None,
             sse_saved: saved_sse.saved.clone(),
             sse_cancel: None,
             sse_event_rx: None,
             sse_generation: 0,
+            sse_history_dirty: false,
+            sse_last_history_persist_ms: 0,
             git_friendly_store: saved.git_friendly_store,
             git_store_feedback: None,
             script_timeout_ms: saved.script_timeout_ms.clamp(50, 600_000),
@@ -24857,6 +24865,7 @@ impl ApilogueApp {
             retry_ms,
             max_event_bytes: max_bytes,
             saved: self.sse_saved.clone(),
+            events: sse_history_from_logs(&self.sse_events, SSE_MAX_EVENTS),
         }
         .normalized()
     }
@@ -24872,6 +24881,22 @@ impl ApilogueApp {
                 eprintln!("apilogue: failed to save sse settings: {err}");
             }
         }
+        self.sse_last_history_persist_ms = now_unix_ms();
+        self.sse_history_dirty = false;
+    }
+
+    /// PRO-12: pause / resume appending incoming events to the list without
+    /// closing the SSE connection.
+    pub fn toggle_sse_pause(&mut self, cx: &mut Context<Self>) {
+        self.sse_paused = !self.sse_paused;
+        let message = if self.sse_paused {
+            "已暂停事件列表更新（连接保持，新事件仍由后台接收但不写入列表）"
+        } else {
+            "已继续接收 SSE 事件"
+        };
+        self.sse_feedback = Some((true, message.to_string()));
+        self.push_toast(ToastTone::Info, message, cx);
+        cx.notify();
     }
 
     pub fn toggle_sse_auto_reconnect(&mut self, cx: &mut Context<Self>) {
@@ -24893,6 +24918,8 @@ impl ApilogueApp {
         self.sse_events.clear();
         self.sse_last_event_id = None;
         self.sse_feedback = None;
+        self.sse_history_dirty = true;
+        self.persist_sse_fields(cx);
         cx.notify();
     }
 
@@ -24912,6 +24939,8 @@ impl ApilogueApp {
         self.sse_event_rx = None;
         self.sse_status = SseStatus::Disconnected;
         self.sse_feedback = Some((true, "已停止监听 SSE 事件流".into()));
+        self.sse_history_dirty = true;
+        self.persist_sse_fields(cx);
         cx.notify();
     }
 
@@ -25017,6 +25046,7 @@ impl ApilogueApp {
         let rx_arc = Arc::new(Mutex::new(event_rx));
         self.sse_event_rx = Some(rx_arc.clone());
         self.sse_status = SseStatus::Connecting;
+        self.sse_paused = false;
         self.sse_feedback = if warnings.is_empty() {
             None
         } else {
@@ -25060,7 +25090,13 @@ impl ApilogueApp {
                         return false;
                     }
                     for event in events {
-                        this.sse_handle_event(event);
+                        this.sse_handle_event(event, cx);
+                    }
+                    if this.sse_history_dirty
+                        && now_unix_ms().saturating_sub(this.sse_last_history_persist_ms)
+                            >= 1000
+                    {
+                        this.persist_sse_fields(cx);
                     }
                     cx.notify();
                     this.sse_cancel.is_some()
@@ -25074,7 +25110,7 @@ impl ApilogueApp {
         cx.notify();
     }
 
-    fn sse_handle_event(&mut self, event: SseWorkerEvent) {
+    fn sse_handle_event(&mut self, event: SseWorkerEvent, cx: &mut Context<Self>) {
         match event {
             SseWorkerEvent::Connected { content_type } => {
                 self.sse_status = SseStatus::Connected;
@@ -25095,6 +25131,9 @@ impl ApilogueApp {
                 if let Some(id) = &event.id {
                     self.sse_last_event_id = Some(id.clone());
                 }
+                if self.sse_paused {
+                    return;
+                }
                 let bytes = event.data.len();
                 let id = event.id.clone();
                 let retry_ms = event.retry_ms;
@@ -25111,6 +25150,7 @@ impl ApilogueApp {
                     },
                 );
                 self.sse_events.truncate(SSE_MAX_EVENTS);
+                self.sse_history_dirty = true;
                 self.sse_feedback =
                     Some((true, format!("已接收事件「{event_name}」· {bytes} 字节")));
             }
@@ -25126,6 +25166,8 @@ impl ApilogueApp {
                 } else {
                     self.sse_feedback = Some((false, format!("事件流已关闭：{reason}")));
                 }
+                self.sse_history_dirty = true;
+                self.persist_sse_fields(cx);
             }
         }
     }

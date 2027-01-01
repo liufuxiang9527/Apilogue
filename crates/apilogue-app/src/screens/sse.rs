@@ -84,6 +84,22 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
         )
         .child(pill(&t, status_tone, Some(Ic::Rss), app.sse_status.label()))
         .child(
+            button(
+                &t,
+                if app.sse_paused {
+                    BtnKind::Primary
+                } else {
+                    BtnKind::Secondary
+                },
+                Some(if app.sse_paused { Ic::Play } else { Ic::Pause }),
+                if app.sse_paused { "继续接收" } else { "暂停" },
+                30.,
+                true,
+            )
+            .id("sse-pause-toggle")
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_sse_pause(cx))),
+        )
+        .child(
             button(&t, BtnKind::Secondary, Some(Ic::History), "清空事件", 30., true)
                 .id("sse-clear-head")
                 .on_click(cx.listener(|this, _, _, cx| this.sse_clear_events(cx))),
@@ -251,6 +267,12 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                             FontWeight::MEDIUM,
                         )),
                 )
+                .child(if app.sse_paused {
+                    tag(&t, t.warn_text, t.warn_soft, "已暂停")
+                } else {
+                    div()
+                        .child(tag(&t, t.text_muted, t.panel_2, "本地历史"))
+                })
                 .child(div().flex_1())
                 .child(
                     row()

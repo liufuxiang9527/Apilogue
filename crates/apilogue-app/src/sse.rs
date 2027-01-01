@@ -1,6 +1,7 @@
 //! PRO-05 / PRO-12 SSE debugger: worker thread + pure helpers shared with the UI.
 
 use apilogue_sse::{SseConnectOptions, SseConnection, SseEvent};
+use apilogue_storage::SseEventData;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -101,6 +102,39 @@ pub fn parse_sse_max_event_bytes(raw: &str) -> (usize, Option<String>) {
             )),
         ),
     }
+}
+
+/// PRO-12: convert session event entries into persisted history (newest first,
+/// capped at `max`).
+pub fn sse_history_from_logs(events: &[SseLogEntry], max: usize) -> Vec<SseEventData> {
+    events
+        .iter()
+        .take(max)
+        .map(|entry| SseEventData {
+            time: entry.time.clone(),
+            event: entry.event.clone(),
+            data: entry.data.clone(),
+            id: entry.id.clone(),
+            retry_ms: entry.retry_ms,
+            bytes: entry.bytes,
+        })
+        .collect()
+}
+
+/// PRO-12: restore persisted SSE events on startup.
+pub fn sse_logs_from_history(events: &[SseEventData], max: usize) -> Vec<SseLogEntry> {
+    events
+        .iter()
+        .take(max)
+        .map(|entry| SseLogEntry {
+            time: entry.time.clone(),
+            event: entry.event.clone(),
+            data: entry.data.clone(),
+            id: entry.id.clone(),
+            retry_ms: entry.retry_ms,
+            bytes: entry.bytes,
+        })
+        .collect()
 }
 
 /// Filter event log entries by event type / id / data (case-insensitive).
@@ -284,5 +318,36 @@ mod tests {
             .label(),
             "重连中（第 2 次，1500 ms）"
         );
+    }
+
+    #[test]
+    fn sse_history_roundtrips_and_caps_events() {
+        let logs = vec![
+            SseLogEntry {
+                time: "12:00:02".into(),
+                event: "update".into(),
+                data: "{\"n\":2}".into(),
+                id: Some("2".into()),
+                retry_ms: Some(2000),
+                bytes: 7,
+            },
+            SseLogEntry {
+                time: "12:00:01".into(),
+                event: "message".into(),
+                data: "hello".into(),
+                id: None,
+                retry_ms: None,
+                bytes: 5,
+            },
+        ];
+        let history = sse_history_from_logs(&logs, SSE_MAX_EVENTS);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].event, "update");
+        assert_eq!(history[0].id.as_deref(), Some("2"));
+        assert_eq!(history[0].retry_ms, Some(2000));
+        let restored = sse_logs_from_history(&history, SSE_MAX_EVENTS);
+        assert_eq!(restored, logs);
+        assert_eq!(sse_history_from_logs(&logs, 1).len(), 1);
+        assert_eq!(sse_logs_from_history(&history, 1).len(), 1);
     }
 }
