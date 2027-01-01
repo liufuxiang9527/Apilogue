@@ -3174,6 +3174,28 @@ fn graphql_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueA
                 .child(div().flex_1())
                 .child(sub_btn),
         );
+    let sub_reconnect = app.graphql_sub_auto_reconnect;
+    sub_panel = sub_panel.child(
+        row()
+            .id("graphql-sub-reconnect-toggle")
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_graphql_sub_auto_reconnect(cx);
+            }))
+            .child(checkbox_box(sub_reconnect, &t))
+            .child(normal(
+                if sub_reconnect {
+                    "断线自动重连（已开启）· 1s → 2s → 4s → 8s 退避并重新订阅"
+                } else {
+                    "断线自动重连（已关闭）"
+                },
+                9.5,
+                if sub_reconnect { t.text_muted } else { t.text_faint },
+            )),
+    );
     if let Some((ok, message)) = &app.graphql_sub_feedback {
         let (fg, bg) = if *ok {
             (t.ok_text, t.ok_soft)

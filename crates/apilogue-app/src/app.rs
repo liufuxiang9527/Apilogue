@@ -3251,6 +3251,8 @@ pub struct ApilogueApp {
     graphql_schema_generation: u64,
     /// PRO-11 GraphQL subscription session state (WebSocket worker).
     pub graphql_sub_running: bool,
+    /// Automatically reconnect + re-subscribe after network drops (default true).
+    pub graphql_sub_auto_reconnect: bool,
     pub graphql_sub_protocol: Option<String>,
     pub graphql_sub_feedback: Option<(bool, String)>,
     pub graphql_sub_logs: Vec<GraphqlSubLogEntry>,
@@ -5782,6 +5784,7 @@ impl ApilogueApp {
             graphql_schema_search_input,
             graphql_schema_generation: 0,
             graphql_sub_running: false,
+            graphql_sub_auto_reconnect: true,
             graphql_sub_protocol: None,
             graphql_sub_feedback: None,
             graphql_sub_logs: Vec::new(),
@@ -18918,8 +18921,15 @@ impl ApilogueApp {
                 format!("正在连接 {ws_url}…（{} 条警告）", warnings.len())
             },
         ));
+        let auto_reconnect = self.graphql_sub_auto_reconnect;
         std::thread::spawn(move || {
-            crate::graphql_ws::graphql_subscription_worker(options, payload, cmd_rx, evt_tx)
+            crate::graphql_ws::graphql_subscription_worker(
+                options,
+                payload,
+                auto_reconnect,
+                cmd_rx,
+                evt_tx,
+            )
         });
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
@@ -18976,6 +18986,25 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    pub fn toggle_graphql_sub_auto_reconnect(&mut self, cx: &mut Context<Self>) {
+        self.graphql_sub_auto_reconnect = !self.graphql_sub_auto_reconnect;
+        if let Some(tx) = &self.graphql_sub_control {
+            let _ = tx.send(GraphqlSubCommand::SetAutoReconnect(
+                self.graphql_sub_auto_reconnect,
+            ));
+        }
+        self.push_toast(
+            ToastTone::Info,
+            if self.graphql_sub_auto_reconnect {
+                "已开启 GraphQL 订阅自动重连（1s → 2s → 4s → 8s 退避并重新订阅）"
+            } else {
+                "已关闭 GraphQL 订阅自动重连"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
     fn graphql_sub_push_log(&mut self, kind: &'static str, text: String) {
         if self.graphql_sub_logs.len() >= GRAPHQL_SUB_MAX_LOGS {
             self.graphql_sub_logs.remove(0);
@@ -18992,6 +19021,17 @@ impl ApilogueApp {
                 self.graphql_sub_protocol = Some(protocol.clone());
                 let message = format!("已连接（{protocol}），等待 connection_ack…");
                 self.graphql_sub_push_log("SYS", message.clone());
+                self.graphql_sub_feedback = Some((true, message));
+            }
+            GraphqlSubEvent::Reconnecting {
+                attempt,
+                delay_ms,
+                reason,
+            } => {
+                let message = format!(
+                    "连接中断：{reason}；{delay_ms} ms 后第 {attempt} 次重连并重新订阅…"
+                );
+                self.graphql_sub_push_log("WARN", message.clone());
                 self.graphql_sub_feedback = Some((true, message));
             }
             GraphqlSubEvent::Info(text) => {

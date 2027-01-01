@@ -7,7 +7,7 @@
 use apilogue_websocket::{ConnectedWs, WsConnectOptions, WsMessage};
 use serde_json::{json, Value};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const GRAPHQL_WS_SUBPROTOCOLS: &str = "graphql-transport-ws, graphql-ws";
 pub const GRAPHQL_SUB_POLL_MS: u64 = 50;
@@ -22,6 +22,7 @@ pub enum GraphqlSubProtocol {
 #[derive(Debug, PartialEq, Eq)]
 pub enum GraphqlSubCommand {
     Stop,
+    SetAutoReconnect(bool),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,13 +33,26 @@ pub struct GraphqlSubLogEntry {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum GraphqlSubEvent {
-    Connected { protocol: String },
+    Connected {
+        protocol: String,
+    },
+    Reconnecting {
+        attempt: u32,
+        delay_ms: u64,
+        reason: String,
+    },
     Info(String),
     Data(String),
     Error(String),
     Complete,
     Closed(String),
     Failed(String),
+}
+
+/// Exponential backoff for GraphQL subscription reconnects: 1s → 2s → 4s → 8s.
+pub fn graphql_reconnect_delay_ms(attempt: u32) -> u64 {
+    let exponent = attempt.saturating_sub(1).min(3);
+    1000u64.saturating_mul(1u64 << exponent).min(10_000)
 }
 
 /// Convert a GraphQL HTTP(S) endpoint into its WebSocket endpoint.
@@ -100,10 +114,45 @@ pub fn build_graphql_subscribe_message(
     .to_string()
 }
 
-fn stop_requested(cmd_rx: &Receiver<GraphqlSubCommand>) -> bool {
-    match cmd_rx.try_recv() {
-        Ok(GraphqlSubCommand::Stop) | Err(TryRecvError::Disconnected) => true,
-        Err(TryRecvError::Empty) => false,
+/// Drain pending commands. Returns `true` when the worker should stop.
+fn poll_commands(
+    cmd_rx: &Receiver<GraphqlSubCommand>,
+    auto_reconnect: &mut bool,
+) -> bool {
+    loop {
+        match cmd_rx.try_recv() {
+            Ok(GraphqlSubCommand::Stop) | Err(TryRecvError::Disconnected) => return true,
+            Ok(GraphqlSubCommand::SetAutoReconnect(enabled)) => *auto_reconnect = enabled,
+            Err(TryRecvError::Empty) => return false,
+        }
+    }
+}
+
+enum ReconnectWait {
+    Continue,
+    Stop,
+    Disabled,
+}
+
+fn wait_reconnect(
+    cmd_rx: &Receiver<GraphqlSubCommand>,
+    auto_reconnect: &mut bool,
+    delay_ms: u64,
+) -> ReconnectWait {
+    let deadline = Instant::now() + Duration::from_millis(delay_ms);
+    loop {
+        if poll_commands(cmd_rx, auto_reconnect) {
+            return ReconnectWait::Stop;
+        }
+        if !*auto_reconnect {
+            return ReconnectWait::Disabled;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return ReconnectWait::Continue;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
     }
 }
 
@@ -129,171 +178,204 @@ fn close_and_report(ws: &mut ConnectedWs, tx: &Sender<GraphqlSubEvent>, reason: 
     let _ = tx.send(GraphqlSubEvent::Closed(reason.into()));
 }
 
-/// Worker thread main loop for one GraphQL subscription operation.
+/// Worker thread main loop for one GraphQL subscription operation. When
+/// `auto_reconnect` is enabled, network drops / server closes reconnect with
+/// exponential backoff (1s → 2s → 4s → 8s) and re-subscribe automatically.
 pub fn graphql_subscription_worker(
     options: WsConnectOptions,
     subscribe_payload: Value,
+    mut auto_reconnect: bool,
     cmd_rx: Receiver<GraphqlSubCommand>,
     tx: Sender<GraphqlSubEvent>,
 ) {
-    let mut ws = match apilogue_websocket::connect(&options) {
-        Ok(ws) => ws,
-        Err(err) => {
-            let _ = tx.send(GraphqlSubEvent::Failed(format!("订阅连接失败：{err}")));
-            return;
-        }
-    };
-    let protocol = match graphql_sub_protocol(ws.selected_protocol.as_deref()) {
-        Ok(protocol) => protocol,
-        Err(message) => {
-            let _ = ws.close(1000, "不支持的子协议");
-            let _ = tx.send(GraphqlSubEvent::Failed(message));
-            return;
-        }
-    };
-    let protocol_name = match protocol {
-        GraphqlSubProtocol::Modern => "graphql-transport-ws",
-        GraphqlSubProtocol::Legacy => "graphql-ws",
-    };
-    let _ = ws.set_read_timeout(Some(Duration::from_millis(GRAPHQL_SUB_POLL_MS)));
-    let init = json!({ "type": "connection_init", "payload": {} }).to_string();
-    if let Err(err) = ws.send_text(&init) {
-        let _ = tx.send(GraphqlSubEvent::Failed(format!("发送 connection_init 失败：{err}")));
-        return;
-    }
-    let _ = tx.send(GraphqlSubEvent::Connected {
-        protocol: protocol_name.to_string(),
-    });
-
-    // Wait for connection_ack (handling server pings in between).
+    let mut attempt: u32 = 0;
     loop {
-        if stop_requested(&cmd_rx) {
-            close_and_report(&mut ws, &tx, "订阅已停止");
+        if poll_commands(&cmd_rx, &mut auto_reconnect) {
+            let _ = tx.send(GraphqlSubEvent::Closed("订阅已停止".into()));
             return;
         }
-        match ws.read_message() {
-            Ok(WsMessage::Ping(payload)) => {
-                let _ = ws.send_pong(&payload);
+        let disconnect_reason: String = 'session: {
+            let mut ws = match apilogue_websocket::connect(&options) {
+                Ok(ws) => ws,
+                Err(err) => {
+                    break 'session format!("订阅连接失败：{err}");
+                }
+            };
+            let protocol = match graphql_sub_protocol(ws.selected_protocol.as_deref()) {
+                Ok(protocol) => protocol,
+                Err(message) => {
+                    let _ = ws.close(1000, "不支持的子协议");
+                    let _ = tx.send(GraphqlSubEvent::Failed(message));
+                    return;
+                }
+            };
+            let protocol_name = match protocol {
+                GraphqlSubProtocol::Modern => "graphql-transport-ws",
+                GraphqlSubProtocol::Legacy => "graphql-ws",
+            };
+            let reconnect_number = attempt;
+            attempt = 0;
+            let _ = ws.set_read_timeout(Some(Duration::from_millis(GRAPHQL_SUB_POLL_MS)));
+            let init = json!({ "type": "connection_init", "payload": {} }).to_string();
+            if let Err(err) = ws.send_text(&init) {
+                break 'session format!("发送 connection_init 失败：{err}");
             }
-            Ok(WsMessage::Pong(_)) | Ok(WsMessage::Binary(_)) => {}
-            Ok(WsMessage::Close { code, reason }) => {
-                let detail = match code {
-                    Some(code) => format!("连接已关闭（{code} {reason}）"),
-                    None => format!("连接已关闭（{reason}）"),
-                };
-                let _ = tx.send(GraphqlSubEvent::Closed(detail));
-                return;
-            }
-            Ok(WsMessage::Text(text)) => {
-                let value: Value = match serde_json::from_str(&text) {
-                    Ok(value) => value,
-                    Err(err) => {
-                        let _ = tx.send(GraphqlSubEvent::Error(format!(
-                            "无法解析服务器消息：{err}"
-                        )));
-                        continue;
+            let _ = tx.send(GraphqlSubEvent::Connected {
+                protocol: protocol_name.to_string(),
+            });
+
+            // Wait for connection_ack (handling server pings in between).
+            loop {
+                if poll_commands(&cmd_rx, &mut auto_reconnect) {
+                    close_and_report(&mut ws, &tx, "订阅已停止");
+                    return;
+                }
+                match ws.read_message() {
+                    Ok(WsMessage::Ping(payload)) => {
+                        let _ = ws.send_pong(&payload);
                     }
-                };
-                let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
-                match kind {
-                    "connection_ack" => {
-                        let subscribe =
-                            build_graphql_subscribe_message(protocol, &subscribe_payload);
-                        if let Err(err) = ws.send_text(&subscribe) {
-                            let _ = tx.send(GraphqlSubEvent::Failed(format!(
-                                "发送订阅请求失败：{err}"
-                            )));
-                            return;
+                    Ok(WsMessage::Pong(_)) | Ok(WsMessage::Binary(_)) => {}
+                    Ok(WsMessage::Close { code, reason }) => {
+                        break 'session match code {
+                            Some(code) => format!("连接已关闭（{code} {reason}）"),
+                            None => format!("连接已关闭（{reason}）"),
+                        };
+                    }
+                    Ok(WsMessage::Text(text)) => {
+                        let value: Value = match serde_json::from_str(&text) {
+                            Ok(value) => value,
+                            Err(err) => {
+                                let _ = tx.send(GraphqlSubEvent::Error(format!(
+                                    "无法解析服务器消息：{err}"
+                                )));
+                                continue;
+                            }
+                        };
+                        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+                        match kind {
+                            "connection_ack" => {
+                                let subscribe = build_graphql_subscribe_message(
+                                    protocol,
+                                    &subscribe_payload,
+                                );
+                                if let Err(err) = ws.send_text(&subscribe) {
+                                    break 'session format!("发送订阅请求失败：{err}");
+                                }
+                                let info = if reconnect_number > 0 {
+                                    format!(
+                                        "第 {reconnect_number} 次重连成功，已重新订阅，等待服务器推送事件…"
+                                    )
+                                } else {
+                                    "已订阅，等待服务器推送事件…".to_string()
+                                };
+                                let _ = tx.send(GraphqlSubEvent::Info(info));
+                                break;
+                            }
+                            "ping" => {
+                                let pong = json!({ "type": "pong" }).to_string();
+                                let _ = ws.send_text(&pong);
+                            }
+                            "connection_error" | "error" => {
+                                let message =
+                                    format!("启动订阅失败：{}", payload_text(&value));
+                                let _ = tx.send(GraphqlSubEvent::Failed(message));
+                                let _ = ws.close(1000, "订阅握手失败");
+                                return;
+                            }
+                            "ka" | "pong" => {}
+                            _ => {}
                         }
-                        let _ = tx.send(GraphqlSubEvent::Info(
-                            "已订阅，等待服务器推送事件…".into(),
-                        ));
-                        break;
                     }
-                    "ping" => {
-                        let pong = json!({ "type": "pong" }).to_string();
-                        let _ = ws.send_text(&pong);
+                    Err(err) if err.is_timeout() => continue,
+                    Err(err) => {
+                        break 'session format!("订阅连接失败：{err}");
                     }
-                    "connection_error" | "error" => {
-                        let message = format!("启动订阅失败：{}", payload_text(&value));
-                        let _ = tx.send(GraphqlSubEvent::Failed(message));
-                        let _ = ws.close(1000, "订阅握手失败");
-                        return;
-                    }
-                    "ka" | "pong" => {}
-                    _ => {}
                 }
             }
-            Err(err) if err.is_timeout() => continue,
-            Err(err) => {
-                let _ = tx.send(GraphqlSubEvent::Failed(format!("订阅连接失败：{err}")));
-                return;
-            }
-        }
-    }
 
-    // Receive subscription events.
-    loop {
-        if stop_requested(&cmd_rx) {
-            close_and_report(&mut ws, &tx, "订阅已停止");
+            // Receive subscription events.
+            loop {
+                if poll_commands(&cmd_rx, &mut auto_reconnect) {
+                    close_and_report(&mut ws, &tx, "订阅已停止");
+                    return;
+                }
+                match ws.read_message() {
+                    Ok(WsMessage::Ping(payload)) => {
+                        let _ = ws.send_pong(&payload);
+                    }
+                    Ok(WsMessage::Pong(_)) | Ok(WsMessage::Binary(_)) => {}
+                    Ok(WsMessage::Close { code, reason }) => {
+                        break 'session match code {
+                            Some(code) => format!("连接已关闭（{code} {reason}）"),
+                            None => format!("连接已关闭（{reason}）"),
+                        };
+                    }
+                    Ok(WsMessage::Text(text)) => {
+                        let value: Value = match serde_json::from_str(&text) {
+                            Ok(value) => value,
+                            Err(err) => {
+                                let _ = tx.send(GraphqlSubEvent::Error(format!(
+                                    "无法解析服务器消息：{err}"
+                                )));
+                                continue;
+                            }
+                        };
+                        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+                        match (protocol, kind) {
+                            (GraphqlSubProtocol::Modern, "next")
+                            | (GraphqlSubProtocol::Legacy, "data") => {
+                                let text = format_payload(value.get("payload"));
+                                let _ = tx.send(GraphqlSubEvent::Data(text));
+                            }
+                            (GraphqlSubProtocol::Modern, "ping")
+                            | (GraphqlSubProtocol::Legacy, "ping") => {
+                                let pong = json!({ "type": "pong" }).to_string();
+                                let _ = ws.send_text(&pong);
+                            }
+                            (GraphqlSubProtocol::Legacy, "ka") => {}
+                            (GraphqlSubProtocol::Modern, "pong")
+                            | (GraphqlSubProtocol::Legacy, "pong") => {}
+                            (_, "complete") => {
+                                let _ = tx.send(GraphqlSubEvent::Complete);
+                                close_and_report(&mut ws, &tx, "订阅已完成");
+                                return;
+                            }
+                            (_, "error") | (_, "connection_error") => {
+                                let message = format!("订阅错误：{}", payload_text(&value));
+                                let _ = tx.send(GraphqlSubEvent::Error(message));
+                                close_and_report(&mut ws, &tx, "订阅因错误结束");
+                                return;
+                            }
+                            (_, "connection_ack") => {}
+                            _ => {}
+                        }
+                    }
+                    Err(err) if err.is_timeout() => continue,
+                    Err(err) => {
+                        break 'session format!("订阅连接失败：{err}");
+                    }
+                }
+            }
+        };
+        if !auto_reconnect {
+            let _ = tx.send(GraphqlSubEvent::Failed(disconnect_reason));
             return;
         }
-        match ws.read_message() {
-            Ok(WsMessage::Ping(payload)) => {
-                let _ = ws.send_pong(&payload);
-            }
-            Ok(WsMessage::Pong(_)) | Ok(WsMessage::Binary(_)) => {}
-            Ok(WsMessage::Close { code, reason }) => {
-                let detail = match code {
-                    Some(code) => format!("连接已关闭（{code} {reason}）"),
-                    None => format!("连接已关闭（{reason}）"),
-                };
-                let _ = tx.send(GraphqlSubEvent::Closed(detail));
+        attempt = attempt.saturating_add(1);
+        let delay_ms = graphql_reconnect_delay_ms(attempt);
+        let _ = tx.send(GraphqlSubEvent::Reconnecting {
+            attempt,
+            delay_ms,
+            reason: disconnect_reason.clone(),
+        });
+        match wait_reconnect(&cmd_rx, &mut auto_reconnect, delay_ms) {
+            ReconnectWait::Continue => {}
+            ReconnectWait::Stop => {
+                let _ = tx.send(GraphqlSubEvent::Closed("订阅已停止".into()));
                 return;
             }
-            Ok(WsMessage::Text(text)) => {
-                let value: Value = match serde_json::from_str(&text) {
-                    Ok(value) => value,
-                    Err(err) => {
-                        let _ = tx.send(GraphqlSubEvent::Error(format!(
-                            "无法解析服务器消息：{err}"
-                        )));
-                        continue;
-                    }
-                };
-                let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
-                match (protocol, kind) {
-                    (GraphqlSubProtocol::Modern, "next")
-                    | (GraphqlSubProtocol::Legacy, "data") => {
-                        let text = format_payload(value.get("payload"));
-                        let _ = tx.send(GraphqlSubEvent::Data(text));
-                    }
-                    (GraphqlSubProtocol::Modern, "ping")
-                    | (GraphqlSubProtocol::Legacy, "ping") => {
-                        let pong = json!({ "type": "pong" }).to_string();
-                        let _ = ws.send_text(&pong);
-                    }
-                    (GraphqlSubProtocol::Legacy, "ka") => {}
-                    (GraphqlSubProtocol::Modern, "pong")
-                    | (GraphqlSubProtocol::Legacy, "pong") => {}
-                    (_, "complete") => {
-                        let _ = tx.send(GraphqlSubEvent::Complete);
-                        close_and_report(&mut ws, &tx, "订阅已完成");
-                        return;
-                    }
-                    (_, "error") | (_, "connection_error") => {
-                        let message = format!("订阅错误：{}", payload_text(&value));
-                        let _ = tx.send(GraphqlSubEvent::Error(message));
-                        close_and_report(&mut ws, &tx, "订阅因错误结束");
-                        return;
-                    }
-                    (_, "connection_ack") => {}
-                    _ => {}
-                }
-            }
-            Err(err) if err.is_timeout() => continue,
-            Err(err) => {
-                let _ = tx.send(GraphqlSubEvent::Failed(format!("订阅连接失败：{err}")));
+            ReconnectWait::Disabled => {
+                let _ = tx.send(GraphqlSubEvent::Failed(disconnect_reason));
                 return;
             }
         }
@@ -348,5 +430,11 @@ mod tests {
         assert!(graphql_subscribe_payload("   ", "").is_err());
         assert!(graphql_subscribe_payload("subscription {", "").is_err());
         assert!(graphql_subscribe_payload("subscription { x }", "{bad").is_err());
+        assert_eq!(graphql_reconnect_delay_ms(1), 1000);
+        assert_eq!(graphql_reconnect_delay_ms(2), 2000);
+        assert_eq!(graphql_reconnect_delay_ms(3), 4000);
+        assert_eq!(graphql_reconnect_delay_ms(4), 8000);
+        assert_eq!(graphql_reconnect_delay_ms(5), 8000);
+        assert_eq!(graphql_reconnect_delay_ms(0), 1000);
     }
 }
