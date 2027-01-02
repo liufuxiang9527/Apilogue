@@ -498,9 +498,12 @@ impl Parser {
         Ok(text)
     }
 
-    fn parse_argument_definitions(&mut self) -> Result<String, String> {
+    fn parse_argument_definitions(
+        &mut self,
+    ) -> Result<(String, Vec<GraphqlSchemaField>), String> {
         self.expect_punct('(')?;
-        let mut args = Vec::new();
+        let mut labels = Vec::new();
+        let mut defs = Vec::new();
         while !self.consume_punct(')') {
             if self.is_eof() {
                 return Err(self.error("参数列表未闭合"));
@@ -510,13 +513,24 @@ impl Parser {
             let name = self.expect_name()?;
             self.expect_punct(':')?;
             let type_text = self.parse_type_ref()?;
-            if self.consume_punct('=') {
+            let has_default = if self.consume_punct('=') {
                 self.skip_value()?;
-            }
+                true
+            } else {
+                false
+            };
             self.parse_directives("ARGUMENT_DEFINITION")?;
-            args.push(format!("{name}: {type_text}"));
+            labels.push(format!("{name}: {type_text}"));
+            defs.push(GraphqlSchemaField {
+                name,
+                description: String::new(),
+                type_text,
+                args_text: String::new(),
+                args: Vec::new(),
+                has_default,
+            });
         }
-        Ok(args.join(", "))
+        Ok((labels.join(", "), defs))
     }
 
     fn parse_fields(&mut self) -> Result<Vec<GraphqlSchemaField>, String> {
@@ -528,10 +542,10 @@ impl Parser {
             }
             let description = self.parse_description();
             let name = self.expect_name()?;
-            let args_text = if self.peek_punct('(') {
+            let (args_text, args) = if self.peek_punct('(') {
                 self.parse_argument_definitions()?
             } else {
-                String::new()
+                (String::new(), Vec::new())
             };
             self.expect_punct(':')?;
             let type_text = self.parse_type_ref()?;
@@ -541,6 +555,7 @@ impl Parser {
                 description,
                 type_text,
                 args_text,
+                args,
                 has_default: false,
             });
         }
@@ -570,6 +585,7 @@ impl Parser {
                 description,
                 type_text,
                 args_text: String::new(),
+                args: Vec::new(),
                 has_default,
             });
         }
@@ -591,6 +607,7 @@ impl Parser {
                 description,
                 type_text: "enum".into(),
                 args_text: String::new(),
+                args: Vec::new(),
                 has_default: false,
             });
         }

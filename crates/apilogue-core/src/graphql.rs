@@ -11,6 +11,7 @@ pub enum GraphqlErrorKind {
     Syntax,
     Directive,
     Variable,
+    Field,
 }
 
 /// Validation error with 1-based line / column positions.
@@ -49,6 +50,15 @@ impl GraphqlError {
             kind: GraphqlErrorKind::Variable,
         }
     }
+
+    fn field(message: impl Into<String>, line: usize, column: usize) -> Self {
+        Self {
+            message: message.into(),
+            line,
+            column,
+            kind: GraphqlErrorKind::Field,
+        }
+    }
 }
 
 impl std::fmt::Display for GraphqlError {
@@ -57,6 +67,7 @@ impl std::fmt::Display for GraphqlError {
             GraphqlErrorKind::Syntax => "语法",
             GraphqlErrorKind::Directive => "指令",
             GraphqlErrorKind::Variable => "变量",
+            GraphqlErrorKind::Field => "字段",
         };
         write!(
             f,
@@ -429,18 +440,62 @@ struct QueryVariableDef {
     column: usize,
 }
 
+#[derive(Clone, Debug)]
+struct QueryFieldUse {
+    name: String,
+    args: Vec<(String, QueryValue)>,
+    line: usize,
+    column: usize,
+    selection: Vec<QuerySelection>,
+}
+
+#[derive(Clone, Debug)]
+enum QuerySelection {
+    Field(QueryFieldUse),
+    InlineFragment {
+        type_condition: Option<String>,
+        selection: Vec<QuerySelection>,
+        line: usize,
+        column: usize,
+    },
+    FragmentSpread {
+        name: String,
+        line: usize,
+        column: usize,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct QueryOperation {
+    kind: String,
+    variables: Vec<QueryVariableDef>,
+    selection: Vec<QuerySelection>,
+    line: usize,
+    column: usize,
+}
+
+#[derive(Clone, Debug)]
+struct QueryFragmentDef {
+    name: String,
+    type_condition: String,
+    selection: Vec<QuerySelection>,
+    line: usize,
+    column: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 struct ParsedQueryDocument {
     directive_uses: Vec<QueryDirectiveUse>,
-    /// Variable definitions grouped by operation (order of appearance).
-    operations: Vec<Vec<QueryVariableDef>>,
+    operations: Vec<QueryOperation>,
+    fragments: Vec<QueryFragmentDef>,
 }
 
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     directive_uses: Vec<QueryDirectiveUse>,
-    operations: Vec<Vec<QueryVariableDef>>,
+    operations: Vec<QueryOperation>,
+    fragments: Vec<QueryFragmentDef>,
     next_directive_node: usize,
 }
 
@@ -539,7 +594,16 @@ impl Parser {
 
     fn parse_definition(&mut self) -> Result<(), GraphqlError> {
         if self.at_punct('{') {
-            return self.parse_selection_set();
+            let start = self.peek().clone();
+            let selection = self.parse_selection_set()?;
+            self.operations.push(QueryOperation {
+                kind: "query".into(),
+                variables: Vec::new(),
+                selection,
+                line: start.line,
+                column: start.column,
+            });
+            return Ok(());
         }
         if self.at_name("query") || self.at_name("mutation") || self.at_name("subscription") {
             return self.parse_operation();
@@ -558,6 +622,7 @@ impl Parser {
     }
 
     fn parse_operation(&mut self) -> Result<(), GraphqlError> {
+        let start = self.peek().clone();
         let operation = match self.bump().tok {
             Tok::Name(name) => name,
             _ => "query".to_string(),
@@ -575,9 +640,16 @@ impl Parser {
         } else {
             Vec::new()
         };
-        self.operations.push(variables);
         self.parse_directives(location)?;
-        self.parse_selection_set()
+        let selection = self.parse_selection_set()?;
+        self.operations.push(QueryOperation {
+            kind: operation,
+            variables,
+            selection,
+            line: start.line,
+            column: start.column,
+        });
+        Ok(())
     }
 
     fn parse_variable_definitions(&mut self) -> Result<Vec<QueryVariableDef>, GraphqlError> {
@@ -632,8 +704,9 @@ impl Parser {
     }
 
     fn parse_fragment(&mut self) -> Result<(), GraphqlError> {
+        let start = self.peek().clone();
         self.bump(); // `fragment`
-        self.expect_name("Fragment 名称")?;
+        let name = self.expect_name("Fragment 名称")?;
         if !self.at_name("on") {
             let t = self.peek().clone();
             return self.err_at(
@@ -642,58 +715,103 @@ impl Parser {
             );
         }
         self.bump();
-        self.expect_name("类型名")?;
+        let type_condition = self.expect_name("类型名")?;
         self.parse_directives("FRAGMENT_DEFINITION")?;
-        self.parse_selection_set()
+        let selection = self.parse_selection_set()?;
+        self.fragments.push(QueryFragmentDef {
+            name,
+            type_condition,
+            selection,
+            line: start.line,
+            column: start.column,
+        });
+        Ok(())
     }
 
-    fn parse_selection_set(&mut self) -> Result<(), GraphqlError> {
+    fn parse_selection_set(&mut self) -> Result<Vec<QuerySelection>, GraphqlError> {
         self.expect_punct('{')?;
         if self.at_punct('}') {
             let t = self.peek().clone();
             return self.err_at(&t, "Selection set 不能为空");
         }
+        let mut out = Vec::new();
         while !self.at_punct('}') {
             self.ensure_not_eof("`}`")?;
-            self.parse_selection()?;
+            out.push(self.parse_selection()?);
         }
-        self.expect_punct('}')
+        self.expect_punct('}')?;
+        Ok(out)
     }
 
-    fn parse_selection(&mut self) -> Result<(), GraphqlError> {
+    fn parse_selection(&mut self) -> Result<QuerySelection, GraphqlError> {
         if matches!(self.peek_tok(), Tok::Spread) {
-            self.bump();
+            let start = self.bump();
             self.ensure_not_eof("Fragment 名称 / `on` / `{`")?;
             if self.at_name("on") {
                 self.bump();
-                self.expect_name("类型名")?;
+                let type_condition = Some(self.expect_name("类型名")?);
                 self.parse_directives("INLINE_FRAGMENT")?;
-                return self.parse_selection_set();
+                let selection = self.parse_selection_set()?;
+                return Ok(QuerySelection::InlineFragment {
+                    type_condition,
+                    selection,
+                    line: start.line,
+                    column: start.column,
+                });
             }
             if self.at_punct('@') {
                 self.parse_directives("INLINE_FRAGMENT")?;
-                return self.parse_selection_set();
+                let selection = self.parse_selection_set()?;
+                return Ok(QuerySelection::InlineFragment {
+                    type_condition: None,
+                    selection,
+                    line: start.line,
+                    column: start.column,
+                });
             }
             if self.at_punct('{') {
-                return self.parse_selection_set();
+                let selection = self.parse_selection_set()?;
+                return Ok(QuerySelection::InlineFragment {
+                    type_condition: None,
+                    selection,
+                    line: start.line,
+                    column: start.column,
+                });
             }
-            self.expect_name("Fragment 名称")?;
+            let name = self.expect_name("Fragment 名称")?;
             self.parse_directives("FRAGMENT_SPREAD")?;
-            return Ok(());
+            return Ok(QuerySelection::FragmentSpread {
+                name,
+                line: start.line,
+                column: start.column,
+            });
         }
-        self.expect_name("字段名")?;
-        if self.at_punct(':') {
+        let start = self.peek().clone();
+        let first = self.expect_name("字段名")?;
+        let name = if self.at_punct(':') {
             self.bump();
-            self.expect_name("字段名")?;
-        }
-        if self.at_punct('(') {
-            self.parse_arguments()?;
-        }
+            self.expect_name("字段名")?
+        } else {
+            first
+        };
+        let args = if self.at_punct('(') {
+            self.parse_arguments()?
+        } else {
+            Vec::new()
+        };
         self.parse_directives("FIELD")?;
-        if self.at_punct('{') {
-            self.parse_selection_set()?;
-        }
-        Ok(())
+        let selection = if self.at_punct('{') {
+            self.parse_selection_set()?
+        } else {
+            Vec::new()
+        };
+        Ok(QuerySelection::Field(QueryFieldUse {
+            name,
+            args,
+            line: start.line,
+            column: start.column,
+            selection,
+        }))
     }
 
     fn parse_arguments(&mut self) -> Result<Vec<(String, QueryValue)>, GraphqlError> {
@@ -806,12 +924,14 @@ fn parse_query_document(source: &str) -> Result<ParsedQueryDocument, GraphqlErro
         pos: 0,
         directive_uses: Vec::new(),
         operations: Vec::new(),
+        fragments: Vec::new(),
         next_directive_node: 0,
     };
     parser.parse_document()?;
     Ok(ParsedQueryDocument {
         directive_uses: parser.directive_uses,
         operations: parser.operations,
+        fragments: parser.fragments,
     })
 }
 
@@ -1102,6 +1222,337 @@ fn validate_variable_definitions(
     Ok(())
 }
 
+fn variable_type_compatible(
+    var_type: &str,
+    expected_type: &str,
+    var_has_default: bool,
+) -> bool {
+    let var_type = var_type.trim();
+    let expected_type = expected_type.trim();
+    if let Some(expected_inner) = expected_type.strip_suffix('!') {
+        if let Some(var_inner) = var_type.strip_suffix('!') {
+            return variable_type_compatible(var_inner, expected_inner, var_has_default);
+        }
+        if var_has_default {
+            return variable_type_compatible(var_type, expected_inner, var_has_default);
+        }
+        return false;
+    }
+    if let Some(var_inner) = var_type.strip_suffix('!') {
+        return variable_type_compatible(var_inner, expected_type, var_has_default);
+    }
+    let expected_list = expected_type
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'));
+    let var_list = var_type
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'));
+    match (expected_list, var_list) {
+        (Some(e), Some(v)) => variable_type_compatible(v, e, var_has_default),
+        (Some(_), None) | (None, Some(_)) => false,
+        (None, None) => expected_type == var_type,
+    }
+}
+
+fn validate_value_variables(
+    value: &QueryValue,
+    expected_type: &str,
+    vars: &[QueryVariableDef],
+    schema: &GraphqlSchema,
+    line: usize,
+    column: usize,
+) -> Result<(), GraphqlError> {
+    match value {
+        QueryValue::Variable(name) => {
+            let Some(def) = vars.iter().find(|def| def.name == *name) else {
+                return Err(GraphqlError::field(
+                    format!("未定义变量 `${name}`"),
+                    line,
+                    column,
+                ));
+            };
+            if !variable_type_compatible(&def.type_text, expected_type, def.has_default) {
+                return Err(GraphqlError::field(
+                    format!(
+                        "变量 `${name}` 的类型 `{}` 不能用于期望 `{expected_type}` 的位置",
+                        def.type_text
+                    ),
+                    line,
+                    column,
+                ));
+            }
+            Ok(())
+        }
+        QueryValue::List(items) => {
+            let inner_type = expected_type.trim().trim_end_matches('!');
+            if let Some(inner) = inner_type
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+            {
+                for item in items {
+                    validate_value_variables(item, inner, vars, schema, line, column)?;
+                }
+            } else {
+                for item in items {
+                    validate_value_variables(item, expected_type, vars, schema, line, column)?;
+                }
+            }
+            Ok(())
+        }
+        QueryValue::Object(fields) => {
+            let base = directive_named_type(expected_type);
+            if let Some(schema_ty) = schema_type(schema, base) {
+                if schema_ty.kind == "INPUT_OBJECT" {
+                    for (_field_name, field_value) in fields {
+                        if let Some(field_def) =
+                            schema_ty.fields.iter().find(|f| f.name == *_field_name)
+                        {
+                            validate_value_variables(
+                                field_value,
+                                &field_def.type_text,
+                                vars,
+                                schema,
+                                line,
+                                column,
+                            )?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_field_arguments(
+    field_def: &GraphqlSchemaField,
+    field: &QueryFieldUse,
+    vars: &[QueryVariableDef],
+    schema: &GraphqlSchema,
+) -> Result<(), GraphqlError> {
+    let mut seen: Vec<&str> = Vec::new();
+    for (arg_name, value) in &field.args {
+        if seen.contains(&arg_name.as_str()) {
+            return Err(GraphqlError::field(
+                format!("字段 `{}` 参数 `{arg_name}` 重复", field.name),
+                field.line,
+                field.column,
+            ));
+        }
+        seen.push(arg_name);
+        let Some(arg_def) = field_def.args.iter().find(|arg| arg.name == *arg_name) else {
+            return Err(GraphqlError::field(
+                format!("字段 `{}` 不支持参数 `{arg_name}`", field.name),
+                field.line,
+                field.column,
+            ));
+        };
+        validate_query_directive_value(&arg_def.type_text, value, Some(schema)).map_err(
+            |err| {
+                GraphqlError::field(
+                    format!(
+                        "字段 `{}` 参数 `{arg_name}` 类型不匹配（期望 {}）：{err}",
+                        field.name, arg_def.type_text
+                    ),
+                    field.line,
+                    field.column,
+                )
+            },
+        )?;
+        validate_value_variables(
+            value,
+            &arg_def.type_text,
+            vars,
+            schema,
+            field.line,
+            field.column,
+        )?;
+    }
+    for arg_def in &field_def.args {
+        let required = arg_def.type_text.trim().ends_with('!') && !arg_def.has_default;
+        if required && !field.args.iter().any(|(name, _)| name == &arg_def.name) {
+            return Err(GraphqlError::field(
+                format!(
+                    "字段 `{}` 缺少必填参数 `{}`（类型 {}）",
+                    field.name, arg_def.name, arg_def.type_text
+                ),
+                field.line,
+                field.column,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_selection_list(
+    schema: &GraphqlSchema,
+    parent_type_name: &str,
+    selections: &[QuerySelection],
+    vars: &[QueryVariableDef],
+    fragments: &[QueryFragmentDef],
+    visited_fragments: &mut Vec<String>,
+) -> Result<(), GraphqlError> {
+    let parent_ty = schema_type(schema, parent_type_name);
+    for selection in selections {
+        match selection {
+            QuerySelection::Field(field) => {
+                if field.name == "__typename" {
+                    continue;
+                }
+                let Some(parent_ty) = parent_ty else {
+                    return Err(GraphqlError::field(
+                        format!("Schema 中不存在类型 `{parent_type_name}`"),
+                        field.line,
+                        field.column,
+                    ));
+                };
+                let Some(field_def) = parent_ty.fields.iter().find(|f| f.name == field.name) else {
+                    return Err(GraphqlError::field(
+                        format!("类型 `{}` 不存在字段 `{}`", parent_ty.name, field.name),
+                        field.line,
+                        field.column,
+                    ));
+                };
+                validate_field_arguments(field_def, field, vars, schema)?;
+                let base = directive_named_type(&field_def.type_text);
+                let is_composite = schema_type(schema, base)
+                    .is_some_and(|ty| matches!(ty.kind.as_str(), "OBJECT" | "INTERFACE" | "UNION"));
+                if is_composite && field.selection.is_empty() {
+                    return Err(GraphqlError::field(
+                        format!(
+                            "字段 `{}` 返回类型 `{}` 需要选择子字段",
+                            field.name, field_def.type_text
+                        ),
+                        field.line,
+                        field.column,
+                    ));
+                }
+                if !is_composite && !field.selection.is_empty() {
+                    return Err(GraphqlError::field(
+                        format!(
+                            "字段 `{}` 返回类型 `{}` 不能选择子字段",
+                            field.name, field_def.type_text
+                        ),
+                        field.line,
+                        field.column,
+                    ));
+                }
+                if is_composite && !field.selection.is_empty() {
+                    validate_selection_list(
+                        schema,
+                        base,
+                        &field.selection,
+                        vars,
+                        fragments,
+                        visited_fragments,
+                    )?;
+                }
+            }
+            QuerySelection::InlineFragment {
+                type_condition,
+                selection,
+                line,
+                column,
+            } => {
+                let target = match type_condition {
+                    Some(type_name) => {
+                        if schema_type(schema, type_name).is_none() {
+                            return Err(GraphqlError::field(
+                                format!("Schema 中不存在类型 `{type_name}`"),
+                                *line,
+                                *column,
+                            ));
+                        }
+                        type_name.as_str()
+                    }
+                    None => parent_type_name,
+                };
+                validate_selection_list(
+                    schema,
+                    target,
+                    selection,
+                    vars,
+                    fragments,
+                    visited_fragments,
+                )?;
+            }
+            QuerySelection::FragmentSpread { name, line, column } => {
+                let Some(fragment) = fragments.iter().find(|f| f.name == *name) else {
+                    return Err(GraphqlError::field(
+                        format!("未知 Fragment `...{name}`"),
+                        *line,
+                        *column,
+                    ));
+                };
+                if visited_fragments.iter().any(|visited| visited == name) {
+                    continue;
+                }
+                if schema_type(schema, &fragment.type_condition).is_none() {
+                    return Err(GraphqlError::field(
+                        format!(
+                            "Fragment `{name}` 的类型条件 `{}` 在 Schema 中不存在",
+                            fragment.type_condition
+                        ),
+                        fragment.line,
+                        fragment.column,
+                    ));
+                }
+                visited_fragments.push(name.clone());
+                validate_selection_list(
+                    schema,
+                    &fragment.type_condition,
+                    &fragment.selection,
+                    vars,
+                    fragments,
+                    visited_fragments,
+                )?;
+                visited_fragments.pop();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_query_selections(
+    parsed: &ParsedQueryDocument,
+    schema: &GraphqlSchema,
+) -> Result<(), GraphqlError> {
+    for op in &parsed.operations {
+        let root = match op.kind.as_str() {
+            "mutation" => schema
+                .mutation_type
+                .as_deref()
+                .or_else(|| schema_type(schema, "Mutation").map(|ty| ty.name.as_str())),
+            "subscription" => schema
+                .subscription_type
+                .as_deref()
+                .or_else(|| schema_type(schema, "Subscription").map(|ty| ty.name.as_str())),
+            _ => schema
+                .query_type
+                .as_deref()
+                .or_else(|| schema_type(schema, "Query").map(|ty| ty.name.as_str())),
+        };
+        let Some(root) = root else {
+            return Err(GraphqlError::field(
+                format!("Schema 缺少 {} 根类型", op.kind),
+                op.line,
+                op.column,
+            ));
+        };
+        let mut visited_fragments = Vec::new();
+        validate_selection_list(
+            schema,
+            root,
+            &op.selection,
+            &op.variables,
+            &parsed.fragments,
+            &mut visited_fragments,
+        )?;
+    }
+    Ok(())
+}
+
 /// Validate an executable GraphQL document including directive definitions and
 /// variable definitions from the loaded schema (introspection or SDL).
 pub fn validate_graphql_query_with_schema(
@@ -1110,9 +1561,10 @@ pub fn validate_graphql_query_with_schema(
 ) -> Result<(), GraphqlError> {
     let parsed = parse_query_document(source)?;
     validate_query_directives(&parsed.directive_uses, Some(schema))?;
-    for defs in &parsed.operations {
-        validate_variable_definitions(defs, schema)?;
+    for op in &parsed.operations {
+        validate_variable_definitions(&op.variables, schema)?;
     }
+    validate_query_selections(&parsed, schema)?;
     Ok(())
 }
 
@@ -1308,8 +1760,8 @@ pub fn validate_graphql_variables_with_schema(
         }
     };
     let single_operation = parsed.operations.len() == 1;
-    for defs in &parsed.operations {
-        for def in defs {
+    for op in &parsed.operations {
+        for def in &op.variables {
             match map.get(&def.name) {
                 Some(value) => {
                     validate_json_variable_value(&def.type_text, value, schema).map_err(
@@ -1446,6 +1898,8 @@ pub struct GraphqlSchemaField {
     pub description: String,
     pub type_text: String,
     pub args_text: String,
+    /// Structured argument definitions for object / interface fields.
+    pub args: Vec<GraphqlSchemaField>,
     /// Whether an input field / argument declares a default value.
     pub has_default: bool,
 }
@@ -1556,23 +2010,47 @@ pub fn parse_graphql_introspection(value: &Value) -> Result<GraphqlSchema, Strin
                         .get("type")
                         .map(format_type_ref)
                         .unwrap_or_else(|| "?".into());
-                    let args_text = f
+                    let args: Vec<GraphqlSchemaField> = f
                         .get("args")
                         .and_then(Value::as_array)
                         .map(|args| {
                             args.iter()
                                 .filter_map(|a| {
-                                    let an = a.get("name").and_then(Value::as_str)?;
+                                    let an = a
+                                        .get("name")
+                                        .and_then(Value::as_str)?
+                                        .trim()
+                                        .to_string();
+                                    if an.is_empty() {
+                                        return None;
+                                    }
                                     let at = a
                                         .get("type")
                                         .map(format_type_ref)
                                         .unwrap_or_else(|| "?".into());
-                                    Some(format!("{an}: {at}"))
+                                    Some(GraphqlSchemaField {
+                                        name: an,
+                                        description: a
+                                            .get("description")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("")
+                                            .to_string(),
+                                        type_text: at,
+                                        args_text: String::new(),
+                                        args: Vec::new(),
+                                        has_default: a
+                                            .get("defaultValue")
+                                            .is_some_and(|value| !value.is_null()),
+                                    })
                                 })
-                                .collect::<Vec<_>>()
-                                .join(", ")
+                                .collect()
                         })
                         .unwrap_or_default();
+                    let args_text = args
+                        .iter()
+                        .map(|a| format!("{}: {}", a.name, a.type_text))
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     fields.push(GraphqlSchemaField {
                         name: fname,
                         description: f
@@ -1582,6 +2060,7 @@ pub fn parse_graphql_introspection(value: &Value) -> Result<GraphqlSchema, Strin
                             .to_string(),
                         type_text,
                         args_text,
+                        args,
                         has_default: f
                             .get("defaultValue")
                             .is_some_and(|value| !value.is_null()),
@@ -1607,6 +2086,7 @@ pub fn parse_graphql_introspection(value: &Value) -> Result<GraphqlSchema, Strin
                             .to_string(),
                         type_text: "enum".into(),
                         args_text: String::new(),
+                        args: Vec::new(),
                         has_default: false,
                     });
                 }
@@ -2427,5 +2907,116 @@ mod tests {
         let filter = intro.types.iter().find(|t| t.name == "Filter").unwrap();
         assert!(!filter.fields[0].has_default);
         assert!(filter.fields[1].has_default);
+    }
+
+    #[test]
+    fn graphql_fields_and_arguments_validate_against_schema() {
+        let schema = crate::parse_graphql_sdl(
+            r#"
+            enum Role { ADMIN USER }
+            input FilterInput { active: Boolean!, limit: Int = 10, role: Role }
+            type Post { id: ID!, title: String!, tags: [String!] }
+            type Query {
+              post(id: ID!, filter: FilterInput, limit: Int = 10, tags: [String!]): Post
+              ok(flag: Boolean!): Boolean
+              role: Role
+            }
+            "#,
+        )
+        .expect("schema");
+        let valid = r#"
+            query Q($id: ID!, $filter: FilterInput, $t: String!) {
+              post(id: $id, filter: $filter, limit: 5, tags: [$t, "x"]) {
+                id
+                title
+                ...PostFields
+              }
+              ok(flag: true)
+              role
+            }
+            fragment PostFields on Post { id }
+        "#;
+        assert!(validate_graphql_query_with_schema(valid, &schema).is_ok());
+        assert!(validate_graphql_query_with_schema(
+            "query Q($id: ID = \"1\") { post(id: $id) { id } }",
+            &schema
+        )
+        .is_ok());
+
+        let cases: &[(&str, &str)] = &[
+            ("{ missing }", "类型 `Query` 不存在字段 `missing`"),
+            (
+                "{ post(id: \"1\") { nope } }",
+                "类型 `Post` 不存在字段 `nope`",
+            ),
+            (
+                "{ post(id: \"1\") }",
+                "字段 `post` 返回类型 `Post` 需要选择子字段",
+            ),
+            (
+                "{ post(id: \"1\") { title { x } } }",
+                "字段 `title` 返回类型 `String!` 不能选择子字段",
+            ),
+            ("{ post { id } }", "字段 `post` 缺少必填参数 `id`"),
+            (
+                "{ post(id: \"1\", nope: 2) { id } }",
+                "字段 `post` 不支持参数 `nope`",
+            ),
+            (
+                "{ post(id: \"1\", id: \"2\") { id } }",
+                "字段 `post` 参数 `id` 重复",
+            ),
+            (
+                "{ post(id: 1.5) { id } }",
+                "字段 `post` 参数 `id` 类型不匹配（期望 ID!）：期望字符串或整数字面量",
+            ),
+            (
+                "{ post(id: null) { id } }",
+                "字段 `post` 参数 `id` 类型不匹配（期望 ID!）：类型 `ID!` 非空，不能为 null",
+            ),
+            (
+                "{ post(id: \"1\", filter: {active: true, nope: 1}) { id } }",
+                "输入对象 `FilterInput` 不存在字段 `nope`",
+            ),
+            (
+                "{ post(id: $missing) { id } }",
+                "未定义变量 `$missing`",
+            ),
+            (
+                "query Q($id: Int!) { post(id: $id) { id } }",
+                "变量 `$id` 的类型 `Int!` 不能用于期望 `ID!` 的位置",
+            ),
+            (
+                "query Q($id: ID) { post(id: $id) { id } }",
+                "变量 `$id` 的类型 `ID` 不能用于期望 `ID!` 的位置",
+            ),
+            (
+                "query Q($t: Int!) { post(id: \"1\", tags: [$t]) { id } }",
+                "变量 `$t` 的类型 `Int!` 不能用于期望 `String!` 的位置",
+            ),
+            (
+                "{ post(id: \"1\") { ...Nope } }",
+                "未知 Fragment `...Nope`",
+            ),
+            (
+                "{ post(id: \"1\") { ... on Missing { id } } }",
+                "Schema 中不存在类型 `Missing`",
+            ),
+            (
+                "fragment F on Missing { id } query { post(id: \"1\") { ...F } }",
+                "Fragment `F` 的类型条件 `Missing` 在 Schema 中不存在",
+            ),
+            (
+                "fragment F on Post { nope } query { post(id: \"1\") { ...F } }",
+                "类型 `Post` 不存在字段 `nope`",
+            ),
+            ("mutation { ok }", "Schema 缺少 mutation 根类型"),
+        ];
+        for (query, expected) in cases {
+            let err = validate_graphql_query_with_schema(query, &schema).unwrap_err();
+            assert_eq!(err.kind, GraphqlErrorKind::Field, "{query}");
+            assert!(err.to_string().contains("GraphQL 字段错误"), "{query}: {err}");
+            assert!(err.to_string().contains(expected), "{query}: {err}");
+        }
     }
 }
