@@ -4067,6 +4067,331 @@ const __apilogue = (() => {
     };
   })();
 
+  // ---- chai (expect / assert subset) ----
+  const chaiModule = (() => {
+    const show = (v) => {
+      try {
+        const s = JSON.stringify(v);
+        return s === undefined ? String(v) : s;
+      } catch (e) {
+        return String(v);
+      }
+    };
+    const chaiExpect = (actual, msg) => expect(actual, msg);
+    chaiExpect.fail = (actual, expected, message) => {
+      throw new Error(message === undefined ? 'expect.fail()' : String(message));
+    };
+    const assertFn = (value, message) => {
+      if (!value) throw new Error(message === undefined ? 'Assertion failed' : String(message));
+    };
+    const messageOr = (message, fallback) => (message === undefined ? fallback : String(message));
+    assertFn.ok = assertFn;
+    assertFn.equal = (actual, expected, message) => {
+      if (actual != expected) throw new Error(messageOr(message, 'Expected ' + show(actual) + ' to equal ' + show(expected)));
+    };
+    assertFn.notEqual = (actual, expected, message) => {
+      if (actual == expected) throw new Error(messageOr(message, 'Expected ' + show(actual) + ' not to equal ' + show(expected)));
+    };
+    assertFn.strictEqual = (actual, expected, message) => {
+      if (actual !== expected) throw new Error(messageOr(message, 'Expected ' + show(actual) + ' to strictly equal ' + show(expected)));
+    };
+    assertFn.notStrictEqual = (actual, expected, message) => {
+      if (actual === expected) throw new Error(messageOr(message, 'Expected ' + show(actual) + ' not to strictly equal ' + show(expected)));
+    };
+    assertFn.deepEqual = (actual, expected, message) => {
+      if (!deepEqual(actual, expected)) throw new Error(messageOr(message, 'Expected ' + show(actual) + ' to deeply equal ' + show(expected)));
+    };
+    assertFn.deepStrictEqual = assertFn.deepEqual;
+    assertFn.notDeepEqual = (actual, expected, message) => {
+      if (deepEqual(actual, expected)) throw new Error(messageOr(message, 'Expected values not to deeply equal'));
+    };
+    assertFn.isTrue = (value, message) => {
+      if (value !== true) throw new Error(messageOr(message, 'Expected ' + show(value) + ' to be true'));
+    };
+    assertFn.isFalse = (value, message) => {
+      if (value !== false) throw new Error(messageOr(message, 'Expected ' + show(value) + ' to be false'));
+    };
+    assertFn.isOk = assertFn;
+    assertFn.isNotOk = (value, message) => {
+      if (value) throw new Error(messageOr(message, 'Expected ' + show(value) + ' to be falsy'));
+    };
+    assertFn.isNull = (value, message) => {
+      if (value !== null) throw new Error(messageOr(message, 'Expected ' + show(value) + ' to be null'));
+    };
+    assertFn.isNotNull = (value, message) => {
+      if (value === null) throw new Error(messageOr(message, 'Expected value not to be null'));
+    };
+    assertFn.isUndefined = (value, message) => {
+      if (value !== undefined) throw new Error(messageOr(message, 'Expected ' + show(value) + ' to be undefined'));
+    };
+    assertFn.isDefined = (value, message) => {
+      if (value === undefined) throw new Error(messageOr(message, 'Expected value to be defined'));
+    };
+    assertFn.isFunction = (value, message) => {
+      if (typeof value !== 'function') throw new Error(messageOr(message, 'Expected ' + show(value) + ' to be a function'));
+    };
+    assertFn.isArray = (value, message) => {
+      if (!Array.isArray(value)) throw new Error(messageOr(message, 'Expected ' + show(value) + ' to be an array'));
+    };
+    assertFn.isObject = (value, message) => {
+      if (value === null || typeof value !== 'object') throw new Error(messageOr(message, 'Expected ' + show(value) + ' to be an object'));
+    };
+    assertFn.isString = (value, message) => {
+      if (typeof value !== 'string') throw new Error(messageOr(message, 'Expected ' + show(value) + ' to be a string'));
+    };
+    assertFn.isNumber = (value, message) => {
+      if (typeof value !== 'number') throw new Error(messageOr(message, 'Expected ' + show(value) + ' to be a number'));
+    };
+    assertFn.isBoolean = (value, message) => {
+      if (typeof value !== 'boolean') throw new Error(messageOr(message, 'Expected ' + show(value) + ' to be a boolean'));
+    };
+    assertFn.include = (haystack, needle, message) => {
+      let ok = false;
+      if (typeof haystack === 'string') ok = haystack.includes(String(needle));
+      else if (Array.isArray(haystack)) ok = haystack.some((item) => item === needle || deepEqual(item, needle));
+      else if (haystack && typeof haystack === 'object' && needle && typeof needle === 'object') {
+        ok = Object.keys(needle).every((key) => deepEqual(haystack[key], needle[key]));
+      }
+      if (!ok) throw new Error(messageOr(message, 'Expected ' + show(haystack) + ' to include ' + show(needle)));
+    };
+    assertFn.match = (text, re, message) => {
+      const pattern = re instanceof RegExp ? re : new RegExp(String(re));
+      if (typeof text !== 'string' || !pattern.test(text)) {
+        throw new Error(messageOr(message, 'Expected ' + show(text) + ' to match ' + String(re)));
+      }
+    };
+    assertFn.throws = (fn, expected, message) => {
+      let threw = false;
+      let caught;
+      try {
+        fn();
+      } catch (e) {
+        threw = true;
+        caught = e;
+      }
+      if (!threw) throw new Error(messageOr(message, 'Expected function to throw'));
+      if (expected instanceof RegExp) {
+        const text = caught && caught.message !== undefined ? String(caught.message) : String(caught);
+        if (!expected.test(text)) throw new Error(messageOr(message, 'Thrown error did not match ' + String(expected)));
+      } else if (typeof expected === 'function' && !(caught instanceof expected)) {
+        throw new Error(messageOr(message, 'Thrown error does not match expected type'));
+      }
+      return caught;
+    };
+    assertFn.fail = (message) => {
+      throw new Error(message === undefined ? 'Assertion failed' : String(message));
+    };
+    return { expect: chaiExpect, assert: assertFn, use: () => {}, should: () => {} };
+  })();
+
+  // ---- csv-parse/lib/sync (synchronous CSV parser subset) ----
+  const csvParseModule = (() => {
+    function parseCsv(input, options) {
+      const opts = options || {};
+      let text = String(input == null ? '' : input);
+      if (opts.bom && text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+      const delimiter = opts.delimiter === undefined ? ',' : String(opts.delimiter);
+      if (delimiter === '') throw new Error('Invalid CSV: empty delimiter');
+      const quote = opts.quote === undefined ? '"' : String(opts.quote);
+      const escape = opts.escape === undefined ? quote : String(opts.escape);
+      const recordDelimiter =
+        opts.record_delimiter === undefined || opts.record_delimiter === 'auto'
+          ? null
+          : String(opts.record_delimiter);
+      const skipEmptyLines = opts.skip_empty_lines === true;
+      const relaxQuotes = opts.relax_quotes === true;
+      const relaxColumnCount = opts.relax_column_count === true;
+      const trim = opts.trim === true || opts.ltrim === true || opts.rtrim === true;
+      const cast = opts.cast;
+      const rows = [];
+      let row = [];
+      let field = '';
+      let inQuotes = false;
+      let afterQuote = false;
+      let fieldStarted = false;
+      let quotedField = false;
+      let lineHasContent = false;
+      let i = 0;
+      const pushField = () => {
+        let value = field;
+        if (!quotedField) {
+          if (opts.trim === true) value = value.trim();
+          else {
+            if (opts.ltrim === true) value = value.replace(/^\s+/, '');
+            if (opts.rtrim === true) value = value.replace(/\s+$/, '');
+          }
+        }
+        row.push(value);
+        field = '';
+        afterQuote = false;
+        fieldStarted = false;
+        quotedField = false;
+      };
+      const pushRow = () => {
+        pushField();
+        if (skipEmptyLines && row.length === 1 && row[0] === '' && !lineHasContent) {
+          row = [];
+          lineHasContent = false;
+          return;
+        }
+        rows.push(row);
+        row = [];
+        lineHasContent = false;
+      };
+      const recordDelimiterLength = (idx) => {
+        if (recordDelimiter !== null) {
+          return text.startsWith(recordDelimiter, idx) ? recordDelimiter.length : 0;
+        }
+        const ch = text.charAt(idx);
+        if (ch === '\r') return text.charAt(idx + 1) === '\n' ? 2 : 1;
+        if (ch === '\n') return 1;
+        return 0;
+      };
+      while (i < text.length) {
+        const ch = text.charAt(i);
+        if (inQuotes) {
+          if (escape !== quote && text.startsWith(escape, i) && text.startsWith(quote, i + escape.length)) {
+            field += quote;
+            i += escape.length + quote.length;
+            continue;
+          }
+          if (quote !== '' && text.startsWith(quote, i)) {
+            if (text.startsWith(quote + quote, i)) {
+              field += quote;
+              i += quote.length * 2;
+              continue;
+            }
+            inQuotes = false;
+            afterQuote = true;
+            i += quote.length;
+            continue;
+          }
+          field += ch;
+          i += 1;
+          continue;
+        }
+        if (afterQuote) {
+          if (delimiter !== '' && text.startsWith(delimiter, i)) {
+            pushField();
+            lineHasContent = true;
+            i += delimiter.length;
+            continue;
+          }
+          const rdl = recordDelimiterLength(i);
+          if (rdl > 0) {
+            pushRow();
+            i += rdl;
+            continue;
+          }
+          if (trim && (ch === ' ' || ch === '\t')) {
+            i += 1;
+            continue;
+          }
+          if (relaxQuotes) {
+            field += ch;
+            afterQuote = false;
+            i += 1;
+            continue;
+          }
+          throw new Error('Invalid CSV: unexpected character after closing quote at position ' + i);
+        }
+        if (quote !== '' && text.startsWith(quote, i)) {
+          if (!fieldStarted) {
+            inQuotes = true;
+            fieldStarted = true;
+            quotedField = true;
+            lineHasContent = true;
+            i += quote.length;
+            continue;
+          }
+          if (relaxQuotes) {
+            field += quote;
+            i += quote.length;
+            continue;
+          }
+          throw new Error('Invalid CSV: unexpected quote inside field at position ' + i);
+        }
+        if (delimiter !== '' && text.startsWith(delimiter, i)) {
+          pushField();
+          lineHasContent = true;
+          i += delimiter.length;
+          continue;
+        }
+        const rdl = recordDelimiterLength(i);
+        if (rdl > 0) {
+          pushRow();
+          i += rdl;
+          continue;
+        }
+        field += ch;
+        fieldStarted = true;
+        lineHasContent = true;
+        i += 1;
+      }
+      if (inQuotes) throw new Error('Invalid CSV: unclosed quote');
+      if (field.length > 0 || row.length > 0 || fieldStarted || quotedField || lineHasContent || afterQuote) {
+        pushRow();
+      }
+      if (rows.length === 0) return [];
+      let headers = null;
+      let start = 0;
+      if (opts.columns === true) {
+        headers = rows[0].map((value) => (trim ? String(value).trim() : String(value)));
+        start = 1;
+      } else if (Array.isArray(opts.columns)) {
+        headers = opts.columns.map((value) => String(value));
+      }
+      const expected = headers ? headers.length : rows[start] ? rows[start].length : 0;
+      if (!relaxColumnCount) {
+        for (let r = start; r < rows.length; r++) {
+          if (rows[r].length !== expected) {
+            throw new Error(
+              'Invalid CSV: column count mismatch at row ' +
+                (r + 1) +
+                ' (expected ' +
+                expected +
+                ', got ' +
+                rows[r].length +
+                ')'
+            );
+          }
+        }
+      }
+      const castValue = (value, column, rowIndex) => {
+        if (cast === undefined || cast === false) return value;
+        if (typeof cast === 'function') return cast(value, { column, index: rowIndex });
+        const trimmed = trim ? String(value).trim() : String(value);
+        if (trimmed === 'true') return true;
+        if (trimmed === 'false') return false;
+        if (trimmed !== '' && /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(trimmed)) {
+          return Number(trimmed);
+        }
+        return value;
+      };
+      const records = [];
+      for (let r = start; r < rows.length; r++) {
+        const record = rows[r];
+        if (headers) {
+          const object = {};
+          for (let c = 0; c < headers.length; c++) {
+            const raw = c < record.length ? record[c] : undefined;
+            object[headers[c]] =
+              raw === undefined ? undefined : castValue(raw, headers[c], r - start);
+          }
+          records.push(object);
+        } else {
+          const array = [];
+          for (let c = 0; c < record.length; c++) {
+            array.push(castValue(record[c], c, r - start));
+          }
+          records.push(array);
+        }
+      }
+      return records;
+    }
+    return { parse: parseCsv };
+  })();
+
   const moduleCache = {};
   globalThis.require = function (name) {
     const raw = String(name == null ? '' : name).trim();
@@ -4089,8 +4414,11 @@ const __apilogue = (() => {
     else if (key === 'tv4') mod = tv4Module;
     else if (key === 'qs') mod = qsModule;
     else if (key === 'he') mod = heModule;
+    else if (key === 'chai') mod = chaiModule;
+    else if (key === 'csv-parse/lib/sync' || key === 'csv-parse/sync') mod = csvParseModule.parse;
+    else if (key === 'csv-parse') mod = csvParseModule;
     else {
-      throw new Error('require("' + raw + '") 暂不兼容：Apilogue 沙箱内置 crypto-js（摘要/HMAC/AES/TripleDES 加解密）、lodash、moment、uuid、cheerio、xml2js、ajv、tv4、qs、he；其他 npm 模块尚未支持');
+      throw new Error('require("' + raw + '") 暂不兼容：Apilogue 沙箱内置 crypto-js（摘要/HMAC/AES/TripleDES 加解密）、lodash、moment、uuid、cheerio、xml2js、ajv、tv4、qs、he、chai、csv-parse/lib/sync；其他 npm 模块尚未支持');
     }
     moduleCache[key] = mod;
     return mod;

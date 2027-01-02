@@ -1343,6 +1343,10 @@ pub const SUPPORTED_REQUIRE_MODULES: &[&str] = &[
     "tv4",
     "qs",
     "he",
+    "chai",
+    "csv-parse/lib/sync",
+    "csv-parse/sync",
+    "csv-parse",
 ];
 
 /// Unsupported APIs / methods recognized by the compatibility scanner.
@@ -1371,6 +1375,10 @@ pub fn require_module_supported(name: &str) -> bool {
             | "tv4"
             | "qs"
             | "he"
+            | "chai"
+            | "csv-parse/lib/sync"
+            | "csv-parse/sync"
+            | "csv-parse"
     ) || key.starts_with("lodash/")
 }
 
@@ -2689,6 +2697,8 @@ mod tests {
                 pm.expect(msg).to.include("tv4");
                 pm.expect(msg).to.include("qs");
                 pm.expect(msg).to.include("he");
+                pm.expect(msg).to.include("chai");
+                pm.expect(msg).to.include("csv-parse/lib/sync");
                 let lodashMsg = "";
                 try { require("lodash/notARealFn"); } catch (e) { lodashMsg = String(e.message || e); }
                 pm.expect(lodashMsg).to.include("notARealFn");
@@ -2718,6 +2728,8 @@ mod tests {
             const tv4 = require("tv4");
             const qs = require("qs");
             const he = require("he");
+            const chai = require("chai");
+            const csv = require("csv-parse/lib/sync");
             pm.sendRequest("http://example.com");
             require('left-pad');
             pm.execution.skipRequest();
@@ -2748,6 +2760,8 @@ mod tests {
                 ("tv4", true),
                 ("qs", true),
                 ("he", true),
+                ("chai", true),
+                ("csv-parse/lib/sync", true),
             ]
         );
         assert!(!report
@@ -2768,7 +2782,7 @@ mod tests {
         assert!(!report.warnings.iter().any(|w| w.contains("CryptoJS")));
         assert!(report.warnings.iter().any(|w| w.contains("pm.visualizer")));
         assert!(report.has_issues());
-        assert_eq!(report.supported_require_count(), 8);
+        assert_eq!(report.supported_require_count(), 10);
         assert_eq!(report.unsupported_require_count(), 1);
         assert_eq!(report.issues_count(), 2);
     }
@@ -2796,6 +2810,10 @@ mod tests {
         assert!(require_module_supported("uuid/v4"));
         assert!(require_module_supported("qs"));
         assert!(require_module_supported("he"));
+        assert!(require_module_supported("chai"));
+        assert!(require_module_supported("csv-parse/lib/sync"));
+        assert!(require_module_supported("csv-parse/sync"));
+        assert!(require_module_supported("csv-parse"));
         assert!(!require_module_supported("left-pad"));
         assert!(!require_module_supported("axios"));
     }
@@ -2860,6 +2878,93 @@ mod tests {
         );
         assert!(out.error.is_none(), "{:?}", out.error);
         assert_eq!(out.tests.len(), 3, "{:?}", out.tests);
+        for test in &out.tests {
+            assert!(test.passed, "{} failed: {:?}", test.name, test.error);
+        }
+    }
+
+    #[test]
+    fn chai_and_csv_parse_sync_modules_work() {
+        let out = run_tests(
+            r#"
+            const chai = require("chai");
+            const assert = chai.assert;
+            const parseCsv = require("csv-parse/lib/sync");
+            pm.test("chai expect and assert", () => {
+                chai.expect([1, 2]).to.deep.equal([1, 2]);
+                chai.expect("abc").to.include("b");
+                assert.equal(2, "2");
+                assert.strictEqual("a", "a");
+                assert.deepEqual({ a: [1] }, { a: [1] });
+                assert.isTrue(true);
+                assert.isArray([1]);
+                assert.include("hello", "ell");
+                assert.match("abc123", /\d+/);
+                let failed = "";
+                try { assert.equal(1, 2, "nope"); } catch (e) { failed = String(e.message || e); }
+                pm.expect(failed).to.include("nope");
+                let expectFailed = false;
+                try { chai.expect(1).to.equal(2); } catch (e) { expectFailed = true; }
+                pm.expect(expectFailed).to.be.true;
+                let throwsFailed = false;
+                try { assert.throws(() => { throw new Error("boom"); }, /boom/); } catch (e) { throwsFailed = true; }
+                pm.expect(throwsFailed).to.be.false;
+                let failMsg = "";
+                try { chai.expect.fail("a", "b", "custom failure"); } catch (e) { failMsg = String(e.message || e); }
+                pm.expect(failMsg).to.include("custom failure");
+            });
+            pm.test("csv-parse/lib/sync arrays, quoting and columns", () => {
+                const rows = parseCsv('name,age\n"Ada, Lovelace",36\n"Bob ""B""",41\n');
+                pm.expect(rows).to.eql([
+                    ["name", "age"],
+                    ["Ada, Lovelace", "36"],
+                    ['Bob "B"', "41"],
+                ]);
+                const { parse: parseAlso } = require("csv-parse");
+                const objects = parseAlso("name;age\r\nAda;36\r\n\r\nBob;41\r\n", {
+                    delimiter: ";",
+                    columns: true,
+                    skip_empty_lines: true,
+                });
+                pm.expect(objects).to.eql([
+                    { name: "Ada", age: "36" },
+                    { name: "Bob", age: "41" },
+                ]);
+                const named = require("csv-parse/sync")("1| true |x\n2|false|y", {
+                    delimiter: "|",
+                    columns: ["id", "flag", "label"],
+                    trim: true,
+                    cast: true,
+                });
+                pm.expect(named[0]).to.eql({ id: 1, flag: true, label: "x" });
+                pm.expect(named[1]).to.eql({ id: 2, flag: false, label: "y" });
+                const relaxed = parseCsv("a,b\n1\n2,3,4", { relax_column_count: true });
+                pm.expect(relaxed.length).to.equal(3);
+                pm.expect(relaxed[1]).to.eql(["1"]);
+                pm.expect(relaxed[2]).to.eql(["2", "3", "4"]);
+                let err = "";
+                try { parseCsv("a,b\n1,2,3"); } catch (e) { err = String(e.message || e); }
+                pm.expect(err).to.include("column count");
+                let quoteErr = "";
+                try { parseCsv('a,"unclosed'); } catch (e) { quoteErr = String(e.message || e); }
+                pm.expect(quoteErr).to.include("unclosed");
+                const bom = parseCsv("\uFEFFa,b\n1,2", { bom: true });
+                pm.expect(bom[0]).to.eql(["a", "b"]);
+                const custom = parseCsv("a=1||b=2||a=3", {
+                    delimiter: "=",
+                    record_delimiter: "||",
+                    columns: ["k", "v"],
+                });
+                pm.expect(custom).to.eql([
+                    { k: "a", v: "1" },
+                    { k: "b", v: "2" },
+                    { k: "a", v: "3" },
+                ]);
+            });
+            "#,
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.tests.len(), 2, "{:?}", out.tests);
         for test in &out.tests {
             assert!(test.passed, "{} failed: {:?}", test.name, test.error);
         }
