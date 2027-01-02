@@ -990,3 +990,80 @@ fn server_reflection_lists_services_and_loads_schema() {
     let reply = decode_message(&schema, "demo.EchoReply", &msgs[0]).unwrap();
     assert_eq!(reply["message"], "reflect");
 }
+
+fn spawn_http_connect_proxy(upstream_addr: String) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let (client, _) = listener.accept().unwrap();
+        let mut reader = client.try_clone().unwrap();
+        let mut header = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            if std::io::Read::read_exact(&mut reader, &mut byte).is_err() {
+                return;
+            }
+            header.push(byte[0]);
+            if header.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&header);
+        assert!(
+            text.starts_with(&format!("CONNECT {upstream_addr} HTTP/1.1")),
+            "{text}"
+        );
+        let upstream = std::net::TcpStream::connect(&upstream_addr).unwrap();
+        let mut client_write = client.try_clone().unwrap();
+        std::io::Write::write_all(
+            &mut client_write,
+            b"HTTP/1.1 200 Connection Established\r\n\r\n",
+        )
+        .unwrap();
+        let mut upstream_read = upstream.try_clone().unwrap();
+        let mut upstream_write = upstream;
+        let mut client_read = client;
+        let copy_up = std::thread::spawn(move || {
+            let _ = std::io::copy(&mut client_read, &mut upstream_write);
+        });
+        let _ = std::io::copy(&mut upstream_read, &mut client_write);
+        let _ = copy_up.join();
+    });
+    addr
+}
+
+#[test]
+fn unary_call_tunnels_through_http_connect_proxy() {
+    let (addr, _server) = spawn_mock_server();
+    let proxy_addr = spawn_http_connect_proxy(addr.clone());
+    let schema = std::sync::Arc::new(demo_schema());
+    let request = encode_message(
+        &schema,
+        "demo.EchoRequest",
+        &json!({"message": "through-proxy"}),
+        0,
+    )
+    .unwrap();
+    let mut ep = endpoint(&addr);
+    ep.proxy = Some(format!("http://{proxy_addr}"));
+    let (cmd, rx) = start_call(
+        ep,
+        GrpcCallConfig {
+            method_path: "/demo.Echo/Say".into(),
+            request_streaming: false,
+            response_streaming: false,
+            metadata: vec![],
+            initial_message: Some(request),
+            deadline_ms: 3000,
+            schema: Some(schema.clone()),
+            compression: GrpcCompression::None,
+        },
+    )
+    .unwrap();
+    drop(cmd);
+    let (msgs, status, errors) = collect_until_status(&rx, 5000);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(status.is_ok(), "{status:?}");
+    let reply = decode_message(&schema, "demo.EchoReply", &msgs[0]).unwrap();
+    assert_eq!(reply["message"], "through-proxy");
+}

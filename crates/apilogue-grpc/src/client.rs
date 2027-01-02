@@ -39,6 +39,10 @@ pub struct GrpcEndpoint {
     pub connect_timeout_ms: u64,
     pub default_deadline_ms: u64,
     pub max_message_bytes: usize,
+    /// Optional HTTP CONNECT / SOCKS5 proxy URL.
+    pub proxy: Option<String>,
+    /// Force direct connections (bypass proxy).
+    pub direct: bool,
 }
 
 impl Default for GrpcEndpoint {
@@ -53,6 +57,8 @@ impl Default for GrpcEndpoint {
             connect_timeout_ms: 10_000,
             default_deadline_ms: 30_000,
             max_message_bytes: 16 * 1024 * 1024,
+            proxy: None,
+            direct: false,
         }
     }
 }
@@ -317,18 +323,60 @@ fn build_tls_connector(endpoint: &GrpcEndpoint) -> Result<native_tls::TlsConnect
         .map_err(|e| err(format!("TLS 初始化失败：{e}")))
 }
 
-async fn open_h2(
+async fn connect_tcp(
     endpoint: &GrpcEndpoint,
-) -> Result<(h2::client::SendRequest<Bytes>, NormalizedEndpoint)> {
-    let target = normalize_endpoint(endpoint)?;
-    let connect_timeout = Duration::from_millis(endpoint.connect_timeout_ms.max(100));
-    let tcp = tokio::time::timeout(
+    target: &NormalizedEndpoint,
+    connect_timeout: Duration,
+) -> Result<tokio::net::TcpStream> {
+    let proxy = if endpoint.direct {
+        None
+    } else {
+        endpoint
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|proxy| !proxy.is_empty())
+    };
+    if let Some(proxy_raw) = proxy {
+        let proxy = proxy_raw.to_string();
+        let host = target.host.clone();
+        let port = target.port;
+        let timeout = connect_timeout;
+        let std_stream = tokio::time::timeout(
+            connect_timeout,
+            tokio::task::spawn_blocking(move || {
+                apilogue_websocket::open_proxy_tunnel(&proxy, &host, port, timeout).map_err(
+                    |e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()),
+                )
+            }),
+        )
+        .await
+        .map_err(|_| err(format!("代理连接 {} 超时", target.authority)))?
+        .map_err(|e| err(format!("代理连接任务失败（{}）：{e}", target.authority)))?
+        .map_err(|e| err(format!("代理连接失败（{}）：{e}", target.authority)))?;
+        let _ = std_stream.set_read_timeout(None);
+        let _ = std_stream.set_write_timeout(None);
+        std_stream
+            .set_nonblocking(true)
+            .map_err(|e| err(format!("代理连接设置非阻塞失败：{e}")))?;
+        return tokio::net::TcpStream::from_std(std_stream)
+            .map_err(|e| err(format!("代理连接注册到运行时失败：{e}")));
+    }
+    tokio::time::timeout(
         connect_timeout,
         tokio::net::TcpStream::connect((target.host.as_str(), target.port)),
     )
     .await
     .map_err(|_| err(format!("连接 {} 超时", target.authority)))?
-    .map_err(|e| err(format!("连接 {} 失败：{e}", target.authority)))?;
+    .map_err(|e| err(format!("连接 {} 失败：{e}", target.authority)))
+}
+
+async fn open_h2(
+    endpoint: &GrpcEndpoint,
+) -> Result<(h2::client::SendRequest<Bytes>, NormalizedEndpoint)> {
+    let target = normalize_endpoint(endpoint)?;
+    let connect_timeout = Duration::from_millis(endpoint.connect_timeout_ms.max(100));
+    let tcp = connect_tcp(endpoint, &target, connect_timeout).await?;
     let _ = tcp.set_nodelay(true);
     if target.tls {
         let connector = build_tls_connector(endpoint)?;

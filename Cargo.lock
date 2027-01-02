@@ -341,6 +341,7 @@ dependencies = [
 name = "apilogue-grpc"
 version = "0.1.0"
 dependencies = [
+ "apilogue-websocket",
  "base64 0.22.1",
  "bytes",
  "flate2",

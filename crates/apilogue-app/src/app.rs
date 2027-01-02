@@ -30652,6 +30652,21 @@ impl ApilogueApp {
         } else {
             None
         };
+        let target_for_net = if target.contains("://") {
+            target.clone()
+        } else {
+            format!(
+                "{}://{}",
+                if self.grpc_use_tls { "https" } else { "http" },
+                target
+            )
+        };
+        let net = self.update_net_config(cx, &target_for_net);
+        let proxy = net.proxy.clone().or_else(|| {
+            (!net.direct)
+                .then(|| environment_socks_proxy(&target_for_net))
+                .flatten()
+        });
         Ok(GrpcEndpoint {
             target,
             tls: self.grpc_use_tls,
@@ -30662,6 +30677,8 @@ impl ApilogueApp {
             connect_timeout_ms: 10_000,
             default_deadline_ms: deadline_ms,
             max_message_bytes: 16 * 1024 * 1024,
+            proxy,
+            direct: net.direct,
         })
     }
 
