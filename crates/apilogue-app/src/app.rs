@@ -24,7 +24,8 @@ use apilogue_storage::{
     MessagingSettingsData, MockSettingsData, MqttSettingsData, NetworkSettingsData,
     PathVarData, RequestData, RequestDraftData, ResponseExampleData, ResponseLayout,
     ResponseSnapshotData, ResponseViewData, RunnerConfigData, RunnerMonitorData,
-    RunnerRunRecord, SecuritySettingsData, SnapshotResponseData, SocketIoSettingsData, TrashEntry,
+    RunnerRunRecord, ScriptDebugBreakpointData, ScriptDebugSettingsData, SecuritySettingsData,
+    SnapshotResponseData, SocketIoSettingsData, TrashEntry,
     SseSavedRequestData, SseSettingsData, SyncAuditEntry, SyncAuditFileOp, TrashKind,
     UpdateLogEntry, UpdateSettingsData, VariableData,
     WebDavData, WebSocketSavedRequestData, WebSocketSettingsData, WorkspaceData,
@@ -4684,6 +4685,8 @@ pub struct ApilogueApp {
     script_debug_pause_rx: Option<Arc<Mutex<Receiver<DebugPause>>>>,
     script_debug_done_rx: Option<Arc<Mutex<Receiver<apilogue_script::ScriptOutcome>>>>,
     script_debug_generation: u64,
+    /// SCR-20 persisted breakpoints by request id / phase (local only).
+    pub script_debug_settings: ScriptDebugSettingsData,
     pub snippet_warnings: Vec<String>,
     pub snippet_copied: bool,
     _subscriptions: Vec<Subscription>,
@@ -6860,6 +6863,7 @@ impl ApilogueApp {
         let save_as_name_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(crate::i18n::tr("另存为请求名称"))
         });
+        let script_debug_settings = saved.script_debug.clone().normalized();
         let script_debug_condition_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("条件表达式，例如 i === 2（留空表示无条件）")
@@ -7695,6 +7699,7 @@ impl ApilogueApp {
             script_debug_pause_rx: None,
             script_debug_done_rx: None,
             script_debug_generation: 0,
+            script_debug_settings,
             _subscriptions: subscriptions,
             _env_subscriptions: Vec::new(),
             _param_subscriptions: Vec::new(),
@@ -13022,6 +13027,71 @@ impl ApilogueApp {
 
     /* ------------------------------- script debugger (SCR-20) ------------------------------- */
 
+    fn script_debug_storage_key(&self) -> String {
+        self.active_request
+            .clone()
+            .unwrap_or_else(|| "__draft__".to_string())
+    }
+
+    fn stored_script_debug_breakpoints(
+        &self,
+        phase: ScriptPhase,
+        key: &str,
+    ) -> BTreeMap<u32, String> {
+        let map = match phase {
+            ScriptPhase::PreRequest => &self.script_debug_settings.pre_breakpoints,
+            ScriptPhase::Tests => &self.script_debug_settings.test_breakpoints,
+        };
+        map.get(key)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| (entry.line, entry.condition.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn store_script_debug_breakpoints(&mut self, phase: ScriptPhase, key: &str) {
+        let entries: Vec<ScriptDebugBreakpointData> = self
+            .script_debug_breakpoints
+            .iter()
+            .map(|(line, condition)| ScriptDebugBreakpointData {
+                line: *line,
+                condition: condition.clone(),
+            })
+            .collect();
+        let map = match phase {
+            ScriptPhase::PreRequest => &mut self.script_debug_settings.pre_breakpoints,
+            ScriptPhase::Tests => &mut self.script_debug_settings.test_breakpoints,
+        };
+        if entries.is_empty() {
+            map.remove(key);
+        } else {
+            map.insert(key.to_string(), entries);
+        }
+    }
+
+    fn persist_script_debug_settings(&mut self, cx: &App) {
+        if self.instance_lock.is_none() {
+            return;
+        }
+        let script_debug = self.script_debug_settings.clone().normalized();
+        let mut state = apilogue_storage::load_state(&self.data_dir)
+            .unwrap_or_else(|| self.current_state_data(cx));
+        state.script_debug = script_debug;
+        if let Err(err) = apilogue_storage::save_state(&self.data_dir, &state) {
+            eprintln!("apilogue: failed to save script debug settings: {err}");
+        }
+    }
+
+    fn persist_script_debug_breakpoints(&mut self, cx: &App) {
+        let key = self.script_debug_storage_key();
+        let phase = self.script_debug_phase;
+        self.store_script_debug_breakpoints(phase, &key);
+        self.persist_script_debug_settings(cx);
+    }
+
     fn stop_script_debug_worker(&mut self) {
         if let Some(tx) = self.script_debug_command_tx.take() {
             let _ = tx.send(DebugCommand::Stop);
@@ -13042,11 +13112,10 @@ impl ApilogueApp {
             cx.notify();
             return;
         }
-        if self.script_debug_phase != phase {
-            self.script_debug_breakpoints.clear();
-            self.script_debug_condition_line = None;
-        }
         self.script_debug_phase = phase;
+        let request_key = self.script_debug_storage_key();
+        self.script_debug_breakpoints = self.stored_script_debug_breakpoints(phase, &request_key);
+        self.script_debug_condition_line = None;
         self.script_debug_source = source;
         self.show_script_debug = true;
         self.script_debug_status = ScriptDebugStatus::Idle;
@@ -13097,6 +13166,7 @@ impl ApilogueApp {
             self.script_debug_condition_input
                 .update(cx, |state, cx| state.set_value(String::new(), window, cx));
         }
+        self.persist_script_debug_breakpoints(cx);
         cx.notify();
     }
 
@@ -13112,6 +13182,7 @@ impl ApilogueApp {
         self.script_debug_condition_line = None;
         self.script_debug_condition_input
             .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        self.persist_script_debug_breakpoints(cx);
         cx.notify();
     }
 
@@ -13150,6 +13221,7 @@ impl ApilogueApp {
             .trim()
             .to_string();
         self.script_debug_breakpoints.insert(line, condition);
+        self.persist_script_debug_breakpoints(cx);
         cx.notify();
     }
 
@@ -13170,6 +13242,7 @@ impl ApilogueApp {
         self.script_debug_breakpoints.insert(line, String::new());
         self.script_debug_condition_input
             .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        self.persist_script_debug_breakpoints(cx);
         cx.notify();
     }
 
@@ -25019,6 +25092,7 @@ impl ApilogueApp {
             sse: self.sse_settings_snapshot(cx),
             grpc: self.grpc_settings_snapshot(cx),
             messaging: self.messaging_settings_snapshot(cx),
+            script_debug: self.script_debug_settings.clone(),
             cleanup: cleanup_policy,
             auto_backup,
             tray_enabled: self.tray_enabled,

@@ -8,6 +8,7 @@
 //!    fallbacks otherwise (`.apilogue` in the current directory as last resort)
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -846,6 +847,62 @@ impl SocketIoSettingsData {
     }
 }
 
+/// SCR-20 one persisted script debugger breakpoint.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ScriptDebugBreakpointData {
+    pub line: u32,
+    pub condition: String,
+}
+
+/// SCR-20 local script debugger breakpoints keyed by request id per phase
+/// (local only, never synced to WebDAV / bundles).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ScriptDebugSettingsData {
+    pub pre_breakpoints: BTreeMap<String, Vec<ScriptDebugBreakpointData>>,
+    pub test_breakpoints: BTreeMap<String, Vec<ScriptDebugBreakpointData>>,
+}
+
+impl ScriptDebugSettingsData {
+    pub fn normalized(self) -> Self {
+        Self {
+            pre_breakpoints: normalize_script_breakpoints(self.pre_breakpoints),
+            test_breakpoints: normalize_script_breakpoints(self.test_breakpoints),
+        }
+    }
+}
+
+fn normalize_script_breakpoints(
+    maps: BTreeMap<String, Vec<ScriptDebugBreakpointData>>,
+) -> BTreeMap<String, Vec<ScriptDebugBreakpointData>> {
+    let mut out = BTreeMap::new();
+    for (key, entries) in maps {
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let mut lines: BTreeMap<u32, String> = BTreeMap::new();
+        for entry in entries {
+            if entry.line == 0 {
+                continue;
+            }
+            lines.insert(entry.line, entry.condition.trim().to_string());
+        }
+        if lines.is_empty() {
+            continue;
+        }
+        out.insert(
+            key.to_string(),
+            lines
+                .into_iter()
+                .map(|(line, condition)| ScriptDebugBreakpointData { line, condition })
+                .collect(),
+        );
+    }
+    out
+}
+
 /// PRO-08 messaging debugger settings (MQTT / Socket.IO, local only).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -1590,6 +1647,8 @@ pub struct AppStateData {
     pub grpc: GrpcSettingsData,
     /// PRO-08 MQTT / Socket.IO debugger settings (local only).
     pub messaging: MessagingSettingsData,
+    /// SCR-20 script debugger breakpoints (local only).
+    pub script_debug: ScriptDebugSettingsData,
     /// DATA-12 storage cleanup policy (limits / retention days / log caps).
     pub cleanup: CleanupPolicyData,
     /// DATA-05 automatic local backup snapshots (`.apilogue` files).
@@ -1689,6 +1748,7 @@ impl Default for AppStateData {
             sse: SseSettingsData::default(),
             grpc: GrpcSettingsData::default(),
             messaging: MessagingSettingsData::default(),
+            script_debug: ScriptDebugSettingsData::default(),
             cleanup: CleanupPolicyData::default(),
             auto_backup: AutoBackupData::default(),
             git_friendly_store: false,
@@ -2481,6 +2541,7 @@ fn finalize_loaded_state(mut state: AppStateData, dir: &Path) -> AppStateData {
     if state.runner.monitors.len() > RUNNER_MONITORS_MAX {
         state.runner.monitors.truncate(RUNNER_MONITORS_MAX);
     }
+    state.script_debug = state.script_debug.normalized();
     secrets::unprotect_state(&mut state, dir);
     state
 }
@@ -3179,6 +3240,28 @@ mod tests {
                     event_args: "[\"hello\"]".into(),
                 },
             },
+            script_debug: ScriptDebugSettingsData {
+                pre_breakpoints: BTreeMap::from([(
+                    "req-create".to_string(),
+                    vec![
+                        ScriptDebugBreakpointData {
+                            line: 2,
+                            condition: "i === 2".into(),
+                        },
+                        ScriptDebugBreakpointData {
+                            line: 5,
+                            condition: String::new(),
+                        },
+                    ],
+                )]),
+                test_breakpoints: BTreeMap::from([(
+                    "req-create".to_string(),
+                    vec![ScriptDebugBreakpointData {
+                        line: 3,
+                        condition: "res.ok".into(),
+                    }],
+                )]),
+            },
             ..Default::default()
         }
     }
@@ -3512,6 +3595,56 @@ mod tests {
         assert_eq!(normalized_qos.publish_qos, 2);
         assert_eq!(loaded.messaging.socketio.namespace, "/admin");
         assert_eq!(MessagingSettingsData::default().protocol, "mqtt");
+        assert_eq!(loaded.script_debug, state.script_debug);
+        assert_eq!(
+            loaded.script_debug.pre_breakpoints["req-create"][0].condition,
+            "i === 2"
+        );
+        assert_eq!(
+            loaded.script_debug.test_breakpoints["req-create"][0].condition,
+            "res.ok"
+        );
+        let normalized_debug = ScriptDebugSettingsData {
+            pre_breakpoints: BTreeMap::from([
+                (
+                    "  ".to_string(),
+                    vec![ScriptDebugBreakpointData {
+                        line: 1,
+                        condition: "x".into(),
+                    }],
+                ),
+                (
+                    " req-1 ".to_string(),
+                    vec![
+                        ScriptDebugBreakpointData {
+                            line: 0,
+                            condition: "ignored".into(),
+                        },
+                        ScriptDebugBreakpointData {
+                            line: 4,
+                            condition: " a > 1 ".into(),
+                        },
+                        ScriptDebugBreakpointData {
+                            line: 4,
+                            condition: " a > 2 ".into(),
+                        },
+                    ],
+                ),
+                (
+                    "req-empty".to_string(),
+                    vec![ScriptDebugBreakpointData {
+                        line: 0,
+                        condition: String::new(),
+                    }],
+                ),
+            ]),
+            test_breakpoints: BTreeMap::new(),
+        }
+        .normalized();
+        assert_eq!(normalized_debug.pre_breakpoints.len(), 1);
+        let entries = &normalized_debug.pre_breakpoints["req-1"];
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].condition, "a > 2");
         let raw = fs::read_to_string(dir.join("state.json")).unwrap();
         assert!(!raw.contains("broker-secret"));
         assert!(raw.contains("enc:v1:"));
