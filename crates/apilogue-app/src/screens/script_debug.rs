@@ -458,6 +458,72 @@ pub fn script_debug_modal(
         )
         .child(condition_editor);
 
+    let eval_card = card(&t)
+        .flex_none()
+        .px(px(10.))
+        .py(px(10.))
+        .gap(px(6.))
+        .child(
+            row()
+                .items_center()
+                .gap(px(6.))
+                .child(icon(Ic::Code, t.accent_text, 12.))
+                .child(semibold("表达式求值", 11.5, t.text))
+                .child(div().flex_1())
+                .child(normal("仅暂停时可用", 10., t.text_faint)),
+        )
+        .child(
+            div()
+                .h(px(26.))
+                .w_full()
+                .rounded(px(6.))
+                .bg(t.input)
+                .border_1()
+                .border_color(t.line)
+                .px(px(6.))
+                .flex()
+                .items_center()
+                .child(
+                    Input::new(&app.script_debug_eval_input)
+                        .appearance(false)
+                        .bordered(false)
+                        .focus_bordered(false)
+                        .w_full()
+                        .text_size(px(10.5))
+                        .font_family(mono_family())
+                        .text_color(t.text),
+                ),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    button(&t, BtnKind::Secondary, Some(Ic::Play), "求值", 24., true)
+                        .id("script-debug-eval")
+                        .on_click(cx.listener(|this, _, _, cx| this.script_debug_evaluate(cx))),
+                )
+                .child(if let Some((ok, text)) = &app.script_debug_eval_result {
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .child(paragraph(
+                            format!("= {text}"),
+                            10.,
+                            if *ok { t.ok_text } else { t.danger_text },
+                        ))
+                        .into_any_element()
+                } else {
+                    normal(
+                        "暂停后可读取局部变量与 pm 对象",
+                        10.,
+                        t.text_faint,
+                    )
+                    .into_any_element()
+                }),
+        );
+
     let variables_card = card(&t)
         .flex_none()
         .px(px(10.))
@@ -634,6 +700,7 @@ pub fn script_debug_modal(
         .gap(px(10.))
         .child(controls_card)
         .child(breakpoint_card)
+        .child(eval_card)
         .child(variables_card)
         .child(output_card);
 
@@ -659,7 +726,7 @@ pub fn script_debug_modal(
                 .gap(px(5.))
                 .child(icon(Ic::Info, t.text_faint, 11.))
                 .child(paragraph(
-                    "调试运行在后台线程执行；暂停时间不计入脚本超时。无断点时会从入口暂停；选中断点可设置 JS 条件表达式，命中且条件为真时才暂停；暂停后可用「继续 / 单步」执行，或点击「停止」中止。",
+                    "调试运行在后台线程执行；暂停时间不计入脚本超时。无断点时会从入口暂停；选中断点可设置 JS 条件表达式，命中且条件为真时才暂停；暂停后可继续 / 单步 / 停止或对局部变量与 pm 表达式求值。",
                     10.,
                     t.text_faint,
                 )),

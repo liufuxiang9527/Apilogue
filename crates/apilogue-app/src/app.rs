@@ -69,7 +69,9 @@ use crate::messaging::{
 };
 use apilogue_mqtt::MqttConnectOptions;
 use apilogue_socketio::SocketIoConnectOptions;
-use apilogue_script::{DebugCommand, DebugOptions, DebugPause, DebugVariable, ScriptPhase};
+use apilogue_script::{
+    DebugCommand, DebugEvalResult, DebugOptions, DebugPause, DebugVariable, ScriptPhase,
+};
 use crate::graphql_ws::{
     graphql_subscribe_payload, graphql_ws_url, GraphqlSubCommand, GraphqlSubEvent,
     GraphqlSubLogEntry, GRAPHQL_SUB_MAX_LOGS, GRAPHQL_WS_SUBPROTOCOLS,
@@ -4681,6 +4683,10 @@ pub struct ApilogueApp {
     pub script_debug_breakpoints: BTreeMap<u32, String>,
     pub script_debug_condition_line: Option<u32>,
     pub script_debug_condition_input: Entity<InputState>,
+    pub script_debug_eval_input: Entity<InputState>,
+    pub script_debug_eval_result: Option<(bool, String)>,
+    script_debug_eval_id: u64,
+    script_debug_eval_rx: Option<Arc<Mutex<Receiver<DebugEvalResult>>>>,
     pub script_debug_status: ScriptDebugStatus,
     pub script_debug_paused_line: Option<u32>,
     pub script_debug_variables: Vec<DebugVariable>,
@@ -6886,6 +6892,10 @@ impl ApilogueApp {
             InputState::new(window, cx)
                 .placeholder("条件表达式，例如 i === 2（留空表示无条件）")
         });
+        let script_debug_eval_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("表达式，例如 a + b 或 pm.environment.get('token')")
+        });
         let save_as_sub = cx.subscribe_in(
             &save_as_name_input,
             window,
@@ -7711,6 +7721,10 @@ impl ApilogueApp {
             script_debug_breakpoints: BTreeMap::new(),
             script_debug_condition_line: None,
             script_debug_condition_input,
+            script_debug_eval_input,
+            script_debug_eval_result: None,
+            script_debug_eval_id: 0,
+            script_debug_eval_rx: None,
             script_debug_status: ScriptDebugStatus::Idle,
             script_debug_paused_line: None,
             script_debug_variables: Vec::new(),
@@ -13224,6 +13238,8 @@ impl ApilogueApp {
         }
         self.script_debug_pause_rx = None;
         self.script_debug_done_rx = None;
+        self.script_debug_eval_rx = None;
+        self.script_debug_eval_result = None;
         self.script_debug_generation = self.script_debug_generation.wrapping_add(1);
     }
 
@@ -13298,6 +13314,7 @@ impl ApilogueApp {
         self.script_debug_tests.clear();
         self.script_debug_error = None;
         self.script_debug_summary = None;
+        self.script_debug_eval_result = None;
         self.context_menu = None;
         self.show_tab_menu = false;
         self.show_env_menu = false;
@@ -13425,19 +13442,20 @@ impl ApilogueApp {
         cx: &mut Context<Self>,
     ) {
         let sent = if let Some(tx) = self.script_debug_command_tx.as_ref() {
-            tx.send(command).is_ok()
+            tx.send(command.clone()).is_ok()
         } else {
             false
         };
         if !sent {
             return;
         }
+        let is_step = matches!(command, DebugCommand::Step);
         match command {
             DebugCommand::Continue | DebugCommand::Step => {
                 if self.script_debug_status == ScriptDebugStatus::Paused {
                     self.script_debug_status = ScriptDebugStatus::Running;
                     self.script_debug_paused_line = None;
-                    self.script_debug_summary = Some(if command == DebugCommand::Step {
+                    self.script_debug_summary = Some(if is_step {
                         "单步执行中…".to_string()
                     } else {
                         "继续运行…".to_string()
@@ -13450,7 +13468,45 @@ impl ApilogueApp {
             DebugCommand::Stop => {
                 self.script_debug_summary = Some("正在停止脚本调试…".into());
             }
+            DebugCommand::Evaluate { .. } => {}
         }
+        cx.notify();
+    }
+
+    pub fn script_debug_evaluate(&mut self, cx: &mut Context<Self>) {
+        if self.script_debug_status != ScriptDebugStatus::Paused {
+            self.script_debug_eval_result =
+                Some((false, "请先暂停脚本后再求值".to_string()));
+            cx.notify();
+            return;
+        }
+        let expression = self.script_debug_eval_input.read(cx).value().trim().to_string();
+        if expression.is_empty() {
+            self.script_debug_eval_result = Some((false, "表达式不能为空".to_string()));
+            cx.notify();
+            return;
+        }
+        let Some(tx) = self.script_debug_command_tx.as_ref() else {
+            self.script_debug_eval_result =
+                Some((false, "脚本调试连接已断开".to_string()));
+            cx.notify();
+            return;
+        };
+        self.script_debug_eval_id = self.script_debug_eval_id.wrapping_add(1);
+        let id = self.script_debug_eval_id;
+        if tx
+            .send(DebugCommand::Evaluate {
+                id,
+                expression,
+            })
+            .is_err()
+        {
+            self.script_debug_eval_result =
+                Some((false, "发送求值命令失败".to_string()));
+            cx.notify();
+            return;
+        }
+        self.script_debug_eval_result = Some((true, "求值中…".to_string()));
         cx.notify();
     }
 
@@ -13510,14 +13566,19 @@ impl ApilogueApp {
         let source = self.script_debug_source.clone();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (pause_tx, pause_rx) = mpsc::channel();
+        let (eval_tx, eval_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let pause_arc = Arc::new(Mutex::new(pause_rx));
+        let eval_arc = Arc::new(Mutex::new(eval_rx));
         let done_arc = Arc::new(Mutex::new(done_rx));
         self.script_debug_generation = self.script_debug_generation.wrapping_add(1);
         let generation = self.script_debug_generation;
         self.script_debug_command_tx = Some(cmd_tx);
         self.script_debug_pause_rx = Some(pause_arc.clone());
         self.script_debug_done_rx = Some(done_arc.clone());
+        self.script_debug_eval_rx = Some(eval_arc.clone());
+        self.script_debug_eval_result = None;
+        self.script_debug_eval_id = 0;
         self.script_debug_status = ScriptDebugStatus::Running;
         self.script_debug_paused_line = None;
         self.script_debug_variables.clear();
@@ -13550,6 +13611,7 @@ impl ApilogueApp {
                     stop_on_entry,
                     commands: cmd_rx,
                     events: pause_tx,
+                    eval_events: eval_tx,
                 },
             );
             let _ = done_tx.send(outcome);
@@ -13572,6 +13634,20 @@ impl ApilogueApp {
                 }
                 Err(_) => Vec::new(),
             };
+            let evals: Vec<DebugEvalResult> = match eval_arc.lock() {
+                Ok(rx) => {
+                    let mut out = Vec::new();
+                    loop {
+                        match rx.try_recv() {
+                            Ok(result) => out.push(result),
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                        }
+                    }
+                    out
+                }
+                Err(_) => Vec::new(),
+            };
             let mut done: Option<apilogue_script::ScriptOutcome> = None;
             let mut done_closed = false;
             match done_arc.lock() {
@@ -13582,7 +13658,7 @@ impl ApilogueApp {
                 },
                 Err(_) => done_closed = true,
             }
-            if pauses.is_empty() && done.is_none() && !done_closed {
+            if pauses.is_empty() && evals.is_empty() && done.is_none() && !done_closed {
                 let alive = this
                     .update(cx, |this, _cx| {
                         this.script_debug_generation == generation
@@ -13606,15 +13682,24 @@ impl ApilogueApp {
                         this.script_debug_summary =
                             Some(format!("已暂停于第 {} 行", pause.line));
                     }
-                    if let Some(outcome) = done {
+                    let done_present = done.is_some();
+                    if !evals.is_empty() || done_present {
                         let secrets = this.secret_values_for_redaction(cx);
-                        this.script_debug_handle_done(outcome, &secrets);
-                    } else if done_closed && this.script_debug_command_tx.is_some() {
+                        for result in evals {
+                            let value = redact_log_text(&result.value, &secrets);
+                            this.script_debug_eval_result = Some((result.ok, value));
+                        }
+                        if let Some(outcome) = done {
+                            this.script_debug_handle_done(outcome, &secrets);
+                        }
+                    }
+                    if !done_present && done_closed && this.script_debug_command_tx.is_some() {
                         this.script_debug_status = ScriptDebugStatus::Error;
                         this.script_debug_error = Some("脚本调试线程意外结束".into());
                         this.script_debug_command_tx = None;
                         this.script_debug_pause_rx = None;
                         this.script_debug_done_rx = None;
+                        this.script_debug_eval_rx = None;
                     }
                     cx.notify();
                     this.script_debug_generation == generation
@@ -13646,6 +13731,7 @@ impl ApilogueApp {
         self.script_debug_command_tx = None;
         self.script_debug_pause_rx = None;
         self.script_debug_done_rx = None;
+        self.script_debug_eval_rx = None;
         if outcome.debug_stopped {
             self.script_debug_status = ScriptDebugStatus::Stopped;
             self.script_debug_error = None;

@@ -3268,6 +3268,20 @@ const __apilogue = (() => {
     pushMap('iterationData', iterationData);
     return items;
   }
+  function __apilogueDebugEvaluate(locals, expression) {
+    const keys = [];
+    const values = [];
+    if (locals && typeof locals === 'object') {
+      for (const k of Object.keys(locals)) {
+        if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k)) {
+          keys.push(k);
+          values.push(locals[k]);
+        }
+      }
+    }
+    const fn = Function.apply(null, keys.concat(['return (' + String(expression) + '\n);']));
+    return fn.apply(globalThis, values);
+  }
   let __apilogueDebugConditions = {};
   try {
     const parsedConditions = JSON.parse(globalThis.__apilogueDebugConditionsJson || '{}');
@@ -3284,18 +3298,7 @@ const __apilogue = (() => {
       if (condition) {
         let shouldPause = true;
         try {
-          const keys = [];
-          const values = [];
-          if (locals && typeof locals === 'object') {
-            for (const k of Object.keys(locals)) {
-              if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k)) {
-                keys.push(k);
-                values.push(locals[k]);
-              }
-            }
-          }
-          const fn = Function.apply(null, keys.concat(['return (' + String(condition) + '\n);']));
-          shouldPause = !!fn.apply(globalThis, values);
+          shouldPause = !!__apilogueDebugEvaluate(locals, condition);
         } catch (e) {
           // A broken condition should surface the breakpoint instead of
           // silently skipping it.
@@ -3309,7 +3312,35 @@ const __apilogue = (() => {
       } catch (e) {
         payload = '[]';
       }
-      const result = __apilogueDebugPause(lineNo, payload);
+      let result = __apilogueDebugPause(lineNo, payload);
+      while (result && result !== 'ok' && result !== 'stop') {
+        let request = null;
+        try {
+          request = JSON.parse(result);
+        } catch (e) {
+          request = null;
+        }
+        if (request && request.eval) {
+          let ok = true;
+          let value = '';
+          try {
+            value = __apilogueDebugFormat(__apilogueDebugEvaluate(locals, request.expr));
+          } catch (e) {
+            ok = false;
+            value = (e && e.message) ? String(e.message) : String(e);
+          }
+          if (typeof __apilogueDebugEvalResult === 'function') {
+            __apilogueDebugEvalResult(
+              Number(request.id) || 0,
+              String(request.expr || ''),
+              ok,
+              value
+            );
+          }
+        }
+        if (typeof __apilogueDebugResume !== 'function') break;
+        result = __apilogueDebugResume(lineNo, payload);
+      }
       if (result === 'stop') throw new Error('__APILOGUE_DEBUG_STOP__');
     };
   }

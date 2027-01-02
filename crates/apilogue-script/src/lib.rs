@@ -165,17 +165,28 @@ pub struct DebugPause {
     pub variables: Vec<DebugVariable>,
 }
 
+/// SCR-20: result of evaluating a debugger expression while paused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebugEvalResult {
+    pub id: u64,
+    pub expression: String,
+    pub ok: bool,
+    pub value: String,
+}
+
 /// SCR-20: control commands sent by the UI while a debug run is active.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DebugCommand {
     Continue,
     Step,
     Pause,
     Stop,
+    Evaluate { id: u64, expression: String },
 }
 
 /// SCR-20: options / channels for a debug run. The script runs on a worker
-/// thread; `events` delivers pauses and `commands` resumes / steps / stops.
+/// thread; `events` delivers pauses, `eval_events` delivers expression
+/// evaluation results, and `commands` resumes / steps / stops / evaluates.
 pub struct DebugOptions {
     pub breakpoints: Vec<u32>,
     /// Optional per-line JavaScript condition expressions (truthy = pause).
@@ -183,6 +194,7 @@ pub struct DebugOptions {
     pub stop_on_entry: bool,
     pub commands: Receiver<DebugCommand>,
     pub events: Sender<DebugPause>,
+    pub eval_events: Sender<DebugEvalResult>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -236,6 +248,7 @@ struct DebugRuntime {
     pause_accumulated_ms: AtomicU64,
     commands: Mutex<Receiver<DebugCommand>>,
     events: Sender<DebugPause>,
+    eval_events: Sender<DebugEvalResult>,
 }
 
 impl DebugRuntime {
@@ -251,6 +264,7 @@ impl DebugRuntime {
             pause_accumulated_ms: AtomicU64::new(0),
             commands: Mutex::new(options.commands),
             events: options.events,
+            eval_events: options.eval_events,
         }
     }
 
@@ -275,6 +289,7 @@ impl DebugRuntime {
                 Ok(DebugCommand::Stop) => {
                     self.stop_requested.store(true, Ordering::SeqCst);
                 }
+                Ok(DebugCommand::Evaluate { .. }) => {}
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     self.stop_requested.store(true, Ordering::SeqCst);
@@ -284,12 +299,12 @@ impl DebugRuntime {
         }
     }
 
-    /// Called from JS before an instrumented line. Returns `true` when the
-    /// script should abort with the internal stop marker.
-    fn hit(&self, line: u32, variables_json: &str) -> bool {
+    /// Called from JS before an instrumented line. Returns `"ok"`, `"stop"` or
+    /// a JSON eval request for the JS hook loop.
+    fn hit_command(&self, line: u32, variables_json: &str) -> String {
         self.drain_commands();
         if self.stop_requested.load(Ordering::SeqCst) {
-            return true;
+            return "stop".to_string();
         }
         let first = self.first_hook.swap(false, Ordering::SeqCst);
         let breakpoint = self.breakpoints.contains(&line);
@@ -298,54 +313,75 @@ impl DebugRuntime {
         let should_pause =
             breakpoint || pause_requested || step || (self.stop_on_entry && first);
         if !should_pause {
-            return false;
+            return "ok".to_string();
         }
         let variables: Vec<DebugVariable> =
             serde_json::from_str(variables_json).unwrap_or_default();
         let _ = self.events.send(DebugPause { line, variables });
+        self.wait_for_command()
+    }
+
+    /// Called from JS after evaluating an expression while paused; waits for
+    /// the next debugger command without emitting another pause event.
+    fn resume_command(&self) -> String {
+        self.wait_for_command()
+    }
+
+    fn wait_for_command(&self) -> String {
         let paused_at = Instant::now();
-        let mut decision: Option<DebugCommand> = None;
-        while decision.is_none() {
-            {
+        let decision = loop {
+            let candidate = {
                 let rx = match self.commands.lock() {
                     Ok(rx) => rx,
                     Err(poison) => poison.into_inner(),
                 };
+                let mut found = None;
                 loop {
                     match rx.try_recv() {
                         Ok(DebugCommand::Pause) => continue,
                         Ok(cmd) => {
-                            decision = Some(cmd);
+                            found = Some(cmd);
                             break;
                         }
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => {
-                            decision = Some(DebugCommand::Stop);
+                            found = Some(DebugCommand::Stop);
                             break;
                         }
                     }
                 }
+                found
+            };
+            if let Some(decision) = candidate {
+                break decision;
             }
-            if decision.is_none() {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
+            std::thread::sleep(Duration::from_millis(10));
+        };
         let paused_ms = paused_at.elapsed().as_millis() as u64;
         self.pause_accumulated_ms
             .fetch_add(paused_ms, Ordering::SeqCst);
-        match decision.unwrap_or(DebugCommand::Continue) {
+        match decision {
             DebugCommand::Step => {
                 self.step_mode.store(true, Ordering::SeqCst);
-                false
+                "ok".to_string()
             }
             DebugCommand::Stop => {
                 self.stop_requested.store(true, Ordering::SeqCst);
-                true
+                "stop".to_string()
             }
-            _ => {
+            DebugCommand::Continue => {
                 self.step_mode.store(false, Ordering::SeqCst);
-                false
+                "ok".to_string()
             }
+            DebugCommand::Evaluate { id, expression } => {
+                serde_json::json!({
+                    "eval": true,
+                    "id": id,
+                    "expr": expression,
+                })
+                .to_string()
+            }
+            DebugCommand::Pause => "ok".to_string(),
         }
     }
 }
@@ -531,14 +567,33 @@ fn run_script_internal(
                 ctx.clone(),
                 move |line: usize, variables_json: String| -> String {
                     let line = line.min(u32::MAX as usize) as u32;
-                    if runtime_for_hook.hit(line, &variables_json) {
-                        "stop".to_string()
-                    } else {
-                        "ok".to_string()
-                    }
+                    runtime_for_hook.hit_command(line, &variables_json)
                 },
             ) {
                 let _ = ctx.globals().set("__apilogueDebugPause", func);
+            }
+            let runtime_for_resume = debug.clone();
+            if let Ok(func) = Function::new(
+                ctx.clone(),
+                move |_line: usize, _variables_json: String| -> String {
+                    runtime_for_resume.resume_command()
+                },
+            ) {
+                let _ = ctx.globals().set("__apilogueDebugResume", func);
+            }
+            let eval_tx = debug.eval_events.clone();
+            if let Ok(func) = Function::new(
+                ctx.clone(),
+                move |id: usize, expression: String, ok: bool, value: String| {
+                    let _ = eval_tx.send(DebugEvalResult {
+                        id: id as u64,
+                        expression,
+                        ok,
+                        value,
+                    });
+                },
+            ) {
+                let _ = ctx.globals().set("__apilogueDebugEvalResult", func);
             }
         }
 
@@ -2796,6 +2851,7 @@ mod tests {
         let script = "const a = 1;\nconst b = a + 2;\nconsole.log(b);\n";
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::channel();
+        let (eval_tx, _eval_rx) = mpsc::channel();
         let handle = thread::spawn(move || {
             run_script_with_debug(
                 script,
@@ -2811,6 +2867,7 @@ mod tests {
                     stop_on_entry: false,
                     commands: cmd_rx,
                     events: evt_tx,
+                    eval_events: eval_tx,
                 },
             )
         });
@@ -2844,6 +2901,7 @@ mod tests {
         let script = "let i = 0;\nwhile (i < 3) {\n  i += 1;\n}\nconsole.log(i);\n";
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::channel();
+        let (eval_tx, _eval_rx) = mpsc::channel();
         let handle = thread::spawn(move || {
             run_script_with_debug(
                 script,
@@ -2859,6 +2917,7 @@ mod tests {
                     stop_on_entry: false,
                     commands: cmd_rx,
                     events: evt_tx,
+                    eval_events: eval_tx,
                 },
             )
         });
@@ -2883,6 +2942,7 @@ mod tests {
         let script = "console.log('first');\nconsole.log('second');\nconsole.log('third');\n";
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::channel();
+        let (eval_tx, _eval_rx) = mpsc::channel();
         let handle = thread::spawn(move || {
             run_script_with_debug(
                 script,
@@ -2898,6 +2958,7 @@ mod tests {
                     stop_on_entry: true,
                     commands: cmd_rx,
                     events: evt_tx,
+                    eval_events: eval_tx,
                 },
             )
         });
@@ -2910,5 +2971,66 @@ mod tests {
         assert!(outcome.debug_stopped);
         assert!(outcome.error.is_none(), "error={:?}", outcome.error);
         assert!(!outcome.logs.iter().any(|l| l.message == "third"));
+    }
+
+    #[test]
+    fn script_debugger_evaluates_expression_while_paused() {
+        use std::sync::mpsc;
+        let script = "const a = 2;\nconst b = a * 3;\nconsole.log(b);\n";
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let (eval_tx, eval_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            run_script_with_debug(
+                script,
+                ScriptPhase::PreRequest,
+                &req(),
+                None,
+                &vars(),
+                5_000,
+                &ScriptOptions::default(),
+                DebugOptions {
+                    breakpoints: vec![3],
+                    conditions: BTreeMap::new(),
+                    stop_on_entry: false,
+                    commands: cmd_rx,
+                    events: evt_tx,
+                    eval_events: eval_tx,
+                },
+            )
+        });
+        let pause = evt_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("breakpoint pause");
+        assert_eq!(pause.line, 3);
+        cmd_tx
+            .send(DebugCommand::Evaluate {
+                id: 7,
+                expression: "a + b".into(),
+            })
+            .unwrap();
+        let result = eval_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("eval result");
+        assert_eq!(result.id, 7);
+        assert_eq!(result.expression, "a + b");
+        assert!(result.ok, "{result:?}");
+        assert_eq!(result.value, "8");
+        cmd_tx
+            .send(DebugCommand::Evaluate {
+                id: 8,
+                expression: "missingName".into(),
+            })
+            .unwrap();
+        let result = eval_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("eval error result");
+        assert_eq!(result.id, 8);
+        assert!(!result.ok);
+        assert!(result.value.contains("missingName"), "{result:?}");
+        cmd_tx.send(DebugCommand::Continue).unwrap();
+        let outcome = handle.join().unwrap();
+        assert!(outcome.error.is_none(), "error={:?}", outcome.error);
+        assert!(outcome.logs.iter().any(|l| l.message == "6"));
     }
 }
