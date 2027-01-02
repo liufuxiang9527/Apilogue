@@ -69,6 +69,7 @@ pub enum Ic {
     Plug,
     Rss,
     LogoA,
+    Prompt,
 }
 
 impl Ic {
@@ -134,6 +135,7 @@ impl Ic {
             Ic::Plug => r#"<path d="M9 2v6M15 2v6M7 8h10v4a5 5 0 0 1-5 5 5 5 0 0 1-5-5V8ZM12 17v5"/>"#,
             Ic::Rss => r#"<path d="M4 11a9 9 0 0 1 9 9M4 4a16 16 0 0 1 16 16M5 19h.01"/><circle cx="5" cy="19" r="1"/>"#,
             Ic::LogoA => r#"<path d="M5 19.5 12 4.5l7 15M8.1 13.6h7.8" stroke-width="2.6"/>"#,
+            Ic::Prompt => r#"<path d="M6 6.2 11.6 12 6 17.8M13.8 17.8H18" stroke-width="2.4"/>"#,
         }
     }
 }
