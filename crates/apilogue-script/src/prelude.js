@@ -1084,6 +1084,7 @@ const __apilogue = (() => {
     cfg = cfg || {};
     const mode = (cfg.mode && cfg.mode.name) || 'CBC';
     const padding = (cfg.padding && cfg.padding.name) || 'Pkcs7';
+    const isRc4 = algorithm === 'RC4' || algorithm === 'RC4Drop';
     const dataBytes = toBytes(message);
     const request = {
       op: 'encrypt',
@@ -1092,6 +1093,11 @@ const __apilogue = (() => {
       padding,
       data_hex: bytesToHex(dataBytes),
     };
+    if (algorithm === 'RC4Drop') {
+      const drop = cfg.drop === undefined ? 192 : Number(cfg.drop);
+      if (!isFinite(drop) || drop < 0) throw new Error('CryptoJS：RC4Drop drop 参数无效');
+      request.drop = Math.floor(drop);
+    }
     let saltBytes = null;
     const isPassphrase = typeof key === 'string';
     if (isPassphrase) {
@@ -1100,7 +1106,7 @@ const __apilogue = (() => {
       request.salt_hex = bytesToHex(saltBytes);
     } else {
       request.key_hex = bytesToHex(toBytes(key));
-      if (mode !== 'ECB') {
+      if (!isRc4 && mode !== 'ECB') {
         const ivBytes = cfg.iv ? toBytes(cfg.iv) : null;
         if (!ivBytes) throw new Error('CryptoJS：' + mode + ' 模式需要提供 iv');
         request.iv_hex = bytesToHex(ivBytes);
@@ -1128,6 +1134,7 @@ const __apilogue = (() => {
     cfg = cfg || {};
     const mode = (cfg.mode && cfg.mode.name) || 'CBC';
     const padding = (cfg.padding && cfg.padding.name) || 'Pkcs7';
+    const isRc4 = algorithm === 'RC4' || algorithm === 'RC4Drop';
     let cipherBytes;
     let saltBytes = null;
     let ivObj = cfg.iv || null;
@@ -1148,13 +1155,18 @@ const __apilogue = (() => {
       padding,
       data_hex: bytesToHex(cipherBytes),
     };
+    if (algorithm === 'RC4Drop') {
+      const drop = cfg.drop === undefined ? 192 : Number(cfg.drop);
+      if (!isFinite(drop) || drop < 0) throw new Error('CryptoJS：RC4Drop drop 参数无效');
+      request.drop = Math.floor(drop);
+    }
     if (typeof key === 'string') {
       request.passphrase = key;
       if (!saltBytes) throw new Error('CryptoJS：密文缺少 OpenSSL salt，无法使用口令解密');
       request.salt_hex = bytesToHex(saltBytes);
     } else {
       request.key_hex = bytesToHex(toBytes(key));
-      if (mode !== 'ECB') {
+      if (!isRc4 && mode !== 'ECB') {
         if (!ivObj) throw new Error('CryptoJS：' + mode + ' 模式需要提供 iv');
         request.iv_hex = bytesToHex(toBytes(ivObj));
       }
@@ -1169,6 +1181,14 @@ const __apilogue = (() => {
   CryptoJS.TripleDES = {
     encrypt: (message, key, cfg) => cipherEncrypt('TripleDES', message, key, cfg),
     decrypt: (cipherInput, key, cfg) => cipherDecrypt('TripleDES', cipherInput, key, cfg),
+  };
+  CryptoJS.RC4 = {
+    encrypt: (message, key, cfg) => cipherEncrypt('RC4', message, key, cfg),
+    decrypt: (cipherInput, key, cfg) => cipherDecrypt('RC4', cipherInput, key, cfg),
+  };
+  CryptoJS.RC4Drop = {
+    encrypt: (message, key, cfg) => cipherEncrypt('RC4Drop', message, key, cfg),
+    decrypt: (cipherInput, key, cfg) => cipherDecrypt('RC4Drop', cipherInput, key, cfg),
   };
 
   // ---- lodash (common collection / object helpers subset) ----

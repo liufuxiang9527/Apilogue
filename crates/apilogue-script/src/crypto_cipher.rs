@@ -25,6 +25,8 @@ struct CipherRequest {
     iv_hex: Option<String>,
     #[serde(default)]
     salt_hex: Option<String>,
+    #[serde(default, rename = "drop")]
+    drop_words: Option<u32>,
     data_hex: String,
 }
 
@@ -489,6 +491,32 @@ fn process_blocks(
     Ok(out)
 }
 
+fn rc4_apply(key: &[u8], data: &[u8], drop_bytes: usize) -> Vec<u8> {
+    let mut s = [0u8; 256];
+    for (index, value) in s.iter_mut().enumerate() {
+        *value = index as u8;
+    }
+    let mut j = 0u8;
+    for index in 0..256usize {
+        j = j
+            .wrapping_add(s[index])
+            .wrapping_add(key[index % key.len()]);
+        s.swap(index, j as usize);
+    }
+    let mut i = 0u8;
+    let mut j = 0u8;
+    let mut next_byte = || {
+        i = i.wrapping_add(1);
+        j = j.wrapping_add(s[i as usize]);
+        s.swap(i as usize, j as usize);
+        s[(s[i as usize].wrapping_add(s[j as usize])) as usize]
+    };
+    for _ in 0..drop_bytes {
+        let _ = next_byte();
+    }
+    data.iter().map(|&byte| byte ^ next_byte()).collect()
+}
+
 fn cipher_impl(request_json: &str) -> Result<String, String> {
     let request: CipherRequest = serde_json::from_str(request_json)
         .map_err(|err| format!("CryptoJS 参数无效：{err}"))?;
@@ -502,10 +530,13 @@ fn cipher_impl(request_json: &str) -> Result<String, String> {
         algorithm_upper.as_str(),
         "AES" | "AES128" | "AES192" | "AES256"
     );
+    let is_rc4 = matches!(algorithm_upper.as_str(), "RC4" | "RC4DROP");
     let algorithm = if is_aes {
         "AES".to_string()
     } else if algorithm_upper == "TRIPLEDES" {
         "TripleDES".to_string()
+    } else if is_rc4 {
+        algorithm_upper.clone()
     } else {
         return Err(format!("不支持的 CryptoJS 算法 `{}`", request.algorithm));
     };
@@ -527,7 +558,13 @@ fn cipher_impl(request_json: &str) -> Result<String, String> {
             }
             None => return Err("CryptoJS 解密缺少 salt（无法派生密钥）".into()),
         };
-        let (key_len, iv_len) = if is_aes { (32, 16) } else { (24, 8) };
+        let (key_len, iv_len) = if is_aes {
+            (32, 16)
+        } else if is_rc4 {
+            (32, 0)
+        } else {
+            (24, 8)
+        };
         evp_bytes_to_key(passphrase.as_bytes(), &salt, key_len, iv_len)
     } else {
         let key_hex = request
@@ -541,8 +578,24 @@ fn cipher_impl(request_json: &str) -> Result<String, String> {
         };
         (key, iv)
     };
-    let cipher = build_cipher(&algorithm, &key)?;
     let data = hex_to_bytes(&request.data_hex)?;
+    if is_rc4 {
+        if key.is_empty() {
+            return Err("RC4 密钥不能为空".into());
+        }
+        let drop_words = if algorithm_upper == "RC4DROP" {
+            request.drop_words.unwrap_or(192)
+        } else {
+            0
+        };
+        if drop_words > 1_000_000 {
+            return Err("RC4 drop 过大".into());
+        }
+        let drop_bytes = (drop_words as usize).saturating_mul(4);
+        let output = rc4_apply(&key, &data, drop_bytes);
+        return Ok(bytes_to_hex(&output));
+    }
+    let cipher = build_cipher(&algorithm, &key)?;
     let output = if encrypt {
         let padded = pad_data(&data, cipher.block_size(), &padding)?;
         process_blocks(&cipher, &mode, true, &iv, &padded)?
@@ -687,6 +740,37 @@ mod tests {
         assert!(r1.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(r1, r2);
         assert_eq!(random_hex(20_000).len(), 2048);
+        // RC4 known vectors (Key/Plaintext and Wiki/pedia).
+        assert_eq!(
+            call(
+                "encrypt",
+                "RC4",
+                "",
+                "",
+                "4b6579",
+                "",
+                "506c61696e74657874",
+            )
+            .unwrap(),
+            "bbf316e8d940af0ad3"
+        );
+        assert_eq!(
+            call(
+                "decrypt",
+                "RC4",
+                "",
+                "",
+                "4b6579",
+                "",
+                "bbf316e8d940af0ad3",
+            )
+            .unwrap(),
+            "506c61696e74657874"
+        );
+        assert_eq!(
+            call("encrypt", "RC4", "", "", "57696b69", "", "7065646961").unwrap(),
+            "1021bf0420"
+        );
         // Error paths.
         assert!(call("encrypt", "AES", "CBC", "Pkcs7", "00", "", "00").is_err());
         assert!(call("encrypt", "AES", "XXX", "Pkcs7", "00112233445566778899aabbccddeeff", "00112233445566778899aabbccddeeff", "00").is_err());

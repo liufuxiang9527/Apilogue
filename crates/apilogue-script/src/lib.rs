@@ -2142,6 +2142,48 @@ mod tests {
     }
 
     #[test]
+    fn crypto_js_rc4_matches_known_vectors_and_handles_drop() {
+        let out = run_tests(
+            r#"
+            const CryptoJS = require("crypto-js");
+            pm.test("RC4 known vectors", () => {
+                const key = CryptoJS.enc.Latin1.parse("Key");
+                const encrypted = CryptoJS.RC4.encrypt(CryptoJS.enc.Latin1.parse("Plaintext"), key);
+                pm.expect(encrypted.toString(CryptoJS.enc.Hex)).to.equal("bbf316e8d940af0ad3");
+                pm.expect(CryptoJS.RC4.decrypt(encrypted, key).toString(CryptoJS.enc.Latin1)).to.equal("Plaintext");
+                const wikiKey = CryptoJS.enc.Latin1.parse("Wiki");
+                const wiki = CryptoJS.RC4.encrypt("pedia", wikiKey);
+                pm.expect(wiki.toString(CryptoJS.enc.Hex)).to.equal("1021bf0420");
+                pm.expect(CryptoJS.RC4.decrypt(wiki, wikiKey).toString(CryptoJS.enc.Utf8)).to.equal("pedia");
+            });
+            pm.test("RC4 passphrase and RC4Drop", () => {
+                const salt = CryptoJS.enc.Hex.parse("0011223344556677");
+                const encrypted = CryptoJS.RC4.encrypt("hello rc4", "secret", { salt });
+                const base64 = encrypted.toString();
+                pm.expect(base64.startsWith("U2FsdGVkX1")).to.be.true;
+                pm.expect(CryptoJS.RC4.decrypt(base64, "secret").toString(CryptoJS.enc.Utf8)).to.equal("hello rc4");
+
+                const key = CryptoJS.enc.Latin1.parse("Key");
+                const dropped = CryptoJS.RC4Drop.encrypt("Plaintext", key);
+                pm.expect(dropped.toString(CryptoJS.enc.Hex)).to.not.equal("bbf316e8d940af0ad3");
+                pm.expect(CryptoJS.RC4Drop.decrypt(dropped, key).toString(CryptoJS.enc.Latin1)).to.equal("Plaintext");
+
+                const one = CryptoJS.RC4Drop.encrypt("Plaintext", key, { drop: 1 });
+                pm.expect(CryptoJS.RC4Drop.decrypt(one, key, { drop: 1 }).toString(CryptoJS.enc.Latin1)).to.equal("Plaintext");
+                pm.expect(CryptoJS.RC4Drop.decrypt(one, key, { drop: 2 }).toString(CryptoJS.enc.Latin1)).to.not.equal("Plaintext");
+                const passDropped = CryptoJS.RC4Drop.encrypt("drop-pass", "secret", { salt, drop: 8 });
+                pm.expect(CryptoJS.RC4Drop.decrypt(passDropped, "secret", { drop: 8 }).toString(CryptoJS.enc.Utf8)).to.equal("drop-pass");
+            });
+            "#,
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.tests.len(), 2, "{:?}", out.tests);
+        for test in &out.tests {
+            assert!(test.passed, "{} failed: {:?}", test.name, test.error);
+        }
+    }
+
+    #[test]
     fn crypto_js_aes_and_tripledes_match_known_vectors() {
         let out = run_tests(
             r#"
