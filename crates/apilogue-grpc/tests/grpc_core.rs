@@ -247,6 +247,7 @@ fn encode_test_compressed(encoding: &str, bytes: &[u8]) -> Vec<u8> {
             encoder.write_all(bytes).unwrap();
             encoder.finish().unwrap()
         }
+        "zstd" => zstd::stream::encode_all(bytes, 3).unwrap(),
         other => panic!("unsupported test encoding {other}"),
     }
 }
@@ -270,6 +271,9 @@ fn decode_test_compressed(encoding: &str, bytes: &[u8]) -> Vec<u8> {
                     .read_to_end(&mut out)
                     .unwrap();
             }
+        }
+        "zstd" => {
+            out = zstd::stream::decode_all(bytes).unwrap();
         }
         other => panic!("unsupported test encoding {other}"),
     }
@@ -568,6 +572,8 @@ async fn handle_request(
                 Some("gzip")
             } else if reply_message.contains("resp-deflate") {
                 Some("deflate")
+            } else if reply_message.contains("resp-zstd") {
+                Some("zstd")
             } else {
                 None
             };
@@ -827,7 +833,7 @@ fn unary_server_client_bidi_calls_and_metadata_work() {
 }
 
 #[test]
-fn compression_roundtrips_request_and_response_gzip_and_deflate() {
+fn compression_roundtrips_request_and_response_gzip_deflate_and_zstd() {
     let (addr, _server) = spawn_mock_server();
     let schema = std::sync::Arc::new(demo_schema());
     let ep = endpoint(&addr);
@@ -835,6 +841,7 @@ fn compression_roundtrips_request_and_response_gzip_and_deflate() {
     for (compression, id) in [
         (GrpcCompression::Gzip, "gzip"),
         (GrpcCompression::Deflate, "deflate"),
+        (GrpcCompression::Zstd, "zstd"),
     ] {
         let req = encode_message(
             &schema,
@@ -868,7 +875,7 @@ fn compression_roundtrips_request_and_response_gzip_and_deflate() {
         );
     }
 
-    for message in ["resp-gzip", "resp-deflate"] {
+    for message in ["resp-gzip", "resp-deflate", "resp-zstd"] {
         let req = encode_message(
             &schema,
             "demo.EchoRequest",

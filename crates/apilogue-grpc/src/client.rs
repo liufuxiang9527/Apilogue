@@ -143,7 +143,7 @@ pub enum GrpcEvent {
 }
 
 /// Request message compression for gRPC (`grpc-encoding`). Responses are
-/// always decompressed for `gzip` / `deflate` when the server sends
+/// always decompressed for `gzip` / `deflate` / `zstd` when the server sends
 /// `grpc-encoding`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GrpcCompression {
@@ -151,16 +151,18 @@ pub enum GrpcCompression {
     None,
     Gzip,
     Deflate,
+    Zstd,
 }
 
 impl GrpcCompression {
-    pub const ALL: [Self; 3] = [Self::None, Self::Gzip, Self::Deflate];
+    pub const ALL: [Self; 4] = [Self::None, Self::Gzip, Self::Deflate, Self::Zstd];
 
     pub fn id(self) -> &'static str {
         match self {
             Self::None => "identity",
             Self::Gzip => "gzip",
             Self::Deflate => "deflate",
+            Self::Zstd => "zstd",
         }
     }
 
@@ -169,6 +171,7 @@ impl GrpcCompression {
             Self::None => "不压缩",
             Self::Gzip => "gzip",
             Self::Deflate => "deflate",
+            Self::Zstd => "zstd",
         }
     }
 
@@ -176,6 +179,7 @@ impl GrpcCompression {
         match id.trim().to_ascii_lowercase().as_str() {
             "gzip" | "x-gzip" => Self::Gzip,
             "deflate" | "zlib" => Self::Deflate,
+            "zstd" => Self::Zstd,
             _ => Self::None,
         }
     }
@@ -198,7 +202,7 @@ pub struct GrpcCallConfig {
     pub deadline_ms: u64,
     /// Used to decode `grpc-status-details-bin` `Any` details.
     pub schema: Option<Arc<GrpcSchema>>,
-    /// Outgoing message compression (`identity` / `gzip` / `deflate`).
+    /// Outgoing message compression (`identity` / `gzip` / `deflate` / `zstd`).
     pub compression: GrpcCompression,
 }
 
@@ -454,7 +458,7 @@ fn build_request(
         .version(http::Version::HTTP_2)
         .header("content-type", "application/grpc+proto")
         .header("te", "trailers")
-        .header("grpc-accept-encoding", "gzip, deflate")
+        .header("grpc-accept-encoding", "gzip, deflate, zstd")
         .header("user-agent", format!("Apilogue/{}", env!("CARGO_PKG_VERSION")))
         .header("grpc-timeout", format!("{timeout}m"));
     if compression.is_enabled() {
@@ -503,6 +507,8 @@ fn compress_grpc_payload(compression: GrpcCompression, bytes: &[u8]) -> Result<V
                 .finish()
                 .map_err(|e| err(format!("deflate 压缩失败：{e}")))
         }
+        GrpcCompression::Zstd => zstd::stream::encode_all(bytes, 3)
+            .map_err(|e| err(format!("zstd 压缩失败：{e}"))),
     }
 }
 
@@ -530,8 +536,17 @@ fn decompress_grpc_payload(encoding: &str, bytes: &[u8]) -> Result<Vec<u8>> {
                 .map_err(|e| err(format!("解压 deflate gRPC 消息失败：{e}")))?;
             Ok(out)
         }
+        "zstd" => {
+            let mut decoder = zstd::stream::read::Decoder::new(bytes)
+                .map_err(|e| err(format!("初始化解压 zstd gRPC 消息失败：{e}")))?;
+            let mut out = Vec::new();
+            decoder
+                .read_to_end(&mut out)
+                .map_err(|e| err(format!("解压 zstd gRPC 消息失败：{e}")))?;
+            Ok(out)
+        }
         other => Err(err(format!(
-            "不支持的 gRPC 压缩编码 `{other}`（支持 gzip / deflate）"
+            "不支持的 gRPC 压缩编码 `{other}`（支持 gzip / deflate / zstd）"
         ))),
     }
 }
@@ -1497,7 +1512,20 @@ mod tests {
         assert_eq!(request.headers().get("grpc-encoding").unwrap(), "gzip");
         assert_eq!(
             request.headers().get("grpc-accept-encoding").unwrap(),
-            "gzip, deflate"
+            "gzip, deflate, zstd"
+        );
+        assert_eq!(GrpcCompression::from_id("zstd"), GrpcCompression::Zstd);
+        let zstd_request = build_request(
+            &target,
+            "/demo.Echo/Say",
+            &[],
+            1000,
+            GrpcCompression::Zstd,
+        )
+        .unwrap();
+        assert_eq!(
+            zstd_request.headers().get("grpc-encoding").unwrap(),
+            "zstd"
         );
         assert!(build_request(&target, "bad", &[], 1000, GrpcCompression::None).is_err());
     }
