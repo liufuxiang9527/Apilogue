@@ -1589,6 +1589,8 @@ pub const SUPPORTED_REQUIRE_MODULES: &[&str] = &[
     "string_decoder",
     "zlib",
     "process",
+    "stream",
+    "stream/promises",
 ];
 
 /// Unsupported APIs / methods recognized by the compatibility scanner.
@@ -1638,6 +1640,8 @@ pub fn require_module_supported(name: &str) -> bool {
             | "string_decoder"
             | "zlib"
             | "process"
+            | "stream"
+            | "stream/promises"
     ) || key.starts_with("lodash/")
 }
 
@@ -3101,6 +3105,10 @@ mod tests {
         assert!(require_module_supported("node:zlib"));
         assert!(require_module_supported("process"));
         assert!(require_module_supported("node:process"));
+        assert!(require_module_supported("stream"));
+        assert!(require_module_supported("node:stream"));
+        assert!(require_module_supported("stream/promises"));
+        assert!(require_module_supported("node:stream/promises"));
         assert!(!require_module_supported("left-pad"));
         assert!(!require_module_supported("axios"));
     }
@@ -3830,6 +3838,7 @@ mod tests {
             const events = require("events");
             const os = require("os");
             const stringDecoder = require("string_decoder");
+            const stream = require("stream");
             pm.test("util format, inspect, isDeepStrictEqual, promisify, inherits", async () => {
                 pm.expect(util.format("hello %s %d %i %f %%", "world", "42", 3.9, "1.5"))
                     .to.equal("hello world 42 3 1.5 %");
@@ -3997,10 +4006,75 @@ mod tests {
                 try { proc.nextTick(123); } catch (e) { tickError = true; }
                 pm.expect(tickError).to.be.true;
             });
+            pm.test("stream Readable, Writable, PassThrough, Transform, pipeline and finished", async () => {
+                const {
+                    Readable,
+                    Writable,
+                    PassThrough,
+                    Transform,
+                    pipeline,
+                    finished,
+                } = stream;
+                const collected = [];
+                await new Promise((resolve) => {
+                    const readable = Readable.from(["a", "b", "c"]);
+                    readable.on("data", (chunk) => collected.push(chunk.toString()));
+                    readable.on("end", resolve);
+                });
+                pm.expect(collected.join("")).to.equal("abc");
+                const seen = [];
+                const writable = new Writable({
+                    write(chunk, encoding, callback) {
+                        seen.push(chunk.toString());
+                        callback();
+                    },
+                });
+                const pass = new PassThrough();
+                pass.pipe(writable);
+                pass.write("hello ");
+                pass.end("world");
+                pm.expect(seen.join("")).to.equal("hello world");
+                const upper = new Transform({
+                    transform(chunk, encoding, callback) {
+                        callback(null, chunk.toString().toUpperCase());
+                    },
+                });
+                const upperOut = [];
+                upper.on("data", (chunk) => upperOut.push(chunk.toString()));
+                upper.write("hi");
+                upper.end("!");
+                pm.expect(upperOut.join("")).to.equal("HI!");
+                const src = Readable.from(["x", "y"]);
+                const dst = new PassThrough();
+                const piped = [];
+                dst.on("data", (chunk) => piped.push(chunk.toString()));
+                const finishedPromise = new Promise((resolve, reject) => {
+                    finished(dst, (err) => (err ? reject(err) : resolve()));
+                });
+                pipeline(src, dst, () => {});
+                await finishedPromise;
+                pm.expect(piped.join("")).to.equal("xy");
+                pm.expect(require("stream/promises")).to.equal(stream.promises);
+                pm.expect(require("node:stream").Readable).to.equal(Readable);
+                const pauseRead = Readable.from(["p", "q"]);
+                pm.expect(pauseRead.isPaused()).to.be.false;
+                pauseRead.pause();
+                pm.expect(pauseRead.isPaused()).to.be.true;
+                pauseRead.resume();
+                const errors = [];
+                const bad = new Writable({
+                    write(chunk, encoding, callback) {
+                        callback(new Error("boom"));
+                    },
+                });
+                bad.on("error", (err) => errors.push(String(err.message || err)));
+                bad.write("oops");
+                pm.expect(errors.join(";")).to.include("boom");
+            });
             "##,
         );
         assert!(out.error.is_none(), "{:?}", out.error);
-        assert_eq!(out.tests.len(), 5, "{:?}", out.tests);
+        assert_eq!(out.tests.len(), 6, "{:?}", out.tests);
         for test in &out.tests {
             assert!(test.passed, "{} failed: {:?}", test.name, test.error);
         }
