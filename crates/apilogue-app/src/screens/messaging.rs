@@ -369,7 +369,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 .gap(px(3.))
                 .child(bold("消息协议调试", 19., t.text))
                 .child(normal(
-                    "MQTT 3.1.1（mqtt:// / mqtts://）与 Socket.IO v4（Engine.IO v4 / WebSocket）实时消息调试",
+                    "MQTT 3.1.1（mqtt:// / mqtts:// / ws:// / wss://）与 Socket.IO v4（Engine.IO v4 / WebSocket）实时消息调试",
                     11.5,
                     t.text_muted,
                 )),
@@ -644,7 +644,7 @@ fn mqtt_body(
     let session = session_card("MQTT", app.mqtt_status, session_rows, &t);
     let help = help_card(
         &[
-            "• 支持 mqtt://（TCP）与 mqtts://（TLS）；TLS 复用「代理与网络」中的自定义 CA / 客户端证书。",
+            "• 支持 mqtt://（TCP）、mqtts://（TLS）、ws:// 与 wss://（MQTT over WebSocket，子协议 mqtt）；TLS 复用「代理与网络」中的自定义 CA / 客户端证书。",
             "• 订阅 / 发布主题与负载支持 {{变量}}，按当前环境解析；发布支持 QoS 0 / 1 与 Retain。",
             "• 收到 QoS 1 / 2 的 PUBLISH 会自动回 PUBACK / PUBREC / PUBCOMP；Keep Alive 到期自动发送 PINGREQ。",
             "• 客户端 ID 留空时自动生成；用户名 / 密码写入 state.json 时加密保存。",

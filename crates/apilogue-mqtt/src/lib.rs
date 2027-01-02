@@ -1,12 +1,14 @@
 //! PRO-08: blocking MQTT 3.1.1 client used by the desktop messaging debugger.
 //!
-//! Supports `mqtt://` (TCP) and `mqtts://` (TLS with optional custom CA /
-//! client certificate), CONNECT / CONNACK, SUBSCRIBE / SUBACK, PUBLISH with
-//! QoS 0 / 1 (incoming QoS 2 is acknowledged and delivered once as well),
-//! UNSUBSCRIBE / UNSUBACK, PINGREQ / PINGRESP and DISCONNECT. The client is
-//! driven from a background worker thread with a short read timeout so the UI
-//! can poll incoming messages and control commands.
+//! Supports `mqtt://` (TCP), `mqtts://` (TLS with optional custom CA /
+//! client certificate), and MQTT over WebSocket (`ws://` / `wss://`, subprotocol
+//! `mqtt`), CONNECT / CONNACK, SUBSCRIBE / SUBACK, PUBLISH with QoS 0 / 1
+//! (incoming QoS 2 is acknowledged and delivered once as well), UNSUBSCRIBE /
+//! UNSUBACK, PINGREQ / PINGRESP and DISCONNECT. The client is driven from a
+//! background worker thread with a short read timeout so the UI can poll
+//! incoming messages and control commands.
 
+use apilogue_websocket::{ConnectedWs, WsConnectOptions, WsError, WsMessage};
 use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -25,6 +27,7 @@ pub enum MqttError {
     Config(String),
     Network(String),
     Tls(String),
+    WebSocket(String),
     Protocol(String),
     ConnAck { code: u8, reason: String },
     Io(io::Error),
@@ -37,11 +40,15 @@ impl fmt::Display for MqttError {
         match self {
             MqttError::InvalidUrl(msg) => write!(f, "MQTT 地址无效：{msg}"),
             MqttError::UnsupportedScheme(scheme) => {
-                write!(f, "仅支持 mqtt:// 与 mqtts:// 地址（收到 `{scheme}`）")
+                write!(
+                    f,
+                    "仅支持 mqtt://、mqtts://、ws:// 与 wss:// 地址（收到 `{scheme}`）"
+                )
             }
             MqttError::Config(msg) => write!(f, "MQTT 配置错误：{msg}"),
             MqttError::Network(msg) => write!(f, "MQTT 网络错误：{msg}"),
             MqttError::Tls(msg) => write!(f, "MQTT TLS 错误：{msg}"),
+            MqttError::WebSocket(msg) => write!(f, "MQTT WebSocket 错误：{msg}"),
             MqttError::Protocol(msg) => write!(f, "MQTT 协议错误：{msg}"),
             MqttError::ConnAck { code, reason } => {
                 write!(f, "MQTT 连接被拒绝（CONNACK 0x{code:02x}：{reason}）")
@@ -127,6 +134,8 @@ pub struct ParsedMqttUrl {
     pub host: String,
     pub port: u16,
     pub tls: bool,
+    /// True for `ws://` / `wss://` MQTT over WebSocket transport.
+    pub websocket: bool,
     pub url: String,
 }
 
@@ -136,9 +145,11 @@ pub fn parse_mqtt_url(input: &str) -> Result<ParsedMqttUrl, MqttError> {
         return Err(MqttError::InvalidUrl("地址不能为空".into()));
     }
     let url = Url::parse(trimmed).map_err(|e| MqttError::InvalidUrl(e.to_string()))?;
-    let tls = match url.scheme() {
-        "mqtt" => false,
-        "mqtts" => true,
+    let (tls, websocket, default_port) = match url.scheme() {
+        "mqtt" => (false, false, 1883),
+        "mqtts" => (true, false, 8883),
+        "ws" => (false, true, 80),
+        "wss" => (true, true, 443),
         other => return Err(MqttError::UnsupportedScheme(other.to_string())),
     };
     let host = url
@@ -146,13 +157,12 @@ pub fn parse_mqtt_url(input: &str) -> Result<ParsedMqttUrl, MqttError> {
         .filter(|h| !h.is_empty())
         .ok_or_else(|| MqttError::InvalidUrl("缺少主机名".into()))?
         .to_string();
-    let port = url
-        .port()
-        .unwrap_or(if tls { 8883 } else { 1883 });
+    let port = url.port().unwrap_or(default_port);
     Ok(ParsedMqttUrl {
         host,
         port,
         tls,
+        websocket,
         url: url.to_string(),
     })
 }
@@ -210,6 +220,103 @@ impl Write for TlsTransport {
 
     fn flush(&mut self) -> io::Result<()> {
         self.0.flush()
+    }
+}
+
+struct WsTransport {
+    ws: ConnectedWs,
+    read_buf: Vec<u8>,
+    write_buf: Vec<u8>,
+}
+
+impl WsTransport {
+    fn connect(options: &MqttConnectOptions, parsed: &ParsedMqttUrl) -> Result<Self, MqttError> {
+        let ws_options = WsConnectOptions {
+            url: parsed.url.clone(),
+            subprotocols: "mqtt".into(),
+            connect_timeout_ms: options.connect_timeout_ms.max(1),
+            max_message_bytes: 16 * 1024 * 1024,
+            verify_tls: options.verify_tls,
+            ca_cert_path: options.ca_cert_path.clone(),
+            client_cert_path: options.client_cert_path.clone(),
+            client_cert_password: options.client_cert_password.clone(),
+            ..Default::default()
+        };
+        let ws = apilogue_websocket::connect(&ws_options).map_err(|err| match err {
+            WsError::Tls(message) => MqttError::Tls(format!("WebSocket TLS：{message}")),
+            WsError::Closed { .. } => MqttError::Closed(err.to_string()),
+            other => MqttError::WebSocket(other.to_string()),
+        })?;
+        Ok(Self {
+            ws,
+            read_buf: Vec::new(),
+            write_buf: Vec::new(),
+        })
+    }
+}
+
+impl Transport for WsTransport {
+    fn set_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        self.ws
+            .set_read_timeout(timeout)
+            .map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))
+    }
+}
+
+impl Read for WsTransport {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if !self.read_buf.is_empty() {
+                let take = self.read_buf.len().min(buf.len());
+                buf[..take].copy_from_slice(&self.read_buf[..take]);
+                self.read_buf.drain(..take);
+                return Ok(take);
+            }
+            match self.ws.read_message() {
+                Ok(WsMessage::Binary(bytes)) => {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    self.read_buf.extend_from_slice(&bytes);
+                }
+                Ok(WsMessage::Ping(payload)) => {
+                    let _ = self.ws.send_pong(&payload);
+                }
+                Ok(WsMessage::Pong(_)) => {}
+                Ok(WsMessage::Close { .. }) => return Ok(0),
+                Ok(WsMessage::Text(_)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "MQTT over WebSocket 收到文本帧（应为二进制 MQTT 报文）",
+                    ))
+                }
+                Err(err) if err.is_timeout() => {
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, err.to_string()))
+                }
+                Err(WsError::Closed { .. }) => return Ok(0),
+                Err(err) => return Err(io::Error::new(io::ErrorKind::Other, err.to_string())),
+            }
+        }
+    }
+}
+
+impl Write for WsTransport {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.write_buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.write_buf.is_empty() {
+            return Ok(());
+        }
+        let payload = std::mem::take(&mut self.write_buf);
+        self.ws
+            .send_binary(&payload)
+            .map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))
     }
 }
 
@@ -523,34 +630,43 @@ impl MqttClient {
     pub fn connect(options: &MqttConnectOptions) -> Result<Self, MqttError> {
         let parsed = parse_mqtt_url(&options.url)?;
         let connect_timeout = Duration::from_millis(options.connect_timeout_ms.max(1));
-        let stream = connect_tcp(&parsed.host, parsed.port, connect_timeout)?;
-        let transport: Box<dyn Transport> = if parsed.tls {
-            let mut builder = native_tls::TlsConnector::builder();
-            if !options.verify_tls {
-                builder.danger_accept_invalid_certs(true);
-            }
-            if let Some(path) = options.ca_cert_path.as_deref().filter(|p| !p.trim().is_empty()) {
-                for cert in load_ca_certificates(path)? {
-                    builder.add_root_certificate(cert);
-                }
-            }
-            if let Some(path) = options
-                .client_cert_path
-                .as_deref()
-                .filter(|p| !p.trim().is_empty())
-            {
-                let password = options.client_cert_password.as_deref().unwrap_or("");
-                builder.identity(load_client_identity(path, password)?);
-            }
-            let connector = builder
-                .build()
-                .map_err(|e| MqttError::Tls(format!("创建 TLS 客户端失败：{e}")))?;
-            let tls_stream = connector
-                .connect(&parsed.host, stream)
-                .map_err(|e| MqttError::Tls(format!("连接 `{}:{}` 失败：{e}", parsed.host, parsed.port)))?;
-            Box::new(TlsTransport(tls_stream))
+        let transport: Box<dyn Transport> = if parsed.websocket {
+            Box::new(WsTransport::connect(options, &parsed)?)
         } else {
-            Box::new(TcpTransport(stream))
+            let stream = connect_tcp(&parsed.host, parsed.port, connect_timeout)?;
+            if parsed.tls {
+                let mut builder = native_tls::TlsConnector::builder();
+                if !options.verify_tls {
+                    builder.danger_accept_invalid_certs(true);
+                }
+                if let Some(path) = options.ca_cert_path.as_deref().filter(|p| !p.trim().is_empty()) {
+                    for cert in load_ca_certificates(path)? {
+                        builder.add_root_certificate(cert);
+                    }
+                }
+                if let Some(path) = options
+                    .client_cert_path
+                    .as_deref()
+                    .filter(|p| !p.trim().is_empty())
+                {
+                    let password = options.client_cert_password.as_deref().unwrap_or("");
+                    builder.identity(load_client_identity(path, password)?);
+                }
+                let connector = builder
+                    .build()
+                    .map_err(|e| MqttError::Tls(format!("创建 TLS 客户端失败：{e}")))?;
+                let tls_stream = connector
+                    .connect(&parsed.host, stream)
+                    .map_err(|e| {
+                        MqttError::Tls(format!(
+                            "连接 `{}:{}` 失败：{e}",
+                            parsed.host, parsed.port
+                        ))
+                    })?;
+                Box::new(TlsTransport(tls_stream))
+            } else {
+                Box::new(TcpTransport(stream))
+            }
         };
         let client_id = if options.client_id.trim().is_empty() {
             generate_client_id()
@@ -825,10 +941,21 @@ mod tests {
         let parsed = parse_mqtt_url("mqtt://127.0.0.1:1883").unwrap();
         assert_eq!(parsed.port, 1883);
         assert!(!parsed.tls);
+        assert!(!parsed.websocket);
         let parsed = parse_mqtt_url("mqtts://broker.example.com").unwrap();
         assert_eq!(parsed.port, 8883);
         assert!(parsed.tls);
-        assert!(parse_mqtt_url("ws://127.0.0.1:9001").is_err());
+        assert!(!parsed.websocket);
+        let ws = parse_mqtt_url("ws://127.0.0.1:9001/mqtt").unwrap();
+        assert_eq!(ws.port, 9001);
+        assert!(!ws.tls);
+        assert!(ws.websocket);
+        assert_eq!(ws.url, "ws://127.0.0.1:9001/mqtt");
+        let wss = parse_mqtt_url("wss://broker.example.com/mqtt").unwrap();
+        assert_eq!(wss.port, 443);
+        assert!(wss.tls);
+        assert!(wss.websocket);
+        assert!(parse_mqtt_url("http://127.0.0.1:9001").is_err());
         assert!(parse_mqtt_url("").is_err());
     }
 }

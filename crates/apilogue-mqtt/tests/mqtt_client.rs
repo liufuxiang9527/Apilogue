@@ -263,3 +263,229 @@ fn publish_qos2_and_invalid_urls_are_rejected() {
     assert!(client.unsubscribe("  ").is_err());
     broker.join().unwrap();
 }
+
+fn read_http_upgrade(stream: &mut TcpStream) -> String {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        stream.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+        if head.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    String::from_utf8(head).unwrap()
+}
+
+fn ws_handshake(stream: &mut TcpStream) -> String {
+    let request = read_http_upgrade(stream);
+    assert!(request.starts_with("GET /mqtt HTTP/1.1"), "{request}");
+    assert!(
+        request
+            .to_ascii_lowercase()
+            .contains("sec-websocket-protocol: mqtt"),
+        "{request}"
+    );
+    let key = request
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("sec-websocket-key") {
+                Some(value.trim().to_string())
+            } else {
+                None
+            }
+        })
+        .expect("missing Sec-WebSocket-Key");
+    let accept = apilogue_websocket::accept_key(&key);
+    let response = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: mqtt\r\n\r\n"
+    );
+    stream.write_all(response.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    request
+}
+
+fn read_ws_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+    let mut h = [0u8; 2];
+    stream.read_exact(&mut h).unwrap();
+    let opcode = h[0] & 0x0f;
+    let masked = h[1] & 0x80 != 0;
+    let mut len = (h[1] & 0x7f) as usize;
+    if len == 126 {
+        let mut b = [0u8; 2];
+        stream.read_exact(&mut b).unwrap();
+        len = u16::from_be_bytes(b) as usize;
+    } else if len == 127 {
+        let mut b = [0u8; 8];
+        stream.read_exact(&mut b).unwrap();
+        len = u64::from_be_bytes(b) as usize;
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        stream.read_exact(&mut mask).unwrap();
+    }
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).unwrap();
+    if masked {
+        for (idx, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[idx % 4];
+        }
+    }
+    (opcode, payload)
+}
+
+fn write_ws_binary(stream: &mut TcpStream, payload: &[u8]) {
+    let mut frame = vec![0x82u8];
+    if payload.len() <= 125 {
+        frame.push(payload.len() as u8);
+    } else if payload.len() <= u16::MAX as usize {
+        frame.push(126);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        frame.push(127);
+        frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(payload);
+    stream.write_all(&frame).unwrap();
+    stream.flush().unwrap();
+}
+
+fn parse_mqtt_packet(bytes: &[u8]) -> (u8, Vec<u8>) {
+    let header = bytes[0];
+    let mut idx = 1usize;
+    let mut multiplier = 1usize;
+    let mut value = 0usize;
+    loop {
+        let byte = bytes[idx];
+        idx += 1;
+        value += ((byte & 0x7f) as usize) * multiplier;
+        if byte & 0x80 == 0 {
+            break;
+        }
+        multiplier *= 128;
+    }
+    (header, bytes[idx..idx + value].to_vec())
+}
+
+fn mqtt_packet_bytes(header: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![header];
+    encode_remaining_length(body.len(), &mut out);
+    out.extend_from_slice(body);
+    out
+}
+
+#[test]
+fn mqtt_over_websocket_connects_subscribes_publishes_and_receives() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let broker = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        ws_handshake(&mut stream);
+
+        let (opcode, payload) = read_ws_frame(&mut stream);
+        assert_eq!(opcode, 0x2);
+        let (header, body) = parse_mqtt_packet(&payload);
+        assert_eq!(header, 0x10);
+        let mut pos = 0usize;
+        assert_eq!(read_string(&body, &mut pos), "MQTT");
+        assert_eq!(body[pos], 4);
+        pos += 1;
+        let flags = body[pos];
+        pos += 1;
+        assert_eq!(flags & 0x02, 0x02);
+        pos += 2; // keep alive
+        assert_eq!(read_string(&body, &mut pos), "ws-client");
+        write_ws_binary(&mut stream, &mqtt_packet_bytes(0x20, &[0x00, 0x00]));
+
+        let (opcode, payload) = read_ws_frame(&mut stream);
+        assert_eq!(opcode, 0x2);
+        let (header, body) = parse_mqtt_packet(&payload);
+        assert_eq!(header, 0x82);
+        let packet_id = u16::from_be_bytes([body[0], body[1]]);
+        let mut pos = 2usize;
+        assert_eq!(read_string(&body, &mut pos), "demo/topic");
+        assert_eq!(body[pos], 1);
+        write_ws_binary(
+            &mut stream,
+            &mqtt_packet_bytes(0x90, &[0x00, packet_id as u8, 0x01]),
+        );
+
+        let mut publish = Vec::new();
+        encode_string("demo/topic", &mut publish);
+        publish.extend_from_slice(&[0x00, 0x07]);
+        publish.extend_from_slice(br#"{"ok":true}"#);
+        write_ws_binary(&mut stream, &mqtt_packet_bytes(0x32, &publish));
+
+        let (opcode, payload) = read_ws_frame(&mut stream);
+        assert_eq!(opcode, 0x2);
+        let (header, body) = parse_mqtt_packet(&payload);
+        assert_eq!(header, 0x40);
+        assert_eq!(body, vec![0x00, 0x07]);
+
+        let (opcode, payload) = read_ws_frame(&mut stream);
+        assert_eq!(opcode, 0x2);
+        let (header, body) = parse_mqtt_packet(&payload);
+        assert_eq!(header & 0xf0, 0x30);
+        assert_eq!((header >> 1) & 0x03, 1);
+        let mut pos = 0usize;
+        assert_eq!(read_string(&body, &mut pos), "out/topic");
+        let publish_id = u16::from_be_bytes([body[pos], body[pos + 1]]);
+        pos += 2;
+        assert_eq!(&body[pos..], b"hi");
+        write_ws_binary(
+            &mut stream,
+            &mqtt_packet_bytes(0x40, &[(publish_id >> 8) as u8, publish_id as u8]),
+        );
+
+        let (opcode, payload) = read_ws_frame(&mut stream);
+        assert_eq!(opcode, 0x2);
+        let (header, _) = parse_mqtt_packet(&payload);
+        assert_eq!(header, 0xE0, "DISCONNECT");
+    });
+
+    let mut client = MqttClient::connect(&MqttConnectOptions {
+        url: format!("ws://{addr}/mqtt"),
+        client_id: "ws-client".into(),
+        keep_alive_secs: 30,
+        read_timeout_ms: 100,
+        ..Default::default()
+    })
+    .unwrap();
+    let sub_id = client
+        .subscribe(&[("demo/topic".to_string(), 1)])
+        .unwrap();
+    assert_eq!(sub_id, 1);
+    match poll_until(&mut client, |e| matches!(e, MqttEvent::SubAck { .. })) {
+        MqttEvent::SubAck {
+            packet_id,
+            granted,
+        } => {
+            assert_eq!(packet_id, 1);
+            assert_eq!(granted, vec![1]);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    match poll_until(&mut client, |e| matches!(e, MqttEvent::Message(_))) {
+        MqttEvent::Message(msg) => {
+            assert_eq!(msg.topic, "demo/topic");
+            assert_eq!(msg.payload, br#"{"ok":true}"#);
+            assert_eq!(msg.qos, 1);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    let pub_id = client
+        .publish("out/topic", b"hi", 1, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pub_id, 2);
+    match poll_until(&mut client, |e| matches!(e, MqttEvent::PubAck { .. })) {
+        MqttEvent::PubAck { packet_id } => assert_eq!(packet_id, 2),
+        other => panic!("unexpected event: {other:?}"),
+    }
+    client.disconnect().unwrap();
+    broker.join().unwrap();
+}

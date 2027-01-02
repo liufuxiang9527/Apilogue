@@ -6247,7 +6247,7 @@ impl ApilogueApp {
         let mqtt_url_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(saved_messaging.mqtt.url.clone())
-                .placeholder("mqtt://127.0.0.1:1883 或 mqtts://broker.example.com:8883")
+                .placeholder("mqtt://127.0.0.1:1883 · mqtts://broker.example.com:8883 · ws://127.0.0.1:8083/mqtt")
         });
         let mqtt_client_id_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -31147,7 +31147,7 @@ impl ApilogueApp {
         let resolve = |raw: &str| apilogue_core::resolve_template(raw, &vars).text;
         let url = resolve(&self.mqtt_url_input.read(cx).value()).trim().to_string();
         if url.is_empty() {
-            let message = "请先填写 MQTT 地址（例如 mqtt://127.0.0.1:1883）".to_string();
+            let message = "请先填写 MQTT 地址（例如 mqtt://127.0.0.1:1883 或 ws://127.0.0.1:8083/mqtt）".to_string();
             self.mqtt_feedback = Some((false, message.clone()));
             self.mqtt_append_log(MessagingLogDirection::System, "ERROR", message, 0);
             cx.notify();
