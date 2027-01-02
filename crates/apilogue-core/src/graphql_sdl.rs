@@ -679,6 +679,15 @@ impl Parser {
         while self.consume_punct('|') {
             locations.push(self.expect_name()?);
         }
+        let mut seen_locations: Vec<&str> = Vec::new();
+        for location in &locations {
+            if seen_locations.contains(&location.as_str()) {
+                return Err(self.error(format!(
+                    "指令 `@{name}` 重复声明位置 `{location}`"
+                )));
+            }
+            seen_locations.push(location.as_str());
+        }
         self.directive_defs.push(DirectiveDef {
             name,
             args,
@@ -1451,6 +1460,17 @@ impl Parser {
             if !extend {
                 return Err(self.error(format!("重复定义类型 `{}`", ty.name)));
             }
+            if existing.kind != ty.kind {
+                let (line, col) = self.current_definition_pos;
+                return Err(self.error_at(
+                    line,
+                    col,
+                    format!(
+                        "类型 `{}` 已定义为 {}，不能扩展为 {}",
+                        ty.name, existing.kind, ty.kind
+                    ),
+                ));
+            }
             existing.fields.append(&mut ty.fields);
             for interface in ty.interfaces {
                 if !existing.interfaces.contains(&interface) {
@@ -1509,9 +1529,24 @@ impl Parser {
                         self.expect_punct(':')?;
                         let type_name = self.expect_name()?;
                         match op.as_str() {
-                            "query" => explicit_query = Some(type_name),
-                            "mutation" => explicit_mutation = Some(type_name),
-                            "subscription" => explicit_subscription = Some(type_name),
+                            "query" => {
+                                if explicit_query.is_some() {
+                                    return Err(self.error("schema 重复声明 query 根类型"));
+                                }
+                                explicit_query = Some(type_name);
+                            }
+                            "mutation" => {
+                                if explicit_mutation.is_some() {
+                                    return Err(self.error("schema 重复声明 mutation 根类型"));
+                                }
+                                explicit_mutation = Some(type_name);
+                            }
+                            "subscription" => {
+                                if explicit_subscription.is_some() {
+                                    return Err(self.error("schema 重复声明 subscription 根类型"));
+                                }
+                                explicit_subscription = Some(type_name);
+                            }
                             other => {
                                 return Err(self.error(format!(
                                     "未知的 schema 根操作 `{other}`"
@@ -2003,6 +2038,26 @@ type RootMutation {
                 "interface extending interface missing field",
                 "interface Node { id: ID! }\ninterface Named implements Node { name: String! }\ntype Query { ok: Boolean }",
                 "类型 `Named` 实现接口 `Node` 缺少字段 `id`",
+            ),
+            (
+                "extend type kind mismatch",
+                "type Foo { id: ID }\nextend input Foo { name: String }",
+                "类型 `Foo` 已定义为 OBJECT，不能扩展为 INPUT_OBJECT",
+            ),
+            (
+                "extend enum as object kind mismatch",
+                "enum E { A }\nextend type E { id: ID }",
+                "类型 `E` 已定义为 ENUM，不能扩展为 OBJECT",
+            ),
+            (
+                "duplicate schema root operation",
+                "type A { x: String }\ntype B { x: String }\nschema { query: A query: B }",
+                "schema 重复声明 query 根类型",
+            ),
+            (
+                "duplicate directive location",
+                "directive @tag on FIELD | FIELD\ntype Query { ok: Boolean }",
+                "指令 `@tag` 重复声明位置 `FIELD`",
             ),
         ];
         for (label, sdl, expected) in cases {
