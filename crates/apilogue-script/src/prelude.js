@@ -6004,30 +6004,360 @@ const __apilogue = (() => {
         '\n-----END ' + label + '-----\n'
       );
     };
-    const makeX509PublicKey = (hex, type, namedCurve) => {
-      const der = globalThis.Buffer.from(hex || '', 'hex');
-      const pem = x509PemEncode('PUBLIC KEY', der);
-      const details = {};
-      if (namedCurve) details.namedCurve = namedCurve;
+    const asymNative = (payload) => {
+      if (typeof __apilogueAsym !== 'function') {
+        throw new Error('非对称密钥操作不可用：缺少原生支持');
+      }
+      const response = JSON.parse(__apilogueAsym(JSON.stringify(payload)));
+      if (!response || !response.ok) {
+        throw new Error((response && response.error) || '非对称密钥操作失败');
+      }
+      return response;
+    };
+    const asymInfoFromResponse = (response) => ({
+      key_type: response.key_type || 'unknown',
+      named_curve: response.named_curve || undefined,
+    });
+    function KeyObject(type, der, info) {
+      if (!(this instanceof KeyObject)) throw new TypeError('KeyObject 需要使用 new 构造');
+      const bytes = globalThis.Buffer.from(der);
+      const meta = info || {};
+      Object.defineProperty(this, '_der', { value: bytes, enumerable: false });
+      Object.defineProperty(this, '_info', { value: meta, enumerable: false });
+      this.type = type;
+      this.extractable = true;
+      this.asymmetricKeyType = meta.key_type || 'unknown';
+      this.asymmetricKeyDetails = meta.named_curve
+        ? { namedCurve: meta.named_curve }
+        : {};
+    }
+    KeyObject.prototype.export = function (options) {
+      const opts =
+        typeof options === 'string' ? { type: options } : options || {};
+      if (opts.cipher || opts.passphrase) {
+        throw new Error('KeyObject 加密导出暂不支持');
+      }
+      const format = String(opts.format || 'pem').toLowerCase();
+      const expected = this.type === 'private' ? 'pkcs8' : 'spki';
+      const type = String(opts.type || expected).toLowerCase();
+      if (type !== expected) {
+        throw new Error(
+          (this.type === 'private' ? '私钥' : '公钥') + '仅支持导出 ' + expected + ' 格式'
+        );
+      }
+      if (format === 'der') return globalThis.Buffer.from(this._der);
+      if (format === 'pem') {
+        return x509PemEncode(
+          this.type === 'private' ? 'PRIVATE KEY' : 'PUBLIC KEY',
+          this._der
+        );
+      }
+      if (format === 'jwk') throw new Error('KeyObject JWK 导出暂不支持');
+      throw new Error('KeyObject 不支持的导出格式：' + format);
+    };
+    KeyObject.prototype.equals = function (other) {
+      return (
+        other instanceof KeyObject &&
+        this.type === other.type &&
+        this._der.equals(other._der)
+      );
+    };
+    const keyPemDecode = (text) => {
+      const match = /-----BEGIN ([A-Z0-9 ]+)-----([\s\S]*?)-----END \1-----/.exec(text);
+      if (!match) throw new Error('密钥 PEM 格式无效：缺少 BEGIN / END 标记');
+      const label = match[1];
+      if (label.indexOf('ENCRYPTED') >= 0) {
+        throw new Error('暂不支持加密的 PEM 私钥');
+      }
+      const isPrivate = /PRIVATE KEY/.test(label);
+      const der = globalThis.Buffer.from(
+        match[2].replace(/\s+/g, ''),
+        'base64'
+      );
+      return { kind: isPrivate ? 'private' : 'public', der };
+    };
+    const normalizeKeyInput = (input, defaultKind) => {
+      if (input instanceof KeyObject) return { object: input };
+      if (
+        input &&
+        typeof input === 'object' &&
+        input.key !== undefined &&
+        !globalThis.Buffer.isBuffer(input) &&
+        !(input instanceof ArrayBuffer) &&
+        !(typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(input))
+      ) {
+        if (input.passphrase || input.cipher) {
+          throw new Error('暂不支持加密私钥');
+        }
+        const type = input.type ? String(input.type).toLowerCase() : undefined;
+        const format = input.format ? String(input.format).toLowerCase() : undefined;
+        if (format === 'der' || (typeof input.key !== 'string' && type === 'pkcs8') || type === 'spki') {
+          const der = globalThis.Buffer.from(input.key);
+          return {
+            kind:
+              type === 'spki' ? 'public' : type === 'pkcs8' ? 'private' : defaultKind,
+            der,
+          };
+        }
+        input = input.key;
+      }
+      if (typeof input === 'string') {
+        const decoded = keyPemDecode(input);
+        return decoded;
+      }
+      return { kind: defaultKind, der: globalThis.Buffer.from(input) };
+    };
+    const parsePrivateDer = (der) => {
+      const response = asymNative({
+        op: 'describe_private',
+        key_hex: der.toString('hex'),
+      });
       return {
-        type: 'public',
-        extractable: true,
-        asymmetricKeyType: type || 'unknown',
-        asymmetricKeyDetails: details,
-        export: (options) => {
-          const opts =
-            typeof options === 'string'
-              ? { type: options, format: 'pem' }
-              : options || {};
-          const format = String(opts.format || 'pem').toLowerCase();
-          if (opts.type !== undefined && String(opts.type).toLowerCase() !== 'spki') {
-            throw new Error('X509Certificate.publicKey 仅支持导出 spki 格式');
+        info: asymInfoFromResponse(response),
+        publicSpki: globalThis.Buffer.from(response.public_spki_hex, 'hex'),
+      };
+    };
+    const createPrivateKey = (input) => {
+      const normalized = normalizeKeyInput(input, 'private');
+      if (normalized.object) {
+        if (normalized.object.type !== 'private') {
+          throw new Error('createPrivateKey 需要私钥，传入的是公钥');
+        }
+        return normalized.object;
+      }
+      if (normalized.kind !== 'private') {
+        throw new Error('createPrivateKey 需要私钥（PKCS#8 PEM / DER）');
+      }
+      const parsed = parsePrivateDer(normalized.der);
+      return new KeyObject('private', normalized.der, parsed.info);
+    };
+    const createPublicKey = (input) => {
+      if (input instanceof KeyObject) {
+        if (input.type === 'public') return input;
+        const parsed = parsePrivateDer(input._der);
+        return new KeyObject('public', parsed.publicSpki, parsed.info);
+      }
+      if (input instanceof X509Certificate) return input.publicKey;
+      const normalized = normalizeKeyInput(input, 'public');
+      if (normalized.object) return createPublicKey(normalized.object);
+      if (normalized.kind === 'private') {
+        const parsed = parsePrivateDer(normalized.der);
+        return new KeyObject('public', parsed.publicSpki, parsed.info);
+      }
+      const response = asymNative({
+        op: 'describe_public',
+        key_hex: normalized.der.toString('hex'),
+      });
+      return new KeyObject(
+        'public',
+        normalized.der,
+        asymInfoFromResponse(response)
+      );
+    };
+    const keyExportEncoding = (key, encoding, label) => {
+      if (encoding === undefined || encoding === null) return key;
+      if (typeof encoding !== 'object') {
+        throw new TypeError(label + ' 必须是编码选项对象');
+      }
+      if (encoding.cipher || encoding.passphrase) {
+        throw new Error('暂不支持加密导出密钥');
+      }
+      return key.export({
+        type:
+          encoding.type ||
+          (key.type === 'private' ? 'pkcs8' : 'spki'),
+        format: encoding.format || 'pem',
+      });
+    };
+    const generateKeyPairSync = (type, options) => {
+      const kind = String(type == null ? '' : type).trim().toLowerCase();
+      const opts = options || {};
+      if (kind !== 'ed25519' && kind !== 'ec') {
+        throw new Error('generateKeyPairSync 仅支持 ec 与 ed25519（暂不支持 RSA）');
+      }
+      let curve = '';
+      if (kind === 'ec') {
+        const rawCurve = String(
+          opts.namedCurve == null ? '' : opts.namedCurve
+        )
+          .trim()
+          .toLowerCase();
+        if (
+          ['prime256v1', 'secp256r1', 'p-256', 'p256'].indexOf(rawCurve) >= 0
+        ) {
+          curve = 'p256';
+        } else if (
+          ['secp384r1', 'p-384', 'p384'].indexOf(rawCurve) >= 0
+        ) {
+          curve = 'p384';
+        } else {
+          throw new Error(
+            'ec 仅支持 namedCurve prime256v1 / secp384r1（实际 ' + rawCurve + '）'
+          );
+        }
+      }
+      const response = asymNative({ op: 'generate', kind, curve });
+      const info = asymInfoFromResponse(response);
+      const publicKey = new KeyObject(
+        'public',
+        globalThis.Buffer.from(response.public_spki_hex, 'hex'),
+        info
+      );
+      const privateKey = new KeyObject(
+        'private',
+        globalThis.Buffer.from(response.private_pkcs8_hex, 'hex'),
+        info
+      );
+      return {
+        publicKey: keyExportEncoding(
+          publicKey,
+          opts.publicKeyEncoding,
+          'publicKeyEncoding'
+        ),
+        privateKey: keyExportEncoding(
+          privateKey,
+          opts.privateKeyEncoding,
+          'privateKeyEncoding'
+        ),
+      };
+    };
+    const generateKeyPair = (type, options, callback) => {
+      let opts = options;
+      let cb = callback;
+      if (typeof opts === 'function') {
+        cb = opts;
+        opts = undefined;
+      }
+      if (typeof cb !== 'function') {
+        throw new TypeError('generateKeyPair 需要回调函数');
+      }
+      globalThis.setTimeout(() => {
+        try {
+          const result = generateKeyPairSync(type, opts);
+          cb(null, result.publicKey, result.privateKey);
+        } catch (error) {
+          cb(error);
+        }
+      }, 0);
+    };
+    const keySignAlgorithm = (algorithm, key) => {
+      const raw =
+        typeof algorithm === 'string'
+          ? algorithm
+          : algorithm && typeof algorithm === 'object' && algorithm.name !== undefined
+            ? String(algorithm.name)
+            : algorithm;
+      if (key.asymmetricKeyType === 'ed25519') {
+        if (
+          raw === null ||
+          raw === undefined ||
+          String(raw).toLowerCase() === 'ed25519'
+        ) {
+          return null;
+        }
+        throw new Error('Ed25519 签名 / 验签的 algorithm 必须为 null');
+      }
+      if (key.asymmetricKeyType === 'ec') {
+        const curve =
+          key.asymmetricKeyDetails && key.asymmetricKeyDetails.namedCurve;
+        const expected = curve === 'secp384r1' ? 'sha384' : 'sha256';
+        const normalized = String(raw == null ? '' : raw)
+          .trim()
+          .toLowerCase()
+          .replace(/[-_]/g, '')
+          .replace(/^(rsa|ecdsa)/, '');
+        if (normalized === expected) return expected;
+        throw new Error(
+          'ECDSA 签名 / 验签仅支持与该曲线匹配的 ' +
+            expected +
+            '（当前 ' +
+            (curve || 'prime256v1') +
+            '）'
+        );
+      }
+      throw new Error('签名 / 验签仅支持 Ed25519 与 EC P-256 / P-384 密钥');
+    };
+    const signSync = (algorithm, data, key) => {
+      const privateKey = createPrivateKey(key);
+      keySignAlgorithm(algorithm, privateKey);
+      const bytes = globalThis.Buffer.from(toBytes(data, 'utf8'));
+      const response = asymNative({
+        op: 'sign',
+        key_hex: privateKey._der.toString('hex'),
+        data_hex: bytes.toString('hex'),
+      });
+      return globalThis.Buffer.from(response.signature_hex, 'hex');
+    };
+    const verifySync = (algorithm, data, key, signature) => {
+      const publicKey = createPublicKey(key);
+      keySignAlgorithm(algorithm, publicKey);
+      const bytes = globalThis.Buffer.from(toBytes(data, 'utf8'));
+      const signatureBytes =
+        typeof signature === 'string'
+          ? globalThis.Buffer.from(signature, 'utf8')
+          : globalThis.Buffer.from(toBytes(signature));
+      const response = asymNative({
+        op: 'verify',
+        key_hex: publicKey._der.toString('hex'),
+        data_hex: bytes.toString('hex'),
+        signature_hex: signatureBytes.toString('hex'),
+      });
+      return response.valid === true;
+    };
+    const sign = (algorithm, data, key, callback) => {
+      if (typeof callback === 'function') {
+        globalThis.setTimeout(() => {
+          try {
+            callback(null, signSync(algorithm, data, key));
+          } catch (error) {
+            callback(error);
           }
-          if (format === 'der') return globalThis.Buffer.from(der);
-          if (format === 'pem') return pem;
-          throw new Error('X509Certificate.publicKey 不支持的导出格式：' + format);
+        }, 0);
+        return undefined;
+      }
+      return signSync(algorithm, data, key);
+    };
+    const verify = (algorithm, data, key, signature) =>
+      verifySync(algorithm, data, key, signature);
+    const createSign = (algorithm) => {
+      const parts = [];
+      const api = {
+        update(data, inputEncoding) {
+          parts.push(
+            globalThis.Buffer.from(toBytes(data, inputEncoding || 'utf8'))
+          );
+          return api;
+        },
+        sign(key, outputEncoding) {
+          const combined = globalThis.Buffer.concat(parts);
+          const signature = signSync(algorithm, combined, key);
+          if (outputEncoding === undefined || outputEncoding === null) {
+            return signature;
+          }
+          return signature.toString(outputEncoding);
         },
       };
+      return api;
+    };
+    const createVerify = (algorithm) => {
+      const parts = [];
+      const api = {
+        update(data, inputEncoding) {
+          parts.push(
+            globalThis.Buffer.from(toBytes(data, inputEncoding || 'utf8'))
+          );
+          return api;
+        },
+        verify(key, signature, signatureEncoding) {
+          const combined = globalThis.Buffer.concat(parts);
+          const signatureBytes =
+            typeof signature === 'string'
+              ? globalThis.Buffer.from(signature, signatureEncoding || 'utf8')
+              : globalThis.Buffer.from(toBytes(signature));
+          return verifySync(algorithm, combined, key, signatureBytes);
+        },
+      };
+      return api;
     };
     const x509NormalizeHost = (value) =>
       String(value == null ? '' : value).trim().toLowerCase().replace(/\.$/, '');
@@ -6085,10 +6415,13 @@ const __apilogue = (() => {
       this.ca = !!response.ca;
       this.infoAccess = response.info_access || '';
       this.issuerCertificate = undefined;
-      this.publicKey = makeX509PublicKey(
-        response.public_key_hex,
-        response.public_key_type,
-        response.named_curve
+      this.publicKey = new KeyObject(
+        'public',
+        globalThis.Buffer.from(response.public_key_hex || '', 'hex'),
+        {
+          key_type: response.public_key_type,
+          named_curve: response.named_curve || undefined,
+        }
       );
     }
     X509Certificate.prototype.checkHost = function (name, options) {
@@ -6167,11 +6500,22 @@ const __apilogue = (() => {
         raw: this.raw,
       };
     };
-    X509Certificate.prototype.verify = function () {
-      throw new Error('X509Certificate.verify 暂不支持（未实现公钥签名校验）');
+    X509Certificate.prototype.verify = function (publicKey) {
+      const key =
+        publicKey === undefined || publicKey === null
+          ? this.publicKey
+          : createPublicKey(publicKey);
+      const response = asymNative({
+        op: 'verify_cert',
+        cert_hex: this.raw.toString('hex'),
+        public_hex: key && key._der ? key._der.toString('hex') : '',
+      });
+      return response.valid === true;
     };
-    X509Certificate.prototype.checkPrivateKey = function () {
-      throw new Error('X509Certificate.checkPrivateKey 暂不支持');
+    X509Certificate.prototype.checkPrivateKey = function (privateKey) {
+      const privateObject = createPrivateKey(privateKey);
+      const derived = createPublicKey(privateObject);
+      return derived._der.equals(this.publicKey._der);
     };
     return {
       createHash,
@@ -6187,6 +6531,15 @@ const __apilogue = (() => {
       webcrypto,
       randomUUID,
       timingSafeEqual,
+      KeyObject,
+      createPrivateKey,
+      createPublicKey,
+      generateKeyPairSync,
+      generateKeyPair,
+      sign,
+      verify,
+      createSign,
+      createVerify,
       X509Certificate,
       getHashes: () => SUPPORTED_HASHES.slice(),
       getCiphers: () => SUPPORTED_CIPHERS.slice(),

@@ -626,6 +626,11 @@ fn run_script_internal(
             let _ = ctx.globals().set("__apilogueX509", func);
         }
         if let Ok(func) = Function::new(ctx.clone(), |request: String| -> String {
+            native_asym(&request)
+        }) {
+            let _ = ctx.globals().set("__apilogueAsym", func);
+        }
+        if let Ok(func) = Function::new(ctx.clone(), |request: String| -> String {
             native_aes_gcm(&request)
         }) {
             let _ = ctx.globals().set("__apilogueAesGcm", func);
@@ -1268,6 +1273,320 @@ fn native_x509(request_json: &str) -> String {
             "named_curve": named_curve,
             "public_key_hex": zlib_bytes_to_hex(cert.public_key().raw),
         }))
+    })();
+    match result {
+        Ok(value) => value.to_string(),
+        Err(error) => serde_json::json!({ "ok": false, "error": error }).to_string(),
+    }
+}
+
+const ED25519_SPKI_PREFIX: &[u8] = &[
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+const EC_P256_SPKI_PREFIX: &[u8] = &[
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
+    0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+];
+const EC_P384_SPKI_PREFIX: &[u8] = &[
+    0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05,
+    0x2b, 0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00,
+];
+
+struct AsymPrivateInfo {
+    key_type: &'static str,
+    named_curve: Option<&'static str>,
+    public_spki: Vec<u8>,
+}
+
+struct AsymPublicInfo {
+    key_type: &'static str,
+    named_curve: Option<&'static str>,
+    raw: Vec<u8>,
+}
+
+fn asym_parse_private(der: &[u8]) -> Result<AsymPrivateInfo, String> {
+    use ring::rand::SystemRandom;
+    use ring::signature;
+    if let Ok(key_pair) = signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(der) {
+        let mut spki = ED25519_SPKI_PREFIX.to_vec();
+        spki.extend_from_slice(key_pair.public_key().as_ref());
+        return Ok(AsymPrivateInfo {
+            key_type: "ed25519",
+            named_curve: None,
+            public_spki: spki,
+        });
+    }
+    let rng = SystemRandom::new();
+    use ring::signature::KeyPair as _;
+    if let Ok(key_pair) =
+        signature::EcdsaKeyPair::from_pkcs8(&signature::ECDSA_P256_SHA256_ASN1_SIGNING, der, &rng)
+    {
+        let mut spki = EC_P256_SPKI_PREFIX.to_vec();
+        spki.extend_from_slice(key_pair.public_key().as_ref());
+        return Ok(AsymPrivateInfo {
+            key_type: "ec",
+            named_curve: Some("prime256v1"),
+            public_spki: spki,
+        });
+    }
+    if let Ok(key_pair) =
+        signature::EcdsaKeyPair::from_pkcs8(&signature::ECDSA_P384_SHA384_ASN1_SIGNING, der, &rng)
+    {
+        let mut spki = EC_P384_SPKI_PREFIX.to_vec();
+        spki.extend_from_slice(key_pair.public_key().as_ref());
+        return Ok(AsymPrivateInfo {
+            key_type: "ec",
+            named_curve: Some("secp384r1"),
+            public_spki: spki,
+        });
+    }
+    Err("不支持的私钥格式（仅支持 Ed25519 / EC P-256 / P-384 的 PKCS#8）".into())
+}
+
+fn asym_parse_public(der: &[u8]) -> Result<AsymPublicInfo, String> {
+    use x509_parser::prelude::{FromDer, SubjectPublicKeyInfo};
+    let (_, spki) = <SubjectPublicKeyInfo as FromDer<'_, x509_parser::error::X509Error>>::from_der(
+        der,
+    )
+    .map_err(|err| format!("公钥 SPKI 解析失败：{err:?}"))?;
+    let algorithm = spki.algorithm.algorithm.to_id_string();
+    let raw = spki.subject_public_key.data.as_ref().to_vec();
+    match algorithm.as_str() {
+        "1.3.101.112" => {
+            if raw.len() != 32 {
+                return Err("Ed25519 公钥长度无效".into());
+            }
+            Ok(AsymPublicInfo {
+                key_type: "ed25519",
+                named_curve: None,
+                raw,
+            })
+        }
+        "1.2.840.10045.2.1" => {
+            let curve = spki
+                .algorithm
+                .parameters
+                .as_ref()
+                .and_then(|params| params.as_oid().ok())
+                .map(|oid| oid.to_id_string())
+                .unwrap_or_default();
+            let (named_curve, expected_len) = match curve.as_str() {
+                "1.2.840.10045.3.1.7" => ("prime256v1", 65usize),
+                "1.3.132.0.34" => ("secp384r1", 97usize),
+                other => {
+                    return Err(format!(
+                        "不支持的 EC 曲线 OID：{other:?}（仅支持 P-256 / P-384）"
+                    ))
+                }
+            };
+            if raw.len() != expected_len {
+                return Err(format!(
+                    "EC 公钥长度无效（{named_curve} 期望 {expected_len} 字节）"
+                ));
+            }
+            Ok(AsymPublicInfo {
+                key_type: "ec",
+                named_curve: Some(named_curve),
+                raw,
+            })
+        }
+        other => Err(format!(
+            "不支持的密钥算法 OID：{other}（仅支持 Ed25519 / EC P-256 / P-384）"
+        )),
+    }
+}
+
+fn native_asym(request_json: &str) -> String {
+    #[derive(Deserialize)]
+    struct AsymRequest {
+        op: String,
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        curve: String,
+        #[serde(default)]
+        key_hex: String,
+        #[serde(default)]
+        data_hex: String,
+        #[serde(default)]
+        signature_hex: String,
+        #[serde(default)]
+        public_hex: String,
+        #[serde(default)]
+        cert_hex: String,
+    }
+    let result = (|| -> Result<serde_json::Value, String> {
+        use ring::rand::SystemRandom;
+        use ring::signature;
+        use ring::signature::KeyPair as _;
+        let request: AsymRequest = serde_json::from_str(request_json)
+            .map_err(|err| format!("非对称密钥参数无效：{err}"))?;
+        match request.op.as_str() {
+            "generate" => {
+                let rng = SystemRandom::new();
+                match request.kind.as_str() {
+                    "ed25519" => {
+                        let document = signature::Ed25519KeyPair::generate_pkcs8(&rng)
+                            .map_err(|_| "Ed25519 密钥生成失败".to_string())?;
+                        let key_pair = signature::Ed25519KeyPair::from_pkcs8(document.as_ref())
+                            .map_err(|_| "Ed25519 密钥解析失败".to_string())?;
+                        let mut spki = ED25519_SPKI_PREFIX.to_vec();
+                        spki.extend_from_slice(key_pair.public_key().as_ref());
+                        Ok(serde_json::json!({
+                            "ok": true,
+                            "private_pkcs8_hex": zlib_bytes_to_hex(document.as_ref()),
+                            "public_spki_hex": zlib_bytes_to_hex(&spki),
+                            "key_type": "ed25519",
+                            "named_curve": null,
+                        }))
+                    }
+                    "ec" => {
+                        let (algorithm, prefix, named_curve) = match request.curve.as_str() {
+                            "p256" => (
+                                &signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+                                EC_P256_SPKI_PREFIX,
+                                "prime256v1",
+                            ),
+                            "p384" => (
+                                &signature::ECDSA_P384_SHA384_ASN1_SIGNING,
+                                EC_P384_SPKI_PREFIX,
+                                "secp384r1",
+                            ),
+                            other => {
+                                return Err(format!(
+                                    "不支持的 EC 曲线：{other}（仅支持 prime256v1 / secp384r1）"
+                                ))
+                            }
+                        };
+                        let document = signature::EcdsaKeyPair::generate_pkcs8(algorithm, &rng)
+                            .map_err(|_| "EC 密钥生成失败".to_string())?;
+                        let key_pair =
+                            signature::EcdsaKeyPair::from_pkcs8(algorithm, document.as_ref(), &rng)
+                                .map_err(|_| "EC 密钥解析失败".to_string())?;
+                        let mut spki = prefix.to_vec();
+                        spki.extend_from_slice(key_pair.public_key().as_ref());
+                        Ok(serde_json::json!({
+                            "ok": true,
+                            "private_pkcs8_hex": zlib_bytes_to_hex(document.as_ref()),
+                            "public_spki_hex": zlib_bytes_to_hex(&spki),
+                            "key_type": "ec",
+                            "named_curve": named_curve,
+                        }))
+                    }
+                    other => Err(format!("不支持的密钥类型：{other}（仅支持 ec / ed25519）")),
+                }
+            }
+            "describe_private" => {
+                let der = zlib_hex_to_bytes(&request.key_hex)
+                    .map_err(|err| err.replace("zlib", "密钥"))?;
+                let info = asym_parse_private(&der)?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "key_type": info.key_type,
+                    "named_curve": info.named_curve,
+                    "public_spki_hex": zlib_bytes_to_hex(&info.public_spki),
+                }))
+            }
+            "describe_public" => {
+                let der = zlib_hex_to_bytes(&request.key_hex)
+                    .map_err(|err| err.replace("zlib", "密钥"))?;
+                let info = asym_parse_public(&der)?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "key_type": info.key_type,
+                    "named_curve": info.named_curve,
+                    "public_spki_hex": zlib_bytes_to_hex(&der),
+                }))
+            }
+            "sign" => {
+                let der = zlib_hex_to_bytes(&request.key_hex)
+                    .map_err(|err| err.replace("zlib", "私钥"))?;
+                let data = zlib_hex_to_bytes(&request.data_hex)
+                    .map_err(|err| err.replace("zlib", "签名数据"))?;
+                let info = asym_parse_private(&der)?;
+                let signature = if info.key_type == "ed25519" {
+                    let key_pair = signature::Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der)
+                        .map_err(|_| "Ed25519 私钥解析失败".to_string())?;
+                    key_pair.sign(&data).as_ref().to_vec()
+                } else {
+                    let rng = SystemRandom::new();
+                    let algorithm = match info.named_curve {
+                        Some("prime256v1") => &signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+                        Some("secp384r1") => &signature::ECDSA_P384_SHA384_ASN1_SIGNING,
+                        _ => return Err("不支持的 EC 私钥曲线".into()),
+                    };
+                    let key_pair = signature::EcdsaKeyPair::from_pkcs8(algorithm, &der, &rng)
+                        .map_err(|_| "EC 私钥解析失败".to_string())?;
+                    key_pair
+                        .sign(&rng, &data)
+                        .map_err(|_| "ECDSA 签名失败".to_string())?
+                        .as_ref()
+                        .to_vec()
+                };
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "signature_hex": zlib_bytes_to_hex(&signature),
+                    "key_type": info.key_type,
+                    "named_curve": info.named_curve,
+                }))
+            }
+            "verify" => {
+                let der = zlib_hex_to_bytes(&request.key_hex)
+                    .map_err(|err| err.replace("zlib", "公钥"))?;
+                let data = zlib_hex_to_bytes(&request.data_hex)
+                    .map_err(|err| err.replace("zlib", "验签数据"))?;
+                let signature = zlib_hex_to_bytes(&request.signature_hex)
+                    .map_err(|err| err.replace("zlib", "签名"))?;
+                let info = asym_parse_public(&der)?;
+                let valid = if info.key_type == "ed25519" {
+                    let public_key =
+                        signature::UnparsedPublicKey::new(&signature::ED25519, &info.raw);
+                    public_key.verify(&data, &signature).is_ok()
+                } else {
+                    let algorithm = match info.named_curve {
+                        Some("prime256v1") => &signature::ECDSA_P256_SHA256_ASN1,
+                        Some("secp384r1") => &signature::ECDSA_P384_SHA384_ASN1,
+                        _ => return Err("不支持的 EC 公钥曲线".into()),
+                    };
+                    let public_key = signature::UnparsedPublicKey::new(algorithm, &info.raw);
+                    public_key.verify(&data, &signature).is_ok()
+                };
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "valid": valid,
+                    "key_type": info.key_type,
+                    "named_curve": info.named_curve,
+                }))
+            }
+            "verify_cert" => {
+                use x509_parser::prelude::{
+                    FromDer, SubjectPublicKeyInfo, X509Error,
+                };
+                let der = zlib_hex_to_bytes(&request.cert_hex)
+                    .map_err(|err| err.replace("zlib", "证书"))?;
+                let (_, cert) = x509_parser::parse_x509_certificate(&der)
+                    .map_err(|err| format!("X509 证书解析失败：{err}"))?;
+                let public_der = if request.public_hex.trim().is_empty() {
+                    None
+                } else {
+                    Some(
+                        zlib_hex_to_bytes(&request.public_hex)
+                            .map_err(|err| err.replace("zlib", "公钥"))?,
+                    )
+                };
+                let valid = match public_der {
+                    Some(bytes) => {
+                        let (_, spki) =
+                            <SubjectPublicKeyInfo as FromDer<'_, X509Error>>::from_der(&bytes)
+                                .map_err(|err| format!("公钥 SPKI 解析失败：{err:?}"))?;
+                        cert.verify_signature(Some(&spki)).is_ok()
+                    }
+                    None => cert.verify_signature(None).is_ok(),
+                };
+                Ok(serde_json::json!({ "ok": true, "valid": valid }))
+            }
+            other => Err(format!("非对称密钥不支持的操作：{other}")),
+        }
     })();
     match result {
         Ok(value) => value.to_string(),
@@ -4010,7 +4329,7 @@ mod tests {
         }
     }
 
-    fn generate_x509_test_cert() -> String {
+    fn generate_x509_test_cert() -> (String, String) {
         let mut params = rcgen::CertificateParams::new(vec![
             "example.com".to_string(),
             "*.example.com".to_string(),
@@ -4040,12 +4359,12 @@ mod tests {
         ];
         let key = rcgen::KeyPair::generate().expect("key pair");
         let cert = params.self_signed(&key).expect("self signed cert");
-        cert.pem()
+        (cert.pem(), key.serialize_pem())
     }
 
     #[test]
     fn node_crypto_module_hashes_hmac_pbkdf2_and_random_work() {
-        let cert_pem = generate_x509_test_cert();
+        let (cert_pem, key_pem) = generate_x509_test_cert();
         let script = r#"
             const crypto = require("crypto");
             const nodeCrypto = require("node:crypto");
@@ -4507,18 +4826,149 @@ mod tests {
                     bad = String(e.message || e);
                 }
                 pm.expect(bad).to.include("X509");
-                let unsupported = "";
-                try {
-                    cert.verify();
-                } catch (e) {
-                    unsupported = String(e.message || e);
-                }
-                pm.expect(unsupported).to.include("暂不支持");
             });
-            "#.replace("__X509_CERT_PEM__", &serde_json::to_string(&cert_pem).unwrap());
+            pm.test("crypto asymmetric keys, sign/verify and X509 verify/checkPrivateKey", () => {
+                const keyPem = __X509_KEY_PEM__;
+                const cert = new crypto.X509Certificate(__X509_CERT_PEM__);
+                pm.expect(cert.verify()).to.be.true;
+                pm.expect(cert.verify(cert.publicKey)).to.be.true;
+                pm.expect(cert.checkPrivateKey(keyPem)).to.be.true;
+                const importedPrivate = crypto.createPrivateKey(keyPem);
+                pm.expect(importedPrivate.type).to.equal("private");
+                pm.expect(importedPrivate.asymmetricKeyType).to.equal("ec");
+                const derivedPublic = crypto.createPublicKey(importedPrivate);
+                pm.expect(derivedPublic.type).to.equal("public");
+                pm.expect(derivedPublic.export({ type: "spki", format: "pem" })).to.equal(
+                    cert.publicKey.export({ type: "spki", format: "pem" })
+                );
+                const ecGenerated = crypto.generateKeyPairSync("ec", {
+                    namedCurve: "prime256v1",
+                    publicKeyEncoding: { type: "spki", format: "pem" },
+                    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+                });
+                pm.expect(typeof ecGenerated.publicKey).to.equal("string");
+                pm.expect(ecGenerated.publicKey).to.include("BEGIN PUBLIC KEY");
+                pm.expect(ecGenerated.privateKey).to.include("BEGIN PRIVATE KEY");
+                const ecPub = crypto.createPublicKey(ecGenerated.publicKey);
+                const ecPriv = crypto.createPrivateKey(ecGenerated.privateKey);
+                pm.expect(ecPub.asymmetricKeyType).to.equal("ec");
+                pm.expect(ecPub.asymmetricKeyDetails.namedCurve).to.equal("prime256v1");
+                const data = "message to sign";
+                const sig = crypto.sign("sha256", data, ecPriv);
+                pm.expect(Buffer.isBuffer(sig)).to.be.true;
+                pm.expect(crypto.verify("sha256", data, ecPub, sig)).to.be.true;
+                pm.expect(crypto.verify("sha256", "tampered", ecPub, sig)).to.be.false;
+                pm.expect(cert.verify(ecPub)).to.be.false;
+                const signer = crypto.createSign("sha256");
+                signer.update("part1-");
+                signer.update("part2", "utf8");
+                const streamedSig = signer.sign(ecPriv, "base64");
+                pm.expect(typeof streamedSig).to.equal("string");
+                const verifier = crypto.createVerify("sha256");
+                verifier.update("part1-");
+                verifier.update("part2");
+                pm.expect(verifier.verify(ecPub, streamedSig, "base64")).to.be.true;
+                pm.expect(verifier.verify(ecPub, "AAAA")).to.be.false;
+                let ecAlgError = "";
+                try {
+                    crypto.sign("sha384", data, ecPriv);
+                } catch (e) {
+                    ecAlgError = String(e.message || e);
+                }
+                pm.expect(ecAlgError).to.include("sha256");
+                const p384 = crypto.generateKeyPairSync("ec", { namedCurve: "secp384r1" });
+                pm.expect(p384.publicKey instanceof crypto.KeyObject).to.be.true;
+                pm.expect(p384.privateKey.type).to.equal("private");
+                pm.expect(p384.publicKey.asymmetricKeyDetails.namedCurve).to.equal("secp384r1");
+                const p384Sig = crypto.sign("sha384", data, p384.privateKey);
+                pm.expect(crypto.verify("sha384", data, p384.publicKey, p384Sig)).to.be.true;
+                const ed = crypto.generateKeyPairSync("ed25519");
+                pm.expect(ed.publicKey.asymmetricKeyType).to.equal("ed25519");
+                const edSig = crypto.sign(null, Buffer.from("ed25519 data"), ed.privateKey);
+                pm.expect(edSig.length).to.equal(64);
+                pm.expect(crypto.verify(null, Buffer.from("ed25519 data"), ed.publicKey, edSig))
+                    .to.be.true;
+                pm.expect(crypto.verify(null, Buffer.from("other"), ed.publicKey, edSig)).to.be.false;
+                const edPrivatePem = ed.privateKey.export({ type: "pkcs8", format: "pem" });
+                const edPublicPem = ed.publicKey.export({ type: "spki", format: "pem" });
+                pm.expect(edPrivatePem).to.include("BEGIN PRIVATE KEY");
+                pm.expect(edPublicPem).to.include("BEGIN PUBLIC KEY");
+                const edPriv2 = crypto.createPrivateKey({ key: edPrivatePem, format: "pem" });
+                const edPub2 = crypto.createPublicKey(edPublicPem);
+                const edSig2 = crypto.sign(null, "again", edPriv2);
+                pm.expect(crypto.verify(null, "again", edPub2, edSig2)).to.be.true;
+                const edSigner = crypto.createSign("ed25519");
+                edSigner.update("ed25519 data");
+                const edSig3 = edSigner.sign(edPriv2);
+                pm.expect(edSig3.length).to.equal(64);
+                const edVerifier = crypto.createVerify("ed25519");
+                edVerifier.update("ed25519 data");
+                pm.expect(edVerifier.verify(edPub2, edSig3)).to.be.true;
+                let edAlgError = "";
+                try {
+                    crypto.sign("sha256", "x", edPriv2);
+                } catch (e) {
+                    edAlgError = String(e.message || e);
+                }
+                pm.expect(edAlgError).to.include("null");
+                let badType = "";
+                try {
+                    crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+                } catch (e) {
+                    badType = String(e.message || e);
+                }
+                pm.expect(badType).to.include("仅支持");
+                const pubDer = ecPub.export({ type: "spki", format: "der" });
+                pm.expect(Buffer.isBuffer(pubDer)).to.be.true;
+                const ecPubCopy = crypto.createPublicKey(pubDer);
+                pm.expect(ecPubCopy.equals(ecPub)).to.be.true;
+                const ecKeyPairObj = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+                let pubAsPrivate = "";
+                try {
+                    crypto.createPrivateKey(ecKeyPairObj.publicKey);
+                } catch (e) {
+                    pubAsPrivate = String(e.message || e);
+                }
+                pm.expect(pubAsPrivate).to.include("私钥");
+                let exportDenied = "";
+                try {
+                    ecKeyPairObj.privateKey.export({ type: "spki", format: "pem" });
+                } catch (e) {
+                    exportDenied = String(e.message || e);
+                }
+                pm.expect(exportDenied).to.include("pkcs8");
+            });
+            pm.test("crypto async generateKeyPair and sign callback", async () => {
+                const pair = await new Promise((resolve, reject) => {
+                    crypto.generateKeyPair("ed25519", (err, publicKey, privateKey) =>
+                        err ? reject(err) : resolve({ publicKey, privateKey })
+                    );
+                });
+                pm.expect(pair.publicKey.asymmetricKeyType).to.equal("ed25519");
+                const signature = await new Promise((resolve, reject) => {
+                    crypto.sign(null, "async", pair.privateKey, (err, sig) =>
+                        err ? reject(err) : resolve(sig)
+                    );
+                });
+                pm.expect(crypto.verify(null, "async", pair.publicKey, signature)).to.be.true;
+                const ec = crypto.generateKeyPairSync("ec", {
+                    namedCurve: "prime256v1",
+                    publicKeyEncoding: { type: "spki", format: "der" },
+                    privateKeyEncoding: { type: "pkcs8", format: "der" },
+                });
+                pm.expect(Buffer.isBuffer(ec.publicKey)).to.be.true;
+                pm.expect(Buffer.isBuffer(ec.privateKey)).to.be.true;
+                const ecSig = crypto.sign("sha256", "buf", crypto.createPrivateKey(ec.privateKey));
+                pm.expect(
+                    crypto.verify("sha256", "buf", crypto.createPublicKey(ec.publicKey), ecSig)
+                ).to.be.true;
+            });
+            "#
+            .replace("__X509_CERT_PEM__", &serde_json::to_string(&cert_pem).unwrap())
+            .replace("__X509_KEY_PEM__", &serde_json::to_string(&key_pem).unwrap());
         let out = run_tests(&script);
         assert!(out.error.is_none(), "{:?}", out.error);
-        assert_eq!(out.tests.len(), 9, "{:?}", out.tests);
+        assert_eq!(out.tests.len(), 11, "{:?}", out.tests);
         for test in &out.tests {
             assert!(test.passed, "{} failed: {:?}", test.name, test.error);
         }
