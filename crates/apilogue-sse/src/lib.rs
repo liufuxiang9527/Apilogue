@@ -10,6 +10,7 @@ use base64::Engine as _;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use url::{Host, Url};
 
@@ -773,6 +774,83 @@ impl ChunkedDecoder {
     }
 }
 
+struct SharedSink(Arc<Mutex<Vec<u8>>>);
+
+impl Write for SharedSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut out = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::new(io::ErrorKind::Other, "解压输出缓冲不可用"))?;
+        out.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+enum DecoderKind {
+    Gzip(flate2::write::GzDecoder<SharedSink>),
+    Deflate(flate2::write::ZlibDecoder<SharedSink>),
+    Brotli(brotli::DecompressorWriter<SharedSink>),
+    Zstd(zstd::stream::write::Decoder<'static, SharedSink>),
+}
+
+struct ContentDecoder {
+    sink: Arc<Mutex<Vec<u8>>>,
+    kind: DecoderKind,
+}
+
+impl ContentDecoder {
+    fn new(encoding: &str) -> Result<Self, SseError> {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let shared = SharedSink(sink.clone());
+        let kind = match encoding {
+            "gzip" | "x-gzip" => DecoderKind::Gzip(flate2::write::GzDecoder::new(shared)),
+            "deflate" => DecoderKind::Deflate(flate2::write::ZlibDecoder::new(shared)),
+            "br" => DecoderKind::Brotli(brotli::DecompressorWriter::new(shared, 4096)),
+            "zstd" => DecoderKind::Zstd(
+                zstd::stream::write::Decoder::new(shared)
+                    .map_err(|err| SseError::Config(format!("初始化 zstd 解压器失败：{err}")))?,
+            ),
+            other => {
+                return Err(SseError::Config(format!(
+                    "不支持的 SSE 响应压缩编码 `{other}`（支持 gzip / deflate / br / zstd）"
+                )))
+            }
+        };
+        Ok(Self { sink, kind })
+    }
+
+    fn feed(&mut self, input: &[u8]) -> Result<Vec<u8>, SseError> {
+        let result = match &mut self.kind {
+            DecoderKind::Gzip(decoder) => decoder.write_all(input),
+            DecoderKind::Deflate(decoder) => decoder.write_all(input),
+            DecoderKind::Brotli(decoder) => decoder.write_all(input),
+            DecoderKind::Zstd(decoder) => decoder.write_all(input),
+        };
+        if let Err(err) = result {
+            return Err(SseError::Network(format!("解压 SSE 事件流失败：{err}")));
+        }
+        let flush_result = match &mut self.kind {
+            DecoderKind::Gzip(decoder) => decoder.flush(),
+            DecoderKind::Deflate(decoder) => decoder.flush(),
+            DecoderKind::Brotli(decoder) => decoder.flush(),
+            DecoderKind::Zstd(decoder) => decoder.flush(),
+        };
+        if let Err(err) = flush_result {
+            return Err(SseError::Network(format!("刷新 SSE 解压流失败：{err}")));
+        }
+        let mut out = self
+            .sink
+            .lock()
+            .map_err(|_| SseError::Network("SSE 解压输出缓冲不可用".into()))?;
+        Ok(std::mem::take(&mut *out))
+    }
+}
+
 /// A connected streaming SSE response.
 pub struct SseConnection {
     stream: SseStream,
@@ -781,6 +859,7 @@ pub struct SseConnection {
     content_type: Option<String>,
     chunked: Option<ChunkedDecoder>,
     content_length_remaining: Option<u64>,
+    decoders: Vec<ContentDecoder>,
     eof: bool,
 }
 
@@ -893,7 +972,7 @@ impl SseConnection {
         };
 
         let mut request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept-Encoding: identity\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept-Encoding: gzip, deflate, br, zstd\r\n"
         );
         if !has_header("accept") {
             request.push_str("Accept: text/event-stream\r\n");
@@ -971,6 +1050,7 @@ impl SseConnection {
         let mut content_type = None;
         let mut chunked = false;
         let mut content_length = None;
+        let mut content_encodings: Vec<String> = Vec::new();
         for line in lines {
             if line.is_empty() {
                 break;
@@ -986,6 +1066,14 @@ impl SseConnection {
                     "content-length" => {
                         content_length = value.parse::<u64>().ok();
                     }
+                    "content-encoding" => {
+                        for token in value.split(',') {
+                            let token = token.trim().to_ascii_lowercase();
+                            if !token.is_empty() && token != "identity" {
+                                content_encodings.push(token);
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -999,6 +1087,10 @@ impl SseConnection {
             let detail = String::from_utf8_lossy(&body).chars().take(200).collect();
             return Err(SseError::HttpStatus { status, detail });
         }
+        let decoders = content_encodings
+            .iter()
+            .map(|encoding| ContentDecoder::new(encoding))
+            .collect::<Result<Vec<_>, _>>()?;
         let _ = stream.set_timeout(Some(Duration::from_millis(
             options.read_timeout_ms.max(50),
         )));
@@ -1009,8 +1101,17 @@ impl SseConnection {
             content_type,
             chunked: chunked.then(ChunkedDecoder::new),
             content_length_remaining: content_length,
+            decoders,
             eof: false,
         })
+    }
+
+    fn decode_stream_bytes(&mut self, bytes: &[u8]) -> Result<Vec<u8>, SseError> {
+        let mut data = bytes.to_vec();
+        for decoder in self.decoders.iter_mut().rev() {
+            data = decoder.feed(&data)?;
+        }
+        Ok(data)
     }
 
     pub fn url(&self) -> &str {
@@ -1040,11 +1141,18 @@ impl SseConnection {
         match self.stream.read(&mut buf) {
             Ok(0) => {
                 self.eof = true;
-                let tail = self.parser.finish()?;
-                if tail.is_empty() {
+                let mut events = Vec::new();
+                if !self.decoders.is_empty() {
+                    let tail = self.decode_stream_bytes(&[])?;
+                    if !tail.is_empty() {
+                        events.extend(self.parser.feed(&tail)?);
+                    }
+                }
+                events.extend(self.parser.finish()?);
+                if events.is_empty() {
                     Err(SseError::Closed("服务器关闭事件流".into()))
                 } else {
-                    Ok(tail)
+                    Ok(events)
                 }
             }
             Ok(n) => {
@@ -1063,6 +1171,11 @@ impl SseConnection {
                     buf[..take].to_vec()
                 } else {
                     buf[..n].to_vec()
+                };
+                let decoded = if decoded.is_empty() || self.decoders.is_empty() {
+                    decoded
+                } else {
+                    self.decode_stream_bytes(&decoded)?
                 };
                 if decoded.is_empty() {
                     Ok(Vec::new())
@@ -1421,5 +1534,143 @@ mod tests {
         drop(conn);
         target_thread.join().unwrap();
         socks_thread.join().unwrap();
+    }
+
+    fn compress_sse_body(encoding: &str, raw: &[u8]) -> Vec<u8> {
+        match encoding {
+            "gzip" => {
+                let mut encoder =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                encoder.write_all(raw).unwrap();
+                encoder.finish().unwrap()
+            }
+            "deflate" => {
+                let mut encoder =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                encoder.write_all(raw).unwrap();
+                encoder.finish().unwrap()
+            }
+            "br" => {
+                let mut out = Vec::new();
+                {
+                    let mut encoder =
+                        brotli::CompressorWriter::new(&mut out, 4096, 5, 22);
+                    encoder.write_all(raw).unwrap();
+                }
+                out
+            }
+            "zstd" => zstd::stream::encode_all(raw, 3).unwrap(),
+            other => panic!("unsupported encoding {other}"),
+        }
+    }
+
+    #[test]
+    fn connection_decompresses_gzip_deflate_brotli_and_zstd_chunked_streams() {
+        for encoding in ["gzip", "deflate", "br", "zstd"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let raw = format!(
+                ": comment\n\nevent: update\nid: 1\ndata: compressed-{encoding}\n\ndata: second\n\n"
+            );
+            let compressed = compress_sse_body(encoding, raw.as_bytes());
+            let server = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("GET /events HTTP/1.1"), "{line}");
+                let mut accept_encoding = String::new();
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                        break;
+                    }
+                    if header.to_ascii_lowercase().starts_with("accept-encoding:") {
+                        accept_encoding = header.to_ascii_lowercase();
+                    }
+                }
+                assert!(accept_encoding.contains("gzip"), "{accept_encoding}");
+                assert!(accept_encoding.contains("br"), "{accept_encoding}");
+                assert!(accept_encoding.contains("zstd"), "{accept_encoding}");
+                let mut out = stream;
+                out.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nContent-Encoding: {encoding}\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+                let midpoint = compressed.len() / 2;
+                for part in [&compressed[..midpoint], &compressed[midpoint..]] {
+                    if part.is_empty() {
+                        continue;
+                    }
+                    out.write_all(format!("{:x}\r\n", part.len()).as_bytes())
+                        .unwrap();
+                    out.write_all(part).unwrap();
+                    out.write_all(b"\r\n").unwrap();
+                    out.flush().unwrap();
+                    thread::sleep(Duration::from_millis(10));
+                }
+                out.write_all(b"0\r\n\r\n").unwrap();
+                out.flush().unwrap();
+                thread::sleep(Duration::from_millis(150));
+            });
+            let options = SseConnectOptions {
+                url: format!("http://{addr}/events"),
+                read_timeout_ms: 60,
+                ..Default::default()
+            };
+            let mut conn = SseConnection::connect(&options).unwrap();
+            let mut events = Vec::new();
+            for _ in 0..200 {
+                match conn.read_events() {
+                    Ok(mut batch) => events.append(&mut batch),
+                    Err(SseError::Closed(_)) => break,
+                    Err(err) => panic!("{encoding}: unexpected SSE error: {err}"),
+                }
+                if events.len() >= 2 {
+                    break;
+                }
+            }
+            assert_eq!(events.len(), 2, "{encoding}: {events:?}");
+            assert_eq!(events[0].event, "update");
+            assert_eq!(events[0].data, format!("compressed-{encoding}"));
+            assert_eq!(events[0].id.as_deref(), Some("1"));
+            assert_eq!(events[1].data, "second");
+            server.join().unwrap();
+        }
+
+        // Unsupported content encoding is rejected with a clear config error.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                    break;
+                }
+            }
+            let mut out = stream;
+            out.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: snappy\r\n\r\n",
+            )
+            .unwrap();
+            out.flush().unwrap();
+        });
+        let err = SseConnection::connect(&SseConnectOptions {
+            url: format!("http://{addr}/events"),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(
+            matches!(&err, SseError::Config(message) if message.contains("不支持的 SSE 响应压缩编码")),
+            "unexpected: {err}"
+        );
+        server.join().unwrap();
     }
 }

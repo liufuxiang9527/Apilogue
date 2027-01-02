@@ -424,8 +424,11 @@ name = "apilogue-sse"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "brotli",
+ "flate2",
  "native-tls",
  "url",
+ "zstd",
 ]
 
 [[package]]
