@@ -44,7 +44,7 @@ pub use digest::{
 };
 pub use dotenv::{format_dotenv, parse_dotenv, DotEnvFile};
 pub use format::{
-    format_json, format_request_body, format_xml, minify_json, FormatError,
+    format_html, format_json, format_request_body, format_xml, minify_json, FormatError,
 };
 pub use graphql::{
     graphql_all_field_hints, graphql_field_hints, graphql_field_signature, graphql_payload,

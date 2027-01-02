@@ -326,7 +326,87 @@ fn find_raw_element_close(chars: &[char], start: usize, name: &str) -> Option<us
     None
 }
 
-fn xml_tokens(chars: &[char]) -> Result<Vec<XmlToken>, FormatError> {
+fn html_void_element(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn html_block_closes_p(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "details"
+            | "dialog"
+            | "div"
+            | "dl"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "search"
+            | "section"
+            | "table"
+            | "ul"
+    )
+}
+
+fn html_auto_close(open: &str, new: &str) -> bool {
+    let open = open.to_ascii_lowercase();
+    let new = new.to_ascii_lowercase();
+    match open.as_str() {
+        "li" => new == "li",
+        "dt" | "dd" => matches!(new.as_str(), "dt" | "dd"),
+        "p" => html_block_closes_p(&new),
+        "rt" | "rp" => matches!(new.as_str(), "rt" | "rp"),
+        "optgroup" => new == "optgroup",
+        "option" => matches!(new.as_str(), "option" | "optgroup"),
+        "thead" | "tbody" | "tfoot" => matches!(new.as_str(), "thead" | "tbody" | "tfoot"),
+        "tr" => matches!(new.as_str(), "tr" | "thead" | "tbody" | "tfoot"),
+        "td" | "th" => matches!(
+            new.as_str(),
+            "td" | "th" | "tr" | "thead" | "tbody" | "tfoot"
+        ),
+        "colgroup" => new == "colgroup",
+        "head" => new == "body",
+        _ => false,
+    }
+}
+
+fn xml_tokens(chars: &[char], html: bool) -> Result<Vec<XmlToken>, FormatError> {
     let len = chars.len();
     let mut i = 0usize;
     let mut tokens: Vec<XmlToken> = Vec::new();
@@ -426,6 +506,31 @@ fn xml_tokens(chars: &[char]) -> Result<Vec<XmlToken>, FormatError> {
                 return Err(xml_error(chars, start, "闭合标签缺少名称"));
             }
             saw_tag = true;
+            if html {
+                if let Some(pos) = stack
+                    .iter()
+                    .rposition(|(open, _)| open.eq_ignore_ascii_case(&name))
+                {
+                    while stack.len() > pos + 1 {
+                        let (closed, _) = stack.pop().unwrap();
+                        tokens.push(XmlToken::Close {
+                            raw: format!("</{closed}>"),
+                            name: closed,
+                        });
+                    }
+                    let (open_name, _) = stack.pop().unwrap();
+                    tokens.push(XmlToken::Close {
+                        name: open_name,
+                        raw: format!("</{name}>"),
+                    });
+                } else {
+                    tokens.push(XmlToken::Raw {
+                        raw: format!("</{name}>"),
+                    });
+                }
+                i = end + 1;
+                continue;
+            }
             let Some((open_name, _)) = stack.pop() else {
                 return Err(xml_error(
                     chars,
@@ -470,7 +575,7 @@ fn xml_tokens(chars: &[char]) -> Result<Vec<XmlToken>, FormatError> {
         };
         let raw_slice: String = chars[start..=end].iter().collect();
         let normalized = normalize_xml_tag(&raw_slice);
-        let self_closing = normalized
+        let mut self_closing = normalized
             .trim_end_matches('>')
             .trim_end()
             .ends_with('/');
@@ -484,6 +589,22 @@ fn xml_tokens(chars: &[char]) -> Result<Vec<XmlToken>, FormatError> {
             return Err(xml_error(chars, start, "无效的标签名称"));
         }
         saw_tag = true;
+        if html {
+            while let Some((open_name, _)) = stack.last() {
+                if html_auto_close(open_name, &name) {
+                    let (closed, _) = stack.pop().unwrap();
+                    tokens.push(XmlToken::Close {
+                        raw: format!("</{closed}>"),
+                        name: closed,
+                    });
+                } else {
+                    break;
+                }
+            }
+            if html_void_element(&name) {
+                self_closing = true;
+            }
+        }
         if !self_closing {
             stack.push((name.clone(), start));
         }
@@ -514,20 +635,34 @@ fn xml_tokens(chars: &[char]) -> Result<Vec<XmlToken>, FormatError> {
     if !saw_tag {
         return Err(xml_error(chars, 0, "未找到 XML 标签"));
     }
-    if let Some((name, pos)) = stack.last() {
+    if html {
+        while let Some((name, _)) = stack.pop() {
+            tokens.push(XmlToken::Close {
+                raw: format!("</{name}>"),
+                name,
+            });
+        }
+    } else if let Some((name, pos)) = stack.last() {
         return Err(xml_error(chars, *pos, format!("标签 `<{name}>` 未闭合")));
     }
     Ok(tokens)
 }
 
-/// Pretty-print well-formed XML / HTML with 2-space indentation and report
-/// mismatched / unclosed tags with line and column.
-pub fn format_xml(text: &str) -> Result<String, FormatError> {
+fn format_markup(text: &str, html: bool) -> Result<String, FormatError> {
     let chars: Vec<char> = text.chars().collect();
     if chars.iter().all(|c| c.is_whitespace()) {
-        return Err(xml_error(&chars, 0, "XML 内容为空"));
+        let mut err = xml_error(&chars, 0, if html { "HTML 内容为空" } else { "XML 内容为空" });
+        if html {
+            err.kind = "HTML";
+        }
+        return Err(err);
     }
-    let tokens = xml_tokens(&chars)?;
+    let tokens = xml_tokens(&chars, html).map_err(|mut err| {
+        if html {
+            err.kind = "HTML";
+        }
+        err
+    })?;
     let mut lines: Vec<String> = Vec::new();
     let mut depth = 0usize;
     let indent = |level: usize| "  ".repeat(level);
@@ -596,13 +731,85 @@ pub fn format_xml(text: &str) -> Result<String, FormatError> {
     Ok(lines.join("\n"))
 }
 
-/// Auto-detect JSON (`{` / `[` first) or XML (`<` first) and format it.
+/// Pretty-print well-formed XML with 2-space indentation and report
+/// mismatched / unclosed tags with line and column.
+pub fn format_xml(text: &str) -> Result<String, FormatError> {
+    format_markup(text, false)
+}
+
+/// Pretty-print HTML with 2-space indentation. Void elements and optional
+/// closing tags (`p`, `li`, `dt/dd`, `option`, table rows / cells, etc.) are
+/// normalized with explicit closing tags instead of being rejected.
+pub fn format_html(text: &str) -> Result<String, FormatError> {
+    format_markup(text, true)
+}
+
+fn looks_like_html_markup(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("<!doctype html") {
+        return true;
+    }
+    let Some(after) = lower.strip_prefix('<') else {
+        return false;
+    };
+    let name_end = after
+        .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+        .unwrap_or(after.len());
+    let name = &after[..name_end];
+    matches!(
+        name,
+        "html"
+            | "head"
+            | "body"
+            | "div"
+            | "p"
+            | "span"
+            | "ul"
+            | "ol"
+            | "li"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tr"
+            | "td"
+            | "th"
+            | "form"
+            | "input"
+            | "button"
+            | "section"
+            | "article"
+            | "header"
+            | "footer"
+            | "nav"
+            | "main"
+            | "script"
+            | "style"
+            | "meta"
+            | "link"
+            | "br"
+            | "img"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "pre"
+            | "blockquote"
+    )
+}
+
+/// Auto-detect JSON (`{` / `[` first), HTML or XML (`<` first) and format it.
 pub fn format_request_body(text: &str) -> Result<(String, &'static str), FormatError> {
     let trimmed = text.trim_start();
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         Ok((format_json(text)?, "JSON"))
     } else if trimmed.starts_with('<') {
-        Ok((format_xml(text)?, "XML"))
+        if looks_like_html_markup(trimmed) {
+            Ok((format_html(text)?, "HTML"))
+        } else {
+            Ok((format_xml(text)?, "XML"))
+        }
     } else {
         Err(FormatError {
             kind: "Body",
@@ -667,6 +874,29 @@ mod tests {
         );
         let script = "<html><script>if (a < b) { x(); }</script><body><br/></body></html>";
         assert!(format_xml(script).is_ok());
+    }
+
+    #[test]
+    fn html_format_handles_void_and_optional_closing_tags() {
+        let input = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Hi</title></head><body><p>One<p>Two<br><img src=\"a.png\"><ul><li>A<li>B</ul><table><tr><td>1<td>2</table></body></html>";
+        assert_eq!(
+            format_html(input).unwrap(),
+            "<!DOCTYPE html>\n<html>\n  <head>\n    <meta charset=\"utf-8\">\n    <title>Hi</title>\n  </head>\n  <body>\n    <p>One</p>\n    <p>\n      Two\n      <br>\n      <img src=\"a.png\">\n    </p>\n    <ul>\n      <li>A</li>\n      <li>B</li>\n    </ul>\n    <table>\n      <tr>\n        <td>1</td>\n        <td>2</td>\n      </tr>\n    </table>\n  </body>\n</html>"
+        );
+        assert_eq!(
+            format_html("<ul><li>one<li>two").unwrap(),
+            "<ul>\n  <li>one</li>\n  <li>two</li>\n</ul>"
+        );
+        let (body, kind) = format_request_body("<div><p>Hello<br>World</div>").unwrap();
+        assert_eq!(kind, "HTML");
+        assert_eq!(
+            body,
+            "<div>\n  <p>\n    Hello\n    <br>\n    World\n  </p>\n</div>"
+        );
+        assert_eq!(
+            format_html("   ").unwrap_err().kind,
+            "HTML"
+        );
     }
 
     #[test]
