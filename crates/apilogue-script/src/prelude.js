@@ -3268,15 +3268,48 @@ const __apilogue = (() => {
     pushMap('iterationData', iterationData);
     return items;
   }
+  let __apilogueDebugConditions = {};
+  try {
+    const parsedConditions = JSON.parse(globalThis.__apilogueDebugConditionsJson || '{}');
+    if (parsedConditions && typeof parsedConditions === 'object' && !Array.isArray(parsedConditions)) {
+      __apilogueDebugConditions = parsedConditions;
+    }
+  } catch (e) {
+    __apilogueDebugConditions = {};
+  }
   if (typeof __apilogueDebugPause === 'function') {
     globalThis.__apilogueDebug = function (line, locals) {
+      const lineNo = Number(line) || 0;
+      const condition = __apilogueDebugConditions[String(lineNo)];
+      if (condition) {
+        let shouldPause = true;
+        try {
+          const keys = [];
+          const values = [];
+          if (locals && typeof locals === 'object') {
+            for (const k of Object.keys(locals)) {
+              if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k)) {
+                keys.push(k);
+                values.push(locals[k]);
+              }
+            }
+          }
+          const fn = Function.apply(null, keys.concat(['return (' + String(condition) + '\n);']));
+          shouldPause = !!fn.apply(globalThis, values);
+        } catch (e) {
+          // A broken condition should surface the breakpoint instead of
+          // silently skipping it.
+          shouldPause = true;
+        }
+        if (!shouldPause) return;
+      }
       let payload = '[]';
       try {
         payload = JSON.stringify(__apilogueDebugSnapshot(locals));
       } catch (e) {
         payload = '[]';
       }
-      const result = __apilogueDebugPause(Number(line) || 0, payload);
+      const result = __apilogueDebugPause(lineNo, payload);
       if (result === 'stop') throw new Error('__APILOGUE_DEBUG_STOP__');
     };
   }

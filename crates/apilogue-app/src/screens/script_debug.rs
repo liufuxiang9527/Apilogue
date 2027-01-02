@@ -6,6 +6,7 @@ use crate::scale::px;
 use crate::theme::Tokens;
 use crate::ui::*;
 use apilogue_script::{DebugCommand, ScriptPhase};
+use gpui_kit::component::input::Input;
 use gpui_kit::*;
 
 fn status_tone(status: ScriptDebugStatus) -> Tone {
@@ -75,7 +76,7 @@ pub fn script_debug_modal(
                         .child(bold("脚本调试（SCR-20）", 14., t.text))
                         .child(normal(
                             format!(
-                                "{phase_label} · {line_count} 行 · 点击源码行切换断点，暂停时查看变量并单步执行"
+                                "{phase_label} · {line_count} 行 · 点击源码行切换断点，选中断点可设置条件；暂停时查看变量并单步执行"
                             ),
                             11.,
                             t.text_muted,
@@ -95,7 +96,7 @@ pub fn script_debug_modal(
     let mut source_rows = col().w_full().py(px(4.));
     for (idx, raw_line) in app.script_debug_source.lines().enumerate() {
         let line_no = (idx + 1) as u32;
-        let bp = app.script_debug_breakpoints.contains(&line_no);
+        let bp = app.script_debug_breakpoints.contains_key(&line_no);
         let is_paused = app.script_debug_paused_line == Some(line_no);
         let display = raw_line.replace('\t', "    ");
         let base = row()
@@ -107,8 +108,8 @@ pub fn script_debug_modal(
             .gap(px(6.))
             .px(px(6.))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_script_debug_breakpoint(line_no, cx)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.toggle_script_debug_breakpoint(line_no, window, cx)
             }));
         let row_el = if is_paused {
             base.bg(t.accent_soft)
@@ -124,29 +125,41 @@ pub fn script_debug_modal(
         } else {
             div().size(px(8.)).into_any_element()
         };
-        source_rows = source_rows.child(
-            row_el
-                .child(div().w(px(10.)).flex().justify_center().child(marker))
-                .child(
-                    div()
-                        .w(px(30.))
-                        .flex()
-                        .justify_end()
-                        .child(mono(
-                            format!("{line_no}"),
-                            10.,
-                            if is_paused { t.accent_text } else { t.text_faint },
-                            FontWeight::NORMAL,
-                        )),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .child(mono(display, 11., t.code_fg, FontWeight::NORMAL)),
-                ),
-        );
+        let mut line_row = row_el
+            .child(div().w(px(10.)).flex().justify_center().child(marker))
+            .child(
+                div()
+                    .w(px(30.))
+                    .flex()
+                    .justify_end()
+                    .child(mono(
+                        format!("{line_no}"),
+                        10.,
+                        if is_paused { t.accent_text } else { t.text_faint },
+                        FontWeight::NORMAL,
+                    )),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .child(mono(display, 11., t.code_fg, FontWeight::NORMAL)),
+            );
+        if let Some(condition) = app
+            .script_debug_breakpoints
+            .get(&line_no)
+            .filter(|condition| !condition.trim().is_empty())
+        {
+            line_row = line_row.child(
+                div()
+                    .flex_none()
+                    .max_w(px(160.))
+                    .overflow_hidden()
+                    .child(normal(format!("? {condition}"), 9.5, t.warn_text)),
+            );
+        }
+        source_rows = source_rows.child(line_row);
     }
 
     let source_pane = col()
@@ -233,7 +246,7 @@ pub fn script_debug_modal(
     controls = controls.child(
         button(&t, BtnKind::Secondary, Some(Ic::Trash), "清空断点", 28., true)
             .id("script-debug-clear-breakpoints")
-            .on_click(cx.listener(|this, _, _, cx| this.clear_script_debug_breakpoints(cx))),
+            .on_click(cx.listener(|this, _, window, cx| this.clear_script_debug_breakpoints(window, cx))),
     );
 
     let mut status_box = col()
@@ -293,6 +306,157 @@ pub fn script_debug_modal(
                 .child(semibold("调试控制", 11.5, t.text)),
         )
         .child(status_box);
+
+    let mut bp_rows = col().gap(px(3.)).w_full();
+    if app.script_debug_breakpoints.is_empty() {
+        bp_rows = bp_rows.child(normal(
+            "点击左侧源码行添加断点；选中断点后可填写条件表达式",
+            10.5,
+            t.text_faint,
+        ));
+    } else {
+        for (line, condition) in &app.script_debug_breakpoints {
+            let line_no = *line;
+            let selected = app.script_debug_condition_line == Some(line_no);
+            let has_condition = !condition.trim().is_empty();
+            let base = row()
+                .id(SharedString::from(format!("script-debug-bp-{line_no}")))
+                .w_full()
+                .items_center()
+                .gap(px(5.))
+                .px(px(5.))
+                .py(px(3.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_script_debug_breakpoint(line_no, window, cx)
+                }));
+            let row_el = if selected {
+                base.bg(t.accent_soft)
+            } else {
+                base.hover(move |s| s.bg(t.panel_2))
+            };
+            let condition_label = if has_condition {
+                condition.trim().to_string()
+            } else {
+                "无条件".to_string()
+            };
+            bp_rows = bp_rows.child(
+                row_el
+                    .child(dot(
+                        6.,
+                        if has_condition { t.warn } else { t.danger },
+                    ))
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(normal(format!("第 {line} 行"), 10., t.text)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .child(mono(
+                                condition_label,
+                                9.5,
+                                if has_condition {
+                                    t.warn_text
+                                } else {
+                                    t.text_faint
+                                },
+                                FontWeight::NORMAL,
+                            )),
+                    ),
+            );
+        }
+    }
+    let condition_editor: AnyElement = if let Some(line) = app.script_debug_condition_line {
+        col()
+            .gap(px(5.))
+            .w_full()
+            .child(normal(
+                format!("第 {line} 行条件（JS 表达式，可引用局部变量与 pm）"),
+                9.5,
+                t.text_muted,
+            ))
+            .child(
+                div()
+                    .h(px(26.))
+                    .w_full()
+                    .rounded(px(6.))
+                    .bg(t.input)
+                    .border_1()
+                    .border_color(t.line)
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .child(
+                        Input::new(&app.script_debug_condition_input)
+                            .appearance(false)
+                            .bordered(false)
+                            .focus_bordered(false)
+                            .w_full()
+                            .text_size(px(10.5))
+                            .font_family(mono_family())
+                            .text_color(t.text),
+                    ),
+            )
+            .child(
+                row()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        button(&t, BtnKind::Primary, None, "应用条件", 24., true)
+                            .id("script-debug-condition-apply")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.apply_script_debug_breakpoint_condition(cx)
+                            })),
+                    )
+                    .child(
+                        button(&t, BtnKind::Secondary, None, "清除条件", 24., true)
+                            .id("script-debug-condition-clear")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.clear_script_debug_breakpoint_condition(window, cx)
+                            })),
+                    ),
+            )
+            .into_any_element()
+    } else {
+        normal(
+            "选择断点后可编辑条件；留空表示每次命中都暂停，条件求值异常时按命中处理",
+            10.,
+            t.text_faint,
+        )
+        .into_any_element()
+    };
+    let breakpoint_card = card(&t)
+        .flex_none()
+        .px(px(10.))
+        .py(px(10.))
+        .gap(px(6.))
+        .child(
+            row()
+                .items_center()
+                .gap(px(6.))
+                .child(icon(Ic::Alert, t.warn_text, 12.))
+                .child(semibold("断点条件", 11.5, t.text))
+                .child(div().flex_1())
+                .child(normal(
+                    format!("{} 个", app.script_debug_breakpoints.len()),
+                    10.,
+                    t.text_faint,
+                )),
+        )
+        .child(
+            div()
+                .id("script-debug-bp-list")
+                .w_full()
+                .max_h(px(82.))
+                .overflow_y_scroll()
+                .child(bp_rows),
+        )
+        .child(condition_editor);
 
     let variables_card = card(&t)
         .flex_none()
@@ -469,6 +633,7 @@ pub fn script_debug_modal(
         .min_h(px(0.))
         .gap(px(10.))
         .child(controls_card)
+        .child(breakpoint_card)
         .child(variables_card)
         .child(output_card);
 
@@ -494,7 +659,7 @@ pub fn script_debug_modal(
                 .gap(px(5.))
                 .child(icon(Ic::Info, t.text_faint, 11.))
                 .child(paragraph(
-                    "调试运行在后台线程执行；暂停时间不计入脚本超时。无断点时会从入口暂停；暂停后可用「继续 / 单步」执行，或点击「停止」中止。",
+                    "调试运行在后台线程执行；暂停时间不计入脚本超时。无断点时会从入口暂停；选中断点可设置 JS 条件表达式，命中且条件为真时才暂停；暂停后可用「继续 / 单步」执行，或点击「停止」中止。",
                     10.,
                     t.text_faint,
                 )),

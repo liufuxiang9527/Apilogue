@@ -178,6 +178,8 @@ pub enum DebugCommand {
 /// thread; `events` delivers pauses and `commands` resumes / steps / stops.
 pub struct DebugOptions {
     pub breakpoints: Vec<u32>,
+    /// Optional per-line JavaScript condition expressions (truthy = pause).
+    pub conditions: BTreeMap<u32, String>,
     pub stop_on_entry: bool,
     pub commands: Receiver<DebugCommand>,
     pub events: Sender<DebugPause>,
@@ -225,6 +227,7 @@ struct RawState {
 /// script worker thread while the UI inspects variables / sends commands.
 struct DebugRuntime {
     breakpoints: HashSet<u32>,
+    conditions: BTreeMap<u32, String>,
     stop_on_entry: bool,
     first_hook: AtomicBool,
     step_mode: AtomicBool,
@@ -239,6 +242,7 @@ impl DebugRuntime {
     fn new(options: DebugOptions) -> Self {
         Self {
             breakpoints: options.breakpoints.into_iter().collect(),
+            conditions: options.conditions,
             stop_on_entry: options.stop_on_entry,
             first_hook: AtomicBool::new(true),
             step_mode: AtomicBool::new(false),
@@ -568,6 +572,15 @@ fn run_script_internal(
             outcome.error = Some(format!("脚本环境初始化失败：{e}"));
             return;
         }
+        let conditions_json = debug_runtime
+            .as_ref()
+            .map(|debug| {
+                serde_json::to_string(&debug.conditions).unwrap_or_else(|_| "{}".to_string())
+            })
+            .unwrap_or_else(|| "{}".to_string());
+        let _ = ctx
+            .globals()
+            .set("__apilogueDebugConditionsJson", conditions_json);
         ctx.eval::<(), _>(PRELUDE_JS).ok();
         // If the prelude failed to evaluate (should not happen), report it.
         let prelude_ok = ctx
@@ -2794,6 +2807,7 @@ mod tests {
                 &ScriptOptions::default(),
                 DebugOptions {
                     breakpoints: vec![2],
+                    conditions: BTreeMap::new(),
                     stop_on_entry: false,
                     commands: cmd_rx,
                     events: evt_tx,
@@ -2825,6 +2839,45 @@ mod tests {
     }
 
     #[test]
+    fn script_debugger_conditional_breakpoint_skips_false_hits() {
+        use std::sync::mpsc;
+        let script = "let i = 0;\nwhile (i < 3) {\n  i += 1;\n}\nconsole.log(i);\n";
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            run_script_with_debug(
+                script,
+                ScriptPhase::PreRequest,
+                &req(),
+                None,
+                &vars(),
+                5_000,
+                &ScriptOptions::default(),
+                DebugOptions {
+                    breakpoints: vec![3],
+                    conditions: BTreeMap::from([(3, "i === 2".to_string())]),
+                    stop_on_entry: false,
+                    commands: cmd_rx,
+                    events: evt_tx,
+                },
+            )
+        });
+        let pause = evt_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("conditional breakpoint pause");
+        assert_eq!(pause.line, 3);
+        assert!(pause
+            .variables
+            .iter()
+            .any(|v| v.scope == "script" && v.name == "i" && v.value == "2"));
+        cmd_tx.send(DebugCommand::Continue).unwrap();
+        let outcome = handle.join().unwrap();
+        assert!(outcome.error.is_none(), "error={:?}", outcome.error);
+        assert!(outcome.logs.iter().any(|l| l.message == "3"));
+        assert!(evt_rx.try_recv().is_err());
+    }
+
+    #[test]
     fn script_debugger_stops_cleanly_and_marks_debug_stopped() {
         use std::sync::mpsc;
         let script = "console.log('first');\nconsole.log('second');\nconsole.log('third');\n";
@@ -2841,6 +2894,7 @@ mod tests {
                 &ScriptOptions::default(),
                 DebugOptions {
                     breakpoints: Vec::new(),
+                    conditions: BTreeMap::new(),
                     stop_on_entry: true,
                     commands: cmd_rx,
                     events: evt_tx,

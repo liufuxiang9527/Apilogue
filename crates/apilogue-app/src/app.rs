@@ -4669,7 +4669,10 @@ pub struct ApilogueApp {
     pub show_script_debug: bool,
     pub script_debug_phase: ScriptPhase,
     pub script_debug_source: String,
-    pub script_debug_breakpoints: BTreeSet<u32>,
+    /// Breakpoint line -> optional JavaScript condition expression.
+    pub script_debug_breakpoints: BTreeMap<u32, String>,
+    pub script_debug_condition_line: Option<u32>,
+    pub script_debug_condition_input: Entity<InputState>,
     pub script_debug_status: ScriptDebugStatus,
     pub script_debug_paused_line: Option<u32>,
     pub script_debug_variables: Vec<DebugVariable>,
@@ -6857,6 +6860,10 @@ impl ApilogueApp {
         let save_as_name_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(crate::i18n::tr("另存为请求名称"))
         });
+        let script_debug_condition_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("条件表达式，例如 i === 2（留空表示无条件）")
+        });
         let save_as_sub = cx.subscribe_in(
             &save_as_name_input,
             window,
@@ -7674,7 +7681,9 @@ impl ApilogueApp {
             show_script_debug: false,
             script_debug_phase: ScriptPhase::PreRequest,
             script_debug_source: String::new(),
-            script_debug_breakpoints: BTreeSet::new(),
+            script_debug_breakpoints: BTreeMap::new(),
+            script_debug_condition_line: None,
+            script_debug_condition_input,
             script_debug_status: ScriptDebugStatus::Idle,
             script_debug_paused_line: None,
             script_debug_variables: Vec::new(),
@@ -13035,6 +13044,7 @@ impl ApilogueApp {
         }
         if self.script_debug_phase != phase {
             self.script_debug_breakpoints.clear();
+            self.script_debug_condition_line = None;
         }
         self.script_debug_phase = phase;
         self.script_debug_source = source;
@@ -13062,7 +13072,12 @@ impl ApilogueApp {
         cx.notify();
     }
 
-    pub fn toggle_script_debug_breakpoint(&mut self, line: u32, cx: &mut Context<Self>) {
+    pub fn toggle_script_debug_breakpoint(
+        &mut self,
+        line: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.script_debug_status.is_active() || line == 0 {
             return;
         }
@@ -13070,17 +13085,91 @@ impl ApilogueApp {
         if line > max_line {
             return;
         }
-        if !self.script_debug_breakpoints.remove(&line) {
-            self.script_debug_breakpoints.insert(line);
+        if self.script_debug_breakpoints.remove(&line).is_some() {
+            if self.script_debug_condition_line == Some(line) {
+                self.script_debug_condition_line = None;
+                self.script_debug_condition_input
+                    .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+            }
+        } else {
+            self.script_debug_breakpoints.insert(line, String::new());
+            self.script_debug_condition_line = Some(line);
+            self.script_debug_condition_input
+                .update(cx, |state, cx| state.set_value(String::new(), window, cx));
         }
         cx.notify();
     }
 
-    pub fn clear_script_debug_breakpoints(&mut self, cx: &mut Context<Self>) {
+    pub fn clear_script_debug_breakpoints(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.script_debug_status.is_active() {
             return;
         }
         self.script_debug_breakpoints.clear();
+        self.script_debug_condition_line = None;
+        self.script_debug_condition_input
+            .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        cx.notify();
+    }
+
+    pub fn select_script_debug_breakpoint(
+        &mut self,
+        line: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.script_debug_status.is_active() {
+            return;
+        }
+        let Some(condition) = self.script_debug_breakpoints.get(&line).cloned() else {
+            return;
+        };
+        self.script_debug_condition_line = Some(line);
+        self.script_debug_condition_input
+            .update(cx, |state, cx| state.set_value(condition, window, cx));
+        cx.notify();
+    }
+
+    pub fn apply_script_debug_breakpoint_condition(&mut self, cx: &mut Context<Self>) {
+        if self.script_debug_status.is_active() {
+            return;
+        }
+        let Some(line) = self.script_debug_condition_line else {
+            return;
+        };
+        if !self.script_debug_breakpoints.contains_key(&line) {
+            return;
+        }
+        let condition = self
+            .script_debug_condition_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        self.script_debug_breakpoints.insert(line, condition);
+        cx.notify();
+    }
+
+    pub fn clear_script_debug_breakpoint_condition(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.script_debug_status.is_active() {
+            return;
+        }
+        let Some(line) = self.script_debug_condition_line else {
+            return;
+        };
+        if !self.script_debug_breakpoints.contains_key(&line) {
+            return;
+        }
+        self.script_debug_breakpoints.insert(line, String::new());
+        self.script_debug_condition_input
+            .update(cx, |state, cx| state.set_value(String::new(), window, cx));
         cx.notify();
     }
 
@@ -13162,7 +13251,14 @@ impl ApilogueApp {
             self.timeout_setting(cx).0,
         );
         script_options.memory_limit_bytes = script_memory_mb as usize * 1024 * 1024;
-        let breakpoints: Vec<u32> = self.script_debug_breakpoints.iter().copied().collect();
+        let breakpoints: Vec<u32> = self.script_debug_breakpoints.keys().copied().collect();
+        let conditions: BTreeMap<u32, String> = self
+            .script_debug_breakpoints
+            .iter()
+            .filter(|(_, condition)| !condition.trim().is_empty())
+            .map(|(line, condition)| (*line, condition.trim().to_string()))
+            .collect();
+        let condition_count = conditions.len();
         let stop_on_entry = breakpoints.is_empty();
         let source = self.script_debug_source.clone();
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -13183,6 +13279,12 @@ impl ApilogueApp {
         self.script_debug_error = None;
         self.script_debug_summary = Some(if stop_on_entry {
             "从入口暂停开始调试…".to_string()
+        } else if condition_count > 0 {
+            format!(
+                "运行中，等待命中 {} 个断点（{} 个条件断点）…",
+                breakpoints.len(),
+                condition_count
+            )
         } else {
             format!("运行中，等待命中 {} 个断点…", breakpoints.len())
         });
@@ -13197,6 +13299,7 @@ impl ApilogueApp {
                 &script_options,
                 DebugOptions {
                     breakpoints,
+                    conditions,
                     stop_on_entry,
                     commands: cmd_rx,
                     events: pause_tx,
