@@ -293,7 +293,7 @@ fn protocol_tab(
     active: bool,
     cx: &mut Context<ApilogueApp>,
     t: &Tokens,
-) -> Div {
+) -> AnyElement {
     let t = *t;
     let label = match protocol {
         MessagingProtocol::Mqtt => "MQTT 3.1.1",
@@ -318,9 +318,11 @@ fn protocol_tab(
             .hover(move |s| s.bg(t.panel_2))
             .child(normal(label, 12., t.text_muted))
     };
-    styled.on_click(cx.listener(move |this, _, _, cx| {
-        this.set_messaging_protocol(protocol, cx)
-    }))
+    styled
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.set_messaging_protocol(protocol, cx)
+        }))
+        .into_any_element()
 }
 
 fn protocol_tabs(

@@ -34883,7 +34883,7 @@ pub fn search_workspace(
     let all_terms = |hay: &str| terms.iter().all(|t| hay.contains(t));
     let mut hits: Vec<SearchHit> = Vec::new();
 
-    let commands: [(&str, &str, SearchAction); 13] = [
+    let commands: [(&str, &str, SearchAction); 14] = [
         (
             "新建集合",
             "new collection add 集合 新建",

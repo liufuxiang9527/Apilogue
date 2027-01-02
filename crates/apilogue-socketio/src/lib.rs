@@ -228,8 +228,7 @@ impl SocketIoClient {
         let deadline = Instant::now() + Duration::from_millis(options.connect_timeout_ms.max(1));
 
         // 1. Engine.IO OPEN packet (`0{...}`).
-        let mut engine_sid = None;
-        loop {
+        let engine_sid: Option<String> = loop {
             if Instant::now() >= deadline {
                 return Err(SocketIoError::Timeout("等待 Engine.IO open 报文超时".into()));
             }
@@ -239,11 +238,10 @@ impl SocketIoClient {
                         let value: Value = serde_json::from_str(rest).map_err(|e| {
                             SocketIoError::Protocol(format!("Engine.IO open 报文解析失败：{e}"))
                         })?;
-                        engine_sid = value
+                        break value
                             .get("sid")
                             .and_then(|v| v.as_str())
                             .map(|s| s.to_string());
-                        break;
                     } else if text == "2" {
                         ws.send_text("3")?;
                     } else if text == "1" {
@@ -263,7 +261,7 @@ impl SocketIoClient {
                 Err(err) if err.is_timeout() => continue,
                 Err(err) => return Err(SocketIoError::Ws(err)),
             }
-        }
+        };
 
         // 2. Socket.IO CONNECT packet (`40[/ns,][auth]`).
         let mut connect_packet = String::from("40");
