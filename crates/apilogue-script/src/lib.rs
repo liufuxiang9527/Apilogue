@@ -3879,10 +3879,123 @@ mod tests {
                 const generatedId = globalThis.crypto.randomUUID();
                 pm.expect(uuid.validate(generatedId)).to.be.true;
             });
+            pm.test("WebCrypto subtle AES-GCM and HMAC operations", async () => {
+                const subtle = globalThis.crypto.subtle;
+                const rawKey = Buffer.from("000102030405060708090a0b0c0d0e0f", "hex");
+                const key = await subtle.importKey("raw", rawKey, { name: "AES-GCM" }, true, [
+                    "encrypt",
+                    "decrypt",
+                ]);
+                pm.expect(key.type).to.equal("secret");
+                pm.expect(key.extractable).to.be.true;
+                pm.expect(key.algorithm.name).to.equal("AES-GCM");
+                pm.expect(key.algorithm.length).to.equal(128);
+                const exported = await subtle.exportKey("raw", key);
+                pm.expect(Buffer.from(new Uint8Array(exported)).toString("hex"))
+                    .to.equal(rawKey.toString("hex"));
+                const iv = Buffer.from("101112131415161718191a1b", "hex");
+                const aad = new TextEncoder().encode("aad");
+                const plaintext = new TextEncoder().encode("secret message");
+                const ciphertext = await subtle.encrypt(
+                    { name: "AES-GCM", iv, additionalData: aad },
+                    key,
+                    plaintext
+                );
+                pm.expect(new Uint8Array(ciphertext).length).to.equal(plaintext.length + 16);
+                const decrypted = await subtle.decrypt(
+                    { name: "AES-GCM", iv, additionalData: aad },
+                    key,
+                    ciphertext
+                );
+                pm.expect(new TextDecoder().decode(decrypted)).to.equal("secret message");
+                let authError = false;
+                try {
+                    await subtle.decrypt(
+                        { name: "AES-GCM", iv, additionalData: new TextEncoder().encode("bad") },
+                        key,
+                        ciphertext
+                    );
+                } catch (e) {
+                    authError = /GCM 认证失败/.test(String(e.message || e));
+                }
+                pm.expect(authError).to.be.true;
+                let usageError = false;
+                try {
+                    const decryptOnly = await subtle.importKey(
+                        "raw",
+                        rawKey,
+                        "AES-GCM",
+                        false,
+                        ["decrypt"]
+                    );
+                    await subtle.encrypt({ name: "AES-GCM", iv }, decryptOnly, plaintext);
+                } catch (e) {
+                    usageError = /encrypt/.test(String(e.message || e));
+                }
+                pm.expect(usageError).to.be.true;
+                const generated = await subtle.generateKey(
+                    { name: "AES-GCM", length: 256 },
+                    true,
+                    ["encrypt", "decrypt"]
+                );
+                pm.expect(generated.algorithm.length).to.equal(256);
+                const generatedCipher = await subtle.encrypt(
+                    { name: "AES-GCM", iv },
+                    generated,
+                    plaintext
+                );
+                const generatedPlain = await subtle.decrypt(
+                    { name: "AES-GCM", iv },
+                    generated,
+                    generatedCipher
+                );
+                pm.expect(new TextDecoder().decode(generatedPlain)).to.equal("secret message");
+                let exportDenied = false;
+                const hidden = await subtle.importKey("raw", rawKey, "AES-GCM", false, ["encrypt"]);
+                try {
+                    await subtle.exportKey("raw", hidden);
+                } catch (e) {
+                    exportDenied = true;
+                }
+                pm.expect(exportDenied).to.be.true;
+                let unsupportedKey = false;
+                try {
+                    await subtle.importKey("raw", Buffer.alloc(24), "AES-GCM", true, ["encrypt"]);
+                } catch (e) {
+                    unsupportedKey = /AES-192-GCM/.test(String(e.message || e));
+                }
+                pm.expect(unsupportedKey).to.be.true;
+                const hmacKey = await subtle.importKey(
+                    "raw",
+                    Buffer.from("key"),
+                    { name: "HMAC", hash: "SHA-256" },
+                    true,
+                    ["sign", "verify"]
+                );
+                const hmacInput = new TextEncoder().encode(
+                    "The quick brown fox jumps over the lazy dog"
+                );
+                const signature = await subtle.sign("HMAC", hmacKey, hmacInput);
+                pm.expect(Buffer.from(new Uint8Array(signature)).toString("hex"))
+                    .to.equal("f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");
+                pm.expect(await subtle.verify("HMAC", hmacKey, signature, hmacInput)).to.be.true;
+                pm.expect(await subtle.verify(
+                    "HMAC",
+                    hmacKey,
+                    signature,
+                    new TextEncoder().encode("tampered")
+                )).to.be.false;
+                const generatedHmac = await subtle.generateKey(
+                    { name: "HMAC", hash: { name: "SHA-256" } },
+                    true,
+                    ["sign", "verify"]
+                );
+                pm.expect(generatedHmac.algorithm.hash.name).to.equal("SHA-256");
+            });
             "#,
         );
         assert!(out.error.is_none(), "{:?}", out.error);
-        assert_eq!(out.tests.len(), 7, "{:?}", out.tests);
+        assert_eq!(out.tests.len(), 8, "{:?}", out.tests);
         for test in &out.tests {
             assert!(test.passed, "{} failed: {:?}", test.name, test.error);
         }

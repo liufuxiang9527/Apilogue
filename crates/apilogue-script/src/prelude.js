@@ -5264,6 +5264,25 @@ const __apilogue = (() => {
       }
       return typedArray;
     };
+    const bytesToArrayBuffer = (bytes) => {
+      if (typeof Uint8Array === 'undefined') return bytes;
+      const view = new Uint8Array(bytes.length);
+      for (let i = 0; i < bytes.length; i++) view[i] = bytes[i];
+      return view.buffer;
+    };
+    const webAlgorithmName = (algorithm) => {
+      const raw = typeof algorithm === 'string' ? algorithm : algorithm && algorithm.name;
+      return String(raw == null ? '' : raw).trim().toUpperCase();
+    };
+    const hashDisplayName = (algorithm) => {
+      const raw =
+        typeof algorithm === 'string'
+          ? algorithm
+          : algorithm && typeof algorithm === 'object'
+            ? algorithm.name
+            : '';
+      return String(raw == null ? '' : raw).trim();
+    };
     const subtleDigest = (algorithm, data) => {
       return Promise.resolve().then(() => {
         const rawName =
@@ -5275,16 +5294,307 @@ const __apilogue = (() => {
         const algo = requireHashAlgo(rawName);
         const bytes = toBytes(data, 'utf8');
         const digest = createHash(algo).update(bytes).digest()._bytes;
-        if (typeof Uint8Array === 'undefined') return digest;
-        const view = new Uint8Array(digest.length);
-        for (let i = 0; i < digest.length; i++) view[i] = digest[i];
-        return view.buffer;
+        return bytesToArrayBuffer(digest);
       });
+    };
+    const makeCryptoKey = (rawBytes, algorithm, extractable, usages, type) => {
+      const key = {
+        type: type || 'secret',
+        extractable: !!extractable,
+        algorithm,
+        usages: Array.isArray(usages) ? usages.slice() : [],
+      };
+      Object.defineProperty(key, '_raw', {
+        value: rawBytes.slice(),
+        enumerable: false,
+        writable: false,
+      });
+      return key;
+    };
+    const checkUsages = (usages, allowed, label) => {
+      if (!Array.isArray(usages)) {
+        throw new TypeError(label + ' 的 usages 必须是数组');
+      }
+      for (const usage of usages) {
+        if (!allowed.includes(usage)) {
+          throw new Error(label + ' 不支持用途 `' + usage + '`');
+        }
+      }
+      return usages.slice();
+    };
+    const parseAesGcmAlgorithm = (algorithm) => {
+      if (webAlgorithmName(algorithm) !== 'AES-GCM') {
+        throw new Error('WebCrypto 仅支持 AES-GCM / HMAC 算法');
+      }
+      return algorithm && typeof algorithm === 'object' ? algorithm : {};
+    };
+    const subtleImportKey = (format, keyData, algorithm, extractable, usages) => {
+      return Promise.resolve().then(() => {
+        if (String(format).toLowerCase() !== 'raw') {
+          throw new Error('WebCrypto importKey 仅支持 raw 格式');
+        }
+        const name = webAlgorithmName(algorithm);
+        const raw = toBytes(keyData, 'utf8');
+        if (name === 'AES-GCM') {
+          if (raw.length !== 16 && raw.length !== 32) {
+            throw new Error(
+              'WebCrypto AES-GCM 密钥必须为 16 或 32 字节（实际 ' + raw.length + ' 字节；暂不支持 AES-192-GCM）'
+            );
+          }
+          const checked = checkUsages(
+            usages,
+            ['encrypt', 'decrypt'],
+            'AES-GCM 密钥'
+          );
+          return makeCryptoKey(
+            raw,
+            { name: 'AES-GCM', length: raw.length * 8 },
+            extractable,
+            checked
+          );
+        }
+        if (name === 'HMAC') {
+          const hashName = hashDisplayName(algorithm && algorithm.hash);
+          const canonicalHash = requireHashAlgo(hashName);
+          const checked = checkUsages(usages, ['sign', 'verify'], 'HMAC 密钥');
+          return makeCryptoKey(
+            raw,
+            { name: 'HMAC', hash: { name: canonicalHashToLabel(canonicalHash) } },
+            extractable,
+            checked
+          );
+        }
+        throw new Error('WebCrypto 仅支持 AES-GCM / HMAC 算法');
+      });
+    };
+    const canonicalHashToLabel = (canonical) => {
+      if (canonical === 'sha1') return 'SHA-1';
+      if (canonical === 'sha256') return 'SHA-256';
+      if (canonical === 'sha384') return 'SHA-384';
+      if (canonical === 'sha512') return 'SHA-512';
+      if (canonical === 'sha3-256') return 'SHA3-256';
+      if (canonical === 'sha3-384') return 'SHA3-384';
+      if (canonical === 'sha3-512') return 'SHA3-512';
+      if (canonical === 'sha224') return 'SHA-224';
+      return canonical.toUpperCase();
+    };
+    const subtleExportKey = (format, key) => {
+      return Promise.resolve().then(() => {
+        if (String(format).toLowerCase() !== 'raw') {
+          throw new Error('WebCrypto exportKey 仅支持 raw 格式');
+        }
+        if (!key || !key._raw || !key.algorithm) {
+          throw new TypeError('WebCrypto exportKey 需要 CryptoKey');
+        }
+        if (!key.extractable) {
+          throw new Error('WebCrypto 密钥不可导出（extractable=false）');
+        }
+        return bytesToArrayBuffer(key._raw.slice());
+      });
+    };
+    const subtleGenerateKey = (algorithm, extractable, usages) => {
+      return Promise.resolve().then(() => {
+        const name = webAlgorithmName(algorithm);
+        if (name === 'AES-GCM') {
+          const bits = Number(
+            algorithm && typeof algorithm === 'object' && algorithm.length !== undefined
+              ? algorithm.length
+              : 256
+          );
+          if (bits !== 128 && bits !== 256) {
+            throw new Error(
+              'WebCrypto AES-GCM 密钥长度仅支持 128 或 256 位（实际 ' + bits + ' 位）'
+            );
+          }
+          const checked = checkUsages(
+            usages,
+            ['encrypt', 'decrypt'],
+            'AES-GCM 密钥'
+          );
+          return makeCryptoKey(
+            randomBytes(bits / 8)._bytes,
+            { name: 'AES-GCM', length: bits },
+            extractable,
+            checked
+          );
+        }
+        if (name === 'HMAC') {
+          const hashName = hashDisplayName(algorithm && algorithm.hash);
+          const canonicalHash = requireHashAlgo(hashName);
+          const bits = Number(
+            algorithm && typeof algorithm === 'object' && algorithm.length !== undefined
+              ? algorithm.length
+              : 256
+          );
+          if (!isFinite(bits) || bits <= 0 || bits % 8 !== 0 || bits > 4096) {
+            throw new Error('WebCrypto HMAC 密钥长度无效（需为 8 的倍数且不超过 4096 位）');
+          }
+          const checked = checkUsages(usages, ['sign', 'verify'], 'HMAC 密钥');
+          return makeCryptoKey(
+            randomBytes(bits / 8)._bytes,
+            {
+              name: 'HMAC',
+              hash: { name: canonicalHashToLabel(canonicalHash) },
+            },
+            extractable,
+            checked
+          );
+        }
+        throw new Error('WebCrypto generateKey 仅支持 AES-GCM / HMAC 算法');
+      });
+    };
+    const subtleEncrypt = (algorithm, key, data) => {
+      return Promise.resolve().then(() => {
+        if (!key || !key._raw || !key.algorithm) {
+          throw new TypeError('WebCrypto encrypt 需要 CryptoKey');
+        }
+        if (key.algorithm.name !== 'AES-GCM') {
+          throw new Error('WebCrypto encrypt 仅支持 AES-GCM 密钥');
+        }
+        if (!key.usages.includes('encrypt')) {
+          throw new Error('WebCrypto 密钥用途不包含 encrypt');
+        }
+        const alg = parseAesGcmAlgorithm(algorithm);
+        const iv = toBytes(alg.iv, 'utf8');
+        if (iv.length !== 12) {
+          throw new Error('WebCrypto AES-GCM iv 必须为 12 字节（实际 ' + iv.length + ' 字节）');
+        }
+        const tagLength =
+          alg.tagLength === undefined ? 128 : Number(alg.tagLength);
+        if (tagLength !== 128) {
+          throw new Error('WebCrypto AES-GCM 暂仅支持 128 位认证标签');
+        }
+        const aad =
+          alg.additionalData === undefined || alg.additionalData === null
+            ? []
+            : toBytes(alg.additionalData, 'utf8');
+        const plaintext = toBytes(data, 'utf8');
+        const response = JSON.parse(
+          __apilogueAesGcm(
+            JSON.stringify({
+              op: 'encrypt',
+              bits: key.algorithm.length,
+              key_hex: bytesToHex(key._raw),
+              nonce_hex: bytesToHex(iv),
+              aad_hex: bytesToHex(aad),
+              data_hex: bytesToHex(plaintext),
+            })
+          )
+        );
+        if (!response || !response.ok) {
+          throw new Error((response && response.error) || 'AES-GCM 加密失败');
+        }
+        return bytesToArrayBuffer(hexToBytes(response.hex || ''));
+      });
+    };
+    const subtleDecrypt = (algorithm, key, data) => {
+      return Promise.resolve().then(() => {
+        if (!key || !key._raw || !key.algorithm) {
+          throw new TypeError('WebCrypto decrypt 需要 CryptoKey');
+        }
+        if (key.algorithm.name !== 'AES-GCM') {
+          throw new Error('WebCrypto decrypt 仅支持 AES-GCM 密钥');
+        }
+        if (!key.usages.includes('decrypt')) {
+          throw new Error('WebCrypto 密钥用途不包含 decrypt');
+        }
+        const alg = parseAesGcmAlgorithm(algorithm);
+        const iv = toBytes(alg.iv, 'utf8');
+        if (iv.length !== 12) {
+          throw new Error('WebCrypto AES-GCM iv 必须为 12 字节（实际 ' + iv.length + ' 字节）');
+        }
+        const tagLength =
+          alg.tagLength === undefined ? 128 : Number(alg.tagLength);
+        if (tagLength !== 128) {
+          throw new Error('WebCrypto AES-GCM 暂仅支持 128 位认证标签');
+        }
+        const aad =
+          alg.additionalData === undefined || alg.additionalData === null
+            ? []
+            : toBytes(alg.additionalData, 'utf8');
+        const combined = toBytes(data, 'utf8');
+        if (combined.length < 16) {
+          throw new Error('WebCrypto AES-GCM 密文缺少 16 字节认证标签');
+        }
+        const ciphertext = combined.slice(0, combined.length - 16);
+        const tag = combined.slice(combined.length - 16);
+        const response = JSON.parse(
+          __apilogueAesGcm(
+            JSON.stringify({
+              op: 'decrypt',
+              bits: key.algorithm.length,
+              key_hex: bytesToHex(key._raw),
+              nonce_hex: bytesToHex(iv),
+              aad_hex: bytesToHex(aad),
+              data_hex: bytesToHex(ciphertext),
+              tag_hex: bytesToHex(tag),
+            })
+          )
+        );
+        if (!response || !response.ok) {
+          throw new Error((response && response.error) || 'AES-GCM 解密失败');
+        }
+        return bytesToArrayBuffer(hexToBytes(response.hex || ''));
+      });
+    };
+    const hmacKeyAlgorithm = (key) => {
+      if (!key || !key._raw || !key.algorithm) {
+        throw new TypeError('WebCrypto HMAC 操作需要 CryptoKey');
+      }
+      if (key.algorithm.name !== 'HMAC') {
+        throw new Error('WebCrypto 该操作仅支持 HMAC 密钥');
+      }
+      const hashName =
+        key.algorithm.hash && key.algorithm.hash.name
+          ? key.algorithm.hash.name
+          : key.algorithm.hash;
+      return requireHashAlgo(hashName);
+    };
+    const subtleSign = (algorithm, key, data) => {
+      return Promise.resolve().then(() => {
+        const hashAlgo = hmacKeyAlgorithm(key);
+        if (!key.usages.includes('sign')) {
+          throw new Error('WebCrypto 密钥用途不包含 sign');
+        }
+        if (webAlgorithmName(algorithm) !== 'HMAC') {
+          throw new Error('WebCrypto sign 仅支持 HMAC 算法');
+        }
+        const bytes = toBytes(data, 'utf8');
+        const signature = createHmac(hashAlgo, key._raw).update(bytes).digest()._bytes;
+        return bytesToArrayBuffer(signature);
+      });
+    };
+    const subtleVerify = (algorithm, key, signature, data) => {
+      return Promise.resolve().then(() => {
+        const hashAlgo = hmacKeyAlgorithm(key);
+        if (!key.usages.includes('verify')) {
+          throw new Error('WebCrypto 密钥用途不包含 verify');
+        }
+        if (webAlgorithmName(algorithm) !== 'HMAC') {
+          throw new Error('WebCrypto verify 仅支持 HMAC 算法');
+        }
+        const expected = createHmac(hashAlgo, key._raw)
+          .update(toBytes(data, 'utf8'))
+          .digest()._bytes;
+        const actual = toBytes(signature, 'utf8');
+        if (actual.length !== expected.length) return false;
+        return timingSafeEqual(actual, expected);
+      });
+    };
+    const subtle = {
+      digest: subtleDigest,
+      importKey: subtleImportKey,
+      exportKey: subtleExportKey,
+      generateKey: subtleGenerateKey,
+      encrypt: subtleEncrypt,
+      decrypt: subtleDecrypt,
+      sign: subtleSign,
+      verify: subtleVerify,
     };
     const webcrypto = {
       getRandomValues,
       randomUUID,
-      subtle: { digest: subtleDigest },
+      subtle,
     };
     globalThis.crypto = webcrypto;
 
