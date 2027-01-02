@@ -1,18 +1,337 @@
 //! 集合文档预览与导出（MOCK-04 / MOCK-05）。
 
-use crate::app::ApilogueApp;
+use crate::app::{ApilogueApp, DocsModalTab};
 use crate::docs::{
-    auth_type_label, child_folders, requests_in_folder, root_folders,
+    auth_type_label, child_folders, comments_for_collection, doc_comment_target_label,
+    format_doc_comment_time, requests_in_folder, root_folders,
 };
 use crate::icons::{icon, Ic};
 use crate::screens::workspace::markdown_preview;
 use crate::theme::Tokens;
 use crate::ui::*;
 use apilogue_core::parse_markdown;
-use apilogue_storage::{CollectionData, FolderData, RequestData};
+use apilogue_storage::{CollectionData, DocCommentData, FolderData, RequestData};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::*;
 use crate::scale::px;
 use std::collections::BTreeSet;
+
+fn docs_input(entity: &Entity<InputState>, t: &Tokens) -> Div {
+    row()
+        .h(px(30.))
+        .px(px(8.))
+        .rounded(px(7.))
+        .bg(t.input)
+        .border_1()
+        .border_color(t.line)
+        .child(
+            Input::new(entity)
+                .appearance(false)
+                .bordered(false)
+                .focus_bordered(false)
+                .h(px(24.))
+                .w_full()
+                .text_size(px(11.5))
+                .text_color(t.text),
+        )
+}
+
+fn docs_textarea(entity: &Entity<TextareaState>, t: &Tokens, height: f32) -> Div {
+    div()
+        .w_full()
+        .h(px(height))
+        .rounded(px(7.))
+        .bg(t.input)
+        .border_1()
+        .border_color(t.line)
+        .px(px(8.))
+        .py(px(5.))
+        .child(
+            Textarea::new(entity)
+                .appearance(false)
+                .bordered(false)
+                .w_full()
+                .h_full()
+                .text_size(px(11.5))
+                .font_family(mono_family())
+                .text_color(t.text),
+        )
+}
+
+fn docs_tab_chip(
+    tab: DocsModalTab,
+    label: String,
+    active: bool,
+    cx: &mut Context<ApilogueApp>,
+    t: &Tokens,
+) -> AnyElement {
+    let t = *t;
+    let base = row()
+        .id(SharedString::from(format!(
+            "docs-tab-{}",
+            match tab {
+                DocsModalTab::Document => "document",
+                DocsModalTab::Comments => "comments",
+            }
+        )))
+        .h(px(28.))
+        .px(px(10.))
+        .gap(px(5.))
+        .rounded(px(7.))
+        .border_1()
+        .cursor_pointer();
+    let styled = if active {
+        base.bg(t.accent_soft)
+            .border_color(t.accent_line)
+            .child(icon(Ic::Check, t.accent_text, 10.))
+            .child(normal(label, 11., t.accent_text))
+    } else {
+        base.bg(t.panel_2)
+            .border_color(t.line)
+            .hover(move |s| s.bg(t.panel_2))
+            .child(normal(label, 11., t.text_muted))
+    };
+    styled
+        .on_click(cx.listener(move |this, _, _, cx| this.set_docs_tab(tab, cx)))
+        .into_any_element()
+}
+
+fn comment_target_chip(
+    value: String,
+    label: String,
+    active: bool,
+    cx: &mut Context<ApilogueApp>,
+    t: &Tokens,
+) -> AnyElement {
+    let t = *t;
+    let base = row()
+        .id(SharedString::from(format!("docs-comment-target-{value}")))
+        .h(px(24.))
+        .px(px(8.))
+        .rounded(px(6.))
+        .border_1()
+        .cursor_pointer();
+    let styled = if active {
+        base.bg(t.accent_soft)
+            .border_color(t.accent_line)
+            .child(normal(label, 10., t.accent_text))
+    } else {
+        base.bg(t.panel_2)
+            .border_color(t.line)
+            .hover(move |s| s.bg(t.panel_2))
+            .child(normal(label, 10., t.text_muted))
+    };
+    styled
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.set_docs_comment_target(value.clone(), cx)
+        }))
+        .into_any_element()
+}
+
+fn comments_pane(
+    app: &ApilogueApp,
+    collection: &CollectionData,
+    comments: &[&DocCommentData],
+    t: &Tokens,
+    cx: &mut Context<ApilogueApp>,
+) -> AnyElement {
+    let t = *t;
+    let selected_target = if app.docs_comment_target.trim().is_empty() {
+        "collection".to_string()
+    } else {
+        app.docs_comment_target.clone()
+    };
+    let mut targets = row().flex_wrap().gap(px(5.));
+    targets = targets.child(comment_target_chip(
+        "collection".into(),
+        "集合文档".into(),
+        selected_target == "collection",
+        cx,
+        &t,
+    ));
+    for folder in &collection.folders {
+        let value = format!("folder:{}", folder.id);
+        targets = targets.child(comment_target_chip(
+            value.clone(),
+            format!("文件夹 · {}", folder.name),
+            selected_target == value,
+            cx,
+            &t,
+        ));
+    }
+    for request in &collection.requests {
+        let value = format!("request:{}", request.id);
+        targets = targets.child(comment_target_chip(
+            value.clone(),
+            format!("请求 · {}", request.name),
+            selected_target == value,
+            cx,
+            &t,
+        ));
+    }
+
+    let mut list = col().gap(px(8.)).w_full();
+    if comments.is_empty() {
+        list = list.child(
+            col()
+                .items_center()
+                .gap(px(5.))
+                .py(px(24.))
+                .child(icon(Ic::Info, t.text_faint, 18.))
+                .child(normal("暂无评论，添加第一条审阅意见", 11.5, t.text_muted))
+                .child(normal(
+                    "评论保存在本机 state.json，并会随文档站一起发布",
+                    10.,
+                    t.text_faint,
+                )),
+        );
+    } else {
+        for comment in comments {
+            let cid = comment.id.clone();
+            let cid_toggle = cid.clone();
+            let cid_delete = cid.clone();
+            let target_label = doc_comment_target_label(collection, comment);
+            let author = if comment.author.trim().is_empty() {
+                "匿名".to_string()
+            } else {
+                comment.author.trim().to_string()
+            };
+            list = list.child(
+                col()
+                    .id(SharedString::from(format!("doc-comment-{}", comment.id)))
+                    .w_full()
+                    .gap(px(5.))
+                    .rounded(px(8.))
+                    .bg(if comment.resolved { t.bg_2 } else { t.panel })
+                    .border_1()
+                    .border_color(t.line)
+                    .px(px(10.))
+                    .py(px(8.))
+                    .child(
+                        row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(tag(
+                                &t,
+                                if comment.resolved {
+                                    t.text_faint
+                                } else {
+                                    t.accent_text
+                                },
+                                if comment.resolved {
+                                    t.panel_2
+                                } else {
+                                    t.accent_soft
+                                },
+                                target_label,
+                            ))
+                            .child(semibold(author, 11., t.text))
+                            .child(normal(
+                                format_doc_comment_time(comment.created_at_ms),
+                                10.,
+                                t.text_faint,
+                            ))
+                            .child(if comment.resolved {
+                                tag(&t, t.ok_text, t.ok_soft, "已解决")
+                            } else {
+                                tag(&t, t.warn_text, t.warn_soft, "待处理")
+                            })
+                            .child(div().flex_1())
+                            .child(
+                                button(
+                                    &t,
+                                    BtnKind::Ghost,
+                                    if comment.resolved {
+                                        Some(Ic::Refresh)
+                                    } else {
+                                        Some(Ic::Check)
+                                    },
+                                    if comment.resolved { "重新打开" } else { "标记已解决" },
+                                    24.,
+                                    true,
+                                )
+                                .id(SharedString::from(format!("doc-comment-resolve-{cid}")))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_doc_comment_resolved(&cid_toggle, cx)
+                                })),
+                            )
+                            .child(
+                                button(&t, BtnKind::DangerSoft, Some(Ic::Trash), "删除", 24., true)
+                                    .id(SharedString::from(format!("doc-comment-delete-{cid}")))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.delete_doc_comment(&cid_delete, cx)
+                                    })),
+                            ),
+                    )
+                    .child(paragraph(comment.content.clone(), 11.5, t.text)),
+            );
+        }
+    }
+
+    col()
+        .w_full()
+        .gap(px(12.))
+        .child(
+            col()
+                .w_full()
+                .gap(px(8.))
+                .rounded(px(10.))
+                .bg(t.panel)
+                .border_1()
+                .border_color(t.line)
+                .p(px(12.))
+                .child(
+                    row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(icon(Ic::Pencil, t.accent_text, 12.))
+                        .child(semibold("添加评论", 12., t.text))
+                        .child(normal(
+                            "选择评论对象，填写作者与评论内容",
+                            10.,
+                            t.text_faint,
+                        )),
+                )
+                .child(
+                    div()
+                        .id("docs-comment-targets")
+                        .w_full()
+                        .max_h(px(72.))
+                        .overflow_y_scroll()
+                        .child(targets),
+                )
+                .child(
+                    row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(normal("作者", 10.5, t.text_muted))
+                        .child(div().w(px(180.)).child(docs_input(&app.docs_comment_author_input, &t)))
+                        .child(div().flex_1())
+                        .child(
+                            button(&t, BtnKind::Primary, Some(Ic::Plus), "添加评论", 28., true)
+                                .id("docs-comment-add")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_doc_comment(window, cx)
+                                })),
+                        ),
+                )
+                .child(docs_textarea(&app.docs_comment_input, &t, 84.)),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(px(6.))
+                .child(icon(Ic::Terminal, t.text_muted, 12.))
+                .child(semibold("评论列表", 12., t.text))
+                .child(normal(
+                    format!("{} 条 · 最新在前", comments.len()),
+                    10.,
+                    t.text_faint,
+                )),
+        )
+        .child(list)
+        .into_any_element()
+}
 
 fn description_view(t: &Tokens, text: &str, empty_label: &'static str) -> AnyElement {
     let trimmed = text.trim();
@@ -173,6 +492,8 @@ pub fn collection_docs_modal(
             .iter()
             .filter(|request| !request.description.trim().is_empty())
             .count();
+    let collection_comments = comments_for_collection(&app.doc_comments, &collection.id);
+    let comment_count = collection_comments.len();
 
     let header = row()
         .justify_between()
@@ -229,8 +550,90 @@ pub fn collection_docs_modal(
             &t,
             t.text_muted,
             t.panel_2,
+            format!("{comment_count} 条评论"),
+        ))
+        .child(tag(
+            &t,
+            t.text_muted,
+            t.panel_2,
             "凭据仅显示授权类型",
         ));
+
+    let tab_row = row()
+        .items_center()
+        .gap(px(6.))
+        .px(px(18.))
+        .pb(px(10.))
+        .child(docs_tab_chip(
+            DocsModalTab::Document,
+            "文档".to_string(),
+            app.docs_tab == DocsModalTab::Document,
+            cx,
+            &t,
+        ))
+        .child(docs_tab_chip(
+            DocsModalTab::Comments,
+            format!("评论 {comment_count}"),
+            app.docs_tab == DocsModalTab::Comments,
+            cx,
+            &t,
+        ));
+
+    let mut site_bar = row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.))
+        .px(px(18.))
+        .pb(px(10.))
+        .child(
+            button(
+                &t,
+                BtnKind::Secondary,
+                Some(Ic::Globe),
+                if app.docs_site_url.is_some() {
+                    "重新发布文档站"
+                } else {
+                    "发布本地文档站"
+                },
+                28.,
+                true,
+            )
+            .id("docs-site-publish")
+            .on_click(cx.listener(|this, _, _, cx| this.publish_docs_site(cx))),
+        );
+    if let Some(url) = &app.docs_site_url {
+        site_bar = site_bar
+            .child(
+                button(&t, BtnKind::Primary, Some(Ic::Link), "打开文档站", 28., true)
+                    .id("docs-site-open")
+                    .on_click(cx.listener(|this, _, _, cx| this.open_docs_site_in_browser(cx))),
+            )
+            .child(
+                button(&t, BtnKind::DangerSoft, Some(Ic::Stop), "停止", 28., true)
+                    .id("docs-site-stop")
+                    .on_click(cx.listener(|this, _, _, cx| this.stop_docs_site(cx))),
+            )
+            .child(
+                button(&t, BtnKind::Ghost, Some(Ic::Copy), "复制地址", 28., true)
+                    .id("docs-site-copy-url")
+                    .on_click(cx.listener(|this, _, _, cx| this.copy_docs_site_url(cx))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(160.))
+                    .overflow_hidden()
+                    .child(mono(url.clone(), 10., t.accent_text, FontWeight::NORMAL).truncate()),
+            );
+    } else {
+        site_bar = site_bar.child(
+            div().flex_1().min_w(px(0.)).child(paragraph(
+                "发布后生成包含全部集合与评论的本地站点（写入数据目录 docs-site/index.html）并启动 127.0.0.1 临时服务器；关闭弹窗会停止服务。",
+                10.,
+                t.text_faint,
+            )),
+        );
+    }
 
     let mut body = col()
         .w_full()
@@ -275,18 +678,40 @@ pub fn collection_docs_modal(
         body = body.child(normal("该集合暂无描述与请求。", 11.5, t.text_faint));
     }
 
-    let scroll = div()
-        .id("collection-docs-scroll")
-        .flex_1()
-        .min_h(px(0.))
-        .max_h(px(560.))
-        .overflow_y_scroll()
-        .px(px(18.))
-        .py(px(12.))
-        .border_t_1()
-        .border_b_1()
-        .border_color(t.line)
-        .child(body);
+    let scroll: AnyElement = match app.docs_tab {
+        DocsModalTab::Document => div()
+            .id("collection-docs-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .max_h(px(560.))
+            .overflow_y_scroll()
+            .px(px(18.))
+            .py(px(12.))
+            .border_t_1()
+            .border_b_1()
+            .border_color(t.line)
+            .child(body)
+            .into_any_element(),
+        DocsModalTab::Comments => div()
+            .id("collection-comments-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .max_h(px(560.))
+            .overflow_y_scroll()
+            .px(px(18.))
+            .py(px(12.))
+            .border_t_1()
+            .border_b_1()
+            .border_color(t.line)
+            .child(comments_pane(
+                app,
+                collection,
+                &collection_comments,
+                &t,
+                cx,
+            ))
+            .into_any_element(),
+    };
 
     let feedback: AnyElement = if let Some((ok, msg)) = &app.docs_feedback {
         let (ic, fg, bg) = if *ok {
@@ -323,37 +748,60 @@ pub fn collection_docs_modal(
             .into_any_element()
     };
 
-    let footer = row()
-        .items_center()
-        .gap(px(8.))
-        .px(px(18.))
-        .pt(px(10.))
-        .pb(px(14.))
-        .child(div().flex_1().min_w(px(0.)).child(feedback))
-        .child(
-            button(&t, BtnKind::Ghost, Some(Ic::Copy), "复制 Markdown", 32., true)
-                .id("docs-copy-md")
-                .on_click(cx.listener(|this, _, _, cx| this.copy_collection_docs_markdown(cx))),
-        )
-        .child(
-            button(&t, BtnKind::Secondary, Some(Ic::Download), "导出 Markdown", 32., true)
+    let footer = match app.docs_tab {
+        DocsModalTab::Document => row()
+            .items_center()
+            .gap(px(8.))
+            .px(px(18.))
+            .pt(px(10.))
+            .pb(px(14.))
+            .child(div().flex_1().min_w(px(0.)).child(feedback))
+            .child(
+                button(&t, BtnKind::Ghost, Some(Ic::Copy), "复制 Markdown", 32., true)
+                    .id("docs-copy-md")
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.copy_collection_docs_markdown(cx)),
+                    ),
+            )
+            .child(
+                button(
+                    &t,
+                    BtnKind::Secondary,
+                    Some(Ic::Download),
+                    "导出 Markdown",
+                    32.,
+                    true,
+                )
                 .id("docs-export-md")
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.export_collection_docs_markdown(window, cx)
                 })),
-        )
-        .child(
-            button(&t, BtnKind::Primary, Some(Ic::File), "导出 HTML", 32., true)
-                .id("docs-export-html")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.export_collection_docs_html(window, cx)
-                })),
-        )
-        .child(
-            button(&t, BtnKind::Ghost, None, "关闭", 32., true)
-                .id("docs-close")
-                .on_click(cx.listener(|this, _, _, cx| this.close_collection_docs(cx))),
-        );
+            )
+            .child(
+                button(&t, BtnKind::Primary, Some(Ic::File), "导出 HTML", 32., true)
+                    .id("docs-export-html")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.export_collection_docs_html(window, cx)
+                    })),
+            )
+            .child(
+                button(&t, BtnKind::Ghost, None, "关闭", 32., true)
+                    .id("docs-close")
+                    .on_click(cx.listener(|this, _, _, cx| this.close_collection_docs(cx))),
+            ),
+        DocsModalTab::Comments => row()
+            .items_center()
+            .gap(px(8.))
+            .px(px(18.))
+            .pt(px(10.))
+            .pb(px(14.))
+            .child(div().flex_1().min_w(px(0.)).child(feedback))
+            .child(
+                button(&t, BtnKind::Ghost, None, "关闭", 32., true)
+                    .id("docs-close")
+                    .on_click(cx.listener(|this, _, _, cx| this.close_collection_docs(cx))),
+            ),
+    };
 
     let panel = col()
         .w(px(980.))
@@ -373,6 +821,8 @@ pub fn collection_docs_modal(
         )
         .child(header)
         .child(stats)
+        .child(tab_row)
+        .child(site_bar)
         .child(scroll)
         .child(footer);
 

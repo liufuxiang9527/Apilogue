@@ -674,6 +674,22 @@ pub struct SseEventData {
 /// PRO-12: maximum persisted SSE events kept in `state.json`.
 pub const SSE_HISTORY_MAX: usize = 500;
 
+/// MOCK-06: one local collection documentation review comment.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct DocCommentData {
+    pub id: String,
+    pub collection_id: String,
+    /// `collection` | `folder` | `request`
+    pub target_kind: String,
+    /// Empty for collection-level comments; folder / request id otherwise.
+    pub target_id: String,
+    pub author: String,
+    pub content: String,
+    pub created_at_ms: u64,
+    pub resolved: bool,
+}
+
 /// PRO-06 / PRO-10 gRPC debugger settings (local only).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -1538,6 +1554,8 @@ pub struct AppStateData {
     pub snapshots: Vec<ResponseSnapshotData>,
     /// COL-13 local collection version history (newest first, local only).
     pub collection_versions: Vec<CollectionVersionData>,
+    /// MOCK-06 local documentation review comments (local only).
+    pub doc_comments: Vec<DocCommentData>,
     /// Persistent cookies in the local Cookie Jar (REQ-15, newest last).
     /// Session cookies stay in memory and are filtered out by `save_state`.
     pub cookies: Vec<CookieData>,
@@ -1649,6 +1667,7 @@ impl Default for AppStateData {
             trash: Vec::new(),
             snapshots: Vec::new(),
             collection_versions: Vec::new(),
+            doc_comments: Vec::new(),
             cookies: Vec::new(),
             cookie_jar_enabled: true,
             script_timeout_ms: 5_000,
@@ -3115,6 +3134,16 @@ mod tests {
                 deadline_ms: 12_345,
                 selected_method: "/demo.Echo/Say".into(),
             },
+            doc_comments: vec![DocCommentData {
+                id: "doccmt-1".into(),
+                collection_id: "col-users".into(),
+                target_kind: "request".into(),
+                target_id: "req-create".into(),
+                author: "reviewer".into(),
+                content: "请补充错误码说明".into(),
+                created_at_ms: 1_700_000_300_000,
+                resolved: false,
+            }],
             messaging: MessagingSettingsData {
                 protocol: "socketio".into(),
                 mqtt: MqttSettingsData {
@@ -3436,6 +3465,8 @@ mod tests {
         assert!(!loaded.grpc.use_tls);
         assert_eq!(GrpcSettingsData::default().deadline_ms, 30_000);
         assert!(GrpcSettingsData::default().use_tls);
+        assert_eq!(loaded.doc_comments, state.doc_comments);
+        assert_eq!(loaded.doc_comments[0].content, "请补充错误码说明");
         assert_eq!(loaded.messaging, state.messaging);
         assert_eq!(loaded.messaging.protocol, "socketio");
         assert_eq!(loaded.messaging.mqtt.url, "mqtt://127.0.0.1:1883");

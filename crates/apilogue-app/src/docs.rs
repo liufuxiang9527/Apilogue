@@ -4,7 +4,7 @@
 //! included (auth is rendered as a type label only).
 
 use apilogue_core::{parse_inline, parse_markdown, InlineSpan, MarkdownBlock, TableAlign};
-use apilogue_storage::{AuthData, CollectionData, FolderData, RequestData};
+use apilogue_storage::{AuthData, CollectionData, DocCommentData, FolderData, RequestData};
 use std::collections::BTreeSet;
 
 fn display_name(name: &str, fallback: &str) -> String {
@@ -550,8 +550,7 @@ footer{margin-top:24px;text-align:center;color:var(--muted);font-size:12px}
 @media print{body{background:#fff}.doc{max-width:none;padding:0}.folder,.hero,.request{break-inside:avoid;box-shadow:none}}
 "#;
 
-/// Build a standalone, self-contained HTML documentation page (MOCK-05).
-pub fn build_collection_doc_html(collection: &CollectionData) -> String {
+fn collection_doc_body(collection: &CollectionData) -> String {
     let name = display_name(&collection.name, "未命名集合");
     let mut body = String::new();
     body.push_str("<header class=\"hero\">\n<p class=\"eyebrow\">Apilogue 集合文档</p>\n");
@@ -590,6 +589,13 @@ pub fn build_collection_doc_html(collection: &CollectionData) -> String {
     {
         body.push_str("<p class=\"empty\">该集合暂无描述与请求。</p>\n");
     }
+    body
+}
+
+/// Build a standalone, self-contained HTML documentation page (MOCK-05).
+pub fn build_collection_doc_html(collection: &CollectionData) -> String {
+    let name = display_name(&collection.name, "未命名集合");
+    let body = collection_doc_body(collection);
     format!(
         "<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{} · Apilogue 集合文档</title>\n<style>\n{}\n</style>\n</head>\n<body>\n<main class=\"doc\">\n{}</main>\n<footer>由 Apilogue 生成</footer>\n</body>\n</html>\n",
         escape_html(&name),
@@ -598,10 +604,171 @@ pub fn build_collection_doc_html(collection: &CollectionData) -> String {
     )
 }
 
+/// Human-readable comment target label; never leaks IDs beyond names.
+pub fn doc_comment_target_label(collection: &CollectionData, comment: &DocCommentData) -> String {
+    match comment.target_kind.as_str() {
+        "folder" => collection
+            .folders
+            .iter()
+            .find(|folder| folder.id == comment.target_id)
+            .map(|folder| format!("文件夹「{}」", display_name(&folder.name, "未命名文件夹")))
+            .unwrap_or_else(|| "文件夹（已删除）".to_string()),
+        "request" => collection
+            .requests
+            .iter()
+            .find(|request| request.id == comment.target_id)
+            .map(|request| format!("请求「{}」", display_name(&request.name, "未命名请求")))
+            .unwrap_or_else(|| "请求（已删除）".to_string()),
+        _ => "集合文档".to_string(),
+    }
+}
+
+/// Comments of one collection, newest first (MOCK-06).
+pub fn comments_for_collection<'a>(
+    comments: &'a [DocCommentData],
+    collection_id: &str,
+) -> Vec<&'a DocCommentData> {
+    let mut out: Vec<&DocCommentData> = comments
+        .iter()
+        .filter(|comment| comment.collection_id == collection_id)
+        .collect();
+    out.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+    out
+}
+
+pub fn format_doc_comment_time(ms: u64) -> String {
+    let format = time::macros::format_description!(
+        "[year]-[month]-[day] [hour]:[minute]:[second] UTC"
+    );
+    time::OffsetDateTime::from_unix_timestamp((ms / 1000) as i64)
+        .ok()
+        .and_then(|dt| dt.format(format).ok())
+        .unwrap_or_else(|| format!("{ms} ms"))
+}
+
+fn comment_body_html(content: &str) -> String {
+    escape_html(content.trim()).replace('\n', "<br>")
+}
+
+fn collection_comments_html(collection: &CollectionData, comments: &[DocCommentData]) -> String {
+    let items = comments_for_collection(comments, &collection.id);
+    let mut out = String::new();
+    out.push_str(&format!(
+        "<section class=\"comments\">\n<h2>评论（{}）</h2>\n",
+        items.len()
+    ));
+    if items.is_empty() {
+        out.push_str("<p class=\"empty\">暂无评论</p>\n");
+    } else {
+        for comment in items {
+            let target = doc_comment_target_label(collection, comment);
+            let author = if comment.author.trim().is_empty() {
+                "匿名".to_string()
+            } else {
+                comment.author.trim().to_string()
+            };
+            out.push_str(&format!(
+                "<article class=\"comment{}\">\n<div class=\"comment-meta\"><strong>{}</strong><span class=\"target\">{}</span><span class=\"time\">{}</span>{}</div>\n<div class=\"comment-body\">{}</div>\n</article>\n",
+                if comment.resolved { " resolved" } else { "" },
+                escape_html(&author),
+                escape_html(&target),
+                escape_html(&format_doc_comment_time(comment.created_at_ms)),
+                if comment.resolved {
+                    "<span class=\"state\">已解决</span>"
+                } else {
+                    ""
+                },
+                comment_body_html(&comment.content)
+            ));
+        }
+    }
+    out.push_str("</section>\n");
+    out
+}
+
+const SITE_CSS: &str = r#"
+.site-layout{display:flex;align-items:flex-start;gap:20px;max-width:1240px;margin:0 auto;padding:24px 20px 40px}
+.site-nav{position:sticky;top:20px;width:250px;flex:none;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px}
+.site-nav h1{font-size:18px;margin:0 0 4px}.site-nav .site-meta{color:var(--muted);font-size:12px;margin:0 0 12px}
+.site-nav ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}
+.site-nav a{display:flex;justify-content:space-between;gap:8px;text-decoration:none;color:var(--text);font-size:13px;padding:6px 8px;border-radius:8px}
+.site-nav a:hover{background:var(--accent-soft);color:var(--accent)}
+.site-nav .count{color:var(--muted);font-size:11px;flex:none}
+.site-main{flex:1;min-width:0}
+.site-collection{margin-bottom:26px}
+.site-main .doc{max-width:none;margin:0;padding:0}
+.site-collection>.doc>.hero{padding:22px 24px}
+.comments{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin-top:14px}
+.comments h2{font-size:17px;margin:0 0 10px}
+.comment{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-top:8px;background:#fcfefd}
+.comment.resolved{opacity:.72;background:#f4faf7}
+.comment-meta{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12px;color:var(--muted)}
+.comment-meta strong{color:var(--text)}.comment-meta .target{background:var(--accent-soft);color:var(--accent);border-radius:999px;padding:1px 8px}
+.comment-meta .state{background:#dcfce7;color:#166534;border-radius:999px;padding:1px 8px}
+.comment-body{margin-top:6px;font-size:13px;white-space:normal}
+@media (max-width:860px){.site-layout{flex-direction:column}.site-nav{position:static;width:100%}}
+@media print{.site-nav{display:none}.site-layout{display:block}.comments{break-inside:avoid}}
+"#;
+
+/// MOCK-06: build a self-contained multi-collection documentation site with
+/// navigation and local review comments.
+pub fn build_docs_site_html(
+    collections: &[CollectionData],
+    comments: &[DocCommentData],
+    generated_at_ms: u64,
+) -> String {
+    let total_comments = comments.len();
+    let mut nav = String::new();
+    nav.push_str("<nav class=\"site-nav\">\n<h1>Apilogue 文档站</h1>\n");
+    nav.push_str(&format!(
+        "<p class=\"site-meta\">{} 个集合 · {} 条评论</p>\n<ul>\n",
+        collections.len(),
+        total_comments
+    ));
+    if collections.is_empty() {
+        nav.push_str("<li><span class=\"count\">暂无集合</span></li>\n");
+    } else {
+        for (idx, collection) in collections.iter().enumerate() {
+            let name = display_name(&collection.name, "未命名集合");
+            let count = comments_for_collection(comments, &collection.id).len();
+            nav.push_str(&format!(
+                "<li><a href=\"#site-col-{idx}\"><span>{}</span><span class=\"count\">{count} 评论</span></a></li>\n",
+                escape_html(&name)
+            ));
+        }
+    }
+    nav.push_str(&format!(
+        "</ul>\n<p class=\"site-meta\">生成时间：{}</p>\n</nav>\n",
+        escape_html(&format_doc_comment_time(generated_at_ms))
+    ));
+
+    let mut main = String::from("<main class=\"site-main\">\n");
+    if collections.is_empty() {
+        main.push_str("<section class=\"site-collection\"><p class=\"empty\">暂无集合文档。</p></section>\n");
+    }
+    for (idx, collection) in collections.iter().enumerate() {
+        main.push_str(&format!(
+            "<section class=\"site-collection\" id=\"site-col-{idx}\">\n<div class=\"doc\">\n{}</div>\n{}</section>\n",
+            collection_doc_body(collection),
+            collection_comments_html(collection, comments)
+        ));
+    }
+    main.push_str("</main>\n");
+
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Apilogue 文档站</title>\n<style>\n{}\n{}\n</style>\n</head>\n<body>\n<div class=\"site-layout\">\n{}{}</div>\n<footer>由 Apilogue 生成本地文档站 · 凭据仅显示授权类型</footer>\n</body>\n</html>\n",
+        DOC_CSS, SITE_CSS, nav, main
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{auth_type_label, build_collection_doc_html, build_collection_doc_markdown, markdown_to_html};
-    use apilogue_storage::{AuthData, CollectionData, FolderData, RequestData};
+    use super::{
+        auth_type_label, build_collection_doc_html, build_collection_doc_markdown,
+        build_docs_site_html, comments_for_collection, doc_comment_target_label,
+        markdown_to_html,
+    };
+    use apilogue_storage::{AuthData, CollectionData, DocCommentData, FolderData, RequestData};
 
     fn sample_collection() -> CollectionData {
         CollectionData {
@@ -774,5 +941,82 @@ mod tests {
         assert!(html.contains("<strong><em>粗斜</em></strong>"));
         assert!(!html.contains("<script>x</script>"));
         assert!(html.contains("&lt;script&gt;x&lt;/script&gt;"));
+    }
+
+    #[test]
+    fn docs_site_includes_navigation_comments_and_escapes_content() {
+        let collection = sample_collection();
+        let second = CollectionData {
+            id: "col-auth".into(),
+            name: "认证服务".into(),
+            description: "登录与刷新令牌".into(),
+            ..CollectionData::default()
+        };
+        let comments = vec![
+            DocCommentData {
+                id: "c1".into(),
+                collection_id: "col-orders".into(),
+                target_kind: "request".into(),
+                target_id: "req-create".into(),
+                author: "Alice <admin>".into(),
+                content: "请补充 <script>alert(1)</script>\n第二行".into(),
+                created_at_ms: 1_700_000_200_000,
+                resolved: false,
+            },
+            DocCommentData {
+                id: "c2".into(),
+                collection_id: "col-orders".into(),
+                target_kind: "collection".into(),
+                target_id: String::new(),
+                author: "Bob".into(),
+                content: "整体描述清晰".into(),
+                created_at_ms: 1_700_000_100_000,
+                resolved: true,
+            },
+            DocCommentData {
+                id: "c3".into(),
+                collection_id: "col-auth".into(),
+                target_kind: "folder".into(),
+                target_id: "missing".into(),
+                author: "".into(),
+                content: "找不到文件夹".into(),
+                created_at_ms: 1_700_000_300_000,
+                resolved: false,
+            },
+        ];
+        let html = build_docs_site_html(&[collection.clone(), second], &comments, 1_700_000_400_000);
+        assert!(html.starts_with("<!DOCTYPE html>\n<html lang=\"zh-CN\">"));
+        assert!(html.contains("Apilogue 文档站"));
+        assert!(html.contains("订单服务"));
+        assert!(html.contains("认证服务"));
+        assert!(html.contains("href=\"#site-col-0\""));
+        assert!(html.contains("href=\"#site-col-1\""));
+        assert!(html.contains("2 评论"));
+        assert!(html.contains("评论（2）"));
+        assert!(html.contains("<strong>Alice &lt;admin&gt;</strong>"));
+        assert!(html.contains("请求「创建订单」"));
+        assert!(html.contains("集合文档"));
+        assert!(html.contains("第二行"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(html.contains("<span class=\"state\">已解决</span>"));
+        assert!(html.contains("<strong>匿名</strong>"));
+        assert!(html.contains("文件夹（已删除）"));
+        // Credentials never leak into the site.
+        assert!(!html.contains("literal-secret-token"));
+        assert!(!html.contains("literal-api-key"));
+        let listed = comments_for_collection(&comments, "col-orders");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, "c1");
+        assert_eq!(
+            doc_comment_target_label(&collection, &comments[0]),
+            "请求「创建订单」"
+        );
+        assert_eq!(
+            doc_comment_target_label(&collection, &comments[1]),
+            "集合文档"
+        );
+        assert!(html.contains(&super::format_doc_comment_time(1_700_000_100_000)));
+        assert!(super::format_doc_comment_time(1_700_000_100_000).ends_with(" UTC"));
     }
 }

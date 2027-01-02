@@ -522,6 +522,11 @@ docs/design/
 - 右列：**方法浏览** 卡（按 service 分组的方法行，选中为 `accent_soft` 底 + `accent_line` 描边，类型胶囊：Unary 中性、Server/Client Stream 绿色、Bidi Stream 琥珀）；**调用状态与错误详情** 卡（状态码胶囊 + message + `grpc-status-details-bin` 解码 JSON 滚动块）；**说明** 卡（反射、Metadata `-bin`、TLS/mTLS 与 well-known types 提示）。
 - 图标沿用 `Ic::Layers`（标题栏 `tb-grpc` 与卡片标题）；不新增设计稿，遵循 `DESIGN.md` Token 与卡片圆角 / 边框约定。英文长标签在窄列中允许换行，保持 I18N-07 兼容。
 
+### 文档发布与评论（MOCK-06）
+
+- 集合文档模态保持 980px 面板：统计行增加「N 条评论」tag；新增「文档 / 评论 N」标签 chips；站点栏提供「发布本地文档站 / 重新发布」按钮，发布后显示 URL 以及「打开文档站」「停止」「复制地址」操作。
+- 评论页包含评论表单卡（目标 chips 滚动区 + 作者输入 + 评论 Textarea + 添加按钮）与评论列表（目标 tag、作者、UTC 时间、待处理/已解决 tag、行内标记/删除按钮、纯文本正文）。视觉沿用文档模态的 `panel` / `line` / `accent_soft` 与标签样式，不新增设计稿。
+
 ### 脚本调试（SCR-20）
 
 - Script 标签约束条右侧新增两个 Secondary 小按钮「调试 Pre」「调试 Tests」；点击打开 1040×680 模态弹窗：左侧为只读脚本源码行（行号 + 断点红点 / 暂停行强调色高亮，点击行切换断点），右侧为调试控制（开始调试 / 暂停 / 继续 / 单步 / 停止 / 清空断点）、变量查看与执行输出三张卡片。

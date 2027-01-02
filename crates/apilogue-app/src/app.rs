@@ -20,7 +20,7 @@ use apilogue_storage::{
     apply_bundle_with_selection, bundle_from_state, bundle_to_json, enforce_retention,
     parse_bundle_json, AppStateData, AuthData, AutoBackupData, BundleApplySummary, BundleData,
     BundleExportOptions, BundleImportMode, BundleSelection, CleanupPolicyData, CollectionData,
-    CollectionVersionData, CookieData, EnvironmentData, FolderData, FormFieldData, HistoryEntry, GrpcSettingsData, MockRuleData,
+    CollectionVersionData, CookieData, DocCommentData, EnvironmentData, FolderData, FormFieldData, HistoryEntry, GrpcSettingsData, MockRuleData,
     MessagingSettingsData, MockSettingsData, MqttSettingsData, NetworkSettingsData,
     PathVarData, RequestData, RequestDraftData, ResponseExampleData, ResponseLayout,
     ResponseSnapshotData, ResponseViewData, RunnerConfigData, RunnerMonitorData,
@@ -436,6 +436,13 @@ impl ScriptDebugStatus {
             ScriptDebugStatus::Running | ScriptDebugStatus::Paused
         )
     }
+}
+
+/// MOCK-06: tabs inside the collection documentation modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocsModalTab {
+    Document,
+    Comments,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1351,6 +1358,17 @@ pub fn format_collection_version_time(now_ms: u64) -> String {
         .ok()
         .and_then(|dt| dt.format(format).ok())
         .unwrap_or_else(|| format!("{now_ms} ms"))
+}
+
+/// MOCK-06: encode / decode the docs comment target selector value.
+pub fn doc_comment_target_from_value(value: &str) -> (String, String) {
+    if let Some(id) = value.strip_prefix("folder:") {
+        ("folder".into(), id.trim().to_string())
+    } else if let Some(id) = value.strip_prefix("request:") {
+        ("request".into(), id.trim().to_string())
+    } else {
+        ("collection".into(), String::new())
+    }
 }
 
 fn collection_version_id(versions: &[CollectionVersionData], collection_id: &str, now_ms: u64) -> String {
@@ -3891,6 +3909,14 @@ pub struct ApilogueApp {
     pub show_collection_docs: bool,
     pub docs_collection_id: Option<String>,
     pub docs_feedback: Option<(bool, String)>,
+    /// MOCK-06: documentation review comments + local docs site.
+    pub docs_tab: DocsModalTab,
+    pub docs_comment_target: String,
+    pub docs_comment_author_input: Entity<InputState>,
+    pub docs_comment_input: Entity<TextareaState>,
+    pub doc_comments: Vec<DocCommentData>,
+    pub docs_site_server: Option<crate::docs_site::DocsSiteServer>,
+    pub docs_site_url: Option<String>,
     /// Import workflow state (Postman Collection or OpenAPI/Swagger source).
     pub import_source: ImportSource,
     pub import_path_input: Entity<InputState>,
@@ -6274,6 +6300,16 @@ impl ApilogueApp {
                 .default_value(saved_messaging.socketio.event_args.clone())
                 .placeholder("事件参数 JSON 数组，例如 [\"hello\", {\"id\": 1}]")
         });
+        let docs_comment_author_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("本地审阅者")
+                .placeholder("评论作者（留空显示为本地审阅者）")
+        });
+        let docs_comment_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(4)
+                .placeholder("添加对文档的评论或审阅意见（支持多行纯文本）")
+        });
 
         // MOCK-02/03/07/08 local Mock Server inputs.
         let saved_mock = saved.mock.normalized();
@@ -6662,6 +6698,26 @@ impl ApilogueApp {
                 },
             ));
         }
+        for input in [&docs_comment_author_input] {
+            form_subs.push(cx.subscribe_in(
+                input,
+                window,
+                |_this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ));
+        }
+        form_subs.push(cx.subscribe_in(
+            &docs_comment_input,
+            window,
+            |_this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
         let tree_filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(crate::i18n::tr("筛选集合 / 请求 / 方法 / URL…"))
         });
@@ -6999,6 +7055,13 @@ impl ApilogueApp {
             show_collection_docs: false,
             docs_collection_id: None,
             docs_feedback: None,
+            docs_tab: DocsModalTab::Document,
+            docs_comment_target: String::new(),
+            docs_comment_author_input,
+            docs_comment_input,
+            doc_comments: saved.doc_comments.clone(),
+            docs_site_server: None,
+            docs_site_url: None,
             collection_modal_tab: CollectionModalTab::Scripts,
             collection_pre_script_input,
             collection_test_script_input,
@@ -10697,6 +10760,7 @@ impl ApilogueApp {
         if !self.collections.iter().any(|c| c.id == collection_id) {
             return;
         }
+        self.shutdown_docs_site_server();
         self.context_menu = None;
         self.response_field_menu = None;
         self.show_collection_scripts = false;
@@ -10730,14 +10794,215 @@ impl ApilogueApp {
         self.confirm_dialog = None;
         self.docs_collection_id = Some(collection_id.to_string());
         self.docs_feedback = None;
+        self.docs_tab = DocsModalTab::Document;
+        self.docs_comment_target = String::new();
         self.show_collection_docs = true;
         cx.notify();
     }
 
     pub fn close_collection_docs(&mut self, cx: &mut Context<Self>) {
+        self.shutdown_docs_site_server();
         self.show_collection_docs = false;
         self.docs_collection_id = None;
         self.docs_feedback = None;
+        cx.notify();
+    }
+
+    pub fn set_docs_tab(&mut self, tab: DocsModalTab, cx: &mut Context<Self>) {
+        if self.docs_tab != tab {
+            self.docs_tab = tab;
+            self.docs_feedback = None;
+            cx.notify();
+        }
+    }
+
+    pub fn set_docs_comment_target(&mut self, target: String, cx: &mut Context<Self>) {
+        if self.docs_comment_target != target {
+            self.docs_comment_target = target;
+            cx.notify();
+        }
+    }
+
+    pub fn add_doc_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(collection_id) = self.docs_collection_id.clone() else {
+            return;
+        };
+        let Some(collection) = self
+            .collections
+            .iter()
+            .find(|c| c.id == collection_id)
+            .cloned()
+        else {
+            return;
+        };
+        let content = self.docs_comment_input.read(cx).value().trim().to_string();
+        if content.is_empty() {
+            self.docs_feedback = Some((false, "评论内容不能为空".into()));
+            cx.notify();
+            return;
+        }
+        let author = self.docs_comment_author_input.read(cx).value().trim().to_string();
+        let author = if author.is_empty() {
+            "本地审阅者".to_string()
+        } else {
+            author
+        };
+        let (mut kind, mut target_id) =
+            doc_comment_target_from_value(&self.docs_comment_target);
+        if kind == "folder" && !collection.folders.iter().any(|f| f.id == target_id) {
+            kind = "collection".into();
+            target_id.clear();
+        }
+        if kind == "request" && !collection.requests.iter().any(|r| r.id == target_id) {
+            kind = "collection".into();
+            target_id.clear();
+        }
+        self.doc_comments.push(DocCommentData {
+            id: new_id("doccmt"),
+            collection_id: collection_id.clone(),
+            target_kind: kind,
+            target_id,
+            author,
+            content,
+            created_at_ms: now_unix_ms() as u64,
+            resolved: false,
+        });
+        self.docs_comment_input
+            .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        let count = self
+            .doc_comments
+            .iter()
+            .filter(|comment| comment.collection_id == collection_id)
+            .count();
+        self.docs_feedback = Some((true, format!("已添加文档评论（共 {count} 条评论）")));
+        self.push_toast(ToastTone::Success, "已添加文档评论", cx);
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_doc_comment_resolved(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(comment) = self.doc_comments.iter_mut().find(|comment| comment.id == id) else {
+            return;
+        };
+        comment.resolved = !comment.resolved;
+        let resolved = comment.resolved;
+        self.docs_feedback = Some((
+            true,
+            if resolved {
+                "评论已标记为已解决".to_string()
+            } else {
+                "评论已重新打开".to_string()
+            },
+        ));
+        self.push_toast(
+            ToastTone::Info,
+            if resolved {
+                "评论已标记为已解决"
+            } else {
+                "评论已重新打开"
+            },
+            cx,
+        );
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub fn delete_doc_comment(&mut self, id: &str, cx: &mut Context<Self>) {
+        let before = self.doc_comments.len();
+        self.doc_comments.retain(|comment| comment.id != id);
+        if self.doc_comments.len() == before {
+            return;
+        }
+        self.docs_feedback = Some((true, "已删除文档评论".into()));
+        self.push_toast(ToastTone::Info, "已删除文档评论", cx);
+        self.persist(cx);
+        cx.notify();
+    }
+
+    fn shutdown_docs_site_server(&mut self) {
+        if let Some(mut server) = self.docs_site_server.take() {
+            server.shutdown();
+        }
+        self.docs_site_url = None;
+    }
+
+    pub fn publish_docs_site(&mut self, cx: &mut Context<Self>) {
+        self.shutdown_docs_site_server();
+        let html = crate::docs::build_docs_site_html(
+            &self.collections,
+            &self.doc_comments,
+            now_unix_ms() as u64,
+        );
+        let dir = self.data_dir.join("docs-site");
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            let message = format!("创建文档站目录失败：{err}");
+            self.docs_feedback = Some((false, message.clone()));
+            self.push_toast(ToastTone::Error, message, cx);
+            cx.notify();
+            return;
+        }
+        let path = dir.join("index.html");
+        if let Err(err) = std::fs::write(&path, html.as_bytes()) {
+            let message = format!("写入文档站失败：{err}");
+            self.docs_feedback = Some((false, message.clone()));
+            self.push_toast(ToastTone::Error, message, cx);
+            cx.notify();
+            return;
+        }
+        match crate::docs_site::DocsSiteServer::start(html) {
+            Ok(server) => {
+                let url = server.base_url();
+                self.docs_site_url = Some(url.clone());
+                self.docs_site_server = Some(server);
+                let message = format!(
+                    "本地文档站已发布：{url}（静态文件：{}）",
+                    path.display()
+                );
+                self.docs_feedback = Some((true, message));
+                self.push_toast(ToastTone::Success, "本地文档站已发布", cx);
+            }
+            Err(err) => {
+                let message = format!(
+                    "文档站已写入 {}，但本地服务器启动失败：{err}",
+                    path.display()
+                );
+                self.docs_feedback = Some((false, message));
+                self.push_toast(ToastTone::Error, "本地文档站启动失败", cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn open_docs_site_in_browser(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = self.docs_site_url.clone() else {
+            return;
+        };
+        match crate::oauth_flow::open_url_in_browser(&url) {
+            Ok(_) => {
+                self.docs_feedback = Some((true, format!("已在浏览器打开文档站：{url}")));
+            }
+            Err(err) => {
+                self.docs_feedback =
+                    Some((false, format!("无法打开浏览器：{err}；可手动访问 {url}")));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn stop_docs_site(&mut self, cx: &mut Context<Self>) {
+        self.shutdown_docs_site_server();
+        self.docs_feedback = Some((true, "已停止本地文档站".into()));
+        self.push_toast(ToastTone::Info, "已停止本地文档站", cx);
+        cx.notify();
+    }
+
+    pub fn copy_docs_site_url(&mut self, cx: &mut Context<Self>) {
+        let Some(url) = self.docs_site_url.clone() else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+        self.docs_feedback = Some((true, format!("已复制文档站地址：{url}")));
+        self.push_toast(ToastTone::Success, "已复制文档站地址", cx);
         cx.notify();
     }
 
@@ -24596,6 +24861,7 @@ impl ApilogueApp {
             trash: self.trash.clone(),
             snapshots: self.snapshots.clone(),
             collection_versions: self.collection_versions.clone(),
+            doc_comments: self.doc_comments.clone(),
             cookies: self.cookies.clone(),
             cookie_jar_enabled: self.cookie_jar_enabled,
             script_timeout_ms: self.script_timeout_setting(cx).0,
@@ -27930,6 +28196,7 @@ impl ApilogueApp {
         self.show_merge_wizard = false;
         self.pending_remote_sync = None;
         self.merge_wizard_diff.clear();
+        self.shutdown_docs_site_server();
         self.show_collection_docs = false;
         self.docs_collection_id = None;
         self.docs_feedback = None;

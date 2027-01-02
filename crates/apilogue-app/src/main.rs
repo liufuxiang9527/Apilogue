@@ -1,6 +1,7 @@
 mod app;
 mod diag_log;
 mod docs;
+mod docs_site;
 mod fonts;
 mod graphql_ws;
 mod grpc;
