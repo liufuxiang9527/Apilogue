@@ -12897,6 +12897,9 @@ impl ApilogueApp {
 
     fn curl_request_from_editor(&self, cx: &App) -> apilogue_core::CurlRequest {
         let url_text = self.url_input.read(cx).value().to_string();
+        let active_cid = self.active_collection().map(|collection| collection.id.clone());
+        let vars = self.variable_map_for(active_cid.as_deref(), cx);
+        let url_text = export_url_with_path_vars(&url_text, &self.current_path_values(cx), &vars);
         let headers_text = self.headers_input.read(cx).value().to_string();
         let (mut headers, _) = parse_headers_text(&headers_text);
         let mut body = None;
@@ -37599,6 +37602,35 @@ fn inherited_scripts_for_request(
     (compose_script(&pre_parts), compose_script(&test_parts))
 }
 
+/// Replace filled `:name` path variables with their resolved, segment-encoded
+/// values for export (cURL / Postman). Empty or unresolved values keep the
+/// original placeholder.
+fn export_url_with_path_vars(
+    url: &str,
+    path_vars: &[PathVarData],
+    vars: &BTreeMap<String, String>,
+) -> String {
+    let mut values: BTreeMap<String, String> = BTreeMap::new();
+    for item in path_vars {
+        let name = item.name.trim();
+        if name.is_empty() || item.value.trim().is_empty() {
+            continue;
+        }
+        let resolved = apilogue_core::resolve_template(&item.value, vars);
+        if !resolved.missing.is_empty()
+            || !resolved.cycles.is_empty()
+            || resolved.text.trim().is_empty()
+        {
+            continue;
+        }
+        values.insert(name.to_string(), resolved.text);
+    }
+    if values.is_empty() {
+        return url.to_string();
+    }
+    apilogue_core::substitute_path_variables(url, &values).0
+}
+
 /// Substitute `:name` path variables for a request before `prepare` (REQ-04).
 /// Values resolve `{{variable}}` templates first; missing / empty values keep
 /// their placeholder and append a readable warning.
@@ -39395,7 +39427,8 @@ mod tests {
         graphql_query_editor_error, graphql_variables_editor_error, request_in, request_matches_filter, response_match_ranges,
         response_search_analysis,
         restore_draft, restore_trashed_entry_into, search_workspace,
-        build_snippet_request, substitute_request_path_vars, absorb_set_cookie_records,
+        build_snippet_request, export_url_with_path_vars, substitute_request_path_vars,
+        absorb_set_cookie_records,
         apply_env_batch_text, apply_cookie_jar_to_headers, absorb_core_set_cookies, jar_from_script,
         format_env_batch_text, parse_env_batch_text, script_options_for_jar,
         script_options_for_core_jar, ENV_BATCH_SECRET_MASK,
@@ -43087,6 +43120,65 @@ paths:
     }
 
     #[test]
+    fn export_embeds_filled_path_variables_and_keeps_placeholders() {
+        let vars = BTreeMap::from([
+            ("user_id".to_string(), "林 知/夏".to_string()),
+            ("loop".to_string(), "{{loop}}".to_string()),
+        ]);
+        let path_vars = vec![
+            PathVarData::new("id", "{{user_id}}"),
+            PathVarData::new("post", "p 1?x"),
+            PathVarData::new("empty", ""),
+            PathVarData::new("missing_tpl", "{{nope}}"),
+            PathVarData::new("cyclic", "{{loop}}"),
+        ];
+        let url = export_url_with_path_vars(
+            "{{base_url}}/users/:id/posts/:post/:empty/:missing_tpl/:cyclic?x=:id#f",
+            &path_vars,
+            &vars,
+        );
+        assert_eq!(
+            url,
+            "{{base_url}}/users/%E6%9E%97%20%E7%9F%A5%2F%E5%A4%8F/posts/p%201%3Fx/:empty/:missing_tpl/:cyclic?x=:id#f"
+        );
+
+        let collection = CollectionData {
+            id: "col-export-path".into(),
+            name: "路径变量导出".into(),
+            variables: vec![VariableData {
+                key: "user_id".into(),
+                value: "local-override".into(),
+                initial_value: Some("u 7".into()),
+                enabled: true,
+                ..VariableData::default()
+            }],
+            requests: vec![RequestData {
+                id: "req-export-path".into(),
+                name: "路径变量请求".into(),
+                method: "GET".into(),
+                url: "https://api.example.com/users/:id/items/:item/:missing".into(),
+                path_vars: vec![
+                    PathVarData::new("id", "{{user_id}}"),
+                    PathVarData::new("item", "a/b"),
+                ],
+                ..RequestData::default()
+            }],
+            ..CollectionData::default()
+        };
+        let postman = collection_to_postman(&collection);
+        assert_eq!(
+            postman.requests[0].url,
+            "https://api.example.com/users/u%207/items/a%2Fb/:missing"
+        );
+        let json = apilogue_core::export_postman_collection(&postman);
+        let parsed = apilogue_core::parse_postman_collection(&json).unwrap();
+        assert_eq!(
+            parsed.requests[0].url,
+            "https://api.example.com/users/u%207/items/a%2Fb/:missing"
+        );
+    }
+
+    #[test]
     fn snippet_request_resolves_variables_path_vars_auth_and_body() {
         let vars = BTreeMap::from([
             ("base_url".to_string(), "https://api.example.com".to_string()),
@@ -45866,7 +45958,7 @@ function FindProxyForURL(url, host) {
             other => panic!("unexpected snippet body: {other:?}"),
         }
         // Postman export keeps the GraphQL body mode.
-        let postman = request_to_postman(&request, &[]);
+        let postman = request_to_postman(&request, &[], &BTreeMap::new());
         match postman.body {
             PostmanBody::Graphql { query, variables } => {
                 assert_eq!(query, request.graphql_query);
@@ -46988,6 +47080,12 @@ fn auth_data_to_postman(auth: &AuthData, explicit_none: bool) -> Option<PostmanA
 
 /// Map a locally stored collection into the core Postman model for export (IO-03).
 fn collection_to_postman(collection: &CollectionData) -> PostmanCollection {
+    let export_vars: BTreeMap<String, String> = collection
+        .variables
+        .iter()
+        .filter(|v| v.enabled && !v.key.trim().is_empty())
+        .map(|v| (v.key.trim().to_string(), v.initial().to_string()))
+        .collect();
     PostmanCollection {
         name: collection.name.clone(),
         description: collection.description.clone(),
@@ -46998,7 +47096,7 @@ fn collection_to_postman(collection: &CollectionData) -> PostmanCollection {
         requests: collection
             .requests
             .iter()
-            .map(|r| request_to_postman(r, &collection.folders))
+            .map(|r| request_to_postman(r, &collection.folders, &export_vars))
             .collect(),
         variables: collection
             .variables
@@ -47014,8 +47112,13 @@ fn collection_to_postman(collection: &CollectionData) -> PostmanCollection {
     }
 }
 
-fn request_to_postman(req: &RequestData, folders: &[FolderData]) -> PostmanRequest {
+fn request_to_postman(
+    req: &RequestData,
+    folders: &[FolderData],
+    vars: &BTreeMap<String, String>,
+) -> PostmanRequest {
     let (headers, _) = parse_headers_text(&req.headers_text);
+    let url = export_url_with_path_vars(&req.url, &req.path_vars, vars);
     let body = match resolve_body_kind(&req.body_mode, &req.body_text) {
         RequestBodyKind::None => PostmanBody::None,
         RequestBodyKind::Raw => {
@@ -47067,7 +47170,7 @@ fn request_to_postman(req: &RequestData, folders: &[FolderData]) -> PostmanReque
         description: req.description.clone(),
         folder: folder_path_names(folders, req.folder_id.as_deref()),
         method: req.method.clone(),
-        url: req.url.clone(),
+        url,
         headers: headers
             .into_iter()
             .map(|h| (h.name, h.value))
