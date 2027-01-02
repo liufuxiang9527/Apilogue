@@ -3988,6 +3988,8 @@ pub struct ApilogueApp {
     pub pending_bundle: Option<BundlePending>,
     /// Optional passphrase for encrypting an exported `.apilogue` bundle.
     pub bundle_export_password_input: Entity<InputState>,
+    /// Optional Ed25519 PKCS#8 Base64 signing key for bundle source signatures.
+    pub bundle_export_signing_key_input: Entity<InputState>,
     /// Passphrase input for opening an encrypted `.apilogue` bundle.
     pub bundle_import_password_input: Entity<InputState>,
     pub pending_encrypted_bundle: Option<PendingEncryptedBundle>,
@@ -6952,6 +6954,20 @@ impl ApilogueApp {
                 }
             },
         );
+        let bundle_export_signing_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(crate::i18n::tr("可选：Ed25519 PKCS#8 私钥 Base64（用于来源签名）"))
+        });
+        let bundle_export_signing_key_sub = cx.subscribe_in(
+            &bundle_export_signing_key_input,
+            window,
+            |_this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        );
         let bundle_import_password_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
@@ -6975,6 +6991,7 @@ impl ApilogueApp {
         );
         let mut subscriptions = vec![
             bundle_export_password_sub,
+            bundle_export_signing_key_sub,
             bundle_import_password_sub,
             url_sub,
             headers_sub,
@@ -7216,6 +7233,7 @@ impl ApilogueApp {
             bundle_feedback: None,
             pending_bundle: None,
             bundle_export_password_input,
+            bundle_export_signing_key_input,
             bundle_import_password_input,
             pending_encrypted_bundle: None,
             import_conflict_policy: ConflictHandling::Rename,
@@ -15415,6 +15433,43 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    pub fn generate_bundle_signing_key(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match apilogue_storage::generate_bundle_signing_key() {
+            Ok((pkcs8_base64, public_key_base64)) => {
+                let fingerprint = apilogue_storage::bundle_public_key_fingerprint(
+                    &public_key_base64,
+                )
+                .unwrap_or_default();
+                self.bundle_export_signing_key_input.update(cx, |state, cx| {
+                    state.set_value(pkcs8_base64, window, cx)
+                });
+                let message = format!(
+                    "已生成 Ed25519 签名密钥（未持久化）：公钥 {public_key_base64} · 指纹 {fingerprint}"
+                );
+                self.bundle_feedback = Some((true, message));
+                self.push_toast(
+                    ToastTone::Info,
+                    format!(
+                        "已生成临时 Ed25519 签名私钥（公钥指纹 {}…）",
+                        fingerprint.chars().take(16).collect::<String>()
+                    ),
+                    cx,
+                );
+                cx.notify();
+            }
+            Err(err) => {
+                let message = format!("生成签名密钥失败：{err}");
+                self.bundle_feedback = Some((false, message.clone()));
+                self.push_toast(ToastTone::Error, message, cx);
+                cx.notify();
+            }
+        }
+    }
+
     pub fn toggle_bundle_export_history(&mut self, cx: &mut Context<Self>) {
         self.bundle_export_include_history = !self.bundle_export_include_history;
         cx.notify();
@@ -15453,6 +15508,18 @@ impl ApilogueApp {
         bundle.app_version = APP_VERSION.to_string();
         let export_zip = self.bundle_export_zip;
         let password = self.bundle_export_password_input.read(cx).value().to_string();
+        let signing_key = self
+            .bundle_export_signing_key_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let signing_key = if signing_key.is_empty() {
+            None
+        } else {
+            Some(signing_key)
+        };
+        let signed = signing_key.is_some();
         if export_zip && !password.trim().is_empty() {
             self.show_bundle_export = false;
             let message = "ZIP 格式暂不支持密码加密，请清空加密密码或改用 JSON（.apilogue）格式".to_string();
@@ -15463,7 +15530,10 @@ impl ApilogueApp {
         }
         let mut encrypted = false;
         let payload: Vec<u8> = if export_zip {
-            match apilogue_storage::bundle_to_zip(&bundle) {
+            match apilogue_storage::bundle_to_zip_with_signature(
+                &bundle,
+                signing_key.as_deref(),
+            ) {
                 Ok(bytes) => bytes,
                 Err(err) => {
                     self.show_bundle_export = false;
@@ -15474,7 +15544,10 @@ impl ApilogueApp {
                 }
             }
         } else {
-            let json = match bundle_to_json(&bundle) {
+            let json = match apilogue_storage::bundle_to_json_with_signature(
+                &bundle,
+                signing_key.as_deref(),
+            ) {
                 Ok(json) => json,
                 Err(err) => {
                     self.show_bundle_export = false;
@@ -15543,6 +15616,9 @@ impl ApilogueApp {
                                 if encrypted {
                                     msg.push_str("；已使用 AES-256-GCM 加密（PBKDF2-HMAC-SHA256 100,000 次）");
                                 }
+                            }
+                            if signed {
+                                msg.push_str("；已写入 Ed25519 来源签名");
                             }
                             msg.push('）');
                             this.bundle_feedback = Some((true, msg));

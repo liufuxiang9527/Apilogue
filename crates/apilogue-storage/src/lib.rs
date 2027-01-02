@@ -33,9 +33,11 @@ pub use diagnostics::{
     CRASH_MARKER_FILE,
 };
 pub use bundle::{
-    apply_bundle, apply_bundle_with_selection, bundle_from_state, bundle_to_json,
+    apply_bundle, apply_bundle_with_selection, bundle_from_state, bundle_public_key_fingerprint,
+    bundle_to_json, bundle_to_json_with_signature, generate_bundle_signing_key,
     parse_bundle_json, BundleApplySummary, BundleData, BundleExportOptions, BundleImportMode,
-    BundleSelection, BundleSettings, BUNDLE_FORMAT, BUNDLE_VERSION,
+    BundleSelection, BundleSettings, BundleSignature, BUNDLE_FORMAT, BUNDLE_SIGNATURE_ALGORITHM,
+    BUNDLE_VERSION,
 };
 pub use bundle_crypto::{
     decrypt_bundle_json, encrypt_bundle_json, is_encrypted_bundle_json,
@@ -43,7 +45,8 @@ pub use bundle_crypto::{
     BUNDLE_ENCRYPTION_VERSION,
 };
 pub use bundle_zip::{
-    bundle_to_zip, is_zip_bundle, parse_bundle_zip, BUNDLE_ZIP_FORMAT, BUNDLE_ZIP_VERSION,
+    bundle_to_zip, bundle_to_zip_with_signature, is_zip_bundle, parse_bundle_zip,
+    BUNDLE_ZIP_FORMAT, BUNDLE_ZIP_VERSION,
 };
 pub use git_store::{
     write_git_friendly_store, GitStoreSummary, GIT_STORE_DIR, GIT_STORE_FORMAT,

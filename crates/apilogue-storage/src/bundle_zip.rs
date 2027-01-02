@@ -6,7 +6,10 @@
 //! with SHA-256 and the reconstructed bundle still goes through the regular
 //! [`crate::parse_bundle_json`] validation pipeline.
 
-use crate::bundle::{bundle_checksum, parse_bundle_json, BUNDLE_FORMAT, BUNDLE_SCHEMA_VERSION, BUNDLE_VERSION};
+use crate::bundle::{
+    bundle_checksum, parse_bundle_json, sign_bundle_checksum, verify_bundle_signature, BundleSignature,
+    BUNDLE_FORMAT, BUNDLE_SCHEMA_VERSION, BUNDLE_VERSION,
+};
 use crate::{
     BundleData, BundleSettings, CollectionData, EnvironmentData, HistoryEntry, VariableData,
 };
@@ -34,6 +37,8 @@ struct ZipManifest {
     includes: ZipIncludes,
     #[serde(default)]
     checksums: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signature: Option<BundleSignature>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -89,6 +94,15 @@ pub fn is_zip_bundle(bytes: &[u8]) -> bool {
 
 /// Serialize a bundle as a ZIP data package (IO-10).
 pub fn bundle_to_zip(bundle: &BundleData) -> Result<Vec<u8>, String> {
+    bundle_to_zip_with_signature(bundle, None)
+}
+
+/// Serialize a ZIP data package, optionally signing its reconstructed payload
+/// checksum with an Ed25519 PKCS#8 Base64 key.
+pub fn bundle_to_zip_with_signature(
+    bundle: &BundleData,
+    signing_key_pkcs8_base64: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     for (idx, collection) in bundle.collections.iter().enumerate() {
         let name = format!(
@@ -118,6 +132,23 @@ pub fn bundle_to_zip(bundle: &BundleData) -> Result<Vec<u8>, String> {
         .iter()
         .map(|(name, bytes)| (name.clone(), sha256_hex(bytes)))
         .collect();
+    let signature = match signing_key_pkcs8_base64
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
+        Some(key) => {
+            let mut normalized = bundle.clone();
+            normalized.format = BUNDLE_FORMAT.into();
+            normalized.version = BUNDLE_VERSION;
+            normalized.schema_version = BUNDLE_SCHEMA_VERSION;
+            normalized.checksum.clear();
+            normalized.signature = None;
+            normalized.validation_notes.clear();
+            let checksum = bundle_checksum(&normalized);
+            Some(sign_bundle_checksum(&checksum, key)?)
+        }
+        None => None,
+    };
     let manifest = ZipManifest {
         format: BUNDLE_ZIP_FORMAT.into(),
         version: BUNDLE_ZIP_VERSION,
@@ -141,6 +172,7 @@ pub fn bundle_to_zip(bundle: &BundleData) -> Result<Vec<u8>, String> {
             settings: true,
         },
         checksums,
+        signature,
     };
     let manifest_bytes = stable_json_bytes(&manifest)?;
     files.insert(0, (MANIFEST_FILE.into(), manifest_bytes));
@@ -288,6 +320,7 @@ pub fn parse_bundle_zip(bytes: &[u8]) -> Result<BundleData, String> {
         globals,
         settings,
         history,
+        signature: None,
         validation_notes: Vec::new(),
     };
     // Recompute the canonical bundle checksum and reuse the standard parser for
@@ -296,7 +329,13 @@ pub fn parse_bundle_zip(bytes: &[u8]) -> Result<BundleData, String> {
     normalized.checksum = bundle_checksum(&normalized);
     let text = crate::stable_pretty_json(&normalized)
         .map_err(|err| format!("ZIP 数据包重建失败：{err}"))?;
-    parse_bundle_json(&text)
+    let mut parsed = parse_bundle_json(&text)?;
+    if let Some(signature) = manifest.signature {
+        verify_bundle_signature(&parsed.checksum, &signature)
+            .map_err(|err| format!("ZIP 数据包来源签名校验失败：{err}"))?;
+        parsed.signature = Some(signature);
+    }
+    Ok(parsed)
 }
 
 fn write_u16(buf: &mut Vec<u8>, value: u16) {

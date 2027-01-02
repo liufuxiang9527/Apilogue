@@ -1768,6 +1768,55 @@ pub fn bundle_export_modal(
                 .child(password_input),
         );
 
+    let signing_input = Input::new(&app.bundle_export_signing_key_input)
+        .appearance(false)
+        .bordered(false)
+        .focus_bordered(false)
+        .h(px(30.))
+        .w_full()
+        .text_size(px(11.5))
+        .text_color(t.text);
+    let signing_row = col()
+        .gap(px(5.))
+        .p(px(10.))
+        .rounded(px(9.))
+        .bg(t.panel_2)
+        .border_1()
+        .border_color(t.line)
+        .child(
+            row()
+                .items_center()
+                .gap(px(6.))
+                .child(icon(Ic::Lock, t.text_muted, 12.))
+                .child(semibold("来源签名私钥（可选）", 12., t.text))
+                .child(
+                    div().flex_1().min_w(px(0.)).child(paragraph(
+                        "Ed25519 PKCS#8 Base64；留空不签名；私钥仅保存在本次会话内存",
+                        10.,
+                        t.text_faint,
+                    )),
+                )
+                .child(
+                    button(&t, BtnKind::Secondary, Some(Ic::Refresh), "生成密钥", 26., true)
+                        .id("bundle-signing-generate")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.generate_bundle_signing_key(window, cx)
+                            }),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .h(px(32.))
+                .px(px(9.))
+                .rounded(px(8.))
+                .bg(t.input)
+                .border_1()
+                .border_color(t.line)
+                .child(signing_input),
+        );
+
     let credential_note: AnyElement = if app.bundle_export_include_credentials {
         row()
             .items_start()
@@ -1911,6 +1960,7 @@ pub fn bundle_export_modal(
                         .child(history_row)
                         .child(credentials_row)
                         .child(password_row)
+                        .child(signing_row)
                         .child(credential_note),
                 )
                 .child(footer),
@@ -2170,6 +2220,18 @@ pub fn bundle_import_modal(
                 t.text_muted
             },
         ));
+    if let Some(signature) = &bundle.signature {
+        let fingerprint = apilogue_storage::bundle_public_key_fingerprint(&signature.public_key)
+            .unwrap_or_else(|_| "无效公钥".to_string());
+        meta = meta.child(normal(
+            format!(
+                "来源签名校验通过：{} · 公钥指纹 {}",
+                signature.algorithm, fingerprint
+            ),
+            11.,
+            t.ok_text,
+        ));
+    }
     for note in &bundle.validation_notes {
         meta = meta.child(normal(format!("兼容性提示：{note}"), 10.5, t.warn_text));
     }

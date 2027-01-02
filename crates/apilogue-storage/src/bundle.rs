@@ -10,6 +10,9 @@ use crate::{
     AppStateData, AuthData, CollectionData, EnvironmentData, FormFieldData, HistoryEntry,
     VariableData, WebDavData,
 };
+use base64::Engine as _;
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,6 +25,17 @@ pub const BUNDLE_VERSION: u32 = 1;
 pub const BUNDLE_SCHEMA_VERSION: u32 = 2;
 /// Checksum algorithm identifier written into bundle metadata.
 pub const BUNDLE_CHECKSUM_ALGORITHM: &str = "sha256";
+/// Optional bundle source signature algorithm (`Ed25519` over the payload
+/// checksum, base64 encoded public key / signature).
+pub const BUNDLE_SIGNATURE_ALGORITHM: &str = "ed25519";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BundleSignature {
+    pub algorithm: String,
+    pub public_key: String,
+    pub value: String,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -111,6 +125,9 @@ pub struct BundleData {
     pub globals: Vec<VariableData>,
     pub settings: BundleSettings,
     pub history: Vec<HistoryEntry>,
+    /// Optional Ed25519 source signature over the payload checksum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<BundleSignature>,
     /// IO-12 validation / migration notes for the importer (not serialized).
     #[serde(skip)]
     pub validation_notes: Vec<String>,
@@ -132,6 +149,7 @@ impl Default for BundleData {
             globals: Vec::new(),
             settings: BundleSettings::default(),
             history: Vec::new(),
+            signature: None,
             validation_notes: Vec::new(),
         }
     }
@@ -145,6 +163,7 @@ pub fn bundle_checksum(bundle: &BundleData) -> String {
     use sha2::{Digest, Sha256};
     let mut copy = bundle.clone();
     copy.checksum.clear();
+    copy.signature = None;
     copy.validation_notes.clear();
     let bytes = serde_json::to_vec(&copy).unwrap_or_default();
     let digest = Sha256::digest(&bytes);
@@ -383,15 +402,111 @@ fn scrub_bundle_credentials(bundle: &mut BundleData) {
     }
 }
 
+fn bundle_signature_message(checksum: &str) -> Vec<u8> {
+    format!("apilogue-bundle-v1:{checksum}").into_bytes()
+}
+
+fn decode_bundle_public_key(public_key_base64: &str) -> Result<Vec<u8>, String> {
+    base64::engine::general_purpose::STANDARD
+        .decode(public_key_base64.trim())
+        .map_err(|err| format!("公钥 Base64 无效：{err}"))
+}
+
+fn parse_bundle_signing_key(pkcs8_base64: &str) -> Result<Ed25519KeyPair, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(pkcs8_base64.trim())
+        .map_err(|err| format!("私钥 Base64 无效：{err}"))?;
+    Ed25519KeyPair::from_pkcs8(&bytes).map_err(|err| format!("私钥不是有效的 Ed25519 PKCS#8 密钥：{err}"))
+}
+
+/// Generate a fresh Ed25519 signing key pair for configuration bundles.
+/// Returns `(private_key_pkcs8_base64, public_key_base64)`.
+pub fn generate_bundle_signing_key() -> Result<(String, String), String> {
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+        .map_err(|err| format!("生成 Ed25519 密钥失败：{err}"))?;
+    let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+        .map_err(|err| format!("解析生成的 Ed25519 密钥失败：{err}"))?;
+    Ok((
+        base64::engine::general_purpose::STANDARD.encode(pkcs8.as_ref()),
+        base64::engine::general_purpose::STANDARD.encode(pair.public_key().as_ref()),
+    ))
+}
+
+/// SHA-256 hex fingerprint of a base64 Ed25519 public key.
+pub fn bundle_public_key_fingerprint(public_key_base64: &str) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let bytes = decode_bundle_public_key(public_key_base64)?;
+    let digest = Sha256::digest(&bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    Ok(out)
+}
+
+pub(crate) fn sign_bundle_checksum(
+    checksum: &str,
+    signing_key_pkcs8_base64: &str,
+) -> Result<BundleSignature, String> {
+    let pair = parse_bundle_signing_key(signing_key_pkcs8_base64)?;
+    let public_key = base64::engine::general_purpose::STANDARD
+        .encode(pair.public_key().as_ref());
+    let message = bundle_signature_message(checksum);
+    let signature = pair.sign(&message);
+    Ok(BundleSignature {
+        algorithm: BUNDLE_SIGNATURE_ALGORITHM.into(),
+        public_key,
+        value: base64::engine::general_purpose::STANDARD.encode(signature.as_ref()),
+    })
+}
+
+pub(crate) fn verify_bundle_signature(
+    checksum: &str,
+    signature: &BundleSignature,
+) -> Result<(), String> {
+    if signature.algorithm.trim().to_ascii_lowercase() != BUNDLE_SIGNATURE_ALGORITHM {
+        return Err(format!(
+            "不支持的签名算法 `{}`（仅支持 {BUNDLE_SIGNATURE_ALGORITHM}）",
+            signature.algorithm
+        ));
+    }
+    let public_key = decode_bundle_public_key(&signature.public_key)?;
+    let value = base64::engine::general_purpose::STANDARD
+        .decode(signature.value.trim())
+        .map_err(|err| format!("签名 Base64 无效：{err}"))?;
+    let message = bundle_signature_message(checksum);
+    UnparsedPublicKey::new(&ED25519, &public_key)
+        .verify(&message, &value)
+        .map_err(|_| "签名与数据包内容或公钥不匹配".to_string())
+}
+
 /// Serialize a bundle as pretty JSON (`.apilogue` file content). IO-12: always
 /// stamps the current schema version and a fresh SHA-256 checksum.
 pub fn bundle_to_json(bundle: &BundleData) -> Result<String, String> {
+    bundle_to_json_with_signature(bundle, None)
+}
+
+/// Serialize a bundle and optionally append an Ed25519 source signature using
+/// `signing_key_pkcs8_base64` (PKCS#8 DER Base64). Passing `None` strips any
+/// previous signature so stale signatures are never re-exported.
+pub fn bundle_to_json_with_signature(
+    bundle: &BundleData,
+    signing_key_pkcs8_base64: Option<&str>,
+) -> Result<String, String> {
     let mut normalized = bundle.clone();
     normalized.format = BUNDLE_FORMAT.into();
     normalized.version = BUNDLE_VERSION;
     normalized.schema_version = BUNDLE_SCHEMA_VERSION;
     normalized.validation_notes.clear();
     normalized.checksum = bundle_checksum(&normalized);
+    normalized.signature = match signing_key_pkcs8_base64
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
+        Some(key) => Some(sign_bundle_checksum(&normalized.checksum, key)?),
+        None => None,
+    };
     crate::stable_pretty_json(&normalized).map_err(|e| format!("序列化数据包失败：{e}"))
 }
 
@@ -474,6 +589,13 @@ pub fn parse_bundle_json(text: &str) -> Result<BundleData, String> {
             ));
         }
         bundle.checksum = raw_checksum;
+    }
+    if let Some(signature) = &bundle.signature {
+        if bundle.checksum.is_empty() {
+            return Err("数据包来源签名校验失败：缺少 checksum 校验和".into());
+        }
+        verify_bundle_signature(&bundle.checksum, signature)
+            .map_err(|err| format!("数据包来源签名校验失败：{err}"))?;
     }
     bundle.schema_version = BUNDLE_SCHEMA_VERSION;
     if bundle.collections.is_empty()
@@ -1030,6 +1152,76 @@ mod tests {
         assert!(parse_bundle_json(&value.to_string())
             .unwrap_err()
             .contains("schema_version 字段无效"));
+    }
+
+    #[test]
+    fn bundle_signature_signs_json_and_zip_and_rejects_tampering() {
+        let (signing_key, public_key) = generate_bundle_signing_key().unwrap();
+        let fingerprint = bundle_public_key_fingerprint(&public_key).unwrap();
+        assert_eq!(fingerprint.len(), 64);
+        assert!(fingerprint.chars().all(|c| c.is_ascii_hexdigit()));
+        let state = sample_state();
+        let bundle = bundle_from_state(&state, BundleExportOptions::default());
+        let signed_json = bundle_to_json_with_signature(&bundle, Some(&signing_key)).unwrap();
+        let parsed = parse_bundle_json(&signed_json).unwrap();
+        let signature = parsed.signature.as_ref().expect("signature");
+        assert_eq!(signature.algorithm, BUNDLE_SIGNATURE_ALGORITHM);
+        assert_eq!(signature.public_key, public_key);
+        assert_eq!(
+            bundle_public_key_fingerprint(&signature.public_key).unwrap(),
+            fingerprint
+        );
+        assert!(signature.value.len() > 40);
+
+        // Unsigned re-export strips any existing signature.
+        let unsigned = bundle_to_json(&parsed).unwrap();
+        assert!(!unsigned.contains("\"signature\""));
+        assert!(parse_bundle_json(&unsigned).unwrap().signature.is_none());
+
+        // Payload tampering while retaining the signature fails checksum validation.
+        let mut value: Value = serde_json::from_str(&signed_json).unwrap();
+        value["settings"]["url"] = Value::String("https://evil.example/".into());
+        let err = parse_bundle_json(&value.to_string()).unwrap_err();
+        assert!(err.contains("校验和不匹配"), "{err}");
+
+        // Tampering the signature value or public key is rejected by verification.
+        let mut value: Value = serde_json::from_str(&signed_json).unwrap();
+        let mut bad_value = signature.value.clone();
+        let first = if bad_value.starts_with('A') { 'B' } else { 'A' };
+        bad_value.replace_range(0..1, &first.to_string());
+        value["signature"]["value"] = Value::String(bad_value);
+        let err = parse_bundle_json(&value.to_string()).unwrap_err();
+        assert!(err.contains("来源签名校验失败"), "{err}");
+
+        let (_, other_public) = generate_bundle_signing_key().unwrap();
+        let mut value: Value = serde_json::from_str(&signed_json).unwrap();
+        value["signature"]["public_key"] = Value::String(other_public);
+        let err = parse_bundle_json(&value.to_string()).unwrap_err();
+        assert!(err.contains("来源签名校验失败"), "{err}");
+
+        let mut value: Value = serde_json::from_str(&signed_json).unwrap();
+        value["signature"]["algorithm"] = Value::String("rsa".into());
+        let err = parse_bundle_json(&value.to_string()).unwrap_err();
+        assert!(err.contains("不支持的签名算法"), "{err}");
+
+        assert!(bundle_to_json_with_signature(&bundle, Some("not-base64"))
+            .unwrap_err()
+            .contains("私钥 Base64"));
+        let wrong_key = base64::engine::general_purpose::STANDARD.encode([0u8; 16]);
+        assert!(bundle_to_json_with_signature(&bundle, Some(&wrong_key)).is_err());
+
+        // ZIP packages sign the same canonical payload checksum.
+        let signed_zip =
+            crate::bundle_to_zip_with_signature(&bundle, Some(&signing_key)).unwrap();
+        let parsed_zip = crate::parse_bundle_zip(&signed_zip).unwrap();
+        let zip_signature = parsed_zip.signature.as_ref().expect("zip signature");
+        assert_eq!(zip_signature.algorithm, BUNDLE_SIGNATURE_ALGORITHM);
+        assert_eq!(zip_signature.public_key, public_key);
+        let unsigned_zip = crate::bundle_to_zip(&bundle).unwrap();
+        assert!(crate::parse_bundle_zip(&unsigned_zip)
+            .unwrap()
+            .signature
+            .is_none());
     }
 
     #[test]
