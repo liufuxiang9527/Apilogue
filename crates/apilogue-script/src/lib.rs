@@ -960,6 +960,9 @@ fn node_host_info() -> serde_json::Value {
     }
     .map(|value| value.to_string_lossy().to_string())
     .unwrap_or_default();
+    let cwd = std::env::current_dir()
+        .map(|path| path.to_string_lossy().to_string())
+        .unwrap_or_default();
     serde_json::json!({
         "platform": platform,
         "arch": arch,
@@ -969,6 +972,8 @@ fn node_host_info() -> serde_json::Value {
         "tmpdir": tmpdir,
         "homedir": homedir,
         "hostname": hostname,
+        "cwd": cwd,
+        "pid": std::process::id(),
     })
 }
 
@@ -1583,6 +1588,7 @@ pub const SUPPORTED_REQUIRE_MODULES: &[&str] = &[
     "os",
     "string_decoder",
     "zlib",
+    "process",
 ];
 
 /// Unsupported APIs / methods recognized by the compatibility scanner.
@@ -1631,6 +1637,7 @@ pub fn require_module_supported(name: &str) -> bool {
             | "os"
             | "string_decoder"
             | "zlib"
+            | "process"
     ) || key.starts_with("lodash/")
 }
 
@@ -3092,6 +3099,8 @@ mod tests {
         assert!(require_module_supported("node:string_decoder"));
         assert!(require_module_supported("zlib"));
         assert!(require_module_supported("node:zlib"));
+        assert!(require_module_supported("process"));
+        assert!(require_module_supported("node:process"));
         assert!(!require_module_supported("left-pad"));
         assert!(!require_module_supported("axios"));
     }
@@ -3809,6 +3818,8 @@ mod tests {
             Some("win32" | "linux" | "darwin")
         ));
         assert!(!host["arch"].as_str().unwrap_or_default().is_empty());
+        assert!(host["pid"].as_u64().unwrap_or(0) > 0);
+        assert!(host["cwd"].is_string());
         assert_eq!(
             host["eol"].as_str(),
             Some(if cfg!(windows) { "\r\n" } else { "\n" })
@@ -3951,13 +3962,53 @@ mod tests {
                 try { new StringDecoder("nope"); } catch (e) { invalid = /不支持的编码/.test(String(e.message || e)); }
                 pm.expect(invalid).to.be.true;
             });
+            pm.test("process global and require('process') compatibility", async () => {
+                const proc = globalThis.process;
+                pm.expect(require("process")).to.equal(proc);
+                pm.expect(require("node:process")).to.equal(proc);
+                const expected = JSON.parse(globalThis.__apilogueHostInfo);
+                pm.expect(proc.platform).to.equal(expected.platform);
+                pm.expect(proc.arch).to.equal(expected.arch);
+                pm.expect(proc.pid).to.equal(expected.pid);
+                pm.expect(proc.cwd()).to.equal(expected.cwd);
+                pm.expect(typeof proc.version).to.equal("string");
+                pm.expect(typeof proc.versions.node).to.equal("string");
+                pm.expect(Array.isArray(proc.argv)).to.be.true;
+                proc.env.APILOGUE_TEST = "ok";
+                pm.expect(proc.env.APILOGUE_TEST).to.equal("ok");
+                let order = "";
+                proc.nextTick(() => { order += "tick;"; });
+                Promise.resolve().then(() => { order += "promise;"; });
+                await new Promise((resolve) => proc.nextTick(resolve));
+                pm.expect(order).to.equal("tick;promise;");
+                const started = proc.hrtime();
+                const diff = proc.hrtime(started);
+                pm.expect(Array.isArray(started)).to.be.true;
+                pm.expect(started.length).to.equal(2);
+                pm.expect(diff[0] >= 0 && diff[1] >= 0).to.be.true;
+                pm.expect(proc.uptime() >= 0).to.be.true;
+                pm.expect(proc.stdout.isTTY).to.be.false;
+                pm.expect(proc.stdout.write("stdout line\n")).to.be.true;
+                pm.expect(proc.stderr.write(Buffer.from("stderr line\n"))).to.be.true;
+                let exitCode = "";
+                try { proc.exit(7); } catch (e) { exitCode = String(e.code); }
+                pm.expect(exitCode).to.equal("7");
+                let tickError = false;
+                try { proc.nextTick(123); } catch (e) { tickError = true; }
+                pm.expect(tickError).to.be.true;
+            });
             "##,
         );
         assert!(out.error.is_none(), "{:?}", out.error);
-        assert_eq!(out.tests.len(), 4, "{:?}", out.tests);
+        assert_eq!(out.tests.len(), 5, "{:?}", out.tests);
         for test in &out.tests {
             assert!(test.passed, "{} failed: {:?}", test.name, test.error);
         }
+        assert!(out.logs.iter().any(|log| log.message == "stdout line"));
+        assert!(out
+            .logs
+            .iter()
+            .any(|log| log.level == "error" && log.message == "stderr line"));
     }
 
     #[test]

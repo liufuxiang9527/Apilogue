@@ -6432,6 +6432,94 @@ const __apilogue = (() => {
     };
   })();
 
+  const nodeProcessModule = (() => {
+    let info = {};
+    try {
+      info = JSON.parse(globalThis.__apilogueHostInfo || '{}') || {};
+    } catch (e) {
+      info = {};
+    }
+    const startMs = Date.now();
+    const env = {};
+    const makeWriter = (method) => ({
+      isTTY: false,
+      write(chunk, encoding, callback) {
+        let enc = encoding;
+        let cb = callback;
+        if (typeof enc === 'function') {
+          cb = enc;
+          enc = undefined;
+        }
+        let text;
+        if (typeof chunk === 'string') {
+          text = chunk;
+        } else {
+          const bytes =
+            chunk && chunk.__isBuffer
+              ? chunk
+              : globalThis.Buffer.from(chunk || []);
+          text = bytes.toString(enc || 'utf8');
+        }
+        const line = text.endsWith('\n') ? text.slice(0, -1) : text;
+        if (line.length > 0) globalThis.console[method](line);
+        if (typeof cb === 'function') cb();
+        return true;
+      },
+    });
+    const hrtime = (previous) => {
+      const elapsedMs = Math.max(0, Date.now() - startMs);
+      let seconds = Math.floor(elapsedMs / 1000);
+      let nanoseconds = Math.floor((elapsedMs % 1000) * 1e6);
+      if (previous) {
+        seconds -= Number(previous[0]) || 0;
+        nanoseconds -= Number(previous[1]) || 0;
+        if (nanoseconds < 0) {
+          seconds -= 1;
+          nanoseconds += 1e9;
+        }
+      }
+      return [seconds, nanoseconds];
+    };
+    hrtime.bigint = () => {
+      const elapsedMs = Math.max(0, Date.now() - startMs);
+      const ns = elapsedMs * 1e6;
+      return typeof BigInt === 'function' ? BigInt(ns) : ns;
+    };
+    const proc = {
+      platform: String(info.platform || 'unknown'),
+      arch: String(info.arch || 'unknown'),
+      pid: Number(info.pid) || 0,
+      version: 'v20.0.0',
+      versions: { node: '20.0.0', apilogue: 'compat' },
+      env,
+      argv: ['apilogue'],
+      stdout: makeWriter('log'),
+      stderr: makeWriter('error'),
+      cwd: () => String(info.cwd || ''),
+      nextTick(callback, ...args) {
+        if (typeof callback !== 'function') {
+          throw new TypeError('process.nextTick 需要回调函数');
+        }
+        globalThis.queueMicrotask(() => callback(...args));
+      },
+      hrtime,
+      uptime: () => Math.max(0, Date.now() - startMs) / 1000,
+      exit(code) {
+        const value = code === undefined || code === null ? 0 : code;
+        const error = new Error('process.exit 已中止脚本（退出码 ' + value + '）');
+        error.code = value;
+        throw error;
+      },
+      emitWarning(warning) {
+        if (globalThis.console && typeof globalThis.console.warn === 'function') {
+          globalThis.console.warn(String(warning));
+        }
+      },
+    };
+    globalThis.process = proc;
+    return proc;
+  })();
+
   const stringDecoderModule = (() => {
     const Buffer = nodeBufferModule.Buffer;
     const canonicalEncoding = (encoding) => {
@@ -6735,8 +6823,9 @@ const __apilogue = (() => {
     else if (key === 'os') mod = nodeOsModule;
     else if (key === 'string_decoder') mod = stringDecoderModule;
     else if (key === 'zlib') mod = nodeZlibModule;
+    else if (key === 'process') mod = nodeProcessModule;
     else {
-      throw new Error('require("' + raw + '") 暂不兼容：Apilogue 沙箱内置 crypto-js（摘要/HMAC/AES/TripleDES 加解密）、lodash、moment、uuid、cheerio、xml2js、ajv、tv4、qs、he、chai、csv-parse/lib/sync、buffer、querystring、path、assert、crypto、url、util、events、os、string_decoder、zlib；其他 npm 模块尚未支持');
+      throw new Error('require("' + raw + '") 暂不兼容：Apilogue 沙箱内置 crypto-js（摘要/HMAC/AES/TripleDES 加解密）、lodash、moment、uuid、cheerio、xml2js、ajv、tv4、qs、he、chai、csv-parse/lib/sync、buffer、querystring、path、assert、crypto、url、util、events、os、string_decoder、zlib、process；其他 npm 模块尚未支持');
     }
     moduleCache[key] = mod;
     return mod;
