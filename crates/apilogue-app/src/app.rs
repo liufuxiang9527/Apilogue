@@ -4810,6 +4810,9 @@ impl ApilogueApp {
             _ => View::Main(MainScreen::Workspace),
         };
         let (data_dir, data_dir_mode) = apilogue_storage::default_data_dir_with_mode();
+        // I18N-15: load external language packs before resolving the saved
+        // language id so newly added language ids can be restored.
+        let locale_report = crate::i18n::load_external_locales(&data_dir);
         let onboarding_completed = apilogue_storage::load_state_readonly(&data_dir)
             .map(|state| state.onboarding_completed)
             .unwrap_or(false);
@@ -4841,6 +4844,13 @@ impl ApilogueApp {
                 }
             ),
         );
+        for error in &locale_report.errors {
+            log_diag(
+                DiagLevel::Warn,
+                "i18n",
+                format!("外部语言包加载失败：{error}"),
+            );
+        }
         let pending_crash_notice = apilogue_storage::take_crash_notice(&data_dir);
         if let Some(notice) = &pending_crash_notice {
             log_diag(DiagLevel::Warn, "crash", notice);
@@ -25766,12 +25776,17 @@ impl ApilogueApp {
         self.follow_system_language = false;
         crate::i18n::set_language(language);
         self.persist(cx);
-        let message_key = if language == Language::EnUs {
-            "language.switched_en"
+        let message = if language == Language::EnUs {
+            crate::i18n::t("language.switched_en")
+        } else if language == Language::ZhCn {
+            crate::i18n::t("language.switched_zh")
         } else {
-            "language.switched_zh"
+            crate::i18n::t_with(
+                "language.switched_to",
+                &[("language", language.label())],
+            )
         };
-        self.push_toast(ToastTone::Info, crate::i18n::t(message_key), cx);
+        self.push_toast(ToastTone::Info, message, cx);
         cx.notify();
     }
 

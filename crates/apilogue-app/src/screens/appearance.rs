@@ -1,7 +1,6 @@
 //! 07 · 外观与语言（主题设置）
 
 use crate::app::{ApilogueApp, SettingsTab};
-use crate::i18n::Language;
 use crate::icons::{icon, Ic};
 use crate::screens::settings_common::{page_head, settings_page};
 use crate::theme::{tokens, tokens_from_custom, ThemeMode, Tokens};
@@ -637,7 +636,7 @@ fn display_card(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) ->
         );
 
     let mut language_chips = row().gap(px(4.));
-    for language in Language::ALL {
+    for language in crate::i18n::available_languages() {
         let active = !app.follow_system_language && app.language == language;
         let base = row()
             .id(SharedString::from(format!("language-{}", language.id())))

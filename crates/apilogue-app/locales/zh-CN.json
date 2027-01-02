@@ -216,6 +216,7 @@
   "language.en": "English",
   "language.switched_zh": "已切换为简体中文",
   "language.switched_en": "Switched to English",
+  "language.switched_to": "已切换为 {language}",
   "language.follow_on": "已开启跟随系统语言",
   "language.follow_off": "已关闭跟随系统语言",
   "theme.dark": "深邃午夜",

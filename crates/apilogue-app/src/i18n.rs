@@ -7,80 +7,189 @@
 //! parity. Missing keys fall back to zh-CN and log a warning once per key.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 pub const ZH_CN_JSON: &str = include_str!("../locales/zh-CN.json");
 pub const EN_US_JSON: &str = include_str!("../locales/en-US.json");
+/// I18N-15: schema version accepted for external locale pack files.
+pub const LOCALE_PACK_FORMAT_VERSION: u32 = 1;
+/// I18N-15: directory under the application data directory scanned at startup.
+pub const EXTERNAL_LOCALE_DIR: &str = "locales";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Language {
-    #[default]
-    ZhCn = 0,
-    EnUs = 1,
-}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Language(u8);
 
+#[allow(non_upper_case_globals)]
 impl Language {
+    pub const ZhCn: Language = Language(0);
+    pub const EnUs: Language = Language(1);
     pub const ALL: [Language; 2] = [Language::ZhCn, Language::EnUs];
 
+    fn from_index(index: usize) -> Self {
+        Language(index.min(u8::MAX as usize) as u8)
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+
     pub fn id(self) -> &'static str {
-        match self {
-            Language::ZhCn => "zh-CN",
-            Language::EnUs => "en-US",
-        }
+        let registry = registry_read();
+        registry
+            .languages
+            .get(self.index())
+            .map(|entry| entry.id)
+            .unwrap_or("zh-CN")
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Language::ZhCn => "简体中文",
-            Language::EnUs => "English",
-        }
+        let registry = registry_read();
+        registry
+            .languages
+            .get(self.index())
+            .map(|entry| entry.label)
+            .unwrap_or("简体中文")
     }
 
     pub fn description(self) -> &'static str {
-        match self {
-            Language::ZhCn => "简体中文（默认）",
-            Language::EnUs => "English (built-in)",
-        }
+        let registry = registry_read();
+        registry
+            .languages
+            .get(self.index())
+            .map(|entry| entry.description)
+            .unwrap_or("简体中文（默认）")
     }
 
     pub fn from_id(id: &str) -> Self {
-        let normalized = id.trim().to_ascii_lowercase().replace('_', "-");
+        let normalized = normalize_locale_id(id);
+        if normalized.is_empty() {
+            return Language::ZhCn;
+        }
+        {
+            let registry = registry_read();
+            if let Some(index) = registry
+                .languages
+                .iter()
+                .position(|entry| normalize_locale_id(entry.id) == normalized)
+            {
+                return Language::from_index(index);
+            }
+        }
         if normalized.starts_with("en") {
             Language::EnUs
         } else {
             Language::ZhCn
         }
     }
-
-    fn from_u8(value: u8) -> Self {
-        match value {
-            1 => Language::EnUs,
-            _ => Language::ZhCn,
-        }
-    }
 }
 
 /// One dynamic source template (e.g. `集合「{}」`) together with the literal
-/// segments from zh-CN and the translated template from en-US.
+/// segments and placeholder tokens from zh-CN. Translations are looked up per
+/// language at render time so external packs and overrides work uniformly.
 #[derive(Clone, Debug)]
 struct Pattern {
+    key: String,
     segments: Vec<String>,
     tokens: Vec<String>,
-    translation: String,
     literal_len: usize,
 }
 
-struct LocaleMaps {
-    zh: BTreeMap<String, String>,
-    en: BTreeMap<String, String>,
+struct LocaleEntry {
+    id: &'static str,
+    label: &'static str,
+    description: &'static str,
+    messages: BTreeMap<String, String>,
+    is_builtin: bool,
+}
+
+struct Registry {
+    languages: Vec<LocaleEntry>,
+    zh_base: BTreeMap<String, String>,
     reverse_zh: HashMap<String, String>,
     patterns: Vec<Pattern>,
+    zh_override_active: bool,
 }
 
 fn parse_locale(text: &str) -> BTreeMap<String, String> {
     serde_json::from_str::<BTreeMap<String, String>>(text).unwrap_or_default()
+}
+
+fn normalize_locale_id(id: &str) -> String {
+    id.trim().to_ascii_lowercase().replace('_', "-")
+}
+
+fn is_valid_locale_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > 35 {
+        return false;
+    }
+    let mut parts = id.split('-');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first.len() < 2
+        || first.len() > 3
+        || !first.chars().all(|c| c.is_ascii_alphabetic())
+    {
+        return false;
+    }
+    parts.all(|part| {
+        !part.is_empty()
+            && part.len() <= 8
+            && part.chars().all(|c| c.is_ascii_alphanumeric())
+    })
+}
+
+fn leak_str(value: String) -> &'static str {
+    Box::leak(value.into_boxed_str())
+}
+
+fn build_registry() -> Registry {
+    let zh_base = parse_locale(ZH_CN_JSON);
+    let en = parse_locale(EN_US_JSON);
+    let mut reverse_zh = HashMap::new();
+    for (key, value) in &zh_base {
+        reverse_zh.entry(value.clone()).or_insert_with(|| key.clone());
+    }
+    let patterns = build_patterns(&zh_base);
+    let languages = vec![
+        LocaleEntry {
+            id: "zh-CN",
+            label: "简体中文",
+            description: "简体中文（默认）",
+            messages: zh_base.clone(),
+            is_builtin: true,
+        },
+        LocaleEntry {
+            id: "en-US",
+            label: "English",
+            description: "English (built-in)",
+            messages: en,
+            is_builtin: true,
+        },
+    ];
+    Registry {
+        languages,
+        zh_base,
+        reverse_zh,
+        patterns,
+        zh_override_active: false,
+    }
+}
+
+static REGISTRY: OnceLock<RwLock<Registry>> = OnceLock::new();
+
+fn registry_lock() -> &'static RwLock<Registry> {
+    REGISTRY.get_or_init(|| RwLock::new(build_registry()))
+}
+
+fn registry_read() -> RwLockReadGuard<'static, Registry> {
+    registry_lock().read().unwrap_or_else(|err| err.into_inner())
+}
+
+fn registry_write() -> RwLockWriteGuard<'static, Registry> {
+    registry_lock().write().unwrap_or_else(|err| err.into_inner())
 }
 
 /// Split a template into literal segments and placeholders. Both `{}` and
@@ -118,23 +227,17 @@ fn parse_template(template: &str) -> Option<(Vec<String>, Vec<String>)> {
     Some((segments, tokens))
 }
 
-fn build_patterns(
-    zh: &BTreeMap<String, String>,
-    en: &BTreeMap<String, String>,
-) -> Vec<Pattern> {
+fn build_patterns(zh: &BTreeMap<String, String>) -> Vec<Pattern> {
     let mut patterns = Vec::new();
     for (key, source) in zh {
         let Some((segments, tokens)) = parse_template(source) else {
             continue;
         };
-        let Some(translation) = en.get(key) else {
-            continue;
-        };
         let literal_len: usize = segments.iter().map(String::len).sum();
         patterns.push(Pattern {
+            key: key.clone(),
             segments,
             tokens,
-            translation: translation.clone(),
             literal_len,
         });
     }
@@ -143,33 +246,23 @@ fn build_patterns(
     patterns
 }
 
-fn maps() -> &'static LocaleMaps {
-    static MAPS: OnceLock<LocaleMaps> = OnceLock::new();
-    MAPS.get_or_init(|| {
-        let zh = parse_locale(ZH_CN_JSON);
-        let en = parse_locale(EN_US_JSON);
-        let mut reverse_zh = HashMap::new();
-        for (key, value) in &zh {
-            reverse_zh.entry(value.clone()).or_insert_with(|| key.clone());
-        }
-        let patterns = build_patterns(&zh, &en);
-        LocaleMaps {
-            zh,
-            en,
-            reverse_zh,
-            patterns,
-        }
-    })
-}
-
-static CURRENT: AtomicU8 = AtomicU8::new(Language::ZhCn as u8);
+static CURRENT: AtomicUsize = AtomicUsize::new(0);
 
 pub fn set_language(language: Language) {
-    CURRENT.store(language as u8, Ordering::Relaxed);
+    CURRENT.store(language.index(), Ordering::Relaxed);
 }
 
 pub fn current_language() -> Language {
-    Language::from_u8(CURRENT.load(Ordering::Relaxed))
+    Language::from_index(CURRENT.load(Ordering::Relaxed))
+}
+
+/// Languages currently registered: built-in zh-CN / en-US plus any external
+/// packs loaded from the data directory.
+pub fn available_languages() -> Vec<Language> {
+    let registry = registry_read();
+    (0..registry.languages.len())
+        .map(Language::from_index)
+        .collect()
 }
 
 fn pseudo_requested() -> bool {
@@ -181,22 +274,13 @@ fn pseudo_requested() -> bool {
     })
 }
 
-/// I18N-10: detect a supported system language. Explicit environment
-/// overrides (`APILOGUE_LANG`, `LC_ALL`, `LC_MESSAGES`, `LANG`) are checked
-/// first for tests / portable use; Windows uses the user default locale and
-/// other platforms fall back to zh-CN. Unsupported values fall back to zh-CN.
-pub fn detect_system_language() -> Language {
+fn system_locale_id() -> Option<String> {
     for var in ["APILOGUE_LANG", "LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(value) = std::env::var(var) {
-            let lower = value.trim().to_ascii_lowercase();
-            if lower.is_empty() {
-                continue;
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
             }
-            return if lower.starts_with("en") {
-                Language::EnUs
-            } else {
-                Language::ZhCn
-            };
         }
     }
     #[cfg(windows)]
@@ -205,15 +289,37 @@ pub fn detect_system_language() -> Language {
         let mut buf = [0u16; 85];
         let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
         if len > 1 {
-            let name = String::from_utf16_lossy(&buf[..(len - 1) as usize]);
-            return if name.to_ascii_lowercase().starts_with("en") {
-                Language::EnUs
-            } else {
-                Language::ZhCn
-            };
+            return Some(String::from_utf16_lossy(&buf[..(len - 1) as usize]));
         }
     }
-    Language::ZhCn
+    None
+}
+
+/// I18N-10: detect a supported system language. Explicit environment
+/// overrides (`APILOGUE_LANG`, `LC_ALL`, `LC_MESSAGES`, `LANG`) are checked
+/// first for tests / portable use; Windows uses the user default locale and
+/// other platforms fall back to zh-CN. Loaded external language packs are
+/// matched by locale id before built-in `en*` / zh-CN fallback.
+pub fn detect_system_language() -> Language {
+    let Some(id) = system_locale_id() else {
+        return Language::ZhCn;
+    };
+    let normalized = normalize_locale_id(&id);
+    {
+        let registry = registry_read();
+        if let Some(index) = registry
+            .languages
+            .iter()
+            .position(|entry| normalize_locale_id(entry.id) == normalized)
+        {
+            return Language::from_index(index);
+        }
+    }
+    if normalized.starts_with("en") {
+        Language::EnUs
+    } else {
+        Language::ZhCn
+    }
 }
 
 fn warn_missing(language: Language, key: &str) {
@@ -230,37 +336,37 @@ fn warn_missing(language: Language, key: &str) {
     }
 }
 
-fn resolve_key(
-    zh: &BTreeMap<String, String>,
-    en: &BTreeMap<String, String>,
-    language: Language,
-    key: &str,
-) -> String {
-    match language {
-        Language::ZhCn => zh.get(key).cloned().unwrap_or_else(|| {
-            warn_missing(language, key);
-            key.to_string()
-        }),
-        Language::EnUs => match en.get(key) {
-            Some(value) => value.clone(),
-            None => {
-                warn_missing(language, key);
-                zh.get(key).cloned().unwrap_or_else(|| key.to_string())
-            }
-        },
+fn resolve_key(registry: &Registry, language: Language, key: &str) -> String {
+    if let Some(entry) = registry.languages.get(language.index()) {
+        if let Some(value) = entry.messages.get(key) {
+            return value.clone();
+        }
     }
+    let zh_value = registry
+        .languages
+        .first()
+        .and_then(|entry| entry.messages.get(key));
+    if language != Language::ZhCn {
+        warn_missing(language, key);
+        if let Some(value) = zh_value {
+            return value.clone();
+        }
+    } else {
+        warn_missing(language, key);
+    }
+    key.to_string()
 }
 
 /// Look up a semantic key in the current language (falls back to zh-CN on
 /// missing translations and returns the key itself if neither locale has it).
 pub fn t(key: &str) -> String {
-    let maps = maps();
-    resolve_key(&maps.zh, &maps.en, current_language(), key)
+    let registry = registry_read();
+    resolve_key(&registry, current_language(), key)
 }
 
 pub fn translate_for(language: Language, key: &str) -> String {
-    let maps = maps();
-    resolve_key(&maps.zh, &maps.en, language, key)
+    let registry = registry_read();
+    resolve_key(&registry, language, key)
 }
 
 /// Replace `{name}` placeholders in a template string.
@@ -289,11 +395,11 @@ pub fn t_count_for(language: Language, base: &str, count: u64) -> String {
     let suffix = if count == 1 { "one" } else { "other" };
     let key = format!("{base}.{suffix}");
     let template = {
-        let maps = maps();
-        let template = resolve_key(&maps.zh, &maps.en, language, &key);
+        let registry = registry_read();
+        let template = resolve_key(&registry, language, &key);
         if template == key {
             // Try the bare base key for resources that have no plural pair.
-            resolve_key(&maps.zh, &maps.en, language, base)
+            resolve_key(&registry, language, base)
         } else {
             template
         }
@@ -330,12 +436,9 @@ fn match_template(pattern: &Pattern, input: &str) -> Option<Vec<String>> {
     rest.is_empty().then_some(captures.into_iter().map(|(_, value)| value).collect())
 }
 
-fn render_pattern(pattern: &Pattern, captures: &[String]) -> String {
-    let Some((_, tokens)) = parse_template(&pattern.translation) else {
-        return pattern.translation.clone();
-    };
+fn render_pattern(pattern: &Pattern, translation: &str, captures: &[String]) -> String {
     let mut out = String::new();
-    let mut rest = pattern.translation.as_str();
+    let mut rest = translation;
     let mut index = 0;
     while let Some(start) = rest.find('{') {
         out.push_str(&rest[..start]);
@@ -362,18 +465,20 @@ fn render_pattern(pattern: &Pattern, captures: &[String]) -> String {
         rest = &after[end + 1..];
     }
     out.push_str(rest);
-    let _ = tokens;
     out
 }
 
-fn translate_source(language: Language, source: &str) -> Option<String> {
-    let maps = maps();
-    if let Some(key) = maps.reverse_zh.get(source) {
-        return Some(resolve_key(&maps.zh, &maps.en, language, key));
+fn translate_source(registry: &Registry, language: Language, source: &str) -> Option<String> {
+    if let Some(key) = registry.reverse_zh.get(source) {
+        return Some(resolve_key(registry, language, key));
     }
-    for pattern in &maps.patterns {
+    let entry = registry.languages.get(language.index())?;
+    for pattern in &registry.patterns {
         if let Some(captures) = match_template(pattern, source) {
-            return Some(render_pattern(pattern, &captures));
+            let Some(translation) = entry.messages.get(&pattern.key) else {
+                continue;
+            };
+            return Some(render_pattern(pattern, translation, &captures));
         }
     }
     None
@@ -413,10 +518,12 @@ pub fn render_for(language: Language, source: &str, pseudo: bool) -> String {
         return String::new();
     }
     let base_language = if pseudo { Language::EnUs } else { language };
-    if base_language == Language::ZhCn {
+    let registry = registry_read();
+    if base_language == Language::ZhCn && !registry.zh_override_active {
         return source.to_string();
     }
-    let translated = translate_source(base_language, source).unwrap_or_else(|| source.to_string());
+    let translated =
+        translate_source(&registry, base_language, source).unwrap_or_else(|| source.to_string());
     if pseudo {
         pseudo_localize(&translated)
     } else {
@@ -430,6 +537,229 @@ pub fn tr_for(language: Language, source: &str) -> String {
 
 pub fn tr(source: &str) -> String {
     render_for(current_language(), source, pseudo_requested())
+}
+
+/* --------------------- I18N-15 external locale packs --------------------- */
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalePackInfo {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub message_count: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExternalLocaleReport {
+    /// Packs that passed validation and were applied to the registry.
+    pub loaded: Vec<LocalePackInfo>,
+    /// Human-readable validation / IO errors (per file).
+    pub errors: Vec<String>,
+}
+
+struct ValidatedPack {
+    info: LocalePackInfo,
+    messages: BTreeMap<String, String>,
+}
+
+fn normalize_placeholders(text: &str) -> Vec<String> {
+    let mut tokens = parse_template(text)
+        .map(|(_, tokens)| tokens)
+        .unwrap_or_default();
+    tokens.sort();
+    tokens
+}
+
+/// Validate one external locale pack file. The format is versioned:
+/// `{ "formatVersion": 1, "id": "ja-JP", "label": "日本語",
+///    "description": "…", "messages": { key: translation } }`.
+fn validate_locale_pack(
+    text: &str,
+    file_stem: &str,
+    zh_base: &BTreeMap<String, String>,
+) -> Result<ValidatedPack, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|err| format!("JSON 解析失败：{err}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "根节点必须是 JSON 对象".to_string())?;
+    let version = object
+        .get("formatVersion")
+        .and_then(|value| value.as_u64())
+        .ok_or_else(|| "缺少整数 formatVersion".to_string())?;
+    if version != LOCALE_PACK_FORMAT_VERSION as u64 {
+        return Err(format!(
+            "不支持的 formatVersion {version}（仅支持 {LOCALE_PACK_FORMAT_VERSION}）"
+        ));
+    }
+    let raw_id = object
+        .get("id")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| "缺少字符串 id".to_string())?
+        .trim();
+    let canonical_id = raw_id.replace('_', "-");
+    if !is_valid_locale_id(&normalize_locale_id(&canonical_id)) {
+        return Err(format!(
+            "语言 id `{raw_id}` 格式无效（示例：ja-JP、zh-TW）"
+        ));
+    }
+    if normalize_locale_id(&canonical_id) != normalize_locale_id(file_stem) {
+        return Err(format!(
+            "文件名 `{file_stem}.json` 与语言 id `{raw_id}` 不一致"
+        ));
+    }
+    let label = object
+        .get("label")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "缺少非空字符串 label".to_string())?
+        .to_string();
+    let description = object
+        .get("description")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{label}（外部语言包）"));
+    let messages_value = object
+        .get("messages")
+        .and_then(|value| value.as_object())
+        .ok_or_else(|| "缺少对象字段 messages".to_string())?;
+    if messages_value.is_empty() {
+        return Err("messages 不能为空".to_string());
+    }
+    let mut messages = BTreeMap::new();
+    for (key, value) in messages_value {
+        if key.trim().is_empty() {
+            return Err("messages 包含空 key".to_string());
+        }
+        let Some(translation) = value.as_str() else {
+            return Err(format!("文案 `{key}` 的值必须是字符串"));
+        };
+        if translation.trim().is_empty() {
+            return Err(format!("文案 `{key}` 的值不能为空"));
+        }
+        let Some(zh_text) = zh_base.get(key) else {
+            return Err(format!("未知文案 key `{key}`"));
+        };
+        let expected = normalize_placeholders(zh_text);
+        let actual = normalize_placeholders(translation);
+        if expected != actual {
+            return Err(format!(
+                "文案 `{key}` 的占位符与 zh-CN 不一致（期望 {expected:?}，实际 {actual:?}）"
+            ));
+        }
+        messages.insert(key.clone(), translation.to_string());
+    }
+    Ok(ValidatedPack {
+        info: LocalePackInfo {
+            id: canonical_id,
+            label,
+            description,
+            message_count: messages.len(),
+        },
+        messages,
+    })
+}
+
+fn apply_external_packs_to_registry(
+    registry: &mut Registry,
+    packs: Vec<ValidatedPack>,
+) -> Vec<LocalePackInfo> {
+    let mut loaded = Vec::new();
+    for pack in packs {
+        let ValidatedPack { info, messages } = pack;
+        let existing = registry
+            .languages
+            .iter()
+            .position(|entry| entry.id.eq_ignore_ascii_case(&info.id));
+        if let Some(index) = existing {
+            let is_builtin = registry.languages[index].is_builtin;
+            if is_builtin {
+                registry.languages[index].messages.extend(messages);
+                if index == 0 {
+                    registry.zh_override_active = true;
+                }
+            } else {
+                let entry = &mut registry.languages[index];
+                entry.id = leak_str(info.id.clone());
+                entry.label = leak_str(info.label.clone());
+                entry.description = leak_str(info.description.clone());
+                entry.messages = messages;
+            }
+        } else {
+            registry.languages.push(LocaleEntry {
+                id: leak_str(info.id.clone()),
+                label: leak_str(info.label.clone()),
+                description: leak_str(info.description.clone()),
+                messages,
+                is_builtin: false,
+            });
+        }
+        loaded.push(info);
+    }
+    loaded
+}
+
+/// I18N-15: scan `<data_dir>/locales/*.json`, validate each pack and apply the
+/// valid ones. Built-in `zh-CN` / `en-US` packs override bundled messages;
+/// new ids are appended and become selectable languages. Invalid files are
+/// skipped and reported in `ExternalLocaleReport.errors`.
+pub fn load_external_locales(data_dir: &Path) -> ExternalLocaleReport {
+    let dir = data_dir.join(EXTERNAL_LOCALE_DIR);
+    let mut report = ExternalLocaleReport::default();
+    if !dir.is_dir() {
+        return report;
+    }
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            report
+                .errors
+                .push(format!("无法读取语言包目录 {}：{err}", dir.display()));
+            return report;
+        }
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(|ext| ext.eq_ignore_ascii_case("json"))
+                    .unwrap_or(false)
+        })
+        .collect();
+    paths.sort();
+    let zh_base = registry_read().zh_base.clone();
+    let mut valid = Vec::new();
+    for path in paths {
+        let stem = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("")
+            .to_string();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                report
+                    .errors
+                    .push(format!("{}：读取失败：{err}", path.display()));
+                continue;
+            }
+        };
+        match validate_locale_pack(&text, &stem, &zh_base) {
+            Ok(pack) => valid.push(pack),
+            Err(err) => report.errors.push(format!("{}：{err}", path.display())),
+        }
+    }
+    if !valid.is_empty() {
+        let mut registry = registry_write();
+        report.loaded = apply_external_packs_to_registry(&mut registry, valid);
+    }
+    report
 }
 
 /* --------------------------- I18N-11 formatting --------------------------- */
@@ -495,7 +825,7 @@ pub fn format_bytes_for(language: Language, bytes: u64) -> String {
     if unit == 0 {
         return match language {
             Language::ZhCn => format!("{bytes} 字节"),
-            Language::EnUs => format!("{bytes} B"),
+            _ => format!("{bytes} B"),
         };
     }
     format!("{} {}", format_decimal_for(language, value, if value >= 100.0 { 0 } else { 1 }), UNITS[unit])
@@ -510,13 +840,13 @@ pub fn format_duration_for(language: Language, ms: u64) -> String {
     if ms < 1000 {
         match language {
             Language::ZhCn => format!("{ms} 毫秒"),
-            Language::EnUs => format!("{ms} ms"),
+            _ => format!("{ms} ms"),
         }
     } else {
         let seconds = ms as f64 / 1000.0;
         match language {
             Language::ZhCn => format!("{} 秒", format_decimal_for(language, seconds, 2).trim_end_matches('0').trim_end_matches('.')),
-            Language::EnUs => format!("{} s", format_decimal_for(language, seconds, 2).trim_end_matches('0').trim_end_matches('.')),
+            _ => format!("{} s", format_decimal_for(language, seconds, 2).trim_end_matches('0').trim_end_matches('.')),
         }
     }
 }
@@ -532,14 +862,14 @@ pub fn format_relative_for(language: Language, elapsed_ms: i64) -> String {
     if seconds < 60 {
         return match language {
             Language::ZhCn => "刚刚".into(),
-            Language::EnUs => "just now".into(),
+            _ => "just now".into(),
         };
     }
     let minutes = seconds / 60;
     if minutes < 60 {
         return match language {
             Language::ZhCn => format!("{minutes} 分钟前"),
-            Language::EnUs => {
+            _ => {
                 if minutes == 1 {
                     "1 minute ago".into()
                 } else {
@@ -552,7 +882,7 @@ pub fn format_relative_for(language: Language, elapsed_ms: i64) -> String {
     if hours < 24 {
         return match language {
             Language::ZhCn => format!("{hours} 小时前"),
-            Language::EnUs => {
+            _ => {
                 if hours == 1 {
                     "1 hour ago".into()
                 } else {
@@ -564,7 +894,7 @@ pub fn format_relative_for(language: Language, elapsed_ms: i64) -> String {
     let days = hours / 24;
     match language {
         Language::ZhCn => format!("{days} 天前"),
-        Language::EnUs => {
+        _ => {
             if days == 1 {
                 "1 day ago".into()
             } else {
@@ -592,7 +922,7 @@ pub fn format_datetime_utc_for(language: Language, epoch_ms: u64) -> String {
     let minute = dt.minute();
     match language {
         Language::ZhCn => format!("{year}年{month}月{day}日 {hour:02}:{minute:02} UTC"),
-        Language::EnUs => {
+        _ => {
             const MONTHS: [&str; 12] = [
                 "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov",
                 "Dec",
@@ -656,12 +986,14 @@ mod tests {
 
     #[test]
     fn locale_resources_parse_have_parity_and_translate() {
-        let maps = maps();
-        assert!(!maps.zh.is_empty());
-        assert!(!maps.en.is_empty());
-        for (key, value) in &maps.zh {
+        let registry = registry_read();
+        let zh = &registry.zh_base;
+        let en = &registry.languages[1].messages;
+        assert!(!zh.is_empty());
+        assert!(!en.is_empty());
+        for (key, value) in zh {
             assert!(!value.trim().is_empty(), "empty zh value for {key}");
-            let Some(en) = maps.en.get(key) else {
+            let Some(en) = en.get(key) else {
                 panic!("missing en-US key {key}");
             };
             assert!(!en.trim().is_empty(), "empty en value for {key}");
@@ -671,9 +1003,10 @@ mod tests {
                 "placeholder mismatch for {key}: `{value}` vs `{en}`"
             );
         }
-        for key in maps.en.keys() {
-            assert!(maps.zh.contains_key(key), "extra en-US key {key}");
+        for key in en.keys() {
+            assert!(zh.contains_key(key), "extra en-US key {key}");
         }
+        drop(registry);
         assert_eq!(translate_for(Language::ZhCn, "sidebar.collections"), "集合");
         assert_eq!(
             translate_for(Language::EnUs, "sidebar.collections"),
@@ -691,9 +1024,140 @@ mod tests {
         let mut zh = BTreeMap::new();
         zh.insert("sample.key".to_string(), "中文回退".to_string());
         let en = BTreeMap::new();
+        let local_registry = Registry {
+            languages: vec![
+                LocaleEntry {
+                    id: "zh-CN",
+                    label: "简体中文",
+                    description: "",
+                    messages: zh,
+                    is_builtin: true,
+                },
+                LocaleEntry {
+                    id: "en-US",
+                    label: "English",
+                    description: "",
+                    messages: en,
+                    is_builtin: true,
+                },
+            ],
+            zh_base: BTreeMap::new(),
+            reverse_zh: HashMap::new(),
+            patterns: Vec::new(),
+            zh_override_active: false,
+        };
         assert_eq!(
-            resolve_key(&zh, &en, Language::EnUs, "sample.key"),
+            resolve_key(&local_registry, Language::EnUs, "sample.key"),
             "中文回退"
+        );
+
+        // I18N-15: external locale packs load from <data_dir>/locales, support
+        // new language ids (with dynamic patterns / fallback) and reject
+        // wrong format versions, mismatched ids, placeholder errors and
+        // unknown keys.
+        let base = std::env::temp_dir().join(format!(
+            "apilogue-i18n-pack-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let locales_dir = base.join(EXTERNAL_LOCALE_DIR);
+        std::fs::create_dir_all(&locales_dir).expect("create locales dir");
+        std::fs::write(
+            locales_dir.join("qaa-Test.json"),
+            r#"{
+                "formatVersion": 1,
+                "id": "qaa-Test",
+                "label": "Qaa Test",
+                "description": "Qaa test pack",
+                "messages": {
+                    "sidebar.collections": "Qaa Collections",
+                    "ui.collection": "Qaa <{}>"
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            locales_dir.join("qab-Old.json"),
+            r#"{"formatVersion":2,"id":"qab-Old","label":"Old","messages":{"sidebar.collections":"Old"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            locales_dir.join("qac-Case.json"),
+            r#"{"formatVersion":1,"id":"qac-Other","label":"Case","messages":{"sidebar.collections":"Case"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            locales_dir.join("qad-Place.json"),
+            r#"{"formatVersion":1,"id":"qad-Place","label":"Place","messages":{"requests.count.one":"Qaa {wrong}"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            locales_dir.join("qae-Unknown.json"),
+            r#"{"formatVersion":1,"id":"qae-Unknown","label":"Unknown","messages":{"no.such.key":"Unknown"}}"#,
+        )
+        .unwrap();
+        std::fs::write(locales_dir.join("qaf-BadJson.json"), "{not json").unwrap();
+        let report = load_external_locales(&base);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(report.loaded.len(), 1, "{:?}", report.errors);
+        assert_eq!(report.loaded[0].id, "qaa-Test");
+        assert_eq!(report.loaded[0].message_count, 2);
+        assert_eq!(report.errors.len(), 5, "{:?}", report.errors);
+        assert!(report
+            .errors
+            .iter()
+            .any(|error| error.contains("不支持的 formatVersion 2")));
+        assert!(report.errors.iter().any(|error| error.contains("不一致")));
+        assert!(report.errors.iter().any(|error| error.contains("占位符")));
+        assert!(report
+            .errors
+            .iter()
+            .any(|error| error.contains("未知文案 key")));
+        assert!(report.errors.iter().any(|error| error.contains("JSON 解析失败")));
+
+        let external = Language::from_id(" qaa_test ");
+        assert_ne!(external, Language::ZhCn);
+        assert_ne!(external, Language::EnUs);
+        assert_eq!(external.id(), "qaa-Test");
+        assert_eq!(external.label(), "Qaa Test");
+        assert_eq!(external.description(), "Qaa test pack");
+        assert!(available_languages().contains(&external));
+        assert_eq!(
+            translate_for(external, "sidebar.collections"),
+            "Qaa Collections"
+        );
+        assert_eq!(tr_for(external, "集合"), "Qaa Collections");
+        assert_eq!(tr_for(external, "集合「用户集合」"), "Qaa <用户集合>");
+        assert_eq!(
+            translate_for(external, "requests.count.one"),
+            translate_for(Language::ZhCn, "requests.count.one")
+        );
+        assert_eq!(tr_for(external, "用户自定义名称"), "用户自定义名称");
+
+        // External packs may also override built-in messages.
+        let mut override_registry = build_registry();
+        let pack = validate_locale_pack(
+            r#"{"formatVersion":1,"id":"en-US","label":"English","messages":{"sidebar.collections":"Overridden"}}"#,
+            "en-US",
+            &override_registry.zh_base,
+        )
+        .unwrap();
+        apply_external_packs_to_registry(&mut override_registry, vec![pack]);
+        assert_eq!(
+            resolve_key(&override_registry, Language::EnUs, "sidebar.collections"),
+            "Overridden"
+        );
+        let zh_pack = validate_locale_pack(
+            r#"{"formatVersion":1,"id":"zh-CN","label":"简体中文","messages":{"sidebar.collections":"合集"}}"#,
+            "zh-CN",
+            &override_registry.zh_base,
+        )
+        .unwrap();
+        apply_external_packs_to_registry(&mut override_registry, vec![zh_pack]);
+        assert!(override_registry.zh_override_active);
+        assert_eq!(
+            resolve_key(&override_registry, Language::ZhCn, "sidebar.collections"),
+            "合集"
         );
         // Interpolation / plural helper.
         assert_eq!(
