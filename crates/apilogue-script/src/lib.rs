@@ -2248,6 +2248,68 @@ mod tests {
     }
 
     #[test]
+    fn crypto_js_streaming_cipher_interfaces_match_one_shot() {
+        let out = run_tests(
+            r#"
+            const CryptoJS = require("crypto-js");
+            pm.test("Rabbit multipart process/finalize", () => {
+                const rabbit = CryptoJS.algo.Rabbit.createEncryptor(
+                    CryptoJS.enc.Hex.parse("00000000000000000000000000000000")
+                );
+                const ciphertext = rabbit
+                    .process(CryptoJS.enc.Hex.parse("000000000000"))
+                    .concat(rabbit.process(CryptoJS.enc.Hex.parse("0000000000")))
+                    .concat(rabbit.process(CryptoJS.enc.Hex.parse("0000000000")))
+                    .concat(rabbit.finalize());
+                pm.expect(ciphertext.toString()).to.equal("02f74a1c26456bf5ecd6a536f05457b1");
+            });
+            pm.test("AES streaming encryptor / decryptor", () => {
+                const key = CryptoJS.enc.Hex.parse("2b7e151628aed2a6abf7158809cf4f3c");
+                const iv = CryptoJS.enc.Hex.parse("000102030405060708090a0b0c0d0e0f");
+                const msg = CryptoJS.enc.Hex.parse("6bc1bee22e409f96e93d7e117393172a");
+                const cfg = { iv, mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.NoPadding };
+                const enc = CryptoJS.algo.AES.createEncryptor(key, cfg);
+                const ciphertext = enc
+                    .process(CryptoJS.enc.Hex.parse("6bc1bee22e409f96"))
+                    .concat(enc.process(CryptoJS.enc.Hex.parse("e93d7e117393172a")))
+                    .concat(enc.finalize());
+                pm.expect(ciphertext.toString()).to.equal("7649abac8119b246cee98e9b12e9197d");
+                const dec = CryptoJS.algo.AES.createDecryptor(key, cfg);
+                const plain = dec
+                    .process(CryptoJS.enc.Hex.parse("7649abac"))
+                    .concat(dec.process(CryptoJS.enc.Hex.parse("8119b246cee98e9b12e9197d")))
+                    .concat(dec.finalize());
+                pm.expect(plain.toString()).to.equal(msg.toString());
+            });
+            pm.test("RC4Drop and RabbitLegacy streaming", () => {
+                const key = CryptoJS.enc.Latin1.parse("Key");
+                const enc = CryptoJS.algo.RC4Drop.createEncryptor(key, { drop: 1 });
+                const cipher = enc
+                    .process(CryptoJS.enc.Latin1.parse("Plain"))
+                    .concat(enc.process(CryptoJS.enc.Latin1.parse("text")))
+                    .concat(enc.finalize());
+                const expected = CryptoJS.RC4Drop.encrypt("Plaintext", key, { drop: 1 });
+                pm.expect(cipher.toString()).to.equal(expected.ciphertext.toString());
+
+                const legacy = CryptoJS.algo.RabbitLegacy.createEncryptor(
+                    CryptoJS.enc.Hex.parse("c09b0043e9e9ab0187e0c73383957415")
+                );
+                const legacyOut = legacy
+                    .process(CryptoJS.enc.Hex.parse("0000000000000000"))
+                    .concat(legacy.process(CryptoJS.enc.Hex.parse("0000000000000000")))
+                    .concat(legacy.finalize());
+                pm.expect(legacyOut.toString()).to.equal("9b60d002fd5ceb32accd41a0cd0db10c");
+            });
+            "#,
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.tests.len(), 3, "{:?}", out.tests);
+        for test in &out.tests {
+            assert!(test.passed, "{} failed: {:?}", test.name, test.error);
+        }
+    }
+
+    #[test]
     fn crypto_js_aes_and_tripledes_match_known_vectors() {
         let out = run_tests(
             r#"

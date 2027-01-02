@@ -1204,6 +1204,43 @@ const __apilogue = (() => {
     encrypt: (message, key, cfg) => cipherEncrypt('RabbitLegacy', message, key, cfg),
     decrypt: (cipherInput, key, cfg) => cipherDecrypt('RabbitLegacy', cipherInput, key, cfg),
   };
+  function makeStreamCipher(name) {
+    const collect = (chunks, data) => {
+      const bytes = toBytes(data);
+      for (let i = 0; i < bytes.length; i++) chunks.push(bytes[i]);
+    };
+    return {
+      createEncryptor: (key, cfg) => {
+        const chunks = [];
+        return {
+          process: (data) => {
+            collect(chunks, data);
+            return makeWordArray([]);
+          },
+          finalize: () => {
+            const params = cipherEncrypt(name, makeWordArray(chunks), key, cfg);
+            return makeWordArray(toBytes(params.ciphertext || params));
+          },
+        };
+      },
+      createDecryptor: (key, cfg) => {
+        const chunks = [];
+        return {
+          process: (data) => {
+            collect(chunks, data);
+            return makeWordArray([]);
+          },
+          finalize: () => cipherDecrypt(name, makeWordArray(chunks), key, cfg),
+        };
+      },
+    };
+  }
+  CryptoJS.algo.AES = makeStreamCipher('AES');
+  CryptoJS.algo.TripleDES = makeStreamCipher('TripleDES');
+  CryptoJS.algo.RC4 = makeStreamCipher('RC4');
+  CryptoJS.algo.RC4Drop = makeStreamCipher('RC4Drop');
+  CryptoJS.algo.Rabbit = makeStreamCipher('Rabbit');
+  CryptoJS.algo.RabbitLegacy = makeStreamCipher('RabbitLegacy');
 
   // ---- lodash (common collection / object helpers subset) ----
   const lodashModule = (() => {
