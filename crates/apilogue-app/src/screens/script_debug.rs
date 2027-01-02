@@ -372,11 +372,11 @@ pub fn script_debug_modal(
         }
     }
     let condition_editor: AnyElement = if let Some(line) = app.script_debug_condition_line {
-        col()
+        let mut editor = col()
             .gap(px(5.))
             .w_full()
             .child(normal(
-                format!("第 {line} 行条件（JS 表达式，可引用局部变量与 pm）"),
+                format!("第 {line} 行条件（JS 表达式，可引用局部变量、pm 与 hit / hitCount）"),
                 9.5,
                 t.text_muted,
             ))
@@ -401,7 +401,46 @@ pub fn script_debug_modal(
                             .font_family(mono_family())
                             .text_color(t.text),
                     ),
-            )
+            );
+        if !app.script_debug_settings.condition_history.is_empty() {
+            let mut history_row = row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(4.))
+                .w_full()
+                .child(normal("最近条件：", 9., t.text_faint));
+            for (idx, condition) in app
+                .script_debug_settings
+                .condition_history
+                .iter()
+                .take(8)
+                .enumerate()
+            {
+                let value = condition.clone();
+                history_row = history_row.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "script-debug-condition-history-{idx}"
+                        )))
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(t.bg_2)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_script_debug_condition_history(value.clone(), window, cx)
+                        }))
+                        .child(mono(
+                            condition.clone(),
+                            9.,
+                            t.text_muted,
+                            FontWeight::NORMAL,
+                        )),
+                );
+            }
+            editor = editor.child(history_row);
+        }
+        editor
             .child(
                 row()
                     .items_center()

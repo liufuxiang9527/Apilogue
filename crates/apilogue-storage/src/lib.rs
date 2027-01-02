@@ -872,6 +872,8 @@ pub struct ScriptDebugBreakpointData {
 pub struct ScriptDebugSettingsData {
     pub pre_breakpoints: BTreeMap<String, Vec<ScriptDebugBreakpointData>>,
     pub test_breakpoints: BTreeMap<String, Vec<ScriptDebugBreakpointData>>,
+    /// Recent breakpoint condition expressions (newest first, max 20).
+    pub condition_history: Vec<String>,
 }
 
 impl ScriptDebugSettingsData {
@@ -879,8 +881,24 @@ impl ScriptDebugSettingsData {
         Self {
             pre_breakpoints: normalize_script_breakpoints(self.pre_breakpoints),
             test_breakpoints: normalize_script_breakpoints(self.test_breakpoints),
+            condition_history: normalize_script_condition_history(self.condition_history),
         }
     }
+}
+
+fn normalize_script_condition_history(history: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in history {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || out.iter().any(|existing| existing == trimmed) {
+            continue;
+        }
+        out.push(trimmed.to_string());
+        if out.len() >= 20 {
+            break;
+        }
+    }
+    out
 }
 
 fn normalize_script_breakpoints(
@@ -3280,6 +3298,7 @@ mod tests {
                         condition: "res.ok".into(),
                     }],
                 )]),
+                condition_history: vec!["i === 2".into(), "res.ok".into()],
             },
             ..Default::default()
         }
@@ -3702,12 +3721,32 @@ mod tests {
                 ),
             ]),
             test_breakpoints: BTreeMap::new(),
+            condition_history: vec![
+                "  i === 2 ".into(),
+                "".into(),
+                "res.ok".into(),
+                "i === 2".into(),
+            ],
         }
         .normalized();
         assert_eq!(normalized_debug.pre_breakpoints.len(), 1);
         let entries = &normalized_debug.pre_breakpoints["req-1"];
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].condition, "a > 2");
+        assert_eq!(
+            normalized_debug.condition_history,
+            vec!["i === 2".to_string(), "res.ok".to_string()]
+        );
+        let mut many_history: Vec<String> = (0..25).map(|i| format!("hit === {i}")).collect();
+        many_history.push("hit === 0".into());
+        let capped_history = ScriptDebugSettingsData {
+            condition_history: many_history,
+            ..Default::default()
+        }
+        .normalized()
+        .condition_history;
+        assert_eq!(capped_history.len(), 20);
+        assert_eq!(capped_history[0], "hit === 0");
         let raw = fs::read_to_string(dir.join("state.json")).unwrap();
         assert!(!raw.contains("broker-secret"));
         assert!(raw.contains("enc:v1:"));

@@ -13418,8 +13418,28 @@ impl ApilogueApp {
             .value()
             .trim()
             .to_string();
+        push_script_debug_condition_history(
+            &mut self.script_debug_settings.condition_history,
+            &condition,
+        );
         self.script_debug_breakpoints.insert(line, condition);
         self.persist_script_debug_breakpoints(cx);
+        cx.notify();
+    }
+
+    pub fn select_script_debug_condition_history(
+        &mut self,
+        condition: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.script_debug_status.is_active() {
+            return;
+        }
+        self.script_debug_condition_input.update(cx, |state, cx| {
+            state.set_value(condition, window, cx);
+            state.focus(window, cx);
+        });
         cx.notify();
     }
 
@@ -37753,6 +37773,18 @@ fn cookie_to_data(cookie: &apilogue_core::Cookie) -> CookieData {
     }
 }
 
+const SCRIPT_DEBUG_CONDITION_HISTORY_MAX: usize = 20;
+
+fn push_script_debug_condition_history(history: &mut Vec<String>, condition: &str) {
+    let condition = condition.trim();
+    if condition.is_empty() {
+        return;
+    }
+    history.retain(|item| item.as_str() != condition);
+    history.insert(0, condition.to_string());
+    history.truncate(SCRIPT_DEBUG_CONDITION_HISTORY_MAX);
+}
+
 fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -43127,6 +43159,28 @@ paths:
             .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn script_debug_condition_history_dedups_and_caps() {
+        let mut history = Vec::new();
+        super::push_script_debug_condition_history(&mut history, "  ");
+        assert!(history.is_empty());
+        super::push_script_debug_condition_history(&mut history, "hit === 1");
+        super::push_script_debug_condition_history(&mut history, " res.ok ");
+        super::push_script_debug_condition_history(&mut history, "hit === 1");
+        assert_eq!(
+            history,
+            vec!["hit === 1".to_string(), "res.ok".to_string()]
+        );
+        for index in 0..25 {
+            super::push_script_debug_condition_history(&mut history, &format!("hit === {index}"));
+        }
+        assert_eq!(
+            history.len(),
+            super::SCRIPT_DEBUG_CONDITION_HISTORY_MAX
+        );
+        assert_eq!(history[0], "hit === 24");
     }
 
     #[test]
