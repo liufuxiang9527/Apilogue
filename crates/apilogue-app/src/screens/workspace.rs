@@ -2878,12 +2878,17 @@ fn graphql_body_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueA
     }
 
     // Right column: variables JSON + schema browser.
+    let variables_error_label = app
+        .graphql_variables_error
+        .as_deref()
+        .map(|err| if err.contains("JSON") { "JSON 错误" } else { "变量错误" })
+        .unwrap_or("错误");
     let variables_status: AnyElement = if app.graphql_variables_error.is_some() {
         row()
             .gap(px(4.))
             .items_center()
             .child(icon(Ic::Alert, t.danger_text, 11.))
-            .child(normal("JSON 错误", 10., t.danger_text))
+            .child(normal(variables_error_label, 10., t.danger_text))
             .into_any_element()
     } else if variables.trim().is_empty() {
         row()

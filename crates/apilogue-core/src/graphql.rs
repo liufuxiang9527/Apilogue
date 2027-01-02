@@ -10,6 +10,7 @@ use serde_json::Value;
 pub enum GraphqlErrorKind {
     Syntax,
     Directive,
+    Variable,
 }
 
 /// Validation error with 1-based line / column positions.
@@ -39,6 +40,15 @@ impl GraphqlError {
             kind: GraphqlErrorKind::Directive,
         }
     }
+
+    fn variable(message: impl Into<String>, line: usize, column: usize) -> Self {
+        Self {
+            message: message.into(),
+            line,
+            column,
+            kind: GraphqlErrorKind::Variable,
+        }
+    }
 }
 
 impl std::fmt::Display for GraphqlError {
@@ -46,6 +56,7 @@ impl std::fmt::Display for GraphqlError {
         let category = match self.kind {
             GraphqlErrorKind::Syntax => "语法",
             GraphqlErrorKind::Directive => "指令",
+            GraphqlErrorKind::Variable => "变量",
         };
         write!(
             f,
@@ -408,10 +419,28 @@ struct QueryDirectiveUse {
     column: usize,
 }
 
+#[derive(Clone, Debug)]
+struct QueryVariableDef {
+    name: String,
+    type_text: String,
+    has_default: bool,
+    default: Option<QueryValue>,
+    line: usize,
+    column: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ParsedQueryDocument {
+    directive_uses: Vec<QueryDirectiveUse>,
+    /// Variable definitions grouped by operation (order of appearance).
+    operations: Vec<Vec<QueryVariableDef>>,
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     directive_uses: Vec<QueryDirectiveUse>,
+    operations: Vec<Vec<QueryVariableDef>>,
     next_directive_node: usize,
 }
 
@@ -541,47 +570,65 @@ impl Parser {
         if matches!(self.peek_tok(), Tok::Name(_)) {
             self.bump();
         }
-        if self.at_punct('(') {
-            self.parse_variable_definitions()?;
-        }
+        let variables = if self.at_punct('(') {
+            self.parse_variable_definitions()?
+        } else {
+            Vec::new()
+        };
+        self.operations.push(variables);
         self.parse_directives(location)?;
         self.parse_selection_set()
     }
 
-    fn parse_variable_definitions(&mut self) -> Result<(), GraphqlError> {
+    fn parse_variable_definitions(&mut self) -> Result<Vec<QueryVariableDef>, GraphqlError> {
         self.expect_punct('(')?;
         if self.at_punct(')') {
             let t = self.peek().clone();
             return self.err_at(&t, "变量定义列表不能为空");
         }
+        let mut defs = Vec::new();
         while !self.at_punct(')') {
             self.ensure_not_eof("变量定义或 `)`")?;
+            let dollar = self.peek().clone();
             self.expect_punct('$')?;
-            self.expect_name("变量名")?;
+            let name = self.expect_name("变量名")?;
             self.expect_punct(':')?;
-            self.parse_type()?;
-            if self.at_punct('=') {
+            let type_text = self.parse_type()?;
+            let (has_default, default) = if self.at_punct('=') {
                 self.bump();
-                self.parse_value()?;
-            }
+                (true, Some(self.parse_value()?))
+            } else {
+                (false, None)
+            };
             self.parse_directives("VARIABLE_DEFINITION")?;
+            defs.push(QueryVariableDef {
+                name,
+                type_text,
+                has_default,
+                default,
+                line: dollar.line,
+                column: dollar.column,
+            });
         }
-        self.expect_punct(')')
+        self.expect_punct(')')?;
+        Ok(defs)
     }
 
-    fn parse_type(&mut self) -> Result<(), GraphqlError> {
-        if self.at_punct('[') {
+    fn parse_type(&mut self) -> Result<String, GraphqlError> {
+        let mut text = if self.at_punct('[') {
             self.bump();
             self.ensure_not_eof("类型")?;
-            self.parse_type()?;
+            let inner = self.parse_type()?;
             self.expect_punct(']')?;
+            format!("[{inner}]")
         } else {
-            self.expect_name("类型名")?;
-        }
+            self.expect_name("类型名")?
+        };
         if self.at_punct('!') {
             self.bump();
+            text.push('!');
         }
-        Ok(())
+        Ok(text)
     }
 
     fn parse_fragment(&mut self) -> Result<(), GraphqlError> {
@@ -752,16 +799,20 @@ impl Parser {
     }
 }
 
-fn parse_query_directive_uses(source: &str) -> Result<Vec<QueryDirectiveUse>, GraphqlError> {
+fn parse_query_document(source: &str) -> Result<ParsedQueryDocument, GraphqlError> {
     let tokens = tokenize(source)?;
     let mut parser = Parser {
         tokens,
         pos: 0,
         directive_uses: Vec::new(),
+        operations: Vec::new(),
         next_directive_node: 0,
     };
     parser.parse_document()?;
-    Ok(parser.directive_uses)
+    Ok(ParsedQueryDocument {
+        directive_uses: parser.directive_uses,
+        operations: parser.operations,
+    })
 }
 
 fn directive_named_type(type_text: &str) -> &str {
@@ -982,18 +1033,87 @@ fn validate_query_directives(
 /// fragment definitions). Returns the first syntax or built-in directive error
 /// with its position.
 pub fn validate_graphql_query(source: &str) -> Result<(), GraphqlError> {
-    let uses = parse_query_directive_uses(source)?;
-    validate_query_directives(&uses, None)
+    let parsed = parse_query_document(source)?;
+    validate_query_directives(&parsed.directive_uses, None)
 }
 
-/// Validate an executable GraphQL document including directive definitions
-/// from the loaded schema (introspection or SDL) plus the built-in directives.
+fn validate_variable_type_name(type_text: &str, schema: &GraphqlSchema) -> Result<(), String> {
+    let name = directive_named_type(type_text);
+    if matches!(name, "Int" | "Float" | "String" | "Boolean" | "ID") {
+        return Ok(());
+    }
+    let Some(schema_ty) = schema_type(schema, name) else {
+        return Err(format!("Schema 中不存在类型 `{name}`"));
+    };
+    match schema_ty.kind.as_str() {
+        "SCALAR" | "ENUM" | "INPUT_OBJECT" => Ok(()),
+        other => Err(format!(
+            "类型 `{name}`（{other}）不能作为变量类型，必须是输入类型"
+        )),
+    }
+}
+
+fn validate_variable_definitions(
+    defs: &[QueryVariableDef],
+    schema: &GraphqlSchema,
+) -> Result<(), GraphqlError> {
+    let mut seen: Vec<&str> = Vec::new();
+    for def in defs {
+        if seen.contains(&def.name.as_str()) {
+            return Err(GraphqlError::variable(
+                format!("变量 `${}` 重复定义", def.name),
+                def.line,
+                def.column,
+            ));
+        }
+        seen.push(&def.name);
+        validate_variable_type_name(&def.type_text, schema).map_err(|err| {
+            GraphqlError::variable(
+                format!(
+                    "变量 `${}` 类型无效（{}）：{err}",
+                    def.name, def.type_text
+                ),
+                def.line,
+                def.column,
+            )
+        })?;
+        if let Some(default) = &def.default {
+            if matches!(default, QueryValue::Variable(_)) {
+                return Err(GraphqlError::variable(
+                    format!("变量 `${}` 的默认值不能引用变量", def.name),
+                    def.line,
+                    def.column,
+                ));
+            }
+            validate_query_directive_value(&def.type_text, default, Some(schema)).map_err(
+                |err| {
+                    GraphqlError::variable(
+                        format!(
+                            "变量 `${}` 默认值类型不匹配（期望 {}）：{err}",
+                            def.name, def.type_text
+                        ),
+                        def.line,
+                        def.column,
+                    )
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Validate an executable GraphQL document including directive definitions and
+/// variable definitions from the loaded schema (introspection or SDL).
 pub fn validate_graphql_query_with_schema(
     source: &str,
     schema: &GraphqlSchema,
 ) -> Result<(), GraphqlError> {
-    let uses = parse_query_directive_uses(source)?;
-    validate_query_directives(&uses, Some(schema))
+    let parsed = parse_query_document(source)?;
+    validate_query_directives(&parsed.directive_uses, Some(schema))?;
+    for defs in &parsed.operations {
+        validate_variable_definitions(defs, schema)?;
+    }
+    Ok(())
 }
 
 /// Validate the GraphQL Variables editor: empty or a JSON object.
@@ -1016,6 +1136,205 @@ pub fn validate_graphql_variables(text: &str) -> Result<(), String> {
             ))
         }
     }
+}
+
+fn json_value_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "布尔值",
+        Value::Number(_) => "数字",
+        Value::String(_) => "字符串",
+        Value::Array(_) => "数组",
+        Value::Object(_) => "对象",
+    }
+}
+
+fn validate_json_int(value: &Value) -> Result<(), String> {
+    if let Some(number) = value.as_i64() {
+        if (i32::MIN as i64..=i32::MAX as i64).contains(&number) {
+            return Ok(());
+        }
+        return Err("超出 32 位整数范围".into());
+    }
+    if value.as_u64().is_some() {
+        return Err("超出 32 位整数范围".into());
+    }
+    Err(format!("期望整数（实际为{}）", json_value_kind(value)))
+}
+
+fn validate_json_variable_value(
+    type_text: &str,
+    value: &Value,
+    schema: &GraphqlSchema,
+) -> Result<(), String> {
+    let ty = type_text.trim();
+    if let Some(inner) = ty.strip_suffix('!') {
+        if value.is_null() {
+            return Err(format!("类型 `{ty}` 非空，不能为 null"));
+        }
+        return validate_json_variable_value(inner, value, schema);
+    }
+    if value.is_null() {
+        return Ok(());
+    }
+    if let Some(inner) = ty.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return match value {
+            Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    validate_json_variable_value(inner, item, schema)
+                        .map_err(|err| format!("第 {} 项：{err}", index + 1))?;
+                }
+                Ok(())
+            }
+            other => validate_json_variable_value(inner, other, schema),
+        };
+    }
+    match ty {
+        "Int" => validate_json_int(value),
+        "Float" => {
+            if value.is_number() {
+                Ok(())
+            } else {
+                Err(format!("期望数字（实际为{}）", json_value_kind(value)))
+            }
+        }
+        "String" => {
+            if value.is_string() {
+                Ok(())
+            } else {
+                Err(format!("期望字符串（实际为{}）", json_value_kind(value)))
+            }
+        }
+        "Boolean" => {
+            if value.is_boolean() {
+                Ok(())
+            } else {
+                Err(format!("期望布尔值（实际为{}）", json_value_kind(value)))
+            }
+        }
+        "ID" => {
+            if value.is_string() {
+                Ok(())
+            } else if value.is_number() {
+                validate_json_int(value).map_err(|err| format!("ID 必须为字符串或整数字符串：{err}"))
+            } else {
+                Err(format!(
+                    "期望字符串或整数 ID（实际为{}）",
+                    json_value_kind(value)
+                ))
+            }
+        }
+        _ => {
+            let Some(schema_ty) = schema_type(schema, ty) else {
+                return Err(format!("Schema 中不存在类型 `{ty}`"));
+            };
+            match schema_ty.kind.as_str() {
+                "SCALAR" => Ok(()),
+                "ENUM" => {
+                    let Some(text) = value.as_str() else {
+                        return Err(format!(
+                            "期望枚举 `{ty}` 的字符串值（实际为{}）",
+                            json_value_kind(value)
+                        ));
+                    };
+                    if schema_ty.fields.iter().any(|field| field.name == text) {
+                        Ok(())
+                    } else {
+                        Err(format!("枚举 `{ty}` 不包含值 `{text}`"))
+                    }
+                }
+                "INPUT_OBJECT" => {
+                    let Value::Object(map) = value else {
+                        return Err(format!(
+                            "期望输入对象 `{ty}` 值 {{ ... }}（实际为{}）",
+                            json_value_kind(value)
+                        ));
+                    };
+                    for (field_name, field_value) in map {
+                        let Some(field_def) =
+                            schema_ty.fields.iter().find(|f| f.name == *field_name)
+                        else {
+                            return Err(format!(
+                                "输入对象 `{ty}` 不存在字段 `{field_name}`"
+                            ));
+                        };
+                        validate_json_variable_value(&field_def.type_text, field_value, schema)
+                            .map_err(|err| format!("字段 `{field_name}`：{err}"))?;
+                    }
+                    for field_def in &schema_ty.fields {
+                        let required =
+                            field_def.type_text.trim().ends_with('!') && !field_def.has_default;
+                        if required && !map.contains_key(&field_def.name) {
+                            return Err(format!(
+                                "输入对象 `{ty}` 缺少必填字段 `{}`（类型 {}）",
+                                field_def.name, field_def.type_text
+                            ));
+                        }
+                    }
+                    Ok(())
+                }
+                other => Err(format!("类型 `{ty}`（{other}）不能作为变量类型")),
+            }
+        }
+    }
+}
+
+/// Validate the Variables JSON object against the operation's variable
+/// definitions in `query` and the loaded schema (types, required variables,
+/// defaults, lists, enums and input objects).
+pub fn validate_graphql_variables_with_schema(
+    query: &str,
+    variables: &str,
+    schema: &GraphqlSchema,
+) -> Result<(), String> {
+    validate_graphql_variables(variables)?;
+    let parsed = match parse_query_document(query) {
+        Ok(parsed) => parsed,
+        // Query syntax errors are reported by the query validator.
+        Err(_) => return Ok(()),
+    };
+    if parsed.operations.is_empty() {
+        return Ok(());
+    }
+    let trimmed = variables.trim();
+    let map = if trimmed.is_empty() {
+        serde_json::Map::new()
+    } else {
+        let value: Value = serde_json::from_str(trimmed)
+            .map_err(|err| format!("Variables JSON 语法错误：{err}"))?;
+        match value {
+            Value::Object(map) => map,
+            _ => return Ok(()),
+        }
+    };
+    let single_operation = parsed.operations.len() == 1;
+    for defs in &parsed.operations {
+        for def in defs {
+            match map.get(&def.name) {
+                Some(value) => {
+                    validate_json_variable_value(&def.type_text, value, schema).map_err(
+                        |err| {
+                            format!(
+                                "Variables 类型错误：变量 `${}`（{}）：{err}",
+                                def.name, def.type_text
+                            )
+                        },
+                    )?;
+                }
+                None if single_operation
+                    && !def.has_default
+                    && def.type_text.trim().ends_with('!') =>
+                {
+                    return Err(format!(
+                        "Variables 缺少必填变量 `${}`（类型 {}）",
+                        def.name, def.type_text
+                    ));
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validate the query + variables and build the GraphQL HTTP JSON payload
@@ -1127,6 +1446,8 @@ pub struct GraphqlSchemaField {
     pub description: String,
     pub type_text: String,
     pub args_text: String,
+    /// Whether an input field / argument declares a default value.
+    pub has_default: bool,
 }
 
 /// Suggested field shown in the schema timeline / hint strip.
@@ -1261,6 +1582,9 @@ pub fn parse_graphql_introspection(value: &Value) -> Result<GraphqlSchema, Strin
                             .to_string(),
                         type_text,
                         args_text,
+                        has_default: f
+                            .get("defaultValue")
+                            .is_some_and(|value| !value.is_null()),
                     });
                 }
             } else if let Some(arr) = t.get("enumValues").and_then(Value::as_array) {
@@ -1283,6 +1607,7 @@ pub fn parse_graphql_introspection(value: &Value) -> Result<GraphqlSchema, Strin
                             .to_string(),
                         type_text: "enum".into(),
                         args_text: String::new(),
+                        has_default: false,
                     });
                 }
             }
@@ -1950,5 +2275,157 @@ mod tests {
         assert!(err.to_string().contains("缺少必填参数 `force`"), "{err}");
         let err = validate_graphql_query_with_schema("{ ok @auth(force: 1) }", &schema).unwrap_err();
         assert!(err.to_string().contains("类型不匹配（期望 Boolean!）"), "{err}");
+    }
+
+    #[test]
+    fn graphql_variables_validate_against_schema_types() {
+        let schema = crate::parse_graphql_sdl(
+            r#"
+            scalar DateTime
+            enum Role { ADMIN USER }
+            input FilterInput {
+              active: Boolean!
+              limit: Int = 10
+              tags: [String!]
+              role: Role
+            }
+            type Query { ok: Boolean }
+            "#,
+        )
+        .expect("schema");
+
+        let query = "query Q($id: ID!, $count: Int = 3, $filter: FilterInput, $roles: [Role!], $when: DateTime) { ok }";
+        assert!(validate_graphql_query_with_schema(query, &schema).is_ok());
+        assert!(validate_graphql_variables_with_schema(
+            query,
+            r#"{"id":123,"filter":{"active":true,"tags":["a"],"role":"ADMIN"},"roles":"USER","when":"2026-01-01T00:00:00Z"}"#,
+            &schema
+        )
+        .is_ok());
+        assert!(validate_graphql_variables_with_schema(query, r#"{"id":"u-1"}"#, &schema).is_ok());
+        assert!(validate_graphql_variables_with_schema(
+            query,
+            r#"{"id":"u-1","count":null}"#,
+            &schema
+        )
+        .is_ok());
+
+        let def_cases = [
+            ("query Q($id: ID!, $id: Int) { ok }", "重复定义"),
+            ("query Q($x: Missing) { ok }", "Schema 中不存在类型 `Missing`"),
+            ("query Q($x: Query) { ok }", "不能作为变量类型"),
+            ("query Q($x: Boolean = \"yes\") { ok }", "默认值类型不匹配"),
+            ("query Q($x: Int = $y) { ok }", "默认值不能引用变量"),
+            ("query Q($xs: [Int!] = [1, \"a\"]) { ok }", "第 2 项"),
+        ];
+        for (source, expected) in def_cases {
+            let err = validate_graphql_query_with_schema(source, &schema).unwrap_err();
+            assert_eq!(err.kind, GraphqlErrorKind::Variable, "{source}");
+            assert!(
+                err.to_string().contains("GraphQL 变量错误"),
+                "{source}: {err}"
+            );
+            assert!(err.to_string().contains(expected), "{source}: {err}");
+        }
+
+        let var_cases: &[(&str, &str, &str)] = &[
+            ("query Q($id: ID!) { ok }", "", "缺少必填变量 `$id`"),
+            (
+                "query Q($id: ID!) { ok }",
+                r#"{"id":null}"#,
+                "非空，不能为 null",
+            ),
+            (
+                "query Q($id: ID!) { ok }",
+                r#"{"id":{"a":1}}"#,
+                "期望字符串或整数 ID",
+            ),
+            ("query Q($n: Int!) { ok }", r#"{"n":1.5}"#, "期望整数"),
+            (
+                "query Q($n: Int!) { ok }",
+                r#"{"n":2147483648}"#,
+                "超出 32 位整数范围",
+            ),
+            (
+                "query Q($ok: Boolean!) { ok }",
+                r#"{"ok":"yes"}"#,
+                "期望布尔值",
+            ),
+            (
+                "query Q($role: Role!) { ok }",
+                r#"{"role":"ROOT"}"#,
+                "枚举 `Role` 不包含值 `ROOT`",
+            ),
+            (
+                "query Q($filter: FilterInput!) { ok }",
+                r#"{"filter":{}}"#,
+                "缺少必填字段 `active`",
+            ),
+            (
+                "query Q($filter: FilterInput!) { ok }",
+                r#"{"filter":{"active":true,"nope":1}}"#,
+                "不存在字段 `nope`",
+            ),
+            (
+                "query Q($filter: FilterInput!) { ok }",
+                r#"{"filter":{"active":"yes"}}"#,
+                "字段 `active`：期望布尔值",
+            ),
+            (
+                "query Q($roles: [Role!]) { ok }",
+                r#"{"roles":["ADMIN",1]}"#,
+                "第 2 项：期望枚举 `Role`",
+            ),
+            (
+                "query Q($roles: [Role!]) { ok }",
+                r#"{"roles":["ADMIN",null]}"#,
+                "第 2 项：类型 `Role!` 非空",
+            ),
+        ];
+        for (source, vars, expected) in var_cases {
+            let err = validate_graphql_variables_with_schema(source, vars, &schema).unwrap_err();
+            assert!(err.contains(expected), "{source} / {vars} => {err}");
+        }
+        assert!(validate_graphql_variables_with_schema(
+            "query Q($limit: Int = 10) { ok }",
+            "",
+            &schema
+        )
+        .is_ok());
+        assert!(validate_graphql_variables_with_schema(
+            "query {",
+            r#"{"id":"x"}"#,
+            &schema
+        )
+        .is_ok());
+
+        let intro = parse_graphql_introspection(&serde_json::json!({
+            "data": {
+                "__schema": {
+                    "queryType": { "name": "Query" },
+                    "types": [
+                        {
+                            "kind": "INPUT_OBJECT",
+                            "name": "Filter",
+                            "inputFields": [
+                                { "name": "active", "type": { "kind": "NON_NULL", "ofType": { "kind": "SCALAR", "name": "Boolean" } } },
+                                { "name": "limit", "type": { "kind": "SCALAR", "name": "Int" }, "defaultValue": "10" }
+                            ]
+                        },
+                        {
+                            "kind": "OBJECT",
+                            "name": "Query",
+                            "fields": [
+                                { "name": "ok", "args": [], "type": { "kind": "SCALAR", "name": "Boolean" } }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        let filter = intro.types.iter().find(|t| t.name == "Filter").unwrap();
+        assert!(!filter.fields[0].has_default);
+        assert!(filter.fields[1].has_default);
     }
 }

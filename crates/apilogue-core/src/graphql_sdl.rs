@@ -541,6 +541,7 @@ impl Parser {
                 description,
                 type_text,
                 args_text,
+                has_default: false,
             });
         }
         Ok(fields)
@@ -557,15 +558,19 @@ impl Parser {
             let name = self.expect_name()?;
             self.expect_punct(':')?;
             let type_text = self.parse_type_ref()?;
-            if self.consume_punct('=') {
+            let has_default = if self.consume_punct('=') {
                 self.skip_value()?;
-            }
+                true
+            } else {
+                false
+            };
             self.parse_directives("INPUT_FIELD_DEFINITION")?;
             fields.push(GraphqlSchemaField {
                 name,
                 description,
                 type_text,
                 args_text: String::new(),
+                has_default,
             });
         }
         Ok(fields)
@@ -586,6 +591,7 @@ impl Parser {
                 description,
                 type_text: "enum".into(),
                 args_text: String::new(),
+                has_default: false,
             });
         }
         Ok(values)

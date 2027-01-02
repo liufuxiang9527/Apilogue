@@ -1160,8 +1160,8 @@ fn sync_diff_request_fields(
 }
 
 /// PRO-11: live validation error for the GraphQL query editor. When a schema
-/// (introspection / SDL) is loaded, executable directives are validated against
-/// its directive definitions plus the built-in directives.
+/// (introspection / SDL) is loaded, executable directives and variable
+/// definitions are validated against it plus the built-in directives.
 fn graphql_query_editor_error(
     query: &str,
     schema: Option<&apilogue_core::GraphqlSchema>,
@@ -1174,6 +1174,22 @@ fn graphql_query_editor_error(
         None => apilogue_core::validate_graphql_query(query),
     };
     result.err().map(|err| err.to_string())
+}
+
+/// PRO-11: live validation error for the GraphQL Variables editor. Without a
+/// schema only JSON object syntax is checked; with a loaded schema the provided
+/// values are also checked against the query's variable definitions.
+fn graphql_variables_editor_error(
+    query: &str,
+    variables: &str,
+    schema: Option<&apilogue_core::GraphqlSchema>,
+) -> Option<String> {
+    match schema {
+        Some(schema) => {
+            apilogue_core::validate_graphql_variables_with_schema(query, variables, schema).err()
+        }
+        None => apilogue_core::validate_graphql_variables(variables).err(),
+    }
 }
 
 /// PRO-11: short host label for a GraphQL SDL endpoint (`https://host/path` →
@@ -5764,8 +5780,12 @@ impl ApilogueApp {
             |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
                 InputEvent::Change => {
                     let text = this.graphql_query_input.read(cx).value().to_string();
-                    this.graphql_query_error = graphql_query_editor_error(
+                    let variables = this.graphql_variables_input.read(cx).value().to_string();
+                    this.graphql_query_error =
+                        graphql_query_editor_error(&text, this.graphql_schema.as_ref());
+                    this.graphql_variables_error = graphql_variables_editor_error(
                         &text,
+                        &variables,
                         this.graphql_schema.as_ref(),
                     );
                     this.mark_dirty(cx);
@@ -5783,8 +5803,12 @@ impl ApilogueApp {
             |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
                 InputEvent::Change => {
                     let text = this.graphql_variables_input.read(cx).value().to_string();
-                    this.graphql_variables_error =
-                        apilogue_core::validate_graphql_variables(&text).err();
+                    let query = this.graphql_query_input.read(cx).value().to_string();
+                    this.graphql_variables_error = graphql_variables_editor_error(
+                        &query,
+                        &text,
+                        this.graphql_schema.as_ref(),
+                    );
                     this.mark_dirty(cx);
                     cx.notify();
                 }
@@ -22233,11 +22257,11 @@ impl ApilogueApp {
     /// Re-validate the GraphQL query / variables editors (PRO-07).
     pub fn refresh_graphql_validation(&mut self, cx: &App) {
         let query = self.graphql_query_input.read(cx).value().to_string();
+        let variables = self.graphql_variables_input.read(cx).value().to_string();
         self.graphql_query_error =
             graphql_query_editor_error(&query, self.graphql_schema.as_ref());
-        let variables = self.graphql_variables_input.read(cx).value().to_string();
         self.graphql_variables_error =
-            apilogue_core::validate_graphql_variables(&variables).err();
+            graphql_variables_editor_error(&query, &variables, self.graphql_schema.as_ref());
     }
 
     /// GraphQL body for the current editor content (PRO-07).
@@ -38835,7 +38859,7 @@ mod tests {
         tree_button_a11y_label, RUNNER_MAX_CONCURRENCY, runner_job_delay_ms,
         runner_stop_limit_reason, runner_should_retry,
         postman_auth_to_auth_data, postman_collection_file_name, postman_environment_file_name,
-        graphql_query_editor_error, request_in, request_matches_filter, response_match_ranges,
+        graphql_query_editor_error, graphql_variables_editor_error, request_in, request_matches_filter, response_match_ranges,
         response_search_analysis,
         restore_draft, restore_trashed_entry_into, search_workspace,
         build_snippet_request, substitute_request_path_vars, absorb_set_cookie_records,
@@ -45489,7 +45513,6 @@ function FindProxyForURL(url, host) {
 
     #[test]
     fn graphql_editor_validation_uses_loaded_schema_directives() {
-        use super::graphql_query_editor_error;
         let schema = apilogue_core::parse_graphql_sdl(
             "directive @auth(role: String!) on FIELD\ntype Query { ok: Boolean }",
         )
@@ -45509,6 +45532,14 @@ function FindProxyForURL(url, host) {
         // Built-in directives are checked even without a schema.
         let err = graphql_query_editor_error("{ ok @skip(if: 1) }", None).unwrap();
         assert!(err.contains("类型不匹配（期望 Boolean!）"), "{err}");
+
+        let query = "query Q($id: ID!) { ok }";
+        let err = graphql_variables_editor_error(query, "", Some(&schema)).unwrap();
+        assert!(err.contains("缺少必填变量 `$id`"), "{err}");
+        let err = graphql_variables_editor_error(query, r#"{"id":{}}"#, Some(&schema)).unwrap();
+        assert!(err.contains("变量 `$id`"), "{err}");
+        assert!(graphql_variables_editor_error(query, r#"{"id":123}"#, Some(&schema)).is_none());
+        assert!(graphql_variables_editor_error("{ ok }", "not-json", None).is_some());
     }
 
     #[test]
