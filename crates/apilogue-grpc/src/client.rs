@@ -9,9 +9,13 @@ use crate::proto::{
 use crate::GrpcError;
 use base64::Engine as _;
 use bytes::Bytes;
+use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+use flate2::write::{GzEncoder, ZlibEncoder};
+use flate2::Compression;
 use http::{HeaderMap, HeaderName, HeaderValue, Request};
 use serde_json::Value;
 use std::collections::HashSet;
+use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
@@ -132,6 +136,49 @@ pub enum GrpcEvent {
     Error { message: String },
 }
 
+/// Request message compression for gRPC (`grpc-encoding`). Responses are
+/// always decompressed for `gzip` / `deflate` when the server sends
+/// `grpc-encoding`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GrpcCompression {
+    #[default]
+    None,
+    Gzip,
+    Deflate,
+}
+
+impl GrpcCompression {
+    pub const ALL: [Self; 3] = [Self::None, Self::Gzip, Self::Deflate];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::None => "identity",
+            Self::Gzip => "gzip",
+            Self::Deflate => "deflate",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "不压缩",
+            Self::Gzip => "gzip",
+            Self::Deflate => "deflate",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "gzip" | "x-gzip" => Self::Gzip,
+            "deflate" | "zlib" => Self::Deflate,
+            _ => Self::None,
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GrpcCallConfig {
     pub method_path: String,
@@ -145,6 +192,8 @@ pub struct GrpcCallConfig {
     pub deadline_ms: u64,
     /// Used to decode `grpc-status-details-bin` `Any` details.
     pub schema: Option<Arc<GrpcSchema>>,
+    /// Outgoing message compression (`identity` / `gzip` / `deflate`).
+    pub compression: GrpcCompression,
 }
 
 fn err(msg: impl Into<String>) -> GrpcError {
@@ -335,6 +384,7 @@ fn build_request(
     method_path: &str,
     metadata: &[(String, String)],
     deadline_ms: u64,
+    compression: GrpcCompression,
 ) -> Result<http::Request<()>> {
     let path = if method_path.starts_with('/') {
         method_path.to_string()
@@ -356,9 +406,12 @@ fn build_request(
         .version(http::Version::HTTP_2)
         .header("content-type", "application/grpc+proto")
         .header("te", "trailers")
-        .header("grpc-accept-encoding", "identity")
+        .header("grpc-accept-encoding", "gzip, deflate")
         .header("user-agent", format!("Apilogue/{}", env!("CARGO_PKG_VERSION")))
         .header("grpc-timeout", format!("{timeout}m"));
+    if compression.is_enabled() {
+        builder = builder.header("grpc-encoding", compression.id());
+    }
     for (key, value) in metadata {
         let lower = key.trim().to_ascii_lowercase();
         if lower.is_empty()
@@ -366,6 +419,8 @@ fn build_request(
             || lower == "content-type"
             || lower == "te"
             || lower == "grpc-timeout"
+            || lower == "grpc-encoding"
+            || lower == "grpc-accept-encoding"
         {
             continue;
         }
@@ -378,12 +433,71 @@ fn build_request(
         .map_err(|e| err(format!("构造 gRPC 请求失败：{e}")))
 }
 
-fn frame_message(bytes: &[u8]) -> Bytes {
-    let mut out = Vec::with_capacity(bytes.len() + 5);
-    out.push(0);
-    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-    out.extend_from_slice(bytes);
-    Bytes::from(out)
+fn compress_grpc_payload(compression: GrpcCompression, bytes: &[u8]) -> Result<Vec<u8>> {
+    match compression {
+        GrpcCompression::None => Ok(bytes.to_vec()),
+        GrpcCompression::Gzip => {
+            let mut encoder =
+                GzEncoder::new(Vec::new(), Compression::new(6));
+            encoder
+                .write_all(bytes)
+                .map_err(|e| err(format!("gzip 压缩失败：{e}")))?;
+            encoder
+                .finish()
+                .map_err(|e| err(format!("gzip 压缩失败：{e}")))
+        }
+        GrpcCompression::Deflate => {
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(6));
+            encoder
+                .write_all(bytes)
+                .map_err(|e| err(format!("deflate 压缩失败：{e}")))?;
+            encoder
+                .finish()
+                .map_err(|e| err(format!("deflate 压缩失败：{e}")))
+        }
+    }
+}
+
+fn decompress_grpc_payload(encoding: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+    let lower = encoding.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "" | "identity" => Ok(bytes.to_vec()),
+        "gzip" | "x-gzip" => {
+            let mut decoder = GzDecoder::new(bytes);
+            let mut out = Vec::new();
+            decoder
+                .read_to_end(&mut out)
+                .map_err(|e| err(format!("解压 gzip gRPC 消息失败：{e}")))?;
+            Ok(out)
+        }
+        "deflate" | "zlib" => {
+            let mut out = Vec::new();
+            let mut zlib = ZlibDecoder::new(bytes);
+            if zlib.read_to_end(&mut out).is_ok() {
+                return Ok(out);
+            }
+            out.clear();
+            let mut raw = DeflateDecoder::new(bytes);
+            raw.read_to_end(&mut out)
+                .map_err(|e| err(format!("解压 deflate gRPC 消息失败：{e}")))?;
+            Ok(out)
+        }
+        other => Err(err(format!(
+            "不支持的 gRPC 压缩编码 `{other}`（支持 gzip / deflate）"
+        ))),
+    }
+}
+
+fn frame_message(bytes: &[u8], compression: GrpcCompression) -> Result<Bytes> {
+    if bytes.is_empty() {
+        return Ok(Bytes::from_static(&[0, 0, 0, 0, 0]));
+    }
+    let payload = compress_grpc_payload(compression, bytes)?;
+    let mut out = Vec::with_capacity(payload.len() + 5);
+    out.push(if compression.is_enabled() { 1 } else { 0 });
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(&payload);
+    Ok(Bytes::from(out))
 }
 
 async fn send_frame(
@@ -573,11 +687,13 @@ async fn run_call_inner(
     } else {
         config.deadline_ms
     };
+    let compression = config.compression;
     let request = build_request(
         &target,
         &config.method_path,
         &config.metadata,
         deadline_ms,
+        compression,
     )?;
     let (mut resp_fut, send_stream) = send_req
         .send_request(request, false)
@@ -592,14 +708,14 @@ async fn run_call_inner(
     if let Some(initial) = &config.initial_message {
         if let Some(stream) = send_stream.as_mut() {
             let end_stream = !config.request_streaming;
-            send_frame(stream, frame_message(initial), end_stream).await?;
+            send_frame(stream, frame_message(initial, compression)?, end_stream).await?;
             if end_stream {
                 send_stream = None;
             }
         }
     } else if !config.request_streaming {
         if let Some(stream) = send_stream.as_mut() {
-            send_frame(stream, frame_message(&[]), true).await?;
+            send_frame(stream, frame_message(&[], compression)?, true).await?;
             send_stream = None;
         }
     }
@@ -705,7 +821,16 @@ async fn run_call_inner(
                 match cmd {
                     Some(GrpcCommand::Send { bytes }) => {
                         if let Some(stream) = send_stream.as_mut() {
-                            let frame = frame_message(&bytes);
+                            let frame = match frame_message(&bytes, compression) {
+                                Ok(frame) => frame,
+                                Err(e) => {
+                                    let _ = evt_tx.send(GrpcEvent::Error {
+                                        message: e.to_string(),
+                                    });
+                                    finished = true;
+                                    continue;
+                                }
+                            };
                             if let Err(e) = send_frame(stream, frame, false).await {
                                 let _ = evt_tx.send(GrpcEvent::Error {
                                     message: e.to_string(),
@@ -758,6 +883,12 @@ async fn read_response(
 ) {
     let mut buffer: Vec<u8> = Vec::new();
     let mut protocol_error: Option<String> = None;
+    let response_encoding = initial_headers
+        .get("grpc-encoding")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("identity")
+        .trim()
+        .to_ascii_lowercase();
     loop {
         match body.data().await {
             Some(Ok(chunk)) => {
@@ -766,23 +897,52 @@ async fn read_response(
                     if buffer.len() < 5 {
                         break;
                     }
+                    let compressed_flag = buffer[0];
                     let len =
                         u32::from_be_bytes([buffer[1], buffer[2], buffer[3], buffer[4]]) as usize;
-                    if buffer[0] != 0 {
-                        protocol_error = Some("暂不支持压缩的 gRPC 响应消息".into());
+                    if compressed_flag > 1 {
+                        protocol_error =
+                            Some(format!("gRPC 响应压缩标志无效：{compressed_flag}"));
                         break;
                     }
-                    if len > max_message_bytes {
+                    if compressed_flag == 1
+                        && (response_encoding.is_empty() || response_encoding == "identity")
+                    {
+                        protocol_error = Some(
+                            "gRPC 响应帧标记为压缩，但响应头未声明 grpc-encoding".into(),
+                        );
+                        break;
+                    }
+                    let wire_limit = max_message_bytes.saturating_add(1024 * 1024);
+                    if len > wire_limit {
                         protocol_error = Some(format!(
-                            "gRPC 响应消息过大（{len} 字节，上限 {max_message_bytes}）"
+                            "gRPC 响应消息过大（压缩后 {len} 字节，上限约 {max_message_bytes}）"
                         ));
                         break;
                     }
                     if buffer.len() < 5 + len {
                         break;
                     }
-                    let payload = buffer[5..5 + len].to_vec();
+                    let raw = buffer[5..5 + len].to_vec();
                     buffer.drain(..5 + len);
+                    let payload = if compressed_flag == 1 {
+                        match decompress_grpc_payload(&response_encoding, &raw) {
+                            Ok(payload) => payload,
+                            Err(error) => {
+                                protocol_error = Some(error.to_string());
+                                break;
+                            }
+                        }
+                    } else {
+                        raw
+                    };
+                    if payload.len() > max_message_bytes {
+                        protocol_error = Some(format!(
+                            "gRPC 响应消息过大（解压后 {} 字节，上限 {max_message_bytes}）",
+                            payload.len()
+                        ));
+                        break;
+                    }
                     let _ = evt_tx.send(GrpcEvent::Message { bytes: payload });
                 }
                 if protocol_error.is_some() {
@@ -975,11 +1135,16 @@ async fn reflection_call_async(
 ) -> Result<ReflectionResponse> {
     let (mut send_req, target) = open_h2(endpoint).await?;
     let deadline_ms = endpoint.default_deadline_ms.max(1000);
-    let request = build_request(&target, path, &[], deadline_ms)?;
+    let request = build_request(&target, path, &[], deadline_ms, GrpcCompression::None)?;
     let (resp_fut, mut send_stream) = send_req
         .send_request(request, false)
         .map_err(|e| err(format!("发起反射请求失败：{e}")))?;
-    send_frame(&mut send_stream, frame_message(request_bytes), true).await?;
+    send_frame(
+        &mut send_stream,
+        frame_message(request_bytes, GrpcCompression::None)?,
+        true,
+    )
+    .await?;
     let response = tokio::time::timeout(Duration::from_millis(deadline_ms), resp_fut)
         .await
         .map_err(|_| err("gRPC 服务反射超时"))?
@@ -1016,6 +1181,13 @@ async fn reflection_call_async(
         )));
     }
     // Parse gRPC frames from buffer.
+    let reflection_encoding = parts
+        .headers
+        .get("grpc-encoding")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("identity")
+        .trim()
+        .to_ascii_lowercase();
     let mut pos = 0usize;
     let mut last = ReflectionResponse {
         files: Vec::new(),
@@ -1032,14 +1204,24 @@ async fn reflection_call_async(
             buffer[pos + 4],
         ]) as usize;
         pos += 5;
-        if compressed != 0 {
-            return Err(err("服务反射响应不支持压缩"));
+        if compressed > 1 {
+            return Err(err(format!("服务反射响应压缩标志无效：{compressed}")));
         }
         if pos + len > buffer.len() {
             break;
         }
-        let payload = &buffer[pos..pos + len];
+        let raw = &buffer[pos..pos + len];
         pos += len;
+        let decoded;
+        let payload: &[u8] = if compressed == 1 {
+            if reflection_encoding.is_empty() || reflection_encoding == "identity" {
+                return Err(err("服务反射响应帧标记为压缩，但响应头未声明 grpc-encoding"));
+            }
+            decoded = decompress_grpc_payload(&reflection_encoding, raw)?;
+            &decoded
+        } else {
+            raw
+        };
         let parsed = parse_reflection_response(payload)?;
         if let Some((code, message)) = parsed.error {
             return Err(err(format!(
@@ -1254,6 +1436,7 @@ mod tests {
                 ("trace-bin".into(), "hello".into()),
             ],
             12_000,
+            GrpcCompression::Gzip,
         )
         .unwrap();
         assert_eq!(request.uri().path(), "/demo.Echo/Say");
@@ -1263,6 +1446,11 @@ mod tests {
         );
         assert_eq!(request.headers().get("trace-bin").unwrap(), "aGVsbG8=");
         assert_eq!(request.headers().get("grpc-timeout").unwrap(), "12000m");
-        assert!(build_request(&target, "bad", &[], 1000).is_err());
+        assert_eq!(request.headers().get("grpc-encoding").unwrap(), "gzip");
+        assert_eq!(
+            request.headers().get("grpc-accept-encoding").unwrap(),
+            "gzip, deflate"
+        );
+        assert!(build_request(&target, "bad", &[], 1000, GrpcCompression::None).is_err());
     }
 }

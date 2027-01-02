@@ -343,6 +343,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "flate2",
  "h2",
  "http",
  "native-tls",

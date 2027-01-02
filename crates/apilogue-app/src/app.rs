@@ -57,8 +57,8 @@ use crate::grpc::{
     GRPC_DEFAULT_DEADLINE_MS, GRPC_MAX_LOGS,
 };
 use apilogue_grpc::{
-    GrpcCallConfig, GrpcCallKind, GrpcCommand, GrpcEndpoint, GrpcEvent, GrpcMethodInfo, GrpcSchema,
-    GrpcStatus,
+    GrpcCallConfig, GrpcCallKind, GrpcCommand, GrpcCompression, GrpcEndpoint, GrpcEvent,
+    GrpcMethodInfo, GrpcSchema, GrpcStatus,
 };
 use crate::messaging::{
     mqtt_worker_main, parse_mqtt_keep_alive, parse_mqtt_qos, parse_socketio_args,
@@ -4283,6 +4283,7 @@ pub struct ApilogueApp {
     pub grpc_request_input: Entity<TextareaState>,
     pub grpc_use_tls: bool,
     pub grpc_verify_tls: bool,
+    pub grpc_compression: GrpcCompression,
     pub grpc_schema: Option<GrpcSchema>,
     pub grpc_methods: Vec<GrpcMethodInfo>,
     pub grpc_selected_method: Option<String>,
@@ -7361,6 +7362,7 @@ impl ApilogueApp {
             grpc_request_input,
             grpc_use_tls: saved_grpc.use_tls,
             grpc_verify_tls: saved_grpc.verify_tls,
+            grpc_compression: GrpcCompression::from_id(&saved_grpc.compression),
             grpc_schema: None,
             grpc_methods: Vec::new(),
             grpc_selected_method: if saved_grpc.selected_method.trim().is_empty() {
@@ -30296,6 +30298,7 @@ impl ApilogueApp {
             use_tls: self.grpc_use_tls,
             verify_tls: self.grpc_verify_tls,
             deadline_ms,
+            compression: self.grpc_compression.id().to_string(),
             selected_method: self.grpc_selected_method.clone().unwrap_or_default(),
         }
         .normalized()
@@ -30339,6 +30342,28 @@ impl ApilogueApp {
                 "已开启 gRPC TLS 证书校验"
             } else {
                 "已关闭 gRPC TLS 证书校验（仅限本地调试）"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn set_grpc_compression(
+        &mut self,
+        compression: GrpcCompression,
+        cx: &mut Context<Self>,
+    ) {
+        if self.grpc_compression == compression {
+            return;
+        }
+        self.grpc_compression = compression;
+        self.persist_grpc_fields(cx);
+        self.push_toast(
+            ToastTone::Info,
+            if compression.is_enabled() {
+                format!("已开启 gRPC 请求压缩：{}", compression.label())
+            } else {
+                "已关闭 gRPC 请求压缩（identity）".into()
             },
             cx,
         );
@@ -30703,6 +30728,7 @@ impl ApilogueApp {
             initial_message,
             deadline_ms,
             schema: Some(Arc::new(schema)),
+            compression: self.grpc_compression,
         };
         match apilogue_grpc::start_call(endpoint.clone(), config) {
             Ok((cmd_tx, evt_rx)) => {
@@ -30736,7 +30762,11 @@ impl ApilogueApp {
                             })
                             .count(),
                         if endpoint.tls { "，TLS" } else { "，明文" }
-                    ),
+                    ) + &if self.grpc_compression.is_enabled() {
+                        format!("，请求压缩 {}", self.grpc_compression.label())
+                    } else {
+                        String::new()
+                    },
                     0,
                 );
                 cx.spawn(async move |this, cx| loop {

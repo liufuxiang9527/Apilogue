@@ -707,6 +707,8 @@ pub struct GrpcSettingsData {
     pub use_tls: bool,
     pub verify_tls: bool,
     pub deadline_ms: u64,
+    /// Outgoing gRPC request compression: `identity` / `gzip` / `deflate`.
+    pub compression: String,
     /// Last selected method full path (`/package.Service/Method`).
     pub selected_method: String,
 }
@@ -722,6 +724,7 @@ impl Default for GrpcSettingsData {
             use_tls: true,
             verify_tls: true,
             deadline_ms: 30_000,
+            compression: "identity".into(),
             selected_method: String::new(),
         }
     }
@@ -729,6 +732,11 @@ impl Default for GrpcSettingsData {
 
 impl GrpcSettingsData {
     pub fn normalized(self) -> Self {
+        let compression = match self.compression.trim().to_ascii_lowercase().as_str() {
+            "gzip" | "x-gzip" => "gzip",
+            "deflate" | "zlib" => "deflate",
+            _ => "identity",
+        };
         Self {
             target: self.target.trim().to_string(),
             proto_path: self.proto_path.trim().to_string(),
@@ -738,6 +746,7 @@ impl GrpcSettingsData {
             use_tls: self.use_tls,
             verify_tls: self.verify_tls,
             deadline_ms: self.deadline_ms.clamp(100, 3_600_000),
+            compression: compression.to_string(),
             selected_method: self.selected_method.trim().to_string(),
         }
     }
@@ -3132,6 +3141,7 @@ mod tests {
                 use_tls: false,
                 verify_tls: true,
                 deadline_ms: 12_345,
+                compression: "gzip".into(),
                 selected_method: "/demo.Echo/Say".into(),
             },
             doc_comments: vec![DocCommentData {
@@ -3462,8 +3472,28 @@ mod tests {
         assert!(!AppStateData::default().follow_system_language);
         assert_eq!(loaded.grpc, state.grpc);
         assert_eq!(loaded.grpc.deadline_ms, 12_345);
+        assert_eq!(loaded.grpc.compression, "gzip");
         assert!(!loaded.grpc.use_tls);
         assert_eq!(GrpcSettingsData::default().deadline_ms, 30_000);
+        assert_eq!(GrpcSettingsData::default().compression, "identity");
+        assert_eq!(
+            GrpcSettingsData {
+                compression: "deflate".into(),
+                ..Default::default()
+            }
+            .normalized()
+            .compression,
+            "deflate"
+        );
+        assert_eq!(
+            GrpcSettingsData {
+                compression: "unknown".into(),
+                ..Default::default()
+            }
+            .normalized()
+            .compression,
+            "identity"
+        );
         assert!(GrpcSettingsData::default().use_tls);
         assert_eq!(loaded.doc_comments, state.doc_comments);
         assert_eq!(loaded.doc_comments[0].content, "请补充错误码说明");

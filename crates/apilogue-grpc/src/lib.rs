@@ -12,8 +12,9 @@ pub mod codec;
 pub mod proto;
 
 pub use client::{
-    GrpcCallConfig, GrpcCommand, GrpcEndpoint, GrpcEvent, GrpcStatus, reflection_fetch_schema,
-    reflection_file_containing_symbol, reflection_list_services, start_call, status_code_name,
+    GrpcCallConfig, GrpcCommand, GrpcCompression, GrpcEndpoint, GrpcEvent, GrpcStatus,
+    reflection_fetch_schema, reflection_file_containing_symbol, reflection_list_services,
+    start_call, status_code_name,
 };
 pub use codec::{
     decode_message, decode_response, encode_message, encode_request, example_json,

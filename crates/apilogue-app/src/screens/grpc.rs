@@ -5,6 +5,7 @@ use crate::grpc::{grpc_kind_label, GrpcCallPhase, GrpcLogDirection};
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
 use crate::ui::*;
+use apilogue_grpc::GrpcCompression;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::*;
 use crate::scale::px;
@@ -175,7 +176,7 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
 
     /* ---------------------------- connection card ---------------------------- */
 
-    let feature_chips = row()
+    let mut feature_chips = row()
         .items_center()
         .gap(px(6.))
         .child(
@@ -202,6 +203,20 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                     &t,
                 )),
         );
+    for compression in GrpcCompression::ALL {
+        feature_chips = feature_chips.child(
+            div()
+                .id(format!("grpc-compression-{}", compression.id()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_grpc_compression(compression, cx)
+                }))
+                .child(toggle_chip(
+                    compression.label(),
+                    app.grpc_compression == compression,
+                    &t,
+                )),
+        );
+    }
 
     let mut conn_card = card(&t)
         .flex_none()

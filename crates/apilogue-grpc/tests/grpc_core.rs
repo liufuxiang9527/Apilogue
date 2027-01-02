@@ -1,5 +1,5 @@
 use apilogue_grpc::{
-    GrpcCallConfig, GrpcCallKind, GrpcCommand, GrpcEndpoint, GrpcEvent, GrpcSchema,
+    GrpcCallConfig, GrpcCallKind, GrpcCommand, GrpcCompression, GrpcEndpoint, GrpcEvent, GrpcSchema,
     decode_message, encode_message, example_json, load_proto_schema, reflection_fetch_schema,
     schema_from_proto_text, start_call, status_code_name,
 };
@@ -231,6 +231,61 @@ fn grpc_frame(payload: &[u8]) -> Bytes {
     out.extend_from_slice(payload);
     Bytes::from(out)
 }
+
+fn encode_test_compressed(encoding: &str, bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    match encoding {
+        "gzip" => {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(bytes).unwrap();
+            encoder.finish().unwrap()
+        }
+        "deflate" => {
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(bytes).unwrap();
+            encoder.finish().unwrap()
+        }
+        other => panic!("unsupported test encoding {other}"),
+    }
+}
+
+fn decode_test_compressed(encoding: &str, bytes: &[u8]) -> Vec<u8> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    match encoding {
+        "gzip" | "x-gzip" => {
+            flate2::read::GzDecoder::new(bytes)
+                .read_to_end(&mut out)
+                .unwrap();
+        }
+        "deflate" | "zlib" => {
+            if flate2::read::ZlibDecoder::new(bytes)
+                .read_to_end(&mut out)
+                .is_err()
+            {
+                out.clear();
+                flate2::read::DeflateDecoder::new(bytes)
+                    .read_to_end(&mut out)
+                    .unwrap();
+            }
+        }
+        other => panic!("unsupported test encoding {other}"),
+    }
+    out
+}
+
+fn grpc_frame_encoded(payload: &[u8], encoding: Option<&str>) -> Bytes {
+    let Some(encoding) = encoding else {
+        return grpc_frame(payload);
+    };
+    let compressed = encode_test_compressed(encoding, payload);
+    let mut out = vec![1u8];
+    out.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
+    out.extend_from_slice(&compressed);
+    Bytes::from(out)
+}
 fn ok_trailers() -> HeaderMap {
     let mut h = HeaderMap::new();
     h.insert("grpc-status", HeaderValue::from_static("0"));
@@ -308,8 +363,9 @@ fn spawn_mock_server() -> (String, std::thread::JoinHandle<()>) {
     (addr, handle)
 }
 
-async fn read_frames(
+async fn read_frames_encoded(
     body: &mut h2::RecvStream,
+    encoding: Option<&str>,
 ) -> Vec<Vec<u8>> {
     let mut buf = Vec::new();
     let mut out = Vec::new();
@@ -318,29 +374,58 @@ async fn read_frames(
         let _ = body.flow_control().release_capacity(chunk.len());
         buf.extend_from_slice(&chunk);
         while buf.len() >= 5 {
+            let flag = buf[0];
             let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
             if buf.len() < 5 + len {
                 break;
             }
-            out.push(buf[5..5 + len].to_vec());
+            let payload = buf[5..5 + len].to_vec();
             buf.drain(..5 + len);
+            if flag == 1 {
+                out.push(decode_test_compressed(
+                    encoding.expect("compressed request requires grpc-encoding header"),
+                    &payload,
+                ));
+            } else {
+                out.push(payload);
+            }
         }
     }
     out
 }
 
+async fn read_frames(body: &mut h2::RecvStream) -> Vec<Vec<u8>> {
+    read_frames_encoded(body, None).await
+}
+
 async fn respond_grpc(
+    respond: h2::server::SendResponse<Bytes>,
+    messages: Vec<Vec<u8>>,
+    status: u32,
+    message: &str,
+    details: Option<Vec<u8>>,
+) {
+    respond_grpc_encoded(respond, messages, status, message, details, None).await;
+}
+
+async fn respond_grpc_encoded(
     mut respond: h2::server::SendResponse<Bytes>,
     messages: Vec<Vec<u8>>,
     status: u32,
     message: &str,
     details: Option<Vec<u8>>,
+    encoding: Option<&str>,
 ) {
     let mut response = Response::builder()
         .status(200)
         .header("content-type", "application/grpc+proto")
         .body(())
         .unwrap();
+    if let Some(encoding) = encoding {
+        response
+            .headers_mut()
+            .insert("grpc-encoding", HeaderValue::from_str(encoding).unwrap());
+    }
     if status != 0 && messages.is_empty() && details.is_none() {
         // Trailers-only response.
         let headers = response.headers_mut();
@@ -353,7 +438,7 @@ async fn respond_grpc(
     }
     let mut stream = respond.send_response(response, false).unwrap();
     for msg in messages {
-        let _ = stream.send_data(grpc_frame(&msg), false);
+        let _ = stream.send_data(grpc_frame_encoded(&msg, encoding), false);
     }
     let mut trailers = HeaderMap::new();
     trailers.insert("grpc-status", HeaderValue::from_str(&status.to_string()).unwrap());
@@ -432,7 +517,9 @@ async fn handle_request(
     }
     match path.as_str() {
         "/demo.Echo/Say" => {
-            let frames = read_frames(&mut body).await;
+            let request_encoding = headers.get("grpc-encoding").cloned();
+            let frames =
+                read_frames_encoded(&mut body, request_encoding.as_deref()).await;
             let req_msg = frames
                 .first()
                 .map(|b| decode_message(&schema, "demo.EchoRequest", b).unwrap())
@@ -461,6 +548,9 @@ async fn handle_request(
                 return;
             }
             let mut reply_message = message.to_string();
+            if let Some(encoding) = &request_encoding {
+                reply_message.push_str(&format!("|reqenc={encoding}"));
+            }
             if let Some(auth) = headers.get("authorization") {
                 reply_message.push_str(&format!("|auth={auth}"));
             }
@@ -474,7 +564,14 @@ async fn handle_request(
                 0,
             )
             .unwrap();
-            respond_grpc(respond, vec![reply], 0, "", None).await;
+            let response_encoding = if reply_message.contains("resp-gzip") {
+                Some("gzip")
+            } else if reply_message.contains("resp-deflate") {
+                Some("deflate")
+            } else {
+                None
+            };
+            respond_grpc_encoded(respond, vec![reply], 0, "", None, response_encoding).await;
         }
         "/demo.Echo/Watch" => {
             let frames = read_frames(&mut body).await;
@@ -612,6 +709,7 @@ fn unary_server_client_bidi_calls_and_metadata_work() {
             initial_message: Some(req.clone()),
             deadline_ms: 3000,
             schema: Some(schema.clone()),
+            compression: GrpcCompression::None,
         },
     )
     .unwrap();
@@ -637,6 +735,7 @@ fn unary_server_client_bidi_calls_and_metadata_work() {
             initial_message: Some(req.clone()),
             deadline_ms: 3000,
             schema: Some(schema.clone()),
+            compression: GrpcCompression::None,
         },
     )
     .unwrap();
@@ -657,6 +756,7 @@ fn unary_server_client_bidi_calls_and_metadata_work() {
             initial_message: Some(req.clone()),
             deadline_ms: 3000,
             schema: Some(schema.clone()),
+            compression: GrpcCompression::None,
         },
     )
     .unwrap();
@@ -680,6 +780,7 @@ fn unary_server_client_bidi_calls_and_metadata_work() {
             initial_message: None,
             deadline_ms: 3000,
             schema: Some(schema.clone()),
+            compression: GrpcCompression::None,
         },
     )
     .unwrap();
@@ -707,6 +808,7 @@ fn unary_server_client_bidi_calls_and_metadata_work() {
             initial_message: None,
             deadline_ms: 3000,
             schema: Some(schema.clone()),
+            compression: GrpcCompression::None,
         },
     )
     .unwrap();
@@ -725,6 +827,79 @@ fn unary_server_client_bidi_calls_and_metadata_work() {
 }
 
 #[test]
+fn compression_roundtrips_request_and_response_gzip_and_deflate() {
+    let (addr, _server) = spawn_mock_server();
+    let schema = std::sync::Arc::new(demo_schema());
+    let ep = endpoint(&addr);
+
+    for (compression, id) in [
+        (GrpcCompression::Gzip, "gzip"),
+        (GrpcCompression::Deflate, "deflate"),
+    ] {
+        let req = encode_message(
+            &schema,
+            "demo.EchoRequest",
+            &json!({"message": "compressed-request"}),
+            0,
+        )
+        .unwrap();
+        let (cmd, rx) = start_call(
+            ep.clone(),
+            GrpcCallConfig {
+                method_path: "/demo.Echo/Say".into(),
+                request_streaming: false,
+                response_streaming: false,
+                metadata: vec![],
+                initial_message: Some(req),
+                deadline_ms: 3000,
+                schema: Some(schema.clone()),
+                compression,
+            },
+        )
+        .unwrap();
+        drop(cmd);
+        let (msgs, status, errors) = collect_until_status(&rx, 5000);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(status.is_ok(), "{status:?}");
+        let reply = decode_message(&schema, "demo.EchoReply", &msgs[0]).unwrap();
+        assert_eq!(
+            reply["message"],
+            format!("compressed-request|reqenc={id}")
+        );
+    }
+
+    for message in ["resp-gzip", "resp-deflate"] {
+        let req = encode_message(
+            &schema,
+            "demo.EchoRequest",
+            &json!({"message": message}),
+            0,
+        )
+        .unwrap();
+        let (cmd, rx) = start_call(
+            ep.clone(),
+            GrpcCallConfig {
+                method_path: "/demo.Echo/Say".into(),
+                request_streaming: false,
+                response_streaming: false,
+                metadata: vec![],
+                initial_message: Some(req),
+                deadline_ms: 3000,
+                schema: Some(schema.clone()),
+                compression: GrpcCompression::None,
+            },
+        )
+        .unwrap();
+        drop(cmd);
+        let (msgs, status, errors) = collect_until_status(&rx, 5000);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(status.is_ok(), "{status:?}");
+        let reply = decode_message(&schema, "demo.EchoReply", &msgs[0]).unwrap();
+        assert_eq!(reply["message"], message);
+    }
+}
+
+#[test]
 fn error_details_and_deadline_are_reported() {
     let (addr, _server) = spawn_mock_server();
     let schema = std::sync::Arc::new(demo_schema());
@@ -740,6 +915,7 @@ fn error_details_and_deadline_are_reported() {
             initial_message: Some(req),
             deadline_ms: 3000,
             schema: Some(schema.clone()),
+            compression: GrpcCompression::None,
         },
     )
     .unwrap();
@@ -769,6 +945,7 @@ fn error_details_and_deadline_are_reported() {
             initial_message: Some(hang),
             deadline_ms: 80,
             schema: Some(schema.clone()),
+            compression: GrpcCompression::None,
         },
     )
     .unwrap();
@@ -803,6 +980,7 @@ fn server_reflection_lists_services_and_loads_schema() {
             initial_message: Some(req),
             deadline_ms: 3000,
             schema: Some(schema.clone()),
+            compression: GrpcCompression::None,
         },
     )
     .unwrap();
