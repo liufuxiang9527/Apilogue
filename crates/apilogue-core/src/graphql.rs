@@ -1660,6 +1660,61 @@ fn validate_field_arguments(
     Ok(())
 }
 
+fn is_composite_schema_type(ty: &GraphqlSchemaType) -> bool {
+    matches!(ty.kind.as_str(), "OBJECT" | "INTERFACE" | "UNION")
+}
+
+fn possible_concrete_types<'a>(
+    schema: &'a GraphqlSchema,
+    ty: &GraphqlSchemaType,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    match ty.kind.as_str() {
+        "OBJECT" => {
+            out.insert(ty.name.clone());
+        }
+        "UNION" => {
+            out.extend(ty.possible_types.iter().cloned());
+        }
+        "INTERFACE" => {
+            out.extend(ty.possible_types.iter().cloned());
+            for other in &schema.types {
+                if other.kind == "OBJECT"
+                    && other.interfaces.iter().any(|name| name == &ty.name)
+                {
+                    out.insert(other.name.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// A fragment type condition must overlap the parent type's possible object
+/// types (GraphQL spec 5.5.2.3).
+fn fragment_type_condition_overlaps(
+    schema: &GraphqlSchema,
+    parent_type_name: &str,
+    condition_type_name: &str,
+) -> bool {
+    if parent_type_name == condition_type_name {
+        return true;
+    }
+    let Some(parent) = schema_type(schema, parent_type_name) else {
+        return false;
+    };
+    let Some(condition) = schema_type(schema, condition_type_name) else {
+        return false;
+    };
+    if !is_composite_schema_type(parent) || !is_composite_schema_type(condition) {
+        return false;
+    }
+    let parent_types = possible_concrete_types(schema, parent);
+    let condition_types = possible_concrete_types(schema, condition);
+    !parent_types.is_disjoint(&condition_types)
+}
+
 fn validate_selection_list(
     schema: &GraphqlSchema,
     parent_type_name: &str,
@@ -1735,9 +1790,31 @@ fn validate_selection_list(
                 validate_directive_variable_usages(directives, vars, schema)?;
                 let target = match type_condition {
                     Some(type_name) => {
-                        if schema_type(schema, type_name).is_none() {
+                        let Some(condition_ty) = schema_type(schema, type_name) else {
                             return Err(GraphqlError::field(
                                 format!("Schema 中不存在类型 `{type_name}`"),
+                                *line,
+                                *column,
+                            ));
+                        };
+                        if !is_composite_schema_type(condition_ty) {
+                            return Err(GraphqlError::field(
+                                format!(
+                                    "Fragment 类型条件 `{type_name}` 必须是对象 / 接口 / 联合类型"
+                                ),
+                                *line,
+                                *column,
+                            ));
+                        }
+                        if !fragment_type_condition_overlaps(
+                            schema,
+                            parent_type_name,
+                            type_name,
+                        ) {
+                            return Err(GraphqlError::field(
+                                format!(
+                                    "Fragment 类型条件 `{type_name}` 与父类型 `{parent_type_name}` 不兼容"
+                                ),
                                 *line,
                                 *column,
                             ));
@@ -1772,7 +1849,7 @@ fn validate_selection_list(
                 if visited_fragments.iter().any(|visited| visited == name) {
                     continue;
                 }
-                if schema_type(schema, &fragment.type_condition).is_none() {
+                let Some(condition_ty) = schema_type(schema, &fragment.type_condition) else {
                     return Err(GraphqlError::field(
                         format!(
                             "Fragment `{name}` 的类型条件 `{}` 在 Schema 中不存在",
@@ -1780,6 +1857,30 @@ fn validate_selection_list(
                         ),
                         fragment.line,
                         fragment.column,
+                    ));
+                };
+                if !is_composite_schema_type(condition_ty) {
+                    return Err(GraphqlError::field(
+                        format!(
+                            "Fragment `{name}` 的类型条件 `{}` 必须是对象 / 接口 / 联合类型",
+                            fragment.type_condition
+                        ),
+                        fragment.line,
+                        fragment.column,
+                    ));
+                }
+                if !fragment_type_condition_overlaps(
+                    schema,
+                    parent_type_name,
+                    &fragment.type_condition,
+                ) {
+                    return Err(GraphqlError::field(
+                        format!(
+                            "Fragment `{name}` 的类型条件 `{}` 与父类型 `{parent_type_name}` 不兼容",
+                            fragment.type_condition
+                        ),
+                        *line,
+                        *column,
                     ));
                 }
                 validate_directive_variable_usages(&fragment.directives, vars, schema)?;
@@ -2178,6 +2279,10 @@ pub struct GraphqlSchemaType {
     pub kind: String,
     pub description: String,
     pub fields: Vec<GraphqlSchemaField>,
+    /// Interfaces implemented by an OBJECT / INTERFACE type (`implements A & B`).
+    pub interfaces: Vec<String>,
+    /// Union members / possible object types (SDL union, introspection possibleTypes).
+    pub possible_types: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -2379,11 +2484,39 @@ pub fn parse_graphql_introspection(value: &Value) -> Result<GraphqlSchema, Strin
                     });
                 }
             }
+            let interfaces: Vec<String> = t
+                .get("interfaces")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.get("name").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let possible_types: Vec<String> = t
+                .get("possibleTypes")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.get("name").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
             types.push(GraphqlSchemaType {
                 name,
                 kind,
                 description,
                 fields,
+                interfaces,
+                possible_types,
             });
         }
     }
@@ -3290,6 +3423,128 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.message.contains("Fragment 循环引用：F → F"), "{err}");
+    }
+
+    #[test]
+    fn graphql_fragment_type_conditions_must_overlap_parent_type() {
+        let schema = crate::parse_graphql_sdl(
+            r#"
+            interface Node { id: ID! }
+            type User implements Node { id: ID!, name: String }
+            type Post implements Node { id: ID!, title: String }
+            union SearchResult = User | Post
+            scalar DateTime
+            type Query {
+              node: Node
+              user: User
+              post: Post
+              search: [SearchResult]
+            }
+            "#,
+        )
+        .expect("schema");
+        let user = schema_type(&schema, "User").unwrap();
+        assert_eq!(user.interfaces, vec!["Node".to_string()]);
+        let search = schema_type(&schema, "SearchResult").unwrap();
+        assert_eq!(
+            search.possible_types,
+            vec!["User".to_string(), "Post".to_string()]
+        );
+
+        for query in [
+            "{ node { ... on User { name } ... on Node { id } } }",
+            "{ search { ... on User { name } ... on Post { title } } }",
+            "{ user { ...NodeFields } } fragment NodeFields on Node { id }",
+            "{ user { ... on Node { id } } }",
+            "{ node { ... on SearchResult { __typename } } }",
+        ] {
+            assert!(
+                validate_graphql_query_with_schema(query, &schema).is_ok(),
+                "{query}"
+            );
+        }
+
+        let cases = [
+            (
+                "{ user { ... on Post { title } } }",
+                "Fragment 类型条件 `Post` 与父类型 `User` 不兼容",
+            ),
+            (
+                "{ post { ...UserFields } } fragment UserFields on User { name }",
+                "Fragment `UserFields` 的类型条件 `User` 与父类型 `Post` 不兼容",
+            ),
+            (
+                "{ node { ... on DateTime { x } } }",
+                "Fragment 类型条件 `DateTime` 必须是对象 / 接口 / 联合类型",
+            ),
+            (
+                "{ node { ...DateFields } } fragment DateFields on DateTime { x }",
+                "Fragment `DateFields` 的类型条件 `DateTime` 必须是对象 / 接口 / 联合类型",
+            ),
+        ];
+        for (query, expected) in cases {
+            let err = validate_graphql_query_with_schema(query, &schema).unwrap_err();
+            assert_eq!(err.kind, GraphqlErrorKind::Field, "{query}");
+            assert!(err.message.contains(expected), "{query}: {err}");
+        }
+
+        let intro = parse_graphql_introspection(&serde_json::json!({
+            "data": {
+                "__schema": {
+                    "queryType": { "name": "Query" },
+                    "types": [
+                        {
+                            "kind": "OBJECT",
+                            "name": "Query",
+                            "fields": [
+                                { "name": "user", "args": [], "type": { "kind": "OBJECT", "name": "User" } }
+                            ]
+                        },
+                        {
+                            "kind": "OBJECT",
+                            "name": "User",
+                            "interfaces": [{ "name": "Node" }],
+                            "fields": [
+                                { "name": "id", "args": [], "type": { "kind": "SCALAR", "name": "ID" } }
+                            ]
+                        },
+                        {
+                            "kind": "OBJECT",
+                            "name": "Post",
+                            "interfaces": [{ "name": "Node" }],
+                            "fields": [
+                                { "name": "id", "args": [], "type": { "kind": "SCALAR", "name": "ID" } }
+                            ]
+                        },
+                        {
+                            "kind": "INTERFACE",
+                            "name": "Node",
+                            "possibleTypes": [{ "name": "User" }, { "name": "Post" }],
+                            "fields": [
+                                { "name": "id", "args": [], "type": { "kind": "SCALAR", "name": "ID" } }
+                            ]
+                        },
+                        {
+                            "kind": "UNION",
+                            "name": "SearchResult",
+                            "possibleTypes": [{ "name": "User" }, { "name": "Post" }]
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        assert!(validate_graphql_query_with_schema(
+            "{ user { ...NodeFields } } fragment NodeFields on Node { id }",
+            &intro
+        )
+        .is_ok());
+        let err = validate_graphql_query_with_schema(
+            "{ user { ... on Post { id } } }",
+            &intro,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("不兼容"), "{err}");
     }
 
     #[test]

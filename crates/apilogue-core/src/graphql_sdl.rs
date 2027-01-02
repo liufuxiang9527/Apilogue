@@ -614,16 +614,17 @@ impl Parser {
         Ok(values)
     }
 
-    fn parse_implements(&mut self) -> Result<(), String> {
+    fn parse_implements(&mut self) -> Result<Vec<String>, String> {
+        let mut interfaces = Vec::new();
         if self.peek_name() == Some("implements") {
             self.advance();
             self.consume_punct('&');
-            self.expect_name()?;
+            interfaces.push(self.expect_name()?);
             while self.consume_punct('&') {
-                self.expect_name()?;
+                interfaces.push(self.expect_name()?);
             }
         }
-        Ok(())
+        Ok(interfaces)
     }
 
     fn parse_directive_arg_defs(&mut self) -> Result<Vec<DirectiveArgDef>, String> {
@@ -1017,6 +1018,16 @@ impl Parser {
                 return Err(self.error(format!("重复定义类型 `{}`", ty.name)));
             }
             existing.fields.append(&mut ty.fields);
+            for interface in ty.interfaces {
+                if !existing.interfaces.contains(&interface) {
+                    existing.interfaces.push(interface);
+                }
+            }
+            for member in ty.possible_types {
+                if !existing.possible_types.contains(&member) {
+                    existing.possible_types.push(member);
+                }
+            }
             if existing.description.is_empty() {
                 existing.description = ty.description;
             }
@@ -1074,7 +1085,7 @@ impl Parser {
                         "OBJECT"
                     };
                     let name = self.expect_name()?;
-                    self.parse_implements()?;
+                    let interfaces = self.parse_implements()?;
                     self.parse_directives(kind)?;
                     let fields = self.parse_fields()?;
                     self.upsert_type(
@@ -1085,6 +1096,8 @@ impl Parser {
                             kind: kind.into(),
                             description,
                             fields,
+                            interfaces,
+                            possible_types: Vec::new(),
                         },
                     )?;
                 }
@@ -1100,6 +1113,8 @@ impl Parser {
                             kind: "INPUT_OBJECT".into(),
                             description,
                             fields,
+                            interfaces: Vec::new(),
+                            possible_types: Vec::new(),
                         },
                     )?;
                 }
@@ -1115,17 +1130,20 @@ impl Parser {
                             kind: "ENUM".into(),
                             description,
                             fields,
+                            interfaces: Vec::new(),
+                            possible_types: Vec::new(),
                         },
                     )?;
                 }
                 "union" => {
                     let name = self.expect_name()?;
                     self.parse_directives("UNION")?;
+                    let mut possible_types = Vec::new();
                     if self.consume_punct('=') {
                         self.consume_punct('|');
-                        self.expect_name()?;
+                        possible_types.push(self.expect_name()?);
                         while self.consume_punct('|') {
-                            self.expect_name()?;
+                            possible_types.push(self.expect_name()?);
                         }
                     }
                     self.upsert_type(
@@ -1136,6 +1154,8 @@ impl Parser {
                             kind: "UNION".into(),
                             description,
                             fields: Vec::new(),
+                            interfaces: Vec::new(),
+                            possible_types,
                         },
                     )?;
                 }
@@ -1150,6 +1170,8 @@ impl Parser {
                             kind: "SCALAR".into(),
                             description,
                             fields: Vec::new(),
+                            interfaces: Vec::new(),
+                            possible_types: Vec::new(),
                         },
                     )?;
                 }
