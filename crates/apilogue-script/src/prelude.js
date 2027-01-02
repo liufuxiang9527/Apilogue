@@ -3507,7 +3507,13 @@ const __apilogue = (() => {
     }
     const keys = Object.keys(scope);
     const values = keys.map((k) => scope[k]);
-    const fn = Function.apply(null, keys.concat(['return (' + String(expression) + '\n);']));
+    const source = String(expression);
+    let fn = null;
+    try {
+      fn = Function.apply(null, keys.concat(['return (' + source + '\n);']));
+    } catch (expressionError) {
+      fn = Function.apply(null, keys.concat([source]));
+    }
     return fn.apply(globalThis, values);
   }
   const __apilogueDebugHitCounts = Object.create(null);

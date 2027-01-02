@@ -3553,6 +3553,18 @@ mod tests {
         assert_eq!(result.id, 9);
         assert!(result.ok, "{result:?}");
         assert_eq!(result.value, "1/1");
+        cmd_tx
+            .send(DebugCommand::Evaluate {
+                id: 10,
+                expression: "const sum = a + b; return sum;".into(),
+            })
+            .unwrap();
+        let result = eval_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("eval statement result");
+        assert_eq!(result.id, 10);
+        assert!(result.ok, "{result:?}");
+        assert_eq!(result.value, "8");
         cmd_tx.send(DebugCommand::Continue).unwrap();
         let outcome = handle.join().unwrap();
         assert!(outcome.error.is_none(), "error={:?}", outcome.error);
@@ -3577,7 +3589,10 @@ mod tests {
                 &ScriptOptions::default(),
                 DebugOptions {
                     breakpoints: vec![3],
-                    conditions: BTreeMap::from([(3, "hit === 3".to_string())]),
+                    conditions: BTreeMap::from([(
+                        3,
+                        "if (hit === 3) { return true; } return false;".to_string(),
+                    )]),
                     stop_on_entry: false,
                     commands: cmd_rx,
                     events: evt_tx,
