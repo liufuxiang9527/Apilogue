@@ -887,6 +887,44 @@ const __apilogue = (() => {
       return w && typeof w.toString === 'function' ? w.toString() : String(w);
     },
   };
+  const latin1Bytes = (s) => {
+    const str = String(s);
+    const out = [];
+    for (let i = 0; i < str.length; i++) out.push(str.charCodeAt(i) & 0xff);
+    return out;
+  };
+  const encLatin1 = {
+    parse: (s) => makeWordArray(latin1Bytes(s)),
+    stringify: (w) => bytesToBinaryStr(toBytes(w)),
+  };
+  const utf16Bytes = (s, littleEndian) => {
+    const str = String(s);
+    const out = [];
+    for (let i = 0; i < str.length; i++) {
+      const code = str.charCodeAt(i) & 0xffff;
+      if (littleEndian) out.push(code & 0xff, (code >>> 8) & 0xff);
+      else out.push((code >>> 8) & 0xff, code & 0xff);
+    }
+    return out;
+  };
+  const bytesToUtf16 = (bytes, littleEndian) => {
+    let out = '';
+    for (let i = 0; i + 1 < bytes.length; i += 2) {
+      const code = littleEndian
+        ? (bytes[i] | (bytes[i + 1] << 8))
+        : ((bytes[i] << 8) | bytes[i + 1]);
+      out += String.fromCharCode(code & 0xffff);
+    }
+    return out;
+  };
+  const encUtf16BE = {
+    parse: (s) => makeWordArray(utf16Bytes(s, false)),
+    stringify: (w) => bytesToUtf16(toBytes(w), false),
+  };
+  const encUtf16LE = {
+    parse: (s) => makeWordArray(utf16Bytes(s, true)),
+    stringify: (w) => bytesToUtf16(toBytes(w), true),
+  };
   function hashResult(algo, msg, key) {
     const obj = {
       __hashValue: (b64) =>
@@ -897,16 +935,35 @@ const __apilogue = (() => {
     };
     return obj;
   }
+  const digestAlgo = (algo) => {
+    const fn = (msg) => hashResult(algo, msg);
+    fn.__algo = algo;
+    return fn;
+  };
+  const hasherAlgorithm = (hasher) => {
+    if (!hasher) return 'sha1';
+    if (typeof hasher.__algo === 'string') return hasher.__algo;
+    if (typeof hasher === 'string') return hasher;
+    return 'sha1';
+  };
   const CryptoJS = {
-    MD5: (msg) => hashResult('md5', msg),
-    SHA1: (msg) => hashResult('sha1', msg),
-    SHA256: (msg) => hashResult('sha256', msg),
-    SHA512: (msg) => hashResult('sha512', msg),
+    MD5: digestAlgo('md5'),
+    SHA1: digestAlgo('sha1'),
+    SHA256: digestAlgo('sha256'),
+    SHA512: digestAlgo('sha512'),
     HmacMD5: (msg, key) => hashResult('hmac-md5', msg, key),
     HmacSHA1: (msg, key) => hashResult('hmac-sha1', msg, key),
     HmacSHA256: (msg, key) => hashResult('hmac-sha256', msg, key),
     HmacSHA512: (msg, key) => hashResult('hmac-sha512', msg, key),
-    enc: { Hex: encHex, Base64: encBase64, Utf8: encUtf8 },
+    enc: {
+      Hex: encHex,
+      Base64: encBase64,
+      Utf8: encUtf8,
+      Latin1: encLatin1,
+      Utf16: encUtf16BE,
+      Utf16BE: encUtf16BE,
+      Utf16LE: encUtf16LE,
+    },
     lib: {
       WordArray: {
         create: (words, sigBytes) => {
@@ -944,6 +1001,62 @@ const __apilogue = (() => {
         parse: (str) => cipherParamsFromBytes(base64ToBytes(str)),
       },
     },
+  };
+  CryptoJS.algo = {
+    MD5: CryptoJS.MD5,
+    SHA1: CryptoJS.SHA1,
+    SHA256: CryptoJS.SHA256,
+    SHA512: CryptoJS.SHA512,
+  };
+  const parseKdfConfig = (cfg, name, defaultHasher) => {
+    cfg = cfg || {};
+    const keySize = cfg.keySize === undefined ? 4 : Number(cfg.keySize);
+    const iterations = cfg.iterations === undefined ? 1 : Number(cfg.iterations);
+    if (!isFinite(keySize) || keySize <= 0 || Math.floor(keySize) <= 0) {
+      throw new Error('CryptoJS：' + name + ' keySize 无效');
+    }
+    if (!isFinite(iterations) || iterations < 1) {
+      throw new Error('CryptoJS：' + name + ' iterations 无效');
+    }
+    return {
+      algorithm: hasherAlgorithm(cfg.hasher || defaultHasher),
+      keyBytes: Math.floor(keySize) * 4,
+      iterations: Math.floor(iterations),
+    };
+  };
+  CryptoJS.PBKDF2 = (password, salt, cfg) => {
+    const options = parseKdfConfig(cfg, 'PBKDF2', 'sha1');
+    if (typeof __apiloguePbkdf2 !== 'function') {
+      throw new Error('CryptoJS：PBKDF2 不可用');
+    }
+    const hex = String(
+      __apiloguePbkdf2(
+        options.algorithm,
+        bytesToHex(toBytes(password)),
+        bytesToHex(toBytes(salt)),
+        options.iterations,
+        options.keyBytes
+      )
+    );
+    if (!hex) throw new Error('CryptoJS：PBKDF2 不支持算法 ' + options.algorithm);
+    return makeWordArray(hexToBytes(hex));
+  };
+  CryptoJS.EvpKDF = (password, salt, cfg) => {
+    const options = parseKdfConfig(cfg, 'EvpKDF', 'md5');
+    if (typeof __apilogueEvpKdf !== 'function') {
+      throw new Error('CryptoJS：EvpKDF 不可用');
+    }
+    const hex = String(
+      __apilogueEvpKdf(
+        options.algorithm,
+        bytesToHex(toBytes(password)),
+        bytesToHex(toBytes(salt)),
+        options.iterations,
+        options.keyBytes
+      )
+    );
+    if (!hex) throw new Error('CryptoJS：EvpKDF 不支持算法 ' + options.algorithm);
+    return makeWordArray(hexToBytes(hex));
   };
 
   function nativeCipherCall(request) {

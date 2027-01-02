@@ -558,6 +558,32 @@ fn run_script_internal(
         }) {
             let _ = ctx.globals().set("__apilogueCipher", func);
         }
+        if let Ok(func) = Function::new(
+            ctx.clone(),
+            |algo: String,
+             password_hex: String,
+             salt_hex: String,
+             iterations: u32,
+             key_len: usize|
+             -> String {
+                native_pbkdf2(&algo, &password_hex, &salt_hex, iterations, key_len)
+            },
+        ) {
+            let _ = ctx.globals().set("__apiloguePbkdf2", func);
+        }
+        if let Ok(func) = Function::new(
+            ctx.clone(),
+            |algo: String,
+             password_hex: String,
+             salt_hex: String,
+             iterations: u32,
+             key_len: usize|
+             -> String {
+                native_evp_kdf(&algo, &password_hex, &salt_hex, iterations, key_len)
+            },
+        ) {
+            let _ = ctx.globals().set("__apilogueEvpKdf", func);
+        }
         if let Ok(func) = Function::new(ctx.clone(), |len: usize| -> String { random_hex(len) }) {
             let _ = ctx.globals().set("__apilogueRandomHex", func);
         }
@@ -792,6 +818,151 @@ fn native_hash(algo: &str, text: &str, key: Option<&str>, base64_out: bool) -> S
         }
         hex
     }
+}
+
+fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut index = 0;
+    while index < bytes.len() {
+        let hi = (bytes[index] as char).to_digit(16)?;
+        let lo = (bytes[index + 1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+        index += 2;
+    }
+    Some(out)
+}
+
+fn encode_hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+macro_rules! derive_pbkdf2_hmac {
+    ($digest:ty, $password:expr, $salt:expr, $iterations:expr, $key_len:expr) => {{
+        let password: &[u8] = $password;
+        let salt: &[u8] = $salt;
+        let iterations: u32 = $iterations;
+        let key_len: usize = $key_len;
+        let mut out = Vec::with_capacity(key_len);
+        let mut block_index: u32 = 1;
+        while out.len() < key_len {
+            let mut mac = <Hmac<$digest> as Mac>::new_from_slice(password)
+                .expect("HMAC accepts keys of any size");
+            mac.update(salt);
+            mac.update(&block_index.to_be_bytes());
+            let mut u = mac.finalize().into_bytes().to_vec();
+            let mut t = u.clone();
+            for _ in 1..iterations {
+                let mut mac = <Hmac<$digest> as Mac>::new_from_slice(password)
+                    .expect("HMAC accepts keys of any size");
+                mac.update(&u);
+                u = mac.finalize().into_bytes().to_vec();
+                for (t_byte, u_byte) in t.iter_mut().zip(u.iter()) {
+                    *t_byte ^= *u_byte;
+                }
+            }
+            out.extend_from_slice(&t);
+            block_index = block_index.checked_add(1).unwrap_or(1);
+        }
+        out.truncate(key_len);
+        out
+    }};
+}
+
+fn native_pbkdf2(
+    algo: &str,
+    password_hex: &str,
+    salt_hex: &str,
+    iterations: u32,
+    key_len: usize,
+) -> String {
+    if key_len == 0 || key_len > 4096 {
+        return String::new();
+    }
+    let Some(password) = decode_hex_bytes(password_hex) else {
+        return String::new();
+    };
+    let Some(salt) = decode_hex_bytes(salt_hex) else {
+        return String::new();
+    };
+    let iterations = iterations.max(1);
+    let out = match algo.trim().to_ascii_lowercase().as_str() {
+        "md5" | "hmac-md5" => {
+            derive_pbkdf2_hmac!(Md5, &password, &salt, iterations, key_len)
+        }
+        "sha1" | "hmac-sha1" => {
+            derive_pbkdf2_hmac!(Sha1, &password, &salt, iterations, key_len)
+        }
+        "sha256" | "hmac-sha256" => {
+            derive_pbkdf2_hmac!(Sha256, &password, &salt, iterations, key_len)
+        }
+        "sha512" | "hmac-sha512" => {
+            derive_pbkdf2_hmac!(Sha512, &password, &salt, iterations, key_len)
+        }
+        _ => return String::new(),
+    };
+    encode_hex_bytes(&out)
+}
+
+macro_rules! derive_evp_kdf {
+    ($digest:ty, $password:expr, $salt:expr, $iterations:expr, $key_len:expr) => {{
+        let password: &[u8] = $password;
+        let salt: &[u8] = $salt;
+        let iterations: u32 = $iterations;
+        let key_len: usize = $key_len;
+        let mut out = Vec::with_capacity(key_len);
+        let mut prev: Vec<u8> = Vec::new();
+        while out.len() < key_len {
+            let mut hasher = <$digest>::new();
+            if !prev.is_empty() {
+                hasher.update(&prev);
+            }
+            hasher.update(password);
+            hasher.update(salt);
+            let mut block = hasher.finalize().to_vec();
+            for _ in 1..iterations {
+                block = <$digest>::digest(&block).to_vec();
+            }
+            out.extend_from_slice(&block);
+            prev = block;
+        }
+        out.truncate(key_len);
+        out
+    }};
+}
+
+fn native_evp_kdf(
+    algo: &str,
+    password_hex: &str,
+    salt_hex: &str,
+    iterations: u32,
+    key_len: usize,
+) -> String {
+    if key_len == 0 || key_len > 4096 {
+        return String::new();
+    }
+    let Some(password) = decode_hex_bytes(password_hex) else {
+        return String::new();
+    };
+    let Some(salt) = decode_hex_bytes(salt_hex) else {
+        return String::new();
+    };
+    let iterations = iterations.max(1);
+    let out = match algo.trim().to_ascii_lowercase().as_str() {
+        "md5" => derive_evp_kdf!(Md5, &password, &salt, iterations, key_len),
+        "sha1" => derive_evp_kdf!(Sha1, &password, &salt, iterations, key_len),
+        "sha256" => derive_evp_kdf!(Sha256, &password, &salt, iterations, key_len),
+        "sha512" => derive_evp_kdf!(Sha512, &password, &salt, iterations, key_len),
+        _ => return String::new(),
+    };
+    encode_hex_bytes(&out)
 }
 
 fn now_unix() -> i64 {
@@ -1918,6 +2089,53 @@ mod tests {
         );
         assert!(out.error.is_none(), "{:?}", out.error);
         assert_eq!(out.tests.len(), 3);
+        for test in &out.tests {
+            assert!(test.passed, "{} failed: {:?}", test.name, test.error);
+        }
+    }
+
+    #[test]
+    fn crypto_js_encodings_and_kdf_match_known_vectors() {
+        let out = run_tests(
+            r#"
+            const CryptoJS = require("crypto-js");
+            pm.test("Latin1 and UTF-16 encoders", () => {
+                pm.expect(CryptoJS.enc.Latin1.parse("café").toString()).to.equal("636166e9");
+                pm.expect(CryptoJS.enc.Hex.parse("636166e9").toString(CryptoJS.enc.Latin1)).to.equal("café");
+                pm.expect(CryptoJS.enc.Latin1.stringify(CryptoJS.enc.Utf8.parse("café"))).to.equal("cafÃ©");
+                pm.expect(CryptoJS.enc.Utf16.parse("AB").toString()).to.equal("00410042");
+                pm.expect(CryptoJS.enc.Utf16BE.parse("AB").toString()).to.equal("00410042");
+                pm.expect(CryptoJS.enc.Utf16LE.parse("AB").toString()).to.equal("41004200");
+                pm.expect(CryptoJS.enc.Utf16LE.parse("你").toString()).to.equal("604f");
+                pm.expect(CryptoJS.enc.Utf16BE.stringify(CryptoJS.enc.Utf16BE.parse("你好"))).to.equal("你好");
+                pm.expect(CryptoJS.enc.Utf16LE.stringify(CryptoJS.enc.Utf16LE.parse("你好"))).to.equal("你好");
+            });
+            pm.test("PBKDF2 SHA1 and SHA256 vectors", () => {
+                pm.expect(CryptoJS.PBKDF2("password", "salt", {
+                    keySize: 5, iterations: 1, hasher: CryptoJS.algo.SHA1
+                }).toString()).to.equal("0c60c80f961f0e71f3a9b524af6012062fe037a6");
+                pm.expect(CryptoJS.PBKDF2("password", "salt", {
+                    keySize: 5, iterations: 2, hasher: CryptoJS.algo.SHA1
+                }).toString()).to.equal("ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957");
+                pm.expect(CryptoJS.PBKDF2("password", "salt", {
+                    keySize: 8, iterations: 1, hasher: CryptoJS.algo.SHA256
+                }).toString()).to.equal("120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+                pm.expect(CryptoJS.PBKDF2("password", "salt", {
+                    keySize: 5, iterations: 1
+                }).toString()).to.equal("0c60c80f961f0e71f3a9b524af6012062fe037a6");
+                pm.expect(CryptoJS.PBKDF2(CryptoJS.enc.Hex.parse("70617373776f7264"), "salt", {
+                    keySize: 5, iterations: 1, hasher: CryptoJS.SHA1
+                }).toString()).to.equal("0c60c80f961f0e71f3a9b524af6012062fe037a6");
+            });
+            pm.test("EvpKDF MD5 default", () => {
+                const salt = CryptoJS.enc.Hex.parse("0011223344556677");
+                pm.expect(CryptoJS.EvpKDF("secret", salt, { keySize: 4 }).toString()).to.equal("6c634f48357975117b982645f825e6e6");
+                pm.expect(CryptoJS.EvpKDF("secret", salt, { keySize: 4, iterations: 2 }).toString()).to.not.equal("6c634f48357975117b982645f825e6e6");
+            });
+            "#,
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.tests.len(), 3, "{:?}", out.tests);
         for test in &out.tests {
             assert!(test.passed, "{} failed: {:?}", test.name, test.error);
         }
