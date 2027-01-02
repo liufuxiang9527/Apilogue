@@ -616,6 +616,11 @@ fn run_script_internal(
             let _ = ctx.globals().set("__apilogueZlib", func);
         }
         if let Ok(func) = Function::new(ctx.clone(), |request: String| -> String {
+            native_brotli(&request)
+        }) {
+            let _ = ctx.globals().set("__apilogueBrotli", func);
+        }
+        if let Ok(func) = Function::new(ctx.clone(), |request: String| -> String {
             native_aes_gcm(&request)
         }) {
             let _ = ctx.globals().set("__apilogueAesGcm", func);
@@ -915,6 +920,67 @@ fn native_zlib(operation: &str, data_hex: &str, level: i64) -> String {
                 }
             }
             other => Err(format!("zlib 不支持的操作：{other}")),
+        }
+    })();
+    match result {
+        Ok(bytes) => serde_json::json!({ "ok": true, "hex": zlib_bytes_to_hex(&bytes) }).to_string(),
+        Err(error) => serde_json::json!({ "ok": false, "error": error }).to_string(),
+    }
+}
+
+fn native_brotli(request_json: &str) -> String {
+    #[derive(Deserialize)]
+    struct BrotliRequest {
+        op: String,
+        data_hex: String,
+        #[serde(default)]
+        quality: i64,
+        #[serde(default)]
+        lgwin: i64,
+        #[serde(default)]
+        mode: i64,
+    }
+    let result = (|| -> Result<Vec<u8>, String> {
+        let request: BrotliRequest = serde_json::from_str(request_json)
+            .map_err(|err| format!("brotli 参数无效：{err}"))?;
+        let data = zlib_hex_to_bytes(&request.data_hex)
+            .map_err(|err| err.replace("zlib", "brotli"))?;
+        match request.op.as_str() {
+            "compress" => {
+                use brotli::enc::backward_references::BrotliEncoderMode;
+                let quality = if request.quality < 0 {
+                    11
+                } else {
+                    request.quality
+                };
+                if quality > 11 {
+                    return Err("brotli quality 必须在 0 到 11 之间".into());
+                }
+                let lgwin = if request.lgwin <= 0 { 22 } else { request.lgwin };
+                if !(10..=24).contains(&lgwin) {
+                    return Err("brotli lgwin 必须在 10 到 24 之间".into());
+                }
+                let mode = match request.mode {
+                    0 => BrotliEncoderMode::BROTLI_MODE_GENERIC,
+                    1 => BrotliEncoderMode::BROTLI_MODE_TEXT,
+                    2 => BrotliEncoderMode::BROTLI_MODE_FONT,
+                    other => return Err(format!("brotli mode 非法：{other}")),
+                };
+                let mut params = brotli::enc::BrotliEncoderParams::default();
+                params.quality = quality as i32;
+                params.lgwin = lgwin as i32;
+                params.mode = mode;
+                let mut input = data.as_slice();
+                let mut out = Vec::new();
+                brotli::enc::BrotliCompress(&mut input, &mut out, &params)
+                    .map_err(|err| format!("brotli 压缩失败：{err}"))?;
+                Ok(out)
+            }
+            "decompress" => zlib_read_limited(
+                brotli::Decompressor::new(data.as_slice(), 4096),
+                "解压",
+            ),
+            other => Err(format!("brotli 不支持的操作：{other}")),
         }
     })();
     match result {
@@ -3576,10 +3642,83 @@ mod tests {
                 });
                 pm.expect(badError.length > 0).to.be.true;
             });
+            pm.test("zlib brotli sync, async, streams, options and constants", async () => {
+                const input = Buffer.from("brotli 压缩测试 hello world ".repeat(30));
+                const compressed = zlib.brotliCompressSync(input);
+                pm.expect(compressed.length > 0).to.be.true;
+                pm.expect(zlib.brotliDecompressSync(compressed).toString()).to.equal(input.toString());
+                const fast = zlib.brotliCompressSync(input, {
+                    params: {
+                        [zlib.constants.BROTLI_PARAM_QUALITY]: 4,
+                        [zlib.constants.BROTLI_PARAM_LGWIN]: 16,
+                        [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT,
+                    },
+                });
+                pm.expect(zlib.brotliDecompressSync(fast).toString()).to.equal(input.toString());
+                const asyncCompressed = await new Promise((resolve, reject) => {
+                    zlib.brotliCompress(
+                        input,
+                        { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } },
+                        (err, out) => (err ? reject(err) : resolve(out))
+                    );
+                });
+                const asyncPlain = await new Promise((resolve, reject) => {
+                    zlib.brotliDecompress(asyncCompressed, {}, (err, out) =>
+                        err ? reject(err) : resolve(out)
+                    );
+                });
+                pm.expect(asyncPlain.toString()).to.equal(input.toString());
+                const collect = (stream) =>
+                    new Promise((resolve, reject) => {
+                        const chunks = [];
+                        stream.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+                        stream.on("end", () => resolve(Buffer.concat(chunks)));
+                        stream.on("error", reject);
+                    });
+                const compressor = zlib.createBrotliCompress({
+                    params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 },
+                });
+                const compressedPromise = collect(compressor);
+                compressor.write(input.slice(0, 25));
+                compressor.end(input.slice(25));
+                const streamed = await compressedPromise;
+                pm.expect(zlib.brotliDecompressSync(streamed).toString()).to.equal(input.toString());
+                const decompressor = zlib.createBrotliDecompress();
+                const plainPromise = collect(decompressor);
+                decompressor.end(streamed);
+                pm.expect((await plainPromise).toString()).to.equal(input.toString());
+                let badError = "";
+                try {
+                    zlib.brotliDecompressSync(Buffer.from([0xff, 0xff, 0xff, 0xff]));
+                } catch (e) {
+                    badError = String(e.message || e);
+                }
+                pm.expect(badError.length > 0).to.be.true;
+                let asyncBad = "";
+                await new Promise((resolve) => {
+                    zlib.brotliDecompress(Buffer.from([0xff, 0xff, 0xff]), (err) => {
+                        asyncBad = err ? String(err.message || err) : "";
+                        resolve();
+                    });
+                });
+                pm.expect(asyncBad.length > 0).to.be.true;
+                let qualityError = false;
+                try {
+                    zlib.brotliCompressSync(input, {
+                        params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 12 },
+                    });
+                } catch (e) {
+                    qualityError = true;
+                }
+                pm.expect(qualityError).to.be.true;
+                pm.expect(zlib.constants.BROTLI_PARAM_QUALITY).to.equal(1);
+                pm.expect(zlib.constants.BROTLI_MODE_TEXT).to.equal(1);
+                pm.expect(zlib.constants.BROTLI_DEFAULT_QUALITY).to.equal(11);
+            });
             "#,
         );
         assert!(out.error.is_none(), "{:?}", out.error);
-        assert_eq!(out.tests.len(), 6, "{:?}", out.tests);
+        assert_eq!(out.tests.len(), 7, "{:?}", out.tests);
         for test in &out.tests {
             assert!(test.passed, "{} failed: {:?}", test.name, test.error);
         }

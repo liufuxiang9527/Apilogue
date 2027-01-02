@@ -7802,6 +7802,90 @@ const __apilogue = (() => {
           }
         }, 0);
       };
+    const BROTLI_PARAM_MODE = 0;
+    const BROTLI_PARAM_QUALITY = 1;
+    const BROTLI_PARAM_LGWIN = 2;
+    const parseBrotliOptions = (options) => {
+      let quality = -1;
+      let lgwin = -1;
+      let mode = 0;
+      const readParams = (params) => {
+        if (!params || typeof params !== 'object') return;
+        if (params[BROTLI_PARAM_QUALITY] !== undefined) {
+          quality = Number(params[BROTLI_PARAM_QUALITY]);
+        }
+        if (params[BROTLI_PARAM_LGWIN] !== undefined) {
+          lgwin = Number(params[BROTLI_PARAM_LGWIN]);
+        }
+        if (params[BROTLI_PARAM_MODE] !== undefined) {
+          mode = Number(params[BROTLI_PARAM_MODE]);
+        }
+      };
+      if (options && typeof options === 'object') {
+        readParams(options);
+        readParams(options.params);
+      }
+      const checkInt = (value, min, max, label) => {
+        if (!isFinite(value) || Math.floor(value) !== value || value < min || value > max) {
+          throw new Error(label);
+        }
+      };
+      if (quality !== -1) {
+        checkInt(quality, 0, 11, 'brotli quality 必须在 0 到 11 之间');
+      }
+      if (lgwin !== -1) {
+        checkInt(lgwin, 10, 24, 'brotli lgwin 必须在 10 到 24 之间');
+      }
+      checkInt(mode, 0, 2, 'brotli mode 必须在 0 到 2 之间');
+      return { quality, lgwin, mode };
+    };
+    const brotliCall = (operation, data, options) => {
+      const bytes = Buffer.from(data);
+      const opts = parseBrotliOptions(options);
+      const response = JSON.parse(
+        __apilogueBrotli(
+          JSON.stringify({
+            op: operation,
+            data_hex: bytes.toString('hex'),
+            quality: opts.quality,
+            lgwin: opts.lgwin,
+            mode: opts.mode,
+          })
+        )
+      );
+      if (!response || !response.ok) {
+        throw new Error(
+          (response && response.error) || ('brotli ' + operation + ' 失败')
+        );
+      }
+      return Buffer.from(response.hex, 'hex');
+    };
+    const brotliCompressSync = (data, options) => brotliCall('compress', data, options);
+    const brotliDecompressSync = (data, options) =>
+      brotliCall('decompress', data, options);
+    const brotliAsyncWrap = (operation) =>
+      function (data, options, callback) {
+        let opts = options;
+        let cb = callback;
+        if (typeof opts === 'function') {
+          cb = opts;
+          opts = undefined;
+        }
+        if (typeof cb !== 'function') {
+          throw new TypeError('zlib.brotli' + operation + ' 需要回调函数');
+        }
+        globalThis.setTimeout(() => {
+          try {
+            const result =
+              operation === 'Compress'
+                ? brotliCompressSync(data, opts)
+                : brotliDecompressSync(data, opts);
+            cb(null, result);
+          } catch (error) {
+            cb(error);
+          }
+        }, 0);
+      };
     const gzipSync = (data, options) => call('gzip', data, parseLevel(options));
     const gunzipSync = (data) => call('gunzip', data, -1);
     const deflateSync = (data, options) => call('deflate', data, parseLevel(options));
@@ -7854,6 +7938,14 @@ const __apilogue = (() => {
         createStream((input) => deflateRawSync(input, options)),
       createInflateRaw: () => createStream((input) => inflateRawSync(input)),
       createUnzip: () => createStream((input) => unzipSync(input)),
+      brotliCompressSync,
+      brotliDecompressSync,
+      brotliCompress: brotliAsyncWrap('Compress'),
+      brotliDecompress: brotliAsyncWrap('Decompress'),
+      createBrotliCompress: (options) =>
+        createStream((input) => brotliCompressSync(input, options)),
+      createBrotliDecompress: (options) =>
+        createStream((input) => brotliDecompressSync(input, options)),
       constants: {
         Z_NO_COMPRESSION: 0,
         Z_BEST_SPEED: 1,
@@ -7875,6 +7967,30 @@ const __apilogue = (() => {
         Z_MIN_LEVEL: -1,
         Z_MAX_LEVEL: 9,
         Z_DEFAULT_LEVEL: 6,
+        BROTLI_PARAM_MODE: 0,
+        BROTLI_PARAM_QUALITY: 1,
+        BROTLI_PARAM_LGWIN: 2,
+        BROTLI_PARAM_LGBLOCK: 3,
+        BROTLI_PARAM_DISABLE_LITERAL_CONTEXT_MODELING: 4,
+        BROTLI_PARAM_SIZE_HINT: 5,
+        BROTLI_PARAM_LARGE_WINDOW: 6,
+        BROTLI_PARAM_NPOSTFIX: 7,
+        BROTLI_PARAM_NDIRECT: 8,
+        BROTLI_PARAM_STREAM_OFFSET: 9,
+        BROTLI_DECODER_PARAM_LARGE_WINDOW: 1,
+        BROTLI_MODE_GENERIC: 0,
+        BROTLI_MODE_TEXT: 1,
+        BROTLI_MODE_FONT: 2,
+        BROTLI_DEFAULT_QUALITY: 11,
+        BROTLI_DEFAULT_WINDOW: 22,
+        BROTLI_MIN_WINDOW_BITS: 10,
+        BROTLI_MAX_WINDOW_BITS: 24,
+        BROTLI_MIN_INPUT_BLOCK_BITS: 16,
+        BROTLI_MAX_INPUT_BLOCK_BITS: 24,
+        BROTLI_OPERATION_PROCESS: 0,
+        BROTLI_OPERATION_FLUSH: 1,
+        BROTLI_OPERATION_FINISH: 2,
+        BROTLI_OPERATION_EMIT_METADATA: 3,
       },
     };
   })();
