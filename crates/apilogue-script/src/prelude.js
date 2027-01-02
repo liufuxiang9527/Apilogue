@@ -5156,15 +5156,288 @@ const __apilogue = (() => {
       for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
       return diff === 0;
     };
+
+    const SUPPORTED_CIPHERS = [];
+    for (const bits of [128, 192, 256]) {
+      for (const mode of ['cbc', 'ecb', 'ctr', 'ofb', 'cfb']) {
+        SUPPORTED_CIPHERS.push('aes-' + bits + '-' + mode);
+      }
+    }
+    SUPPORTED_CIPHERS.push('des-ede3-cbc', 'des-ede3', 'des-cbc', 'des-ecb');
+    const parseCipherSpec = (cipherName) => {
+      const raw = String(cipherName == null ? '' : cipherName)
+        .trim()
+        .toLowerCase()
+        .replace(/_/g, '-');
+      const aes = /^aes-?(128|192|256)-(cbc|ecb|ctr|ofb|cfb)$/.exec(raw);
+      if (aes) {
+        const bits = Number(aes[1]);
+        const mode = aes[2].toUpperCase();
+        return {
+          algorithm: 'AES',
+          keyLen: bits / 8,
+          ivLen: mode === 'ECB' ? 0 : 16,
+          blockSize: 16,
+          mode,
+        };
+      }
+      if (raw === 'des-ede3-cbc' || raw === 'des-ede3') {
+        const mode = raw === 'des-ede3' ? 'ECB' : 'CBC';
+        return {
+          algorithm: 'TripleDES',
+          keyLen: 24,
+          ivLen: mode === 'ECB' ? 0 : 8,
+          blockSize: 8,
+          mode,
+        };
+      }
+      if (raw === 'des-cbc' || raw === 'des-ecb') {
+        const mode = raw === 'des-ecb' ? 'ECB' : 'CBC';
+        return {
+          algorithm: 'DES',
+          keyLen: 8,
+          ivLen: mode === 'ECB' ? 0 : 8,
+          blockSize: 8,
+          mode,
+        };
+      }
+      throw new Error('crypto 不支持的 cipher：' + cipherName);
+    };
+    const normalizeCipherIv = (cipherName, spec, iv) => {
+      if (spec.mode === 'ECB') {
+        if (iv !== undefined && iv !== null && toBytes(iv, 'utf8').length > 0) {
+          throw new Error('crypto ' + spec.mode + ' 模式不需要 iv');
+        }
+        return [];
+      }
+      if (iv === undefined || iv === null) {
+        throw new Error('crypto ' + spec.mode + ' 模式需要提供 iv');
+      }
+      const bytes = toBytes(iv, 'utf8');
+      if (bytes.length !== spec.ivLen) {
+        throw new Error(
+          'crypto ' + cipherName + ' IV 长度必须为 ' + spec.ivLen + ' 字节（实际 ' + bytes.length + ' 字节）'
+        );
+      }
+      return bytes;
+    };
+    const makeCipher = (spec, keyBytes, ivBytes, encrypt) => {
+      const keyHex = bytesToHex(keyBytes);
+      const blockSize = spec.blockSize;
+      const mode = spec.mode;
+      const op = encrypt ? 'encrypt' : 'decrypt';
+      let currentIv = ivBytes.slice();
+      let pending = [];
+      let finished = false;
+      let autoPadding = true;
+      let streamBlock = [];
+      let streamOffset = 0;
+      let streamCounter = ivBytes.slice();
+      let streamFeedback = ivBytes.slice();
+
+      const nativeTransform = (data, transformMode, padding, iv) => {
+        const request = {
+          op: op,
+          algorithm: spec.algorithm,
+          mode: transformMode,
+          padding: padding,
+          key_hex: keyHex,
+          data_hex: bytesToHex(data),
+        };
+        if (transformMode !== 'ECB') request.iv_hex = bytesToHex(iv);
+        return nativeCipherCall(request);
+      };
+      const runBlockMode = (data) => {
+        if (data.length === 0) return [];
+        const output = nativeTransform(data, mode, 'NoPadding', currentIv);
+        if (mode === 'CBC' || mode === 'CFB') {
+          currentIv = encrypt
+            ? output.slice(output.length - blockSize)
+            : data.slice(data.length - blockSize);
+        }
+        return output;
+      };
+      const nativeEcbEncryptBlock = (block) =>
+        nativeCipherCall({
+          op: 'encrypt',
+          algorithm: spec.algorithm,
+          mode: 'ECB',
+          padding: 'NoPadding',
+          key_hex: keyHex,
+          data_hex: bytesToHex(block),
+        });
+      const incrementCounter = () => {
+        for (let i = streamCounter.length - 1; i >= 0; i--) {
+          streamCounter[i] = (streamCounter[i] + 1) & 0xff;
+          if (streamCounter[i] !== 0) break;
+        }
+      };
+      const processStream = (bytes) => {
+        const output = [];
+        if (mode === 'CTR') {
+          for (const byte of bytes) {
+            if (streamOffset === 0) {
+              streamBlock = nativeEcbEncryptBlock(streamCounter);
+              incrementCounter();
+            }
+            output.push(byte ^ streamBlock[streamOffset]);
+            streamOffset = (streamOffset + 1) % blockSize;
+          }
+          return output;
+        }
+        if (mode === 'OFB') {
+          for (const byte of bytes) {
+            if (streamOffset === 0) {
+              streamBlock = nativeEcbEncryptBlock(streamFeedback);
+              streamFeedback = streamBlock.slice();
+            }
+            output.push(byte ^ streamBlock[streamOffset]);
+            streamOffset = (streamOffset + 1) % blockSize;
+          }
+          return output;
+        }
+        return output;
+      };
+      const formatOutput = (bytes, outputEncoding) => {
+        const buffer = globalThis.Buffer.from(bytes);
+        if (outputEncoding === undefined || outputEncoding === null || outputEncoding === 'buffer') {
+          return buffer;
+        }
+        return buffer.toString(outputEncoding);
+      };
+      const api = {
+        update(data, inputEncoding, outputEncoding) {
+          if (finished) throw new Error('crypto Cipher 已结束，不能再 update');
+          let inputEnc = 'utf8';
+          let outputEnc;
+          if (typeof data === 'string') {
+            if (typeof inputEncoding === 'string') inputEnc = inputEncoding;
+            if (typeof outputEncoding === 'string') outputEnc = outputEncoding;
+          } else if (typeof outputEncoding === 'string') {
+            outputEnc = outputEncoding;
+          } else if (typeof inputEncoding === 'string') {
+            outputEnc = inputEncoding;
+          }
+          const bytes = toBytes(data, inputEnc);
+          let output = [];
+          if (mode === 'CBC' || mode === 'ECB') {
+            pending = pending.concat(bytes);
+            if (encrypt) {
+              const complete = pending.length - (pending.length % blockSize);
+              if (complete > 0) {
+                output = runBlockMode(pending.slice(0, complete));
+                pending = pending.slice(complete);
+              }
+            } else if (autoPadding) {
+              const completeBlocks = Math.floor(pending.length / blockSize);
+              const processBlocks = Math.max(0, completeBlocks - 1);
+              if (processBlocks > 0) {
+                const take = processBlocks * blockSize;
+                output = runBlockMode(pending.slice(0, take));
+                pending = pending.slice(take);
+              }
+            } else {
+              const complete = pending.length - (pending.length % blockSize);
+              if (complete > 0) {
+                output = runBlockMode(pending.slice(0, complete));
+                pending = pending.slice(complete);
+              }
+            }
+          } else if (mode === 'CFB') {
+            pending = pending.concat(bytes);
+            const complete = pending.length - (pending.length % blockSize);
+            if (complete > 0) {
+              output = runBlockMode(pending.slice(0, complete));
+              pending = pending.slice(complete);
+            }
+          } else {
+            output = processStream(bytes);
+          }
+          return formatOutput(output, outputEnc);
+        },
+        final(outputEncoding) {
+          if (finished) throw new Error('crypto Cipher 已结束，不能再 final');
+          finished = true;
+          let output = [];
+          if (mode === 'CBC' || mode === 'ECB') {
+            if (encrypt) {
+              if (autoPadding) {
+                output = nativeTransform(pending, mode, 'Pkcs7', currentIv);
+                pending = [];
+              } else {
+                if (pending.length > 0) {
+                  throw new Error('数据长度必须是块大小 ' + blockSize + ' 的整数倍');
+                }
+              }
+            } else if (autoPadding) {
+              if (pending.length === 0 || pending.length % blockSize !== 0) {
+                throw new Error('数据长度必须是块大小 ' + blockSize + ' 的整数倍');
+              }
+              output = nativeTransform(pending, mode, 'Pkcs7', currentIv);
+              pending = [];
+            } else if (pending.length > 0) {
+              throw new Error('数据长度必须是块大小 ' + blockSize + ' 的整数倍');
+            }
+          } else if (mode === 'CFB') {
+            if (pending.length > 0) {
+              const keystream = nativeEcbEncryptBlock(currentIv);
+              output = pending.map((byte, index) => byte ^ keystream[index]);
+              pending = [];
+            }
+          }
+          return formatOutput(output, outputEncoding);
+        },
+        setAutoPadding(value) {
+          if (finished) throw new Error('crypto Cipher 已结束，不能修改 padding');
+          autoPadding = value === undefined ? true : !!value;
+          return api;
+        },
+        setAAD() {
+          throw new Error('crypto Cipher 暂不支持 GCM / AEAD setAAD');
+        },
+        getAuthTag() {
+          throw new Error('crypto Cipher 暂不支持 GCM / AEAD getAuthTag');
+        },
+        setAuthTag() {
+          throw new Error('crypto Cipher 暂不支持 GCM / AEAD setAuthTag');
+        },
+      };
+      return api;
+    };
+    const createCipheriv = (cipherName, key, iv) => {
+      const spec = parseCipherSpec(cipherName);
+      const keyBytes = toBytes(key, 'utf8');
+      if (keyBytes.length !== spec.keyLen) {
+        throw new Error(
+          'crypto ' + cipherName + ' 密钥长度必须为 ' + spec.keyLen + ' 字节（实际 ' + keyBytes.length + ' 字节）'
+        );
+      }
+      const ivBytes = normalizeCipherIv(cipherName, spec, iv);
+      return makeCipher(spec, keyBytes, ivBytes, true);
+    };
+    const createDecipheriv = (cipherName, key, iv) => {
+      const spec = parseCipherSpec(cipherName);
+      const keyBytes = toBytes(key, 'utf8');
+      if (keyBytes.length !== spec.keyLen) {
+        throw new Error(
+          'crypto ' + cipherName + ' 密钥长度必须为 ' + spec.keyLen + ' 字节（实际 ' + keyBytes.length + ' 字节）'
+        );
+      }
+      const ivBytes = normalizeCipherIv(cipherName, spec, iv);
+      return makeCipher(spec, keyBytes, ivBytes, false);
+    };
     return {
       createHash,
       createHmac,
+      createCipheriv,
+      createDecipheriv,
       pbkdf2Sync,
       randomBytes,
       randomFillSync,
       randomUUID,
       timingSafeEqual,
       getHashes: () => SUPPORTED_HASHES.slice(),
+      getCiphers: () => SUPPORTED_CIPHERS.slice(),
     };
   })();
 

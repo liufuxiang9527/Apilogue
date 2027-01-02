@@ -3513,10 +3513,101 @@ mod tests {
                 pm.expect(lengthError).to.be.true;
                 pm.expect(crypto.getHashes()).to.include("sha256");
             });
+            pm.test("createCipheriv and createDecipheriv AES / 3DES modes", () => {
+                const key128 = Buffer.from("2b7e151628aed2a6abf7158809cf4f3c", "hex");
+                const iv = Buffer.from("000102030405060708090a0b0c0d0e0f", "hex");
+                const plainBlock = Buffer.from("6bc1bee22e409f96e93d7e117393172a", "hex");
+                const cbc = crypto.createCipheriv("aes-128-cbc", key128, iv);
+                pm.expect(cbc.setAutoPadding(false)).to.equal(cbc);
+                const cbcOut = Buffer.concat([cbc.update(plainBlock), cbc.final()]);
+                pm.expect(cbcOut.toString("hex")).to.equal("7649abac8119b246cee98e9b12e9197d");
+                const cbcDec = crypto.createDecipheriv("aes-128-cbc", key128, iv);
+                cbcDec.setAutoPadding(false);
+                const cbcPlain = Buffer.concat([cbcDec.update(cbcOut), cbcDec.final()]);
+                pm.expect(cbcPlain.toString("hex")).to.equal(plainBlock.toString("hex"));
+                const ecb = crypto.createCipheriv("aes-128-ecb", key128, null);
+                ecb.setAutoPadding(false);
+                pm.expect(Buffer.concat([ecb.update(plainBlock), ecb.final()]).toString("hex"))
+                    .to.equal("3ad77bb40d7a3660a89ecaf32466ef97");
+                const key256 = Buffer.alloc(32, 0x11);
+                const iv2 = Buffer.alloc(16, 0x22);
+                const cipher = crypto.createCipheriv("aes-256-cbc", key256, iv2);
+                let encrypted = cipher.update("hello ", "utf8", "hex");
+                encrypted += cipher.update("crypto world", "utf8", "hex");
+                encrypted += cipher.final("hex");
+                const decipher = crypto.createDecipheriv("aes-256-cbc", key256, iv2);
+                let decrypted = decipher.update(encrypted, "hex", "utf8");
+                decrypted += decipher.final("utf8");
+                pm.expect(decrypted).to.equal("hello crypto world");
+                const ctrIv = Buffer.from("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff", "hex");
+                const ctr = crypto.createCipheriv("aes-128-ctr", key128, ctrIv);
+                const ctrCipher = Buffer.concat([
+                    ctr.update(plainBlock.slice(0, 5)),
+                    ctr.update(plainBlock.slice(5)),
+                    ctr.final(),
+                ]);
+                pm.expect(ctrCipher.toString("hex")).to.equal("874d6191b620e3261bef6864990db6ce");
+                const ctrDec = crypto.createDecipheriv("aes-128-ctr", key128, ctrIv);
+                const ctrPlain = Buffer.concat([
+                    ctrDec.update(ctrCipher.slice(0, 7)),
+                    ctrDec.update(ctrCipher.slice(7)),
+                    ctrDec.final(),
+                ]);
+                pm.expect(ctrPlain.toString("hex")).to.equal(plainBlock.toString("hex"));
+                const ofb = crypto.createCipheriv("aes-128-ofb", key128, iv);
+                const ofbOut = Buffer.concat([
+                    ofb.update(plainBlock.slice(0, 6)),
+                    ofb.update(plainBlock.slice(6)),
+                    ofb.final(),
+                ]);
+                pm.expect(ofbOut.toString("hex")).to.equal("3b3fd92eb72dad20333449f8e83cfb4a");
+                const cfb = crypto.createCipheriv("aes-128-cfb", key128, iv);
+                const cfbOut = Buffer.concat([
+                    cfb.update(plainBlock.slice(0, 5)),
+                    cfb.update(plainBlock.slice(5)),
+                    cfb.final(),
+                ]);
+                pm.expect(cfbOut.toString("hex")).to.equal("3b3fd92eb72dad20333449f8e83cfb4a");
+                const cfbDec = crypto.createDecipheriv("aes-128-cfb", key128, iv);
+                pm.expect(Buffer.concat([cfbDec.update(cfbOut), cfbDec.final()]).toString("hex"))
+                    .to.equal(plainBlock.toString("hex"));
+                const desKey = Buffer.from("0123456789abcdeffedcba987654321089abcdef01234567", "hex");
+                const desIv = Buffer.from("0102030405060708", "hex");
+                const des = crypto.createCipheriv("des-ede3-cbc", desKey, desIv);
+                const desOut = Buffer.concat([
+                    des.update(Buffer.from("hello world 3des")),
+                    des.final(),
+                ]);
+                pm.expect(desOut.toString("hex"))
+                    .to.equal("73ac76f8feb4ad514e18fe09339dcbf1488faa6e9cc387d4");
+                const desDec = crypto.createDecipheriv("des-ede3-cbc", desKey, desIv);
+                pm.expect(Buffer.concat([desDec.update(desOut), desDec.final()]).toString())
+                    .to.equal("hello world 3des");
+                pm.expect(crypto.getCiphers()).to.include("aes-256-cbc");
+                let shortKey = false;
+                try { crypto.createCipheriv("aes-256-cbc", key128, iv); } catch (e) { shortKey = true; }
+                pm.expect(shortKey).to.be.true;
+                let badIv = false;
+                try { crypto.createCipheriv("aes-128-cbc", key128, Buffer.alloc(8)); } catch (e) { badIv = true; }
+                pm.expect(badIv).to.be.true;
+                let gcm = false;
+                try { crypto.createCipheriv("aes-256-gcm", Buffer.alloc(32), Buffer.alloc(12)); } catch (e) {
+                    gcm = /不支持/.test(String(e.message || e));
+                }
+                pm.expect(gcm).to.be.true;
+                let paddingErr = false;
+                try {
+                    const bad = crypto.createCipheriv("aes-128-cbc", key128, iv);
+                    bad.setAutoPadding(false);
+                    bad.update(Buffer.from("abc"));
+                    bad.final();
+                } catch (e) { paddingErr = true; }
+                pm.expect(paddingErr).to.be.true;
+            });
             "#,
         );
         assert!(out.error.is_none(), "{:?}", out.error);
-        assert_eq!(out.tests.len(), 4, "{:?}", out.tests);
+        assert_eq!(out.tests.len(), 5, "{:?}", out.tests);
         for test in &out.tests {
             assert!(test.passed, "{} failed: {:?}", test.name, test.error);
         }
