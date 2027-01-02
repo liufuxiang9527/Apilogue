@@ -56,6 +56,48 @@ fn sse_textarea(entity: &Entity<TextareaState>, t: &Tokens, height: f32) -> Div 
         )
 }
 
+fn sse_tag(
+    t: &Tokens,
+    fg: Rgba,
+    bg: Rgba,
+    label: String,
+    query: &str,
+) -> Div {
+    let ranges = match_ranges(&label, query);
+    if ranges.is_empty() {
+        return tag(t, fg, bg, label);
+    }
+    let highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = ranges
+        .into_iter()
+        .map(|range| {
+            (
+                range,
+                HighlightStyle {
+                    color: Some(t.warn_text.into()),
+                    background_color: Some(t.warn_soft.into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    row()
+        .flex_none()
+        .h(px(20.))
+        .px(px(6.))
+        .rounded(px(5.))
+        .bg(bg)
+        .child(
+            div()
+                .font(ui_text_font())
+                .text_size(px(10.))
+                .text_color(fg)
+                .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
+                .line_height(relative(1.35))
+                .child(StyledText::new(SharedString::from(label)).with_highlights(highlights)),
+        )
+}
+
 fn sse_data_text(text: String, query: &str, t: &Tokens) -> AnyElement {
     let ranges = match_ranges(&text, query);
     if ranges.is_empty() {
@@ -212,9 +254,21 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
             .items_center()
             .gap(px(6.))
             .child(mono(entry.time.clone(), 10., t.text_faint, FontWeight::NORMAL))
-            .child(tag(&t, t.accent_text, t.accent_soft, entry.event.clone()));
+            .child(sse_tag(
+                &t,
+                t.accent_text,
+                t.accent_soft,
+                entry.event.clone(),
+                &filter_text,
+            ));
         if let Some(id) = &entry.id {
-            meta = meta.child(tag(&t, t.text_2, t.panel, format!("id: {id}")));
+            meta = meta.child(sse_tag(
+                &t,
+                t.text_2,
+                t.panel,
+                format!("id: {id}"),
+                &filter_text,
+            ));
         }
         if let Some(retry) = entry.retry_ms {
             meta = meta.child(tag(&t, t.warn_text, t.warn_soft, format!("retry: {retry} ms")));
