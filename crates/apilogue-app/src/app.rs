@@ -4671,6 +4671,9 @@ pub struct ApilogueApp {
     /// SCR-20: script debugger modal + session state (session only).
     pub show_script_debug: bool,
     pub script_debug_phase: ScriptPhase,
+    /// None = current request script; Some("collection:<id>" / "folder:<id>")
+    /// = shared script opened from the collection / folder config modal.
+    script_debug_scope_key: Option<String>,
     pub script_debug_source: String,
     /// Breakpoint line -> optional JavaScript condition expression.
     pub script_debug_breakpoints: BTreeMap<u32, String>,
@@ -7694,6 +7697,7 @@ impl ApilogueApp {
             script_snippet_notice: None,
             show_script_debug: false,
             script_debug_phase: ScriptPhase::PreRequest,
+            script_debug_scope_key: None,
             script_debug_source: String::new(),
             script_debug_breakpoints: BTreeMap::new(),
             script_debug_condition_line: None,
@@ -13038,9 +13042,11 @@ impl ApilogueApp {
     /* ------------------------------- script debugger (SCR-20) ------------------------------- */
 
     fn script_debug_storage_key(&self) -> String {
-        self.active_request
-            .clone()
-            .unwrap_or_else(|| "__draft__".to_string())
+        self.script_debug_scope_key.clone().unwrap_or_else(|| {
+            self.active_request
+                .clone()
+                .unwrap_or_else(|| "__draft__".to_string())
+        })
     }
 
     fn stored_script_debug_breakpoints(
@@ -13112,19 +13118,66 @@ impl ApilogueApp {
     }
 
     pub fn open_script_debug(&mut self, phase: ScriptPhase, cx: &mut Context<Self>) {
-        self.stop_script_debug_worker();
         let source = match phase {
             ScriptPhase::PreRequest => self.pre_script_input.read(cx).value().to_string(),
             ScriptPhase::Tests => self.test_script_input.read(cx).value().to_string(),
         };
+        self.open_script_debug_with_source(phase, source, None, cx);
+    }
+
+    /// SCR-20: debug the collection / folder script currently open in the
+    /// collection config modal, isolated from request-script breakpoints.
+    pub fn open_collection_script_debug(
+        &mut self,
+        phase: ScriptPhase,
+        cx: &mut Context<Self>,
+    ) {
+        let (source, scope_key) = match self.script_target.clone() {
+            Some(ScriptTarget::Collection(id)) => (
+                match phase {
+                    ScriptPhase::PreRequest => {
+                        self.collection_pre_script_input.read(cx).value().to_string()
+                    }
+                    ScriptPhase::Tests => {
+                        self.collection_test_script_input.read(cx).value().to_string()
+                    }
+                },
+                format!("collection:{id}"),
+            ),
+            Some(ScriptTarget::Folder(id)) => (
+                match phase {
+                    ScriptPhase::PreRequest => {
+                        self.collection_pre_script_input.read(cx).value().to_string()
+                    }
+                    ScriptPhase::Tests => {
+                        self.collection_test_script_input.read(cx).value().to_string()
+                    }
+                },
+                format!("folder:{id}"),
+            ),
+            None => return,
+        };
+        self.open_script_debug_with_source(phase, source, Some(scope_key), cx);
+    }
+
+    fn open_script_debug_with_source(
+        &mut self,
+        phase: ScriptPhase,
+        source: String,
+        scope_key: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop_script_debug_worker();
         if source.trim().is_empty() {
             self.push_toast(ToastTone::Error, "当前脚本为空，无法调试", cx);
             cx.notify();
             return;
         }
+        self.script_debug_scope_key = scope_key;
         self.script_debug_phase = phase;
-        let request_key = self.script_debug_storage_key();
-        self.script_debug_breakpoints = self.stored_script_debug_breakpoints(phase, &request_key);
+        let storage_key = self.script_debug_storage_key();
+        self.script_debug_breakpoints =
+            self.stored_script_debug_breakpoints(phase, &storage_key);
         self.script_debug_condition_line = None;
         self.script_debug_source = source;
         self.show_script_debug = true;
@@ -13315,6 +13368,7 @@ impl ApilogueApp {
                     response_time_ms: data.elapsed_ms as u64,
                     response_size: data.body_bytes_len,
                 }),
+                _ if self.script_debug_scope_key.is_some() => None,
                 _ => {
                     self.script_debug_status = ScriptDebugStatus::Error;
                     self.script_debug_error =

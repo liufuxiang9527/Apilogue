@@ -10533,9 +10533,11 @@ pub fn collection_scripts_modal(
     };
 
     let scripts_body = {
-        let pane = |title: &'static str,
-                    hint: &'static str,
-                    input: &Entity<gpui_kit::component::input::TextareaState>|
+        let mut pane = |title: &'static str,
+                        hint: &'static str,
+                        input: &Entity<gpui_kit::component::input::TextareaState>,
+                        phase: apilogue_script::ScriptPhase,
+                        debug_id: &'static str|
          -> AnyElement {
             col()
                 .w_full()
@@ -10546,7 +10548,14 @@ pub fn collection_scripts_modal(
                         .child(icon(Ic::Terminal, t.text_muted, 12.))
                         .child(semibold(title, 11.5, t.text_2))
                         .child(div().flex_1())
-                        .child(normal(hint, 10., t.text_faint)),
+                        .child(normal(hint, 10., t.text_faint))
+                        .child(
+                            button(&t, BtnKind::Secondary, Some(Ic::Play), "调试", 22., true)
+                                .id(debug_id)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_collection_script_debug(phase, cx)
+                                })),
+                        ),
                 )
                 .child(
                     div()
@@ -10590,11 +10599,15 @@ pub fn collection_scripts_modal(
                 pre_title,
                 "先于请求级 Pre-request 执行",
                 &app.collection_pre_script_input,
+                apilogue_script::ScriptPhase::PreRequest,
+                "coll-script-debug-pre",
             ))
             .child(pane(
                 test_title,
                 "先于请求级 Tests 执行",
                 &app.collection_test_script_input,
+                apilogue_script::ScriptPhase::Tests,
+                "coll-script-debug-tests",
             ))
             .into_any_element()
     };
