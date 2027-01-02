@@ -2273,58 +2273,153 @@ mod tests {
         let out = run_tests(
             r#"
             const CryptoJS = require("crypto-js");
-            pm.test("Rabbit multipart process/finalize", () => {
+            pm.test("Rabbit multipart process emits keystream chunks progressively", () => {
                 const rabbit = CryptoJS.algo.Rabbit.createEncryptor(
                     CryptoJS.enc.Hex.parse("00000000000000000000000000000000")
                 );
-                const ciphertext = rabbit
-                    .process(CryptoJS.enc.Hex.parse("000000000000"))
-                    .concat(rabbit.process(CryptoJS.enc.Hex.parse("0000000000")))
-                    .concat(rabbit.process(CryptoJS.enc.Hex.parse("0000000000")))
-                    .concat(rabbit.finalize());
-                pm.expect(ciphertext.toString()).to.equal("02f74a1c26456bf5ecd6a536f05457b1");
+                const p1 = rabbit.process(CryptoJS.enc.Hex.parse("000000000000"));
+                const p2 = rabbit.process(CryptoJS.enc.Hex.parse("0000000000"));
+                const p3 = rabbit.process(CryptoJS.enc.Hex.parse("0000000000"));
+                const p4 = rabbit.finalize();
+                pm.expect(p1.toString()).to.equal("02f74a1c2645");
+                pm.expect(p2.toString()).to.equal("6bf5ecd6a5");
+                pm.expect(p3.toString()).to.equal("36f05457b1");
+                pm.expect(p4.sigBytes).to.equal(0);
+                pm.expect(p1.concat(p2).concat(p3).concat(p4).toString())
+                    .to.equal("02f74a1c26456bf5ecd6a536f05457b1");
             });
-            pm.test("AES streaming encryptor / decryptor", () => {
+            pm.test("AES CBC NoPadding streaming encryptor / decryptor", () => {
                 const key = CryptoJS.enc.Hex.parse("2b7e151628aed2a6abf7158809cf4f3c");
                 const iv = CryptoJS.enc.Hex.parse("000102030405060708090a0b0c0d0e0f");
                 const msg = CryptoJS.enc.Hex.parse("6bc1bee22e409f96e93d7e117393172a");
                 const cfg = { iv, mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.NoPadding };
                 const enc = CryptoJS.algo.AES.createEncryptor(key, cfg);
-                const ciphertext = enc
-                    .process(CryptoJS.enc.Hex.parse("6bc1bee22e409f96"))
-                    .concat(enc.process(CryptoJS.enc.Hex.parse("e93d7e117393172a")))
-                    .concat(enc.finalize());
-                pm.expect(ciphertext.toString()).to.equal("7649abac8119b246cee98e9b12e9197d");
+                const e1 = enc.process(CryptoJS.enc.Hex.parse("6bc1bee22e409f96"));
+                const e2 = enc.process(CryptoJS.enc.Hex.parse("e93d7e117393172a"));
+                const e3 = enc.finalize();
+                pm.expect(e1.sigBytes).to.equal(0);
+                pm.expect(e2.toString()).to.equal("7649abac8119b246cee98e9b12e9197d");
+                pm.expect(e3.sigBytes).to.equal(0);
                 const dec = CryptoJS.algo.AES.createDecryptor(key, cfg);
-                const plain = dec
-                    .process(CryptoJS.enc.Hex.parse("7649abac"))
-                    .concat(dec.process(CryptoJS.enc.Hex.parse("8119b246cee98e9b12e9197d")))
-                    .concat(dec.finalize());
-                pm.expect(plain.toString()).to.equal(msg.toString());
+                const d1 = dec.process(CryptoJS.enc.Hex.parse("7649abac"));
+                const d2 = dec.process(CryptoJS.enc.Hex.parse("8119b246cee98e9b12e9197d"));
+                const d3 = dec.finalize();
+                pm.expect(d1.sigBytes).to.equal(0);
+                pm.expect(d2.toString()).to.equal(msg.toString());
+                pm.expect(d3.sigBytes).to.equal(0);
             });
-            pm.test("RC4Drop and RabbitLegacy streaming", () => {
+            pm.test("AES Pkcs7 progressive encrypt/decrypt emits blocks and holds pad block", () => {
+                const key = CryptoJS.enc.Hex.parse("2b7e151628aed2a6abf7158809cf4f3c");
+                const iv = CryptoJS.enc.Hex.parse("000102030405060708090a0b0c0d0e0f");
+                const cfg = { iv, mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.Pkcs7 };
+                const enc = CryptoJS.algo.AES.createEncryptor(key, cfg);
+                const e1 = enc.process(CryptoJS.enc.Utf8.parse("0123456789abcde"));
+                const e2 = enc.process(CryptoJS.enc.Utf8.parse("f"));
+                const e3 = enc.finalize();
+                pm.expect(e1.sigBytes).to.equal(0);
+                pm.expect(e2.sigBytes).to.equal(16);
+                pm.expect(e3.sigBytes).to.equal(16);
+                const full = e2.concat(e3);
+                const dec = CryptoJS.algo.AES.createDecryptor(key, cfg);
+                const d1 = dec.process(full);
+                const d2 = dec.finalize();
+                pm.expect(d1.toString(CryptoJS.enc.Utf8)).to.equal("0123456789abcdef");
+                pm.expect(d2.sigBytes).to.equal(0);
+                const hex = full.toString();
+                const decSplit = CryptoJS.algo.AES.createDecryptor(key, cfg);
+                const s1 = decSplit.process(CryptoJS.enc.Hex.parse(hex.slice(0, 18)));
+                const s2 = decSplit.process(CryptoJS.enc.Hex.parse(hex.slice(18)));
+                const s3 = decSplit.finalize();
+                pm.expect(s1.concat(s2).concat(s3).toString(CryptoJS.enc.Utf8))
+                    .to.equal("0123456789abcdef");
+            });
+            pm.test("TripleDES CBC/CTR/CFB/OFB streaming matches one-shot", () => {
+                const key = CryptoJS.enc.Hex.parse("0123456789abcdeffedcba987654321089abcdef01234567");
+                const iv = CryptoJS.enc.Hex.parse("0102030405060708");
+                const msg = "hello world 3des";
+                for (const mode of [CryptoJS.mode.CBC, CryptoJS.mode.CTR, CryptoJS.mode.CFB, CryptoJS.mode.OFB]) {
+                    const one = CryptoJS.TripleDES.encrypt(msg, key, { iv, mode }).ciphertext.toString();
+                    const enc = CryptoJS.algo.TripleDES.createEncryptor(key, { iv, mode });
+                    const a = enc.process(CryptoJS.enc.Utf8.parse("hello"));
+                    const b = enc.process(CryptoJS.enc.Utf8.parse(" world 3des"));
+                    const c = enc.finalize();
+                    pm.expect(a.sigBytes).to.equal(0);
+                    pm.expect(b.sigBytes).to.equal(16);
+                    pm.expect(c.sigBytes).to.equal(8);
+                    pm.expect(b.concat(c).toString()).to.equal(one);
+                    const hex = b.concat(c).toString();
+                    const dec = CryptoJS.algo.TripleDES.createDecryptor(key, { iv, mode });
+                    const p1 = dec.process(CryptoJS.enc.Hex.parse(hex.slice(0, 6)));
+                    const p2 = dec.process(CryptoJS.enc.Hex.parse(hex.slice(6)));
+                    const p3 = dec.finalize();
+                    pm.expect(p1.sigBytes).to.equal(0);
+                    pm.expect(p2.sigBytes).to.equal(16);
+                    pm.expect(p3.sigBytes).to.equal(0);
+                    pm.expect(p2.concat(p3).toString(CryptoJS.enc.Utf8)).to.equal(msg);
+                }
+            });
+            pm.test("AES ZeroPadding progressive decrypt trims trailing zeros", () => {
+                const key = CryptoJS.enc.Hex.parse("2b7e151628aed2a6abf7158809cf4f3c");
+                const iv = CryptoJS.enc.Hex.parse("000102030405060708090a0b0c0d0e0f");
+                const cfg = { iv, mode: CryptoJS.mode.CBC, padding: CryptoJS.pad.ZeroPadding };
+                const enc = CryptoJS.algo.AES.createEncryptor(key, cfg);
+                const ct = enc.process(CryptoJS.enc.Hex.parse("010203")).concat(enc.finalize());
+                pm.expect(ct.sigBytes).to.equal(16);
+                const dec = CryptoJS.algo.AES.createDecryptor(key, cfg);
+                const p1 = dec.process(ct);
+                const p2 = dec.finalize();
+                pm.expect(p1.toString()).to.equal("010203");
+                pm.expect(p2.sigBytes).to.equal(0);
+            });
+            pm.test("AES passphrase progressive ciphertext matches one-shot", () => {
+                const salt = CryptoJS.enc.Hex.parse("0011223344556677");
+                const enc = CryptoJS.algo.AES.createEncryptor("secret", { salt });
+                const c1 = enc.process(CryptoJS.enc.Utf8.parse("hello"));
+                const c2 = enc.finalize();
+                const one = CryptoJS.AES.encrypt("hello", "secret", { salt });
+                pm.expect(c1.sigBytes).to.equal(0);
+                pm.expect(c1.concat(c2).toString()).to.equal(one.ciphertext.toString());
+                const dec = CryptoJS.algo.AES.createDecryptor("secret", { salt });
+                const p1 = dec.process(c1.concat(c2));
+                const p2 = dec.finalize();
+                pm.expect(p1.concat(p2).toString(CryptoJS.enc.Utf8)).to.equal("hello");
+                const decHeader = CryptoJS.algo.AES.createDecryptor("secret");
+                const h0 = decHeader.process(CryptoJS.enc.Hex.parse("53616c7465645f5f"));
+                const h1 = decHeader.process(
+                    CryptoJS.enc.Hex.parse("0011223344556677").concat(c1.concat(c2))
+                );
+                const h2 = decHeader.finalize();
+                pm.expect(h0.sigBytes).to.equal(0);
+                pm.expect(h1.concat(h2).toString(CryptoJS.enc.Utf8)).to.equal("hello");
+            });
+            pm.test("RC4Drop and RabbitLegacy streaming emit chunks progressively", () => {
                 const key = CryptoJS.enc.Latin1.parse("Key");
                 const enc = CryptoJS.algo.RC4Drop.createEncryptor(key, { drop: 1 });
-                const cipher = enc
-                    .process(CryptoJS.enc.Latin1.parse("Plain"))
-                    .concat(enc.process(CryptoJS.enc.Latin1.parse("text")))
-                    .concat(enc.finalize());
+                const r1 = enc.process(CryptoJS.enc.Latin1.parse("Plain"));
+                const r2 = enc.process(CryptoJS.enc.Latin1.parse("text"));
+                const r3 = enc.finalize();
+                pm.expect(r1.sigBytes).to.equal(5);
+                pm.expect(r2.sigBytes).to.equal(4);
+                pm.expect(r3.sigBytes).to.equal(0);
                 const expected = CryptoJS.RC4Drop.encrypt("Plaintext", key, { drop: 1 });
-                pm.expect(cipher.toString()).to.equal(expected.ciphertext.toString());
+                pm.expect(r1.concat(r2).concat(r3).toString()).to.equal(expected.ciphertext.toString());
 
                 const legacy = CryptoJS.algo.RabbitLegacy.createEncryptor(
                     CryptoJS.enc.Hex.parse("c09b0043e9e9ab0187e0c73383957415")
                 );
-                const legacyOut = legacy
-                    .process(CryptoJS.enc.Hex.parse("0000000000000000"))
-                    .concat(legacy.process(CryptoJS.enc.Hex.parse("0000000000000000")))
-                    .concat(legacy.finalize());
-                pm.expect(legacyOut.toString()).to.equal("9b60d002fd5ceb32accd41a0cd0db10c");
+                const l1 = legacy.process(CryptoJS.enc.Hex.parse("0000000000000000"));
+                const l2 = legacy.process(CryptoJS.enc.Hex.parse("0000000000000000"));
+                const l3 = legacy.finalize();
+                pm.expect(l1.sigBytes).to.equal(8);
+                pm.expect(l2.sigBytes).to.equal(8);
+                pm.expect(l3.sigBytes).to.equal(0);
+                pm.expect(l1.concat(l2).concat(l3).toString())
+                    .to.equal("9b60d002fd5ceb32accd41a0cd0db10c");
             });
             "#,
         );
         assert!(out.error.is_none(), "{:?}", out.error);
-        assert_eq!(out.tests.len(), 3, "{:?}", out.tests);
+        assert_eq!(out.tests.len(), 7, "{:?}", out.tests);
         for test in &out.tests {
             assert!(test.passed, "{} failed: {:?}", test.name, test.error);
         }

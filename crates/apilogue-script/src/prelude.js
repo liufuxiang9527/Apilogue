@@ -1243,35 +1243,285 @@ const __apilogue = (() => {
     encrypt: (message, key, cfg) => cipherEncrypt('Blowfish', message, key, cfg),
     decrypt: (cipherInput, key, cfg) => cipherDecrypt('Blowfish', cipherInput, key, cfg),
   };
-  function makeStreamCipher(name) {
-    const collect = (chunks, data) => {
-      const bytes = toBytes(data);
-      for (let i = 0; i < bytes.length; i++) chunks.push(bytes[i]);
+  const progressiveBlockSizes = { AES: 16, TripleDES: 8, DES: 8, Blowfish: 8 };
+  const progressiveKdfSizes = {
+    AES: [32, 16],
+    TripleDES: [24, 8],
+    DES: [8, 8],
+    Blowfish: [16, 8],
+    RC4: [32, 0],
+    RC4Drop: [32, 0],
+    Rabbit: [16, 8],
+    RabbitLegacy: [16, 8],
+  };
+  const incrementCounterBlock = (counter) => {
+    for (let i = counter.length - 1; i >= 0; i--) {
+      counter[i] = (counter[i] + 1) & 0xff;
+      if (counter[i] !== 0) break;
+    }
+  };
+  function makeProgressiveCipher(name, encrypt, key, cfg) {
+    cfg = cfg || {};
+    const blockSize = progressiveBlockSizes[name] || 0;
+    const isStream = blockSize === 0;
+    const mode = (cfg.mode && cfg.mode.name) || 'CBC';
+    const padding = (cfg.padding && cfg.padding.name) || 'Pkcs7';
+    const kdfSizes = progressiveKdfSizes[name] || [32, 0];
+    const isPassphrase = typeof key === 'string';
+    const pending = [];
+    let finished = false;
+    let material = null;
+    let iv = [];
+    let streamOffset = 0;
+    let keystreamCache = [];
+    let zeroTail = [];
+
+    const deriveMaterial = (saltOverride) => {
+      if (material) return;
+      if (isPassphrase) {
+        const salt = saltOverride
+          ? saltOverride
+          : cfg.salt
+            ? toBytes(cfg.salt)
+            : randomBytes(8);
+        const total = kdfSizes[0] + kdfSizes[1];
+        const derived = toBytes(
+          CryptoJS.EvpKDF(key, makeWordArray(salt), {
+            keySize: total / 4,
+            hasher: CryptoJS.MD5,
+          })
+        );
+        material = {
+          key: derived.slice(0, kdfSizes[0]),
+          iv: derived.slice(kdfSizes[0], total),
+        };
+      } else {
+        material = {
+          key: toBytes(key),
+          iv: cfg.iv ? toBytes(cfg.iv) : [],
+        };
+      }
+      if ((name === 'RC4' || name === 'RC4Drop') && material.key.length === 0) {
+        throw new Error('CryptoJS：RC4 密钥不能为空');
+      }
+      if (name === 'RC4Drop') {
+        const drop = cfg.drop === undefined ? 192 : Number(cfg.drop);
+        if (!isFinite(drop) || drop < 0) throw new Error('CryptoJS：RC4Drop drop 参数无效');
+      }
+      if (!isStream) {
+        if (mode !== 'ECB' && material.iv.length !== blockSize) {
+          if (!isPassphrase && !cfg.iv) {
+            throw new Error('CryptoJS：' + mode + ' 模式需要提供 iv');
+          }
+          throw new Error(
+            'CryptoJS：' +
+              mode +
+              ' 模式 IV 长度必须为 ' +
+              blockSize +
+              ' 字节（实际 ' +
+              material.iv.length +
+              ' 字节）'
+          );
+        }
+        iv = material.iv.slice();
+      }
     };
+
+    const ensureMaterial = (flush) => {
+      if (material) return true;
+      if (!(isPassphrase && !encrypt)) {
+        deriveMaterial();
+        return true;
+      }
+      if (cfg.salt) {
+        deriveMaterial(toBytes(cfg.salt));
+        return true;
+      }
+      if (pending.length < 16) {
+        if (flush) throw new Error('CryptoJS：密文缺少 OpenSSL salt，无法使用口令解密');
+        return false;
+      }
+      const magic = [0x53, 0x61, 0x6c, 0x74, 0x65, 0x64, 0x5f, 0x5f];
+      for (let i = 0; i < 8; i++) {
+        if (pending[i] !== magic[i]) {
+          throw new Error('CryptoJS：密文缺少 OpenSSL salt，无法使用口令解密');
+        }
+      }
+      const salt = pending.slice(8, 16);
+      pending.splice(0, 16);
+      deriveMaterial(salt);
+      return true;
+    };
+
+    const streamKeystream = (length) => {
+      const zeros = [];
+      for (let i = 0; i < length; i++) zeros.push(0);
+      const request = {
+        op: 'encrypt',
+        algorithm: name,
+        mode: '',
+        padding: '',
+        key_hex: bytesToHex(material.key),
+        data_hex: bytesToHex(zeros),
+      };
+      if (name === 'RC4Drop') {
+        const drop = cfg.drop === undefined ? 192 : Number(cfg.drop);
+        request.drop = Math.floor(drop);
+      }
+      if ((name === 'Rabbit' || name === 'RabbitLegacy') && material.iv.length > 0) {
+        request.iv_hex = bytesToHex(material.iv);
+      }
+      return nativeCipherCall(request);
+    };
+
+    const xorStream = (bytes) => {
+      if (bytes.length === 0) return [];
+      const needed = streamOffset + bytes.length;
+      if (keystreamCache.length < needed) {
+        keystreamCache = streamKeystream(needed);
+      }
+      const out = [];
+      for (let i = 0; i < bytes.length; i++) {
+        out.push((bytes[i] ^ keystreamCache[streamOffset + i]) & 0xff);
+      }
+      streamOffset += bytes.length;
+      return out;
+    };
+
+    const transformBlock = (block) => {
+      const request = {
+        op: encrypt ? 'encrypt' : 'decrypt',
+        algorithm: name,
+        mode,
+        padding: 'NoPadding',
+        key_hex: bytesToHex(material.key),
+        data_hex: bytesToHex(block),
+      };
+      if (mode !== 'ECB') request.iv_hex = bytesToHex(iv);
+      const output = nativeCipherCall(request);
+      if (mode === 'CBC' || mode === 'CFB') {
+        iv = encrypt ? output.slice() : block.slice();
+      } else if (mode === 'OFB') {
+        iv = [];
+        for (let i = 0; i < block.length; i++) iv.push((block[i] ^ output[i]) & 0xff);
+      } else if (mode === 'CTR') {
+        incrementCounterBlock(iv);
+      }
+      return output;
+    };
+
+    const emitZeroTrimmed = (plain, out) => {
+      let last = plain.length - 1;
+      while (last >= 0 && plain[last] === 0) last--;
+      if (last < 0) {
+        for (let i = 0; i < plain.length; i++) zeroTail.push(plain[i]);
+        return;
+      }
+      for (let i = 0; i < zeroTail.length; i++) out.push(zeroTail[i]);
+      zeroTail = [];
+      for (let i = 0; i <= last; i++) out.push(plain[i]);
+      for (let i = last + 1; i < plain.length; i++) zeroTail.push(plain[i]);
+    };
+
+    const processQueued = (flush) => {
+      const out = [];
+      if (!ensureMaterial(flush)) return out;
+      if (isStream) {
+        const bytes = pending.splice(0, pending.length);
+        const transformed = xorStream(bytes);
+        for (let i = 0; i < transformed.length; i++) out.push(transformed[i]);
+        return out;
+      }
+      const paddingLower = padding.toLowerCase();
+      if (encrypt) {
+        while (pending.length >= blockSize) {
+          const block = pending.splice(0, blockSize);
+          const transformed = transformBlock(block);
+          for (let i = 0; i < transformed.length; i++) out.push(transformed[i]);
+        }
+        if (flush) {
+          const tail = pending.splice(0, pending.length);
+          if (paddingLower === 'pkcs7' || padding === '') {
+            const pad = blockSize - (tail.length % blockSize);
+            for (let i = 0; i < pad; i++) tail.push(pad);
+          } else if (paddingLower === 'nopadding') {
+            if (tail.length !== 0) {
+              throw new Error(
+                'CryptoJS：NoPadding 数据长度必须是块大小 ' + blockSize + ' 的整数倍'
+              );
+            }
+          } else if (paddingLower === 'zeropadding') {
+            const rem = tail.length % blockSize;
+            if (rem !== 0) for (let i = 0; i < blockSize - rem; i++) tail.push(0);
+          } else {
+            throw new Error('CryptoJS：不支持的填充方式 `' + padding + '`');
+          }
+          while (tail.length >= blockSize) {
+            const block = tail.splice(0, blockSize);
+            const transformed = transformBlock(block);
+            for (let i = 0; i < transformed.length; i++) out.push(transformed[i]);
+          }
+        }
+        return out;
+      }
+      const padded = paddingLower === 'pkcs7' || padding === '';
+      while (pending.length >= (padded ? blockSize + 1 : blockSize)) {
+        const block = pending.splice(0, blockSize);
+        const plain = transformBlock(block);
+        if (paddingLower === 'zeropadding') {
+          emitZeroTrimmed(plain, out);
+        } else {
+          for (let i = 0; i < plain.length; i++) out.push(plain[i]);
+        }
+      }
+      if (!flush) return out;
+      if (pending.length > 0 && pending.length < blockSize) {
+        throw new Error('CryptoJS：数据长度必须是块大小 ' + blockSize + ' 的整数倍');
+      }
+      if (paddingLower === 'nopadding') {
+        return out;
+      }
+      if (padded) {
+        if (pending.length === 0) throw new Error('CryptoJS：Pkcs7 填充数据为空');
+        const block = pending.splice(0, blockSize);
+        const plain = transformBlock(block);
+        const pad = plain[plain.length - 1];
+        if (pad === 0 || pad > blockSize || pad > plain.length) {
+          throw new Error('CryptoJS：Pkcs7 填充无效（密钥或 IV 错误？）');
+        }
+        for (let i = plain.length - pad; i < plain.length; i++) {
+          if (plain[i] !== pad) {
+            throw new Error('CryptoJS：Pkcs7 填充无效（密钥或 IV 错误？）');
+          }
+        }
+        for (let i = 0; i < plain.length - pad; i++) out.push(plain[i]);
+        return out;
+      }
+      if (paddingLower !== 'zeropadding') {
+        throw new Error('CryptoJS：不支持的填充方式 `' + padding + '`');
+      }
+      return out;
+    };
+
     return {
-      createEncryptor: (key, cfg) => {
-        const chunks = [];
-        return {
-          process: (data) => {
-            collect(chunks, data);
-            return makeWordArray([]);
-          },
-          finalize: () => {
-            const params = cipherEncrypt(name, makeWordArray(chunks), key, cfg);
-            return makeWordArray(toBytes(params.ciphertext || params));
-          },
-        };
+      process: (data) => {
+        if (finished) throw new Error('CryptoJS：Cipher 已结束');
+        const bytes = toBytes(data);
+        for (let i = 0; i < bytes.length; i++) pending.push(bytes[i]);
+        return makeWordArray(processQueued(false));
       },
-      createDecryptor: (key, cfg) => {
-        const chunks = [];
-        return {
-          process: (data) => {
-            collect(chunks, data);
-            return makeWordArray([]);
-          },
-          finalize: () => cipherDecrypt(name, makeWordArray(chunks), key, cfg),
-        };
+      finalize: () => {
+        if (finished) throw new Error('CryptoJS：Cipher 已结束');
+        const out = processQueued(true);
+        finished = true;
+        return makeWordArray(out);
       },
+    };
+  }
+  function makeStreamCipher(name) {
+    return {
+      createEncryptor: (key, cfg) => makeProgressiveCipher(name, true, key, cfg),
+      createDecryptor: (key, cfg) => makeProgressiveCipher(name, false, key, cfg),
     };
   }
   CryptoJS.algo.AES = makeStreamCipher('AES');
