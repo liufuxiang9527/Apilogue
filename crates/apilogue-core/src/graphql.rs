@@ -2713,6 +2713,232 @@ fn validate_query_selections(
     Ok(())
 }
 
+fn synthetic_schema_field(name: &str, type_text: &str) -> GraphqlSchemaField {
+    GraphqlSchemaField {
+        name: name.into(),
+        description: String::new(),
+        type_text: type_text.into(),
+        args_text: String::new(),
+        args: Vec::new(),
+        has_default: false,
+    }
+}
+
+fn synthetic_schema_arg(name: &str, type_text: &str, has_default: bool) -> GraphqlSchemaField {
+    GraphqlSchemaField {
+        name: name.into(),
+        description: String::new(),
+        type_text: type_text.into(),
+        args_text: String::new(),
+        args: Vec::new(),
+        has_default,
+    }
+}
+
+fn synthetic_field_with_arg(
+    name: &str,
+    type_text: &str,
+    arg_name: &str,
+    arg_type: &str,
+) -> GraphqlSchemaField {
+    let mut field = synthetic_schema_field(name, type_text);
+    field.args = vec![synthetic_schema_arg(arg_name, arg_type, true)];
+    field.args_text = format!("{arg_name}: {arg_type} = false");
+    field
+}
+
+fn synthetic_enum_type(name: &str, values: &[&str]) -> GraphqlSchemaType {
+    GraphqlSchemaType {
+        name: name.into(),
+        kind: "ENUM".into(),
+        description: String::new(),
+        fields: values
+            .iter()
+            .map(|value| synthetic_schema_field(value, "enum"))
+            .collect(),
+        interfaces: Vec::new(),
+        possible_types: Vec::new(),
+    }
+}
+
+fn synthetic_object_type(name: &str, fields: Vec<GraphqlSchemaField>) -> GraphqlSchemaType {
+    GraphqlSchemaType {
+        name: name.into(),
+        kind: "OBJECT".into(),
+        description: String::new(),
+        fields,
+        interfaces: Vec::new(),
+        possible_types: Vec::new(),
+    }
+}
+
+fn introspection_schema_types() -> Vec<GraphqlSchemaType> {
+    vec![
+        synthetic_object_type(
+            "__Schema",
+            vec![
+                synthetic_schema_field("description", "String"),
+                synthetic_schema_field("types", "[__Type!]!"),
+                synthetic_schema_field("queryType", "__Type!"),
+                synthetic_schema_field("mutationType", "__Type"),
+                synthetic_schema_field("subscriptionType", "__Type"),
+                synthetic_schema_field("directives", "[__Directive!]!"),
+            ],
+        ),
+        synthetic_object_type(
+            "__Type",
+            vec![
+                synthetic_schema_field("kind", "__TypeKind!"),
+                synthetic_schema_field("name", "String"),
+                synthetic_schema_field("description", "String"),
+                synthetic_schema_field("specifiedByURL", "String"),
+                synthetic_schema_field("specifiedByUrl", "String"),
+                synthetic_schema_field("isOneOf", "Boolean"),
+                synthetic_field_with_arg(
+                    "fields",
+                    "[__Field!]",
+                    "includeDeprecated",
+                    "Boolean",
+                ),
+                synthetic_schema_field("interfaces", "[__Type!]"),
+                synthetic_schema_field("possibleTypes", "[__Type!]"),
+                synthetic_field_with_arg(
+                    "enumValues",
+                    "[__EnumValue!]",
+                    "includeDeprecated",
+                    "Boolean",
+                ),
+                synthetic_field_with_arg(
+                    "inputFields",
+                    "[__InputValue!]",
+                    "includeDeprecated",
+                    "Boolean",
+                ),
+                synthetic_schema_field("ofType", "__Type"),
+            ],
+        ),
+        synthetic_object_type(
+            "__Field",
+            vec![
+                synthetic_schema_field("name", "String!"),
+                synthetic_schema_field("description", "String"),
+                synthetic_field_with_arg(
+                    "args",
+                    "[__InputValue!]!",
+                    "includeDeprecated",
+                    "Boolean",
+                ),
+                synthetic_schema_field("type", "__Type!"),
+                synthetic_schema_field("isDeprecated", "Boolean!"),
+                synthetic_schema_field("deprecationReason", "String"),
+            ],
+        ),
+        synthetic_object_type(
+            "__InputValue",
+            vec![
+                synthetic_schema_field("name", "String!"),
+                synthetic_schema_field("description", "String"),
+                synthetic_schema_field("type", "__Type!"),
+                synthetic_schema_field("defaultValue", "String"),
+                synthetic_schema_field("isDeprecated", "Boolean!"),
+                synthetic_schema_field("deprecationReason", "String"),
+            ],
+        ),
+        synthetic_object_type(
+            "__EnumValue",
+            vec![
+                synthetic_schema_field("name", "String!"),
+                synthetic_schema_field("description", "String"),
+                synthetic_schema_field("isDeprecated", "Boolean!"),
+                synthetic_schema_field("deprecationReason", "String"),
+            ],
+        ),
+        synthetic_object_type(
+            "__Directive",
+            vec![
+                synthetic_schema_field("name", "String!"),
+                synthetic_schema_field("description", "String"),
+                synthetic_schema_field("isRepeatable", "Boolean!"),
+                synthetic_schema_field("locations", "[__DirectiveLocation!]!"),
+                synthetic_field_with_arg(
+                    "args",
+                    "[__InputValue!]!",
+                    "includeDeprecated",
+                    "Boolean",
+                ),
+            ],
+        ),
+        synthetic_enum_type(
+            "__TypeKind",
+            &[
+                "SCALAR",
+                "OBJECT",
+                "INTERFACE",
+                "UNION",
+                "ENUM",
+                "INPUT_OBJECT",
+                "LIST",
+                "NON_NULL",
+            ],
+        ),
+        synthetic_enum_type(
+            "__DirectiveLocation",
+            &[
+                "QUERY",
+                "MUTATION",
+                "SUBSCRIPTION",
+                "FIELD",
+                "FRAGMENT_DEFINITION",
+                "FRAGMENT_SPREAD",
+                "INLINE_FRAGMENT",
+                "VARIABLE_DEFINITION",
+                "SCHEMA",
+                "SCALAR",
+                "OBJECT",
+                "FIELD_DEFINITION",
+                "ARGUMENT_DEFINITION",
+                "INTERFACE",
+                "UNION",
+                "ENUM",
+                "ENUM_VALUE",
+                "INPUT_OBJECT",
+                "INPUT_FIELD_DEFINITION",
+            ],
+        ),
+    ]
+}
+
+/// Validation-only schema augmentation: add the spec introspection types and
+/// attach `__schema` / `__type` meta-fields to the query root type. Introspection
+/// types are skipped from stored schema models, so without this standard
+/// introspection queries would fail schema validation.
+fn schema_with_introspection(schema: &GraphqlSchema) -> GraphqlSchema {
+    let mut augmented = schema.clone();
+    let query_root = schema
+        .query_type
+        .clone()
+        .or_else(|| schema.types.iter().find(|t| t.name == "Query").map(|t| t.name.clone()));
+    for ty in introspection_schema_types() {
+        if !augmented.types.iter().any(|existing| existing.name == ty.name) {
+            augmented.types.push(ty);
+        }
+    }
+    if let Some(root_name) = query_root {
+        if let Some(root) = augmented.types.iter_mut().find(|ty| ty.name == root_name) {
+            if !root.fields.iter().any(|field| field.name == "__schema") {
+                root.fields.push(synthetic_schema_field("__schema", "__Schema!"));
+            }
+            if !root.fields.iter().any(|field| field.name == "__type") {
+                let mut field = synthetic_schema_field("__type", "__Type");
+                field.args = vec![synthetic_schema_arg("name", "String!", false)];
+                field.args_text = "name: String!".into();
+                root.fields.push(field);
+            }
+        }
+    }
+    augmented
+}
+
 /// Validate an executable GraphQL document including directive definitions and
 /// variable definitions from the loaded schema (introspection or SDL).
 pub fn validate_graphql_query_with_schema(
@@ -2720,15 +2946,16 @@ pub fn validate_graphql_query_with_schema(
     schema: &GraphqlSchema,
 ) -> Result<(), GraphqlError> {
     let parsed = parse_query_document(source)?;
+    let validation_schema = schema_with_introspection(schema);
     validate_fragment_spreads_exist(&parsed)?;
     validate_operation_definitions(&parsed)?;
-    validate_query_directives(&parsed.directive_uses, Some(schema))?;
+    validate_query_directives(&parsed.directive_uses, Some(&validation_schema))?;
     validate_fragment_definitions(&parsed)?;
     for op in &parsed.operations {
-        validate_variable_definitions(&op.variables, schema)?;
+        validate_variable_definitions(&op.variables, &validation_schema)?;
     }
-    validate_query_selections(&parsed, schema)?;
-    validate_query_merges(&parsed, Some(schema))?;
+    validate_query_selections(&parsed, &validation_schema)?;
+    validate_query_merges(&parsed, Some(&validation_schema))?;
     validate_operation_variable_usages(&parsed)?;
     validate_argument_and_input_uniqueness(&parsed)
 }
@@ -4284,6 +4511,72 @@ mod tests {
         );
         assert!(validate_graphql_query(
             "query Q($a: Int @custom(x: 1)) { field(a: $a) }"
+        )
+        .is_ok());
+
+        let intro_schema = crate::parse_graphql_sdl(
+            "type Query { ok: Boolean user: User }\ntype Mutation { ping: Boolean }\ntype User { id: ID }",
+        )
+        .expect("schema");
+        assert!(validate_graphql_query_with_schema(
+            crate::GRAPHQL_INTROSPECTION_QUERY,
+            &intro_schema
+        )
+        .is_ok());
+        let err = validate_graphql_query_with_schema(
+            "query { __schema { types } }",
+            &intro_schema,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("需要选择子字段"), "{err}");
+        let err = validate_graphql_query_with_schema(
+            "query { __type(name: \"Query\") { name nope } }",
+            &intro_schema,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("不存在字段 `nope`"), "{err}");
+        let err = validate_graphql_query_with_schema(
+            "query { __type(name: \"Query\") { __schema } }",
+            &intro_schema,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("不存在字段 `__schema`"), "{err}");
+        let err = validate_graphql_query_with_schema("query { __type { name } }", &intro_schema)
+            .unwrap_err();
+        assert!(err.message.contains("缺少必填参数 `name`"), "{err}");
+        let err = validate_graphql_query_with_schema(
+            "query { __type(name: 123) { name } }",
+            &intro_schema,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("参数 `name` 类型不匹配"), "{err}");
+        assert!(validate_graphql_query_with_schema("query { __typename }", &intro_schema).is_ok());
+        let err = validate_graphql_query_with_schema(
+            "mutation { __schema { types { name } } }",
+            &intro_schema,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("类型 `Mutation` 不存在字段 `__schema`"),
+            "{err}"
+        );
+        let err = validate_graphql_query_with_schema(
+            "query { user { __schema { types { name } } } }",
+            &intro_schema,
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("类型 `User` 不存在字段 `__schema`"),
+            "{err}"
+        );
+        assert!(validate_graphql_query_with_schema(
+            "query { __type(name: \"User\") { kind name fields(includeDeprecated: false) { name } } }",
+            &intro_schema
+        )
+        .is_ok());
+        assert!(validate_graphql_query_with_schema(
+            "query { __schema { queryType { name } types { ...F } } }\nfragment F on __Type { kind name }",
+            &intro_schema
         )
         .is_ok());
     }
