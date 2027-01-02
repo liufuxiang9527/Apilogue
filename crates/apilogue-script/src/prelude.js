@@ -5156,6 +5156,137 @@ const __apilogue = (() => {
       for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
       return diff === 0;
     };
+    const RANDOM_INT_LIMIT = 281474976710656;
+    const randomInt = (...rawArgs) => {
+      const args = rawArgs.slice();
+      let callback;
+      if (typeof args[args.length - 1] === 'function') {
+        callback = args.pop();
+      }
+      let min = 0;
+      let max;
+      if (args.length === 1) {
+        max = args[0];
+      } else if (args.length === 2) {
+        min = args[0];
+        max = args[1];
+      } else {
+        throw new TypeError('crypto.randomInt 参数数量无效');
+      }
+      min = Number(min);
+      max = Number(max);
+      const safe = 9007199254740991;
+      const valid =
+        isFinite(min) &&
+        isFinite(max) &&
+        Math.floor(min) === min &&
+        Math.floor(max) === max &&
+        Math.abs(min) <= safe &&
+        Math.abs(max) <= safe &&
+        min < max &&
+        max - min <= RANDOM_INT_LIMIT - 1;
+      if (!valid) {
+        throw new Error('crypto.randomInt 范围无效（要求整数 min < max 且差值不超过 2^48 - 1）');
+      }
+      const next = () => {
+        const range = max - min;
+        const limit = Math.floor(RANDOM_INT_LIMIT / range) * range;
+        let value = 0;
+        do {
+          const bytes = randomBytes(6)._bytes;
+          value = 0;
+          for (let i = 0; i < 6; i++) value = value * 256 + bytes[i];
+        } while (value >= limit);
+        return min + (value % range);
+      };
+      if (callback) {
+        setTimeout(() => {
+          try {
+            callback(null, next());
+          } catch (error) {
+            callback(error);
+          }
+        }, 0);
+        return undefined;
+      }
+      return next();
+    };
+    const randomFill = (buffer, ...rawArgs) => {
+      const args = rawArgs.slice();
+      let cb;
+      if (args.length > 0 && typeof args[args.length - 1] === 'function') {
+        cb = args.pop();
+      }
+      if (typeof cb !== 'function') {
+        throw new TypeError('crypto.randomFill 需要回调函数');
+      }
+      const off = args[0];
+      const len = args[1];
+      setTimeout(() => {
+        try {
+          randomFillSync(buffer, off, len);
+          cb(null, buffer);
+        } catch (error) {
+          cb(error);
+        }
+      }, 0);
+      return undefined;
+    };
+    const getRandomValues = (typedArray) => {
+      if (!typedArray) throw new TypeError('crypto.getRandomValues 需要 TypedArray');
+      if (typedArray.__isBuffer) {
+        randomFillSync(typedArray);
+        return typedArray;
+      }
+      const length =
+        typeof typedArray.byteLength === 'number'
+          ? typedArray.byteLength
+          : typeof typedArray.length === 'number'
+            ? typedArray.length
+            : -1;
+      if (length < 0) throw new TypeError('crypto.getRandomValues 需要 TypedArray');
+      if (length > 65536) {
+        throw new Error('crypto.getRandomValues 长度不得超过 65536 字节');
+      }
+      const bytes = randomBytes(length)._bytes;
+      if (
+        typedArray.buffer &&
+        typeof Uint8Array !== 'undefined'
+      ) {
+        const view = new Uint8Array(
+          typedArray.buffer,
+          typedArray.byteOffset || 0,
+          length
+        );
+        for (let i = 0; i < length; i++) view[i] = bytes[i];
+      } else {
+        for (let i = 0; i < length; i++) typedArray[i] = bytes[i];
+      }
+      return typedArray;
+    };
+    const subtleDigest = (algorithm, data) => {
+      return Promise.resolve().then(() => {
+        const rawName =
+          typeof algorithm === 'string'
+            ? algorithm
+            : algorithm && typeof algorithm === 'object'
+              ? algorithm.name
+              : '';
+        const algo = requireHashAlgo(rawName);
+        const bytes = toBytes(data, 'utf8');
+        const digest = createHash(algo).update(bytes).digest()._bytes;
+        if (typeof Uint8Array === 'undefined') return digest;
+        const view = new Uint8Array(digest.length);
+        for (let i = 0; i < digest.length; i++) view[i] = digest[i];
+        return view.buffer;
+      });
+    };
+    const webcrypto = {
+      getRandomValues,
+      randomUUID,
+      subtle: { digest: subtleDigest },
+    };
+    globalThis.crypto = webcrypto;
 
     const SUPPORTED_CIPHERS = [];
     for (const bits of [128, 192, 256]) {
@@ -5562,6 +5693,10 @@ const __apilogue = (() => {
       pbkdf2Sync,
       randomBytes,
       randomFillSync,
+      randomFill,
+      randomInt,
+      getRandomValues,
+      webcrypto,
       randomUUID,
       timingSafeEqual,
       getHashes: () => SUPPORTED_HASHES.slice(),

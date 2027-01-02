@@ -3829,10 +3829,60 @@ mod tests {
                 pm.expect(unsupported).to.be.true;
                 pm.expect(crypto.getCiphers()).to.include("aes-256-gcm");
             });
+            pm.test("randomInt, randomFill, global crypto and subtle.digest", async () => {
+                for (let i = 0; i < 20; i++) {
+                    const value = crypto.randomInt(5, 10);
+                    pm.expect(value >= 5 && value < 10).to.be.true;
+                }
+                let asyncValue = -1;
+                const returned = crypto.randomInt(3, (err, value) => {
+                    pm.expect(err).to.equal(null);
+                    asyncValue = value;
+                });
+                pm.expect(returned).to.equal(undefined);
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                pm.expect(asyncValue >= 0 && asyncValue < 3).to.be.true;
+                let invalidRange = false;
+                try { crypto.randomInt(5, 5); } catch (e) { invalidRange = true; }
+                pm.expect(invalidRange).to.be.true;
+                const filled = Buffer.alloc(4);
+                const fillPromise = new Promise((resolve, reject) => {
+                    crypto.randomFill(filled, 1, 2, (err, buf) =>
+                        err ? reject(err) : resolve(buf)
+                    );
+                });
+                const filledBuffer = await fillPromise;
+                pm.expect(filledBuffer).to.equal(filled);
+                pm.expect(filled.readUInt8(0)).to.equal(0);
+                pm.expect(filled.readUInt8(3)).to.equal(0);
+                pm.expect(globalThis.crypto).to.equal(crypto.webcrypto);
+                const bytes = new Uint8Array(8);
+                pm.expect(globalThis.crypto.getRandomValues(bytes)).to.equal(bytes);
+                pm.expect(Array.from(bytes).every((b) => b >= 0 && b <= 255)).to.be.true;
+                let tooLarge = false;
+                try { globalThis.crypto.getRandomValues(new Uint8Array(65537)); } catch (e) {
+                    tooLarge = true;
+                }
+                pm.expect(tooLarge).to.be.true;
+                const digest = await globalThis.crypto.subtle.digest(
+                    "SHA-256",
+                    new TextEncoder().encode("abc")
+                );
+                pm.expect(Buffer.from(new Uint8Array(digest)).toString("hex"))
+                    .to.equal("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+                const digestObj = await globalThis.crypto.subtle.digest(
+                    { name: "sha-256" },
+                    Buffer.from("abc")
+                );
+                pm.expect(Buffer.from(new Uint8Array(digestObj)).toString("hex"))
+                    .to.equal("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+                const generatedId = globalThis.crypto.randomUUID();
+                pm.expect(uuid.validate(generatedId)).to.be.true;
+            });
             "#,
         );
         assert!(out.error.is_none(), "{:?}", out.error);
-        assert_eq!(out.tests.len(), 6, "{:?}", out.tests);
+        assert_eq!(out.tests.len(), 7, "{:?}", out.tests);
         for test in &out.tests {
             assert!(test.passed, "{} failed: {:?}", test.name, test.error);
         }
