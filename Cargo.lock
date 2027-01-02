@@ -292,7 +292,9 @@ dependencies = [
  "apilogue-grpc",
  "apilogue-http",
  "apilogue-mock",
+ "apilogue-mqtt",
  "apilogue-script",
+ "apilogue-socketio",
  "apilogue-sse",
  "apilogue-storage",
  "apilogue-sync",
@@ -374,6 +376,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "apilogue-mqtt"
+version = "0.1.0"
+dependencies = [
+ "native-tls",
+ "url",
+]
+
+[[package]]
 name = "apilogue-script"
 version = "0.1.0"
 dependencies = [
@@ -389,6 +399,15 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "apilogue-socketio"
+version = "0.1.0"
+dependencies = [
+ "apilogue-websocket",
+ "serde_json",
+ "url",
 ]
 
 [[package]]

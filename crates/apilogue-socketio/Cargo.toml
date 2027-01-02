@@ -1,0 +1,10 @@
+[package]
+name = "apilogue-socketio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+apilogue-websocket = { path = "../apilogue-websocket" }
+serde_json = "1"
+url = "2"

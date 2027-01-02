@@ -727,6 +727,132 @@ impl GrpcSettingsData {
     }
 }
 
+/// PRO-08 MQTT debugger settings (local only; password encrypted at rest).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MqttSettingsData {
+    pub url: String,
+    pub client_id: String,
+    pub username: String,
+    pub password: String,
+    pub keep_alive_secs: u16,
+    pub verify_tls: bool,
+    pub subscribe_topic: String,
+    pub subscribe_qos: u8,
+    pub publish_topic: String,
+    pub publish_payload: String,
+    pub publish_qos: u8,
+    pub publish_retain: bool,
+}
+
+impl Default for MqttSettingsData {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            client_id: String::new(),
+            username: String::new(),
+            password: String::new(),
+            keep_alive_secs: 60,
+            verify_tls: true,
+            subscribe_topic: String::new(),
+            subscribe_qos: 0,
+            publish_topic: String::new(),
+            publish_payload: String::new(),
+            publish_qos: 0,
+            publish_retain: false,
+        }
+    }
+}
+
+impl MqttSettingsData {
+    pub fn normalized(self) -> Self {
+        Self {
+            url: self.url.trim().to_string(),
+            client_id: self.client_id.trim().to_string(),
+            username: self.username.trim().to_string(),
+            password: self.password,
+            keep_alive_secs: self.keep_alive_secs.clamp(5, 3600),
+            verify_tls: self.verify_tls,
+            subscribe_topic: self.subscribe_topic.trim().to_string(),
+            subscribe_qos: self.subscribe_qos.min(2),
+            publish_topic: self.publish_topic.trim().to_string(),
+            publish_payload: self.publish_payload,
+            publish_qos: self.publish_qos.min(1),
+            publish_retain: self.publish_retain,
+        }
+    }
+}
+
+/// PRO-08 Socket.IO debugger settings (local only).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SocketIoSettingsData {
+    pub url: String,
+    pub namespace: String,
+    pub auth_json: String,
+    pub headers_text: String,
+    pub event_name: String,
+    pub event_args: String,
+}
+
+impl Default for SocketIoSettingsData {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            namespace: "/".into(),
+            auth_json: String::new(),
+            headers_text: String::new(),
+            event_name: String::new(),
+            event_args: "[]".into(),
+        }
+    }
+}
+
+impl SocketIoSettingsData {
+    pub fn normalized(self) -> Self {
+        Self {
+            url: self.url.trim().to_string(),
+            namespace: self.namespace.trim().to_string(),
+            auth_json: self.auth_json.trim().to_string(),
+            headers_text: self.headers_text.trim_end().to_string(),
+            event_name: self.event_name.trim().to_string(),
+            event_args: self.event_args.trim().to_string(),
+        }
+    }
+}
+
+/// PRO-08 messaging debugger settings (MQTT / Socket.IO, local only).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct MessagingSettingsData {
+    pub protocol: String,
+    pub mqtt: MqttSettingsData,
+    pub socketio: SocketIoSettingsData,
+}
+
+impl Default for MessagingSettingsData {
+    fn default() -> Self {
+        Self {
+            protocol: "mqtt".into(),
+            mqtt: MqttSettingsData::default(),
+            socketio: SocketIoSettingsData::default(),
+        }
+    }
+}
+
+impl MessagingSettingsData {
+    pub fn normalized(self) -> Self {
+        Self {
+            protocol: match self.protocol.as_str() {
+                "socketio" => "socketio".into(),
+                _ => "mqtt".into(),
+            },
+            mqtt: self.mqtt.normalized(),
+            socketio: self.socketio.normalized(),
+        }
+    }
+}
+
 /// PRO-05 / PRO-12 SSE debugger settings (local only).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -1435,6 +1561,8 @@ pub struct AppStateData {
     pub sse: SseSettingsData,
     /// PRO-06 / PRO-10 gRPC debugger settings.
     pub grpc: GrpcSettingsData,
+    /// PRO-08 MQTT / Socket.IO debugger settings (local only).
+    pub messaging: MessagingSettingsData,
     /// DATA-12 storage cleanup policy (limits / retention days / log caps).
     pub cleanup: CleanupPolicyData,
     /// DATA-05 automatic local backup snapshots (`.apilogue` files).
@@ -1532,6 +1660,7 @@ impl Default for AppStateData {
             websocket: WebSocketSettingsData::default(),
             sse: SseSettingsData::default(),
             grpc: GrpcSettingsData::default(),
+            messaging: MessagingSettingsData::default(),
             cleanup: CleanupPolicyData::default(),
             auto_backup: AutoBackupData::default(),
             git_friendly_store: false,
@@ -2986,6 +3115,31 @@ mod tests {
                 deadline_ms: 12_345,
                 selected_method: "/demo.Echo/Say".into(),
             },
+            messaging: MessagingSettingsData {
+                protocol: "socketio".into(),
+                mqtt: MqttSettingsData {
+                    url: "mqtt://127.0.0.1:1883".into(),
+                    client_id: "tester".into(),
+                    username: "alice".into(),
+                    password: "broker-secret".into(),
+                    keep_alive_secs: 45,
+                    verify_tls: false,
+                    subscribe_topic: "demo/#".into(),
+                    subscribe_qos: 1,
+                    publish_topic: "demo/out".into(),
+                    publish_payload: "{\"ok\":true}".into(),
+                    publish_qos: 1,
+                    publish_retain: true,
+                },
+                socketio: SocketIoSettingsData {
+                    url: "http://127.0.0.1:3000".into(),
+                    namespace: "/admin".into(),
+                    auth_json: "{\"token\":\"abc\"}".into(),
+                    headers_text: "X-Test: yes".into(),
+                    event_name: "chat".into(),
+                    event_args: "[\"hello\"]".into(),
+                },
+            },
             ..Default::default()
         }
     }
@@ -3282,6 +3436,16 @@ mod tests {
         assert!(!loaded.grpc.use_tls);
         assert_eq!(GrpcSettingsData::default().deadline_ms, 30_000);
         assert!(GrpcSettingsData::default().use_tls);
+        assert_eq!(loaded.messaging, state.messaging);
+        assert_eq!(loaded.messaging.protocol, "socketio");
+        assert_eq!(loaded.messaging.mqtt.url, "mqtt://127.0.0.1:1883");
+        assert_eq!(loaded.messaging.mqtt.password, "broker-secret");
+        assert_eq!(loaded.messaging.mqtt.keep_alive_secs, 45);
+        assert_eq!(loaded.messaging.socketio.namespace, "/admin");
+        assert_eq!(MessagingSettingsData::default().protocol, "mqtt");
+        let raw = fs::read_to_string(dir.join("state.json")).unwrap();
+        assert!(!raw.contains("broker-secret"));
+        assert!(raw.contains("enc:v1:"));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -8,6 +8,7 @@ mod i18n;
 mod icons;
 mod import_backup;
 mod launch;
+mod messaging;
 mod oauth_flow;
 mod scale;
 mod screens;

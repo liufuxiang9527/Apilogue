@@ -12,6 +12,7 @@ pub mod find_replace;
 pub mod grpc;
 pub mod import;
 pub mod master_password;
+pub mod messaging;
 pub mod mock;
 pub mod network;
 pub mod oauth_flow;

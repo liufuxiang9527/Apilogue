@@ -21,10 +21,10 @@ use apilogue_storage::{
     parse_bundle_json, AppStateData, AuthData, AutoBackupData, BundleApplySummary, BundleData,
     BundleExportOptions, BundleImportMode, BundleSelection, CleanupPolicyData, CollectionData,
     CollectionVersionData, CookieData, EnvironmentData, FolderData, FormFieldData, HistoryEntry, GrpcSettingsData, MockRuleData,
-    MockSettingsData, NetworkSettingsData,
+    MessagingSettingsData, MockSettingsData, MqttSettingsData, NetworkSettingsData,
     PathVarData, RequestData, RequestDraftData, ResponseExampleData, ResponseLayout,
     ResponseSnapshotData, ResponseViewData, RunnerConfigData, RunnerMonitorData,
-    RunnerRunRecord, SecuritySettingsData, SnapshotResponseData, TrashEntry,
+    RunnerRunRecord, SecuritySettingsData, SnapshotResponseData, SocketIoSettingsData, TrashEntry,
     SseSavedRequestData, SseSettingsData, SyncAuditEntry, SyncAuditFileOp, TrashKind,
     UpdateLogEntry, UpdateSettingsData, VariableData,
     WebDavData, WebSocketSavedRequestData, WebSocketSettingsData, WorkspaceData,
@@ -60,6 +60,14 @@ use apilogue_grpc::{
     GrpcCallConfig, GrpcCallKind, GrpcCommand, GrpcEndpoint, GrpcEvent, GrpcMethodInfo, GrpcSchema,
     GrpcStatus,
 };
+use crate::messaging::{
+    mqtt_worker_main, parse_mqtt_keep_alive, parse_mqtt_qos, parse_socketio_args,
+    parse_socketio_headers, payload_preview, socketio_worker_main, MessagingLogDirection,
+    MessagingLogEntry, MessagingProtocol, MessagingStatus, MqttCommand, MqttWorkerEvent,
+    SocketIoCommand, SocketIoWorkerEvent, MESSAGING_MAX_LOGS, MQTT_DEFAULT_KEEP_ALIVE,
+};
+use apilogue_mqtt::MqttConnectOptions;
+use apilogue_socketio::SocketIoConnectOptions;
 use crate::graphql_ws::{
     graphql_subscribe_payload, graphql_ws_url, GraphqlSubCommand, GraphqlSubEvent,
     GraphqlSubLogEntry, GRAPHQL_SUB_MAX_LOGS, GRAPHQL_WS_SUBPROTOCOLS,
@@ -407,6 +415,7 @@ pub enum MainScreen {
     WebSocket,
     Sse,
     Grpc,
+    Messaging,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2594,6 +2603,7 @@ pub enum SearchAction {
     CheckUpdate,
     OpenWebSocket,
     OpenSse,
+    OpenMessaging,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4207,6 +4217,39 @@ pub struct ApilogueApp {
     grpc_event_rx: Option<Arc<Mutex<Receiver<GrpcEvent>>>>,
     grpc_generation: u64,
     grpc_reflect_generation: u64,
+    /// PRO-08 MQTT / Socket.IO messaging debugger state.
+    pub messaging_protocol: MessagingProtocol,
+    pub mqtt_url_input: Entity<InputState>,
+    pub mqtt_client_id_input: Entity<InputState>,
+    pub mqtt_username_input: Entity<InputState>,
+    pub mqtt_password_input: Entity<InputState>,
+    pub mqtt_keepalive_input: Entity<InputState>,
+    pub mqtt_sub_topic_input: Entity<InputState>,
+    pub mqtt_sub_qos: u8,
+    pub mqtt_pub_topic_input: Entity<InputState>,
+    pub mqtt_pub_payload_input: Entity<TextareaState>,
+    pub mqtt_pub_qos: u8,
+    pub mqtt_pub_retain: bool,
+    pub mqtt_verify_tls: bool,
+    pub mqtt_status: MessagingStatus,
+    pub mqtt_logs: Vec<MessagingLogEntry>,
+    pub mqtt_feedback: Option<(bool, String)>,
+    pub mqtt_subscriptions: Vec<String>,
+    mqtt_cmd_tx: Option<Sender<MqttCommand>>,
+    mqtt_event_rx: Option<Arc<Mutex<Receiver<MqttWorkerEvent>>>>,
+    mqtt_generation: u64,
+    pub sio_url_input: Entity<InputState>,
+    pub sio_namespace_input: Entity<InputState>,
+    pub sio_auth_input: Entity<TextareaState>,
+    pub sio_headers_input: Entity<TextareaState>,
+    pub sio_event_input: Entity<InputState>,
+    pub sio_args_input: Entity<TextareaState>,
+    pub sio_status: MessagingStatus,
+    pub sio_logs: Vec<MessagingLogEntry>,
+    pub sio_feedback: Option<(bool, String)>,
+    sio_cmd_tx: Option<Sender<SocketIoCommand>>,
+    sio_event_rx: Option<Arc<Mutex<Receiver<SocketIoWorkerEvent>>>>,
+    sio_generation: u64,
     /// UX-15: minimize to system tray when enabled (local only).
     pub tray_enabled: bool,
     /// M17: UI language and optional follow-system-language preference.
@@ -4561,6 +4604,9 @@ impl ApilogueApp {
             "websocket" | "ws" => View::Main(MainScreen::WebSocket),
             "sse" | "eventsource" => View::Main(MainScreen::Sse),
             "grpc" => View::Main(MainScreen::Grpc),
+            "messaging" | "mqtt" | "socketio" | "socket.io" => {
+                View::Main(MainScreen::Messaging)
+            }
             _ => View::Main(MainScreen::Workspace),
         };
         let (data_dir, data_dir_mode) = apilogue_storage::default_data_dir_with_mode();
@@ -6103,6 +6149,84 @@ impl ApilogueApp {
                 .placeholder(crate::i18n::tr("请求消息 JSON（支持 {{变量}}），例如 {\"message\":\"hello\"}"))
         });
 
+        // PRO-08 MQTT / Socket.IO messaging debugger inputs.
+        let saved_messaging = saved.messaging.normalized();
+        let mqtt_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_messaging.mqtt.url.clone())
+                .placeholder("mqtt://127.0.0.1:1883 或 mqtts://broker.example.com:8883")
+        });
+        let mqtt_client_id_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_messaging.mqtt.client_id.clone())
+                .placeholder("客户端 ID（留空自动生成）")
+        });
+        let mqtt_username_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_messaging.mqtt.username.clone())
+                .placeholder("用户名（可选，支持 {{变量}}）")
+        });
+        let mqtt_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .default_value(saved_messaging.mqtt.password.clone())
+                .placeholder("密码（可选，保存时加密）")
+        });
+        let mqtt_keepalive_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_messaging.mqtt.keep_alive_secs.to_string())
+                .placeholder("Keep Alive 秒（5–3600，默认 60）")
+        });
+        let mqtt_sub_topic_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_messaging.mqtt.subscribe_topic.clone())
+                .placeholder("订阅主题，例如 demo/# 或 sensors/+/temp")
+        });
+        let mqtt_pub_topic_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_messaging.mqtt.publish_topic.clone())
+                .placeholder("发布主题，例如 demo/out")
+        });
+        let mqtt_pub_payload_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(4)
+                .default_value(saved_messaging.mqtt.publish_payload.clone())
+                .placeholder("发布负载（文本或 JSON，支持 {{变量}}）")
+        });
+        let sio_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_messaging.socketio.url.clone())
+                .placeholder("http://127.0.0.1:3000 或 ws://127.0.0.1:3000")
+        });
+        let sio_namespace_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_messaging.socketio.namespace.clone())
+                .placeholder("命名空间，默认 /")
+        });
+        let sio_auth_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(3)
+                .default_value(saved_messaging.socketio.auth_json.clone())
+                .placeholder("可选 auth JSON 对象，例如 {\"token\":\"abc\"}")
+        });
+        let sio_headers_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(3)
+                .default_value(saved_messaging.socketio.headers_text.clone())
+                .placeholder("握手请求头，每行一个 Name: Value（支持 {{变量}}）")
+        });
+        let sio_event_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_messaging.socketio.event_name.clone())
+                .placeholder("事件名称，例如 chat 或 notice")
+        });
+        let sio_args_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(4)
+                .default_value(saved_messaging.socketio.event_args.clone())
+                .placeholder("事件参数 JSON 数组，例如 [\"hello\", {\"id\": 1}]")
+        });
+
         // MOCK-02/03/07/08 local Mock Server inputs.
         let saved_mock = saved.mock.normalized();
         let mock = saved_mock.clone();
@@ -6448,6 +6572,44 @@ impl ApilogueApp {
                 |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
                     InputEvent::Change => cx.notify(),
                     InputEvent::Blur => this.persist_grpc_fields(cx),
+                    _ => {}
+                },
+            ));
+        }
+        for input in [
+            &mqtt_url_input,
+            &mqtt_client_id_input,
+            &mqtt_username_input,
+            &mqtt_password_input,
+            &mqtt_keepalive_input,
+            &mqtt_sub_topic_input,
+            &mqtt_pub_topic_input,
+            &sio_url_input,
+            &sio_namespace_input,
+            &sio_event_input,
+        ] {
+            form_subs.push(cx.subscribe_in(
+                input,
+                window,
+                |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::Blur => this.persist_messaging_fields(cx),
+                    _ => {}
+                },
+            ));
+        }
+        for input in [
+            &mqtt_pub_payload_input,
+            &sio_auth_input,
+            &sio_headers_input,
+            &sio_args_input,
+        ] {
+            form_subs.push(cx.subscribe_in(
+                input,
+                window,
+                |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::Blur => this.persist_messaging_fields(cx),
                     _ => {}
                 },
             ));
@@ -7087,6 +7249,38 @@ impl ApilogueApp {
             grpc_event_rx: None,
             grpc_generation: 0,
             grpc_reflect_generation: 0,
+            messaging_protocol: MessagingProtocol::from_id(&saved_messaging.protocol),
+            mqtt_url_input,
+            mqtt_client_id_input,
+            mqtt_username_input,
+            mqtt_password_input,
+            mqtt_keepalive_input,
+            mqtt_sub_topic_input,
+            mqtt_sub_qos: saved_messaging.mqtt.subscribe_qos,
+            mqtt_pub_topic_input,
+            mqtt_pub_payload_input,
+            mqtt_pub_qos: saved_messaging.mqtt.publish_qos,
+            mqtt_pub_retain: saved_messaging.mqtt.publish_retain,
+            mqtt_verify_tls: saved_messaging.mqtt.verify_tls,
+            mqtt_status: MessagingStatus::Disconnected,
+            mqtt_logs: Vec::new(),
+            mqtt_feedback: None,
+            mqtt_subscriptions: Vec::new(),
+            mqtt_cmd_tx: None,
+            mqtt_event_rx: None,
+            mqtt_generation: 0,
+            sio_url_input,
+            sio_namespace_input,
+            sio_auth_input,
+            sio_headers_input,
+            sio_event_input,
+            sio_args_input,
+            sio_status: MessagingStatus::Disconnected,
+            sio_logs: Vec::new(),
+            sio_feedback: None,
+            sio_cmd_tx: None,
+            sio_event_rx: None,
+            sio_generation: 0,
             tray_enabled: saved.tray_enabled,
             language,
             follow_system_language,
@@ -14662,6 +14856,9 @@ impl ApilogueApp {
             }
             SearchAction::OpenSse => {
                 self.go(View::Main(MainScreen::Sse), cx);
+            }
+            SearchAction::OpenMessaging => {
+                self.go(View::Main(MainScreen::Messaging), cx);
             }
         }
         cx.notify();
@@ -24029,6 +24226,7 @@ impl ApilogueApp {
             websocket: self.websocket_settings_snapshot(cx),
             sse: self.sse_settings_snapshot(cx),
             grpc: self.grpc_settings_snapshot(cx),
+            messaging: self.messaging_settings_snapshot(cx),
             cleanup: cleanup_policy,
             auto_backup,
             tray_enabled: self.tray_enabled,
@@ -30112,6 +30310,801 @@ impl ApilogueApp {
         }
     }
 
+    /* --------------------- Messaging debugger (PRO-08 MQTT / Socket.IO) --------------------- */
+
+    pub fn messaging_settings_snapshot(&self, cx: &App) -> MessagingSettingsData {
+        let keepalive_raw = self.mqtt_keepalive_input.read(cx).value();
+        let (keep_alive_secs, _) = parse_mqtt_keep_alive(&keepalive_raw, MQTT_DEFAULT_KEEP_ALIVE);
+        MessagingSettingsData {
+            protocol: self.messaging_protocol.id().to_string(),
+            mqtt: MqttSettingsData {
+                url: self.mqtt_url_input.read(cx).value().trim().to_string(),
+                client_id: self.mqtt_client_id_input.read(cx).value().trim().to_string(),
+                username: self.mqtt_username_input.read(cx).value().trim().to_string(),
+                password: self.mqtt_password_input.read(cx).value().to_string(),
+                keep_alive_secs,
+                verify_tls: self.mqtt_verify_tls,
+                subscribe_topic: self.mqtt_sub_topic_input.read(cx).value().trim().to_string(),
+                subscribe_qos: self.mqtt_sub_qos,
+                publish_topic: self.mqtt_pub_topic_input.read(cx).value().trim().to_string(),
+                publish_payload: self.mqtt_pub_payload_input.read(cx).value().to_string(),
+                publish_qos: self.mqtt_pub_qos,
+                publish_retain: self.mqtt_pub_retain,
+            },
+            socketio: SocketIoSettingsData {
+                url: self.sio_url_input.read(cx).value().trim().to_string(),
+                namespace: self.sio_namespace_input.read(cx).value().trim().to_string(),
+                auth_json: self.sio_auth_input.read(cx).value().trim().to_string(),
+                headers_text: self.sio_headers_input.read(cx).value().trim_end().to_string(),
+                event_name: self.sio_event_input.read(cx).value().trim().to_string(),
+                event_args: self.sio_args_input.read(cx).value().trim().to_string(),
+            },
+        }
+        .normalized()
+    }
+
+    pub fn persist_messaging_fields(&mut self, cx: &App) {
+        if self.instance_lock.is_none() {
+            return;
+        }
+        let messaging = self.messaging_settings_snapshot(cx);
+        let mut state = apilogue_storage::load_state(&self.data_dir)
+            .unwrap_or_else(|| self.current_state_data(cx));
+        state.messaging = messaging;
+        if let Err(err) = apilogue_storage::save_state(&self.data_dir, &state) {
+            eprintln!("apilogue: failed to save messaging settings: {err}");
+        }
+    }
+
+    pub fn set_messaging_protocol(
+        &mut self,
+        protocol: MessagingProtocol,
+        cx: &mut Context<Self>,
+    ) {
+        if self.messaging_protocol == protocol {
+            return;
+        }
+        self.messaging_protocol = protocol;
+        self.mqtt_feedback = None;
+        self.sio_feedback = None;
+        self.persist_messaging_fields(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_mqtt_verify_tls(&mut self, cx: &mut Context<Self>) {
+        self.mqtt_verify_tls = !self.mqtt_verify_tls;
+        self.persist_messaging_fields(cx);
+        self.push_toast(
+            ToastTone::Info,
+            if self.mqtt_verify_tls {
+                "已开启 MQTT TLS 证书校验"
+            } else {
+                "已关闭 MQTT TLS 证书校验（仅限本地调试）"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn set_mqtt_sub_qos(&mut self, qos: u8, cx: &mut Context<Self>) {
+        self.mqtt_sub_qos = parse_mqtt_qos(qos, 2);
+        self.persist_messaging_fields(cx);
+        cx.notify();
+    }
+
+    pub fn set_mqtt_pub_qos(&mut self, qos: u8, cx: &mut Context<Self>) {
+        self.mqtt_pub_qos = parse_mqtt_qos(qos, 1);
+        self.persist_messaging_fields(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_mqtt_pub_retain(&mut self, cx: &mut Context<Self>) {
+        self.mqtt_pub_retain = !self.mqtt_pub_retain;
+        self.persist_messaging_fields(cx);
+        cx.notify();
+    }
+
+    fn mqtt_append_log(
+        &mut self,
+        direction: MessagingLogDirection,
+        label: impl Into<String>,
+        text: impl Into<String>,
+        bytes: usize,
+    ) {
+        self.mqtt_logs.insert(
+            0,
+            MessagingLogEntry::new(now_hms(), direction, label, text, bytes),
+        );
+        self.mqtt_logs.truncate(MESSAGING_MAX_LOGS);
+    }
+
+    pub fn mqtt_clear_logs(&mut self, cx: &mut Context<Self>) {
+        self.mqtt_logs.clear();
+        self.mqtt_feedback = None;
+        cx.notify();
+    }
+
+    fn messaging_tls_paths(&self, cx: &App) -> (Option<String>, Option<String>, Option<String>, bool) {
+        let network = self.network_config(cx);
+        let ca_cert_path = Some(network.ca_cert_path.trim().to_string())
+            .filter(|p| !p.is_empty());
+        let client_cert_path = Some(network.client_cert_path.trim().to_string())
+            .filter(|p| !p.is_empty());
+        let client_cert_password = if client_cert_path.is_some() {
+            Some(network.client_cert_password.clone()).filter(|p| !p.is_empty())
+        } else {
+            None
+        };
+        (ca_cert_path, client_cert_path, client_cert_password, network.verify_tls)
+    }
+
+    pub fn mqtt_connect(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.mqtt_status,
+            MessagingStatus::Connecting | MessagingStatus::Connected
+        ) {
+            return;
+        }
+        let vars = self.active_variable_map(cx);
+        let resolve = |raw: &str| apilogue_core::resolve_template(raw, &vars).text;
+        let url = resolve(&self.mqtt_url_input.read(cx).value()).trim().to_string();
+        if url.is_empty() {
+            let message = "请先填写 MQTT 地址（例如 mqtt://127.0.0.1:1883）".to_string();
+            self.mqtt_feedback = Some((false, message.clone()));
+            self.mqtt_append_log(MessagingLogDirection::System, "ERROR", message, 0);
+            cx.notify();
+            return;
+        }
+        let client_id = resolve(&self.mqtt_client_id_input.read(cx).value()).trim().to_string();
+        let username = resolve(&self.mqtt_username_input.read(cx).value()).trim().to_string();
+        let password = resolve(&self.mqtt_password_input.read(cx).value());
+        let keepalive_raw = self.mqtt_keepalive_input.read(cx).value();
+        let (keep_alive_secs, keepalive_warn) =
+            parse_mqtt_keep_alive(&keepalive_raw, MQTT_DEFAULT_KEEP_ALIVE);
+        let (ca_cert_path, client_cert_path, client_cert_password, network_verify_tls) =
+            self.messaging_tls_paths(cx);
+        let options = MqttConnectOptions {
+            url: url.clone(),
+            client_id: client_id.clone(),
+            username,
+            password,
+            keep_alive_secs,
+            clean_session: true,
+            connect_timeout_ms: 10_000,
+            read_timeout_ms: 60,
+            verify_tls: self.mqtt_verify_tls && network_verify_tls,
+            ca_cert_path,
+            client_cert_path,
+            client_cert_password,
+        };
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        self.mqtt_generation = self.mqtt_generation.wrapping_add(1);
+        let generation = self.mqtt_generation;
+        self.mqtt_cmd_tx = Some(cmd_tx);
+        let rx_arc = Arc::new(Mutex::new(event_rx));
+        self.mqtt_event_rx = Some(rx_arc.clone());
+        self.mqtt_status = MessagingStatus::Connecting;
+        self.mqtt_feedback = None;
+        let id_label = if client_id.trim().is_empty() {
+            "自动生成".to_string()
+        } else {
+            client_id
+        };
+        self.mqtt_append_log(
+            MessagingLogDirection::System,
+            "CONNECT",
+            format!("连接 {url}（Client ID {id_label}，Keep Alive {keep_alive_secs} 秒）"),
+            0,
+        );
+        if let Some(warn) = keepalive_warn {
+            self.mqtt_append_log(MessagingLogDirection::System, "WARN", warn, 0);
+        }
+        std::thread::spawn(move || mqtt_worker_main(options, cmd_rx, event_tx));
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(70))
+                .await;
+            let (events, disconnected): (Vec<MqttWorkerEvent>, bool) = match rx_arc.lock() {
+                Ok(rx) => {
+                    let mut out = Vec::new();
+                    let mut disc = false;
+                    loop {
+                        match rx.try_recv() {
+                            Ok(ev) => out.push(ev),
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                disc = true;
+                                break;
+                            }
+                        }
+                    }
+                    (out, disc)
+                }
+                Err(_) => (Vec::new(), true),
+            };
+            if events.is_empty() && !disconnected {
+                let alive = this
+                    .update(cx, |this, _cx| {
+                        this.mqtt_generation == generation && this.mqtt_cmd_tx.is_some()
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+                continue;
+            }
+            let alive = this
+                .update(cx, |this, cx| {
+                    if this.mqtt_generation != generation {
+                        return false;
+                    }
+                    for event in events {
+                        this.mqtt_handle_event(event);
+                    }
+                    if disconnected {
+                        if matches!(
+                            this.mqtt_status,
+                            MessagingStatus::Connecting | MessagingStatus::Connected
+                        ) {
+                            this.mqtt_status = MessagingStatus::Disconnected;
+                        }
+                        this.mqtt_cmd_tx = None;
+                        this.mqtt_event_rx = None;
+                    }
+                    cx.notify();
+                    this.mqtt_generation == generation && this.mqtt_cmd_tx.is_some()
+                })
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn mqtt_disconnect(&mut self, cx: &mut Context<Self>) {
+        if let Some(tx) = self.mqtt_cmd_tx.as_ref() {
+            let _ = tx.send(MqttCommand::Disconnect);
+            self.mqtt_append_log(
+                MessagingLogDirection::System,
+                "DISCONNECT",
+                "正在断开 MQTT 连接…",
+                0,
+            );
+        } else {
+            self.mqtt_status = MessagingStatus::Disconnected;
+        }
+        cx.notify();
+    }
+
+    pub fn mqtt_subscribe(&mut self, cx: &mut Context<Self>) {
+        if self.mqtt_status != MessagingStatus::Connected {
+            self.mqtt_feedback = Some((false, "请先连接 MQTT 代理".into()));
+            cx.notify();
+            return;
+        }
+        let vars = self.active_variable_map(cx);
+        let topic = apilogue_core::resolve_template(
+            &self.mqtt_sub_topic_input.read(cx).value(),
+            &vars,
+        )
+        .text
+        .trim()
+        .to_string();
+        if topic.is_empty() {
+            let message = "请填写订阅主题".to_string();
+            self.mqtt_feedback = Some((false, message.clone()));
+            self.mqtt_append_log(MessagingLogDirection::System, "ERROR", message, 0);
+            cx.notify();
+            return;
+        }
+        let qos = self.mqtt_sub_qos;
+        let Some(tx) = self.mqtt_cmd_tx.as_ref() else {
+            self.mqtt_feedback = Some((false, "MQTT 连接已断开".into()));
+            cx.notify();
+            return;
+        };
+        if tx.send(MqttCommand::Subscribe { topic: topic.clone(), qos }).is_err() {
+            self.mqtt_feedback = Some((false, "发送订阅命令失败".into()));
+            self.mqtt_status = MessagingStatus::Disconnected;
+            self.mqtt_cmd_tx = None;
+            cx.notify();
+            return;
+        }
+        if !self.mqtt_subscriptions.contains(&topic) {
+            self.mqtt_subscriptions.push(topic.clone());
+        }
+        self.mqtt_append_log(
+            MessagingLogDirection::Outgoing,
+            "SUBSCRIBE",
+            format!("{topic}（QoS {qos}）"),
+            0,
+        );
+        self.persist_messaging_fields(cx);
+        cx.notify();
+    }
+
+    pub fn mqtt_unsubscribe(&mut self, cx: &mut Context<Self>) {
+        if self.mqtt_status != MessagingStatus::Connected {
+            return;
+        }
+        let vars = self.active_variable_map(cx);
+        let topic = apilogue_core::resolve_template(
+            &self.mqtt_sub_topic_input.read(cx).value(),
+            &vars,
+        )
+        .text
+        .trim()
+        .to_string();
+        if topic.is_empty() {
+            return;
+        }
+        if let Some(tx) = self.mqtt_cmd_tx.as_ref() {
+            let _ = tx.send(MqttCommand::Unsubscribe {
+                topic: topic.clone(),
+            });
+            self.mqtt_subscriptions.retain(|t| t != &topic);
+            self.mqtt_append_log(
+                MessagingLogDirection::Outgoing,
+                "UNSUBSCRIBE",
+                topic,
+                0,
+            );
+        }
+        cx.notify();
+    }
+
+    pub fn mqtt_publish(&mut self, cx: &mut Context<Self>) {
+        if self.mqtt_status != MessagingStatus::Connected {
+            self.mqtt_feedback = Some((false, "请先连接 MQTT 代理".into()));
+            cx.notify();
+            return;
+        }
+        let vars = self.active_variable_map(cx);
+        let topic = apilogue_core::resolve_template(
+            &self.mqtt_pub_topic_input.read(cx).value(),
+            &vars,
+        )
+        .text
+        .trim()
+        .to_string();
+        if topic.is_empty() {
+            let message = "请填写发布主题".to_string();
+            self.mqtt_feedback = Some((false, message.clone()));
+            self.mqtt_append_log(MessagingLogDirection::System, "ERROR", message, 0);
+            cx.notify();
+            return;
+        }
+        let payload = apilogue_core::resolve_template(
+            &self.mqtt_pub_payload_input.read(cx).value(),
+            &vars,
+        )
+        .text
+        .into_bytes();
+        let qos = self.mqtt_pub_qos;
+        let retain = self.mqtt_pub_retain;
+        let Some(tx) = self.mqtt_cmd_tx.as_ref() else {
+            self.mqtt_feedback = Some((false, "MQTT 连接已断开".into()));
+            cx.notify();
+            return;
+        };
+        let len = payload.len();
+        if tx
+            .send(MqttCommand::Publish {
+                topic: topic.clone(),
+                payload: payload.clone(),
+                qos,
+                retain,
+            })
+            .is_err()
+        {
+            self.mqtt_feedback = Some((false, "发送发布命令失败".into()));
+            self.mqtt_status = MessagingStatus::Disconnected;
+            self.mqtt_cmd_tx = None;
+            cx.notify();
+            return;
+        }
+        let preview = payload_preview(&payload, 2000);
+        let meta = format!(
+            "{topic} · QoS {qos}{}",
+            if retain { " · retain" } else { "" }
+        );
+        self.mqtt_append_log(
+            MessagingLogDirection::Outgoing,
+            "PUBLISH",
+            format!("{meta}\n{preview}"),
+            len,
+        );
+        self.persist_messaging_fields(cx);
+        cx.notify();
+    }
+
+    fn mqtt_handle_event(&mut self, event: MqttWorkerEvent) {
+        match event {
+            MqttWorkerEvent::Connected { url, client_id } => {
+                self.mqtt_status = MessagingStatus::Connected;
+                let id_label = if client_id.trim().is_empty() {
+                    "自动生成".to_string()
+                } else {
+                    client_id
+                };
+                self.mqtt_feedback = Some((true, format!("已连接 {url}")));
+                self.mqtt_append_log(
+                    MessagingLogDirection::System,
+                    "CONNACK",
+                    format!("已连接 {url}（Client ID {id_label}）"),
+                    0,
+                );
+            }
+            MqttWorkerEvent::Error(message) => {
+                if self.mqtt_status == MessagingStatus::Connecting {
+                    self.mqtt_status = MessagingStatus::Error;
+                }
+                self.mqtt_feedback = Some((false, message.clone()));
+                self.mqtt_append_log(MessagingLogDirection::System, "ERROR", message, 0);
+            }
+            MqttWorkerEvent::Message {
+                topic,
+                payload,
+                qos,
+                retain,
+                packet_id,
+            } => {
+                let len = payload.len();
+                let preview = payload_preview(&payload, 2000);
+                let meta = format!(
+                    "主题: {topic} · QoS {qos}{}{}",
+                    if retain { " · retain" } else { "" },
+                    packet_id
+                        .map(|id| format!(" · packet #{id}"))
+                        .unwrap_or_default()
+                );
+                self.mqtt_append_log(
+                    MessagingLogDirection::Incoming,
+                    "PUBLISH",
+                    format!("{meta}\n{preview}"),
+                    len,
+                );
+            }
+            MqttWorkerEvent::SubAck {
+                packet_id,
+                granted,
+            } => {
+                let granted_text = granted
+                    .iter()
+                    .map(|g| {
+                        if *g == 0x80 {
+                            "失败".to_string()
+                        } else {
+                            format!("QoS {g}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let ok = granted.iter().any(|g| *g != 0x80);
+                self.mqtt_feedback = Some((
+                    ok,
+                    if ok {
+                        "订阅成功".to_string()
+                    } else {
+                        "订阅被代理拒绝".to_string()
+                    },
+                ));
+                self.mqtt_append_log(
+                    MessagingLogDirection::System,
+                    "SUBACK",
+                    format!("packet #{packet_id} · 授予 {granted_text}"),
+                    0,
+                );
+            }
+            MqttWorkerEvent::UnsubAck { packet_id } => {
+                self.mqtt_append_log(
+                    MessagingLogDirection::System,
+                    "UNSUBACK",
+                    format!("packet #{packet_id} · 已取消订阅"),
+                    0,
+                );
+            }
+            MqttWorkerEvent::PubAck { packet_id } => {
+                self.mqtt_append_log(
+                    MessagingLogDirection::System,
+                    "PUBACK",
+                    format!("packet #{packet_id} · 发布已被代理确认"),
+                    0,
+                );
+            }
+            MqttWorkerEvent::Closed(reason) => {
+                self.mqtt_status = MessagingStatus::Disconnected;
+                self.mqtt_cmd_tx = None;
+                self.mqtt_event_rx = None;
+                self.mqtt_subscriptions.clear();
+                self.mqtt_append_log(MessagingLogDirection::System, "CLOSED", reason, 0);
+            }
+        }
+    }
+
+    fn sio_append_log(
+        &mut self,
+        direction: MessagingLogDirection,
+        label: impl Into<String>,
+        text: impl Into<String>,
+        bytes: usize,
+    ) {
+        self.sio_logs.insert(
+            0,
+            MessagingLogEntry::new(now_hms(), direction, label, text, bytes),
+        );
+        self.sio_logs.truncate(MESSAGING_MAX_LOGS);
+    }
+
+    pub fn sio_clear_logs(&mut self, cx: &mut Context<Self>) {
+        self.sio_logs.clear();
+        self.sio_feedback = None;
+        cx.notify();
+    }
+
+    pub fn sio_connect(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.sio_status,
+            MessagingStatus::Connecting | MessagingStatus::Connected
+        ) {
+            return;
+        }
+        let vars = self.active_variable_map(cx);
+        let resolve = |raw: &str| apilogue_core::resolve_template(raw, &vars).text;
+        let url = resolve(&self.sio_url_input.read(cx).value()).trim().to_string();
+        if url.is_empty() {
+            let message = "请先填写 Socket.IO 服务器地址（例如 http://127.0.0.1:3000）".to_string();
+            self.sio_feedback = Some((false, message.clone()));
+            self.sio_append_log(MessagingLogDirection::System, "ERROR", message, 0);
+            cx.notify();
+            return;
+        }
+        let namespace = resolve(&self.sio_namespace_input.read(cx).value()).trim().to_string();
+        let auth_json = resolve(&self.sio_auth_input.read(cx).value()).trim().to_string();
+        let headers_text = resolve(&self.sio_headers_input.read(cx).value());
+        let headers = match parse_socketio_headers(&headers_text) {
+            Ok(headers) => headers,
+            Err(message) => {
+                self.sio_feedback = Some((false, message.clone()));
+                self.sio_append_log(MessagingLogDirection::System, "ERROR", message, 0);
+                cx.notify();
+                return;
+            }
+        };
+        let (ca_cert_path, client_cert_path, client_cert_password, network_verify_tls) =
+            self.messaging_tls_paths(cx);
+        let options = SocketIoConnectOptions {
+            url: url.clone(),
+            namespace: namespace.clone(),
+            auth_json,
+            headers,
+            connect_timeout_ms: 10_000,
+            read_timeout_ms: 60,
+            max_message_bytes: 4 * 1024 * 1024,
+            verify_tls: network_verify_tls,
+            ca_cert_path,
+            client_cert_path,
+            client_cert_password,
+            proxy: None,
+            direct: false,
+        };
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        self.sio_generation = self.sio_generation.wrapping_add(1);
+        let generation = self.sio_generation;
+        self.sio_cmd_tx = Some(cmd_tx);
+        let rx_arc = Arc::new(Mutex::new(event_rx));
+        self.sio_event_rx = Some(rx_arc.clone());
+        self.sio_status = MessagingStatus::Connecting;
+        self.sio_feedback = None;
+        self.sio_append_log(
+            MessagingLogDirection::System,
+            "CONNECT",
+            format!("连接 {url}（命名空间 {namespace}）"),
+            0,
+        );
+        std::thread::spawn(move || socketio_worker_main(options, cmd_rx, event_tx));
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(70))
+                .await;
+            let (events, disconnected): (Vec<SocketIoWorkerEvent>, bool) = match rx_arc.lock() {
+                Ok(rx) => {
+                    let mut out = Vec::new();
+                    let mut disc = false;
+                    loop {
+                        match rx.try_recv() {
+                            Ok(ev) => out.push(ev),
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                disc = true;
+                                break;
+                            }
+                        }
+                    }
+                    (out, disc)
+                }
+                Err(_) => (Vec::new(), true),
+            };
+            if events.is_empty() && !disconnected {
+                let alive = this
+                    .update(cx, |this, _cx| {
+                        this.sio_generation == generation && this.sio_cmd_tx.is_some()
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+                continue;
+            }
+            let alive = this
+                .update(cx, |this, cx| {
+                    if this.sio_generation != generation {
+                        return false;
+                    }
+                    for event in events {
+                        this.sio_handle_event(event);
+                    }
+                    if disconnected {
+                        if matches!(
+                            this.sio_status,
+                            MessagingStatus::Connecting | MessagingStatus::Connected
+                        ) {
+                            this.sio_status = MessagingStatus::Disconnected;
+                        }
+                        this.sio_cmd_tx = None;
+                        this.sio_event_rx = None;
+                    }
+                    cx.notify();
+                    this.sio_generation == generation && this.sio_cmd_tx.is_some()
+                })
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn sio_disconnect(&mut self, cx: &mut Context<Self>) {
+        if let Some(tx) = self.sio_cmd_tx.as_ref() {
+            let _ = tx.send(SocketIoCommand::Disconnect);
+            self.sio_append_log(
+                MessagingLogDirection::System,
+                "DISCONNECT",
+                "正在断开 Socket.IO 连接…",
+                0,
+            );
+        } else {
+            self.sio_status = MessagingStatus::Disconnected;
+        }
+        cx.notify();
+    }
+
+    pub fn sio_emit(&mut self, cx: &mut Context<Self>) {
+        if self.sio_status != MessagingStatus::Connected {
+            self.sio_feedback = Some((false, "请先连接 Socket.IO 服务器".into()));
+            cx.notify();
+            return;
+        }
+        let vars = self.active_variable_map(cx);
+        let resolve = |raw: &str| apilogue_core::resolve_template(raw, &vars).text;
+        let event = resolve(&self.sio_event_input.read(cx).value()).trim().to_string();
+        if event.is_empty() {
+            let message = "请填写事件名称".to_string();
+            self.sio_feedback = Some((false, message.clone()));
+            self.sio_append_log(MessagingLogDirection::System, "ERROR", message, 0);
+            cx.notify();
+            return;
+        }
+        let args_text = resolve(&self.sio_args_input.read(cx).value());
+        let args = match parse_socketio_args(&args_text) {
+            Ok(args) => args,
+            Err(message) => {
+                self.sio_feedback = Some((false, message.clone()));
+                self.sio_append_log(MessagingLogDirection::System, "ERROR", message, 0);
+                cx.notify();
+                return;
+            }
+        };
+        let payload_json = serde_json::to_string(&args).unwrap_or_else(|_| args_text.clone());
+        let Some(tx) = self.sio_cmd_tx.as_ref() else {
+            self.sio_feedback = Some((false, "Socket.IO 连接已断开".into()));
+            cx.notify();
+            return;
+        };
+        if tx
+            .send(SocketIoCommand::Emit {
+                event: event.clone(),
+                args,
+            })
+            .is_err()
+        {
+            self.sio_feedback = Some((false, "发送事件命令失败".into()));
+            self.sio_status = MessagingStatus::Disconnected;
+            self.sio_cmd_tx = None;
+            cx.notify();
+            return;
+        }
+        let bytes = payload_json.len();
+        self.sio_append_log(
+            MessagingLogDirection::Outgoing,
+            "EMIT",
+            format!("{event} {payload_json}"),
+            bytes,
+        );
+        self.persist_messaging_fields(cx);
+        cx.notify();
+    }
+
+    fn sio_handle_event(&mut self, event: SocketIoWorkerEvent) {
+        match event {
+            SocketIoWorkerEvent::Connected {
+                url,
+                namespace,
+                sid,
+                engine_sid,
+            } => {
+                self.sio_status = MessagingStatus::Connected;
+                self.sio_feedback = Some((true, format!("已连接 {url}")));
+                let engine = engine_sid
+                    .map(|e| format!(" · engine sid {e}"))
+                    .unwrap_or_default();
+                self.sio_append_log(
+                    MessagingLogDirection::System,
+                    "CONNECTED",
+                    format!("已连接 {url} · 命名空间 {namespace} · sid {sid}{engine}"),
+                    0,
+                );
+            }
+            SocketIoWorkerEvent::Error(message) => {
+                if self.sio_status == MessagingStatus::Connecting {
+                    self.sio_status = MessagingStatus::Error;
+                }
+                self.sio_feedback = Some((false, message.clone()));
+                self.sio_append_log(MessagingLogDirection::System, "ERROR", message, 0);
+            }
+            SocketIoWorkerEvent::Event {
+                name,
+                args,
+                ack_id,
+            } => {
+                let json = serde_json::to_string(&args).unwrap_or_default();
+                let bytes = json.len();
+                let ack = ack_id
+                    .map(|id| format!(" · ack #{id}"))
+                    .unwrap_or_default();
+                self.sio_append_log(
+                    MessagingLogDirection::Incoming,
+                    "EVENT",
+                    format!("{name}{ack} {json}"),
+                    bytes,
+                );
+            }
+            SocketIoWorkerEvent::Ack { id, args } => {
+                let json = serde_json::to_string(&args).unwrap_or_default();
+                let bytes = json.len();
+                self.sio_append_log(
+                    MessagingLogDirection::Incoming,
+                    "ACK",
+                    format!("#{id} {json}"),
+                    bytes,
+                );
+            }
+            SocketIoWorkerEvent::Pong => {}
+            SocketIoWorkerEvent::Disconnected(reason) => {
+                self.sio_status = MessagingStatus::Disconnected;
+                self.sio_cmd_tx = None;
+                self.sio_event_rx = None;
+                self.sio_append_log(MessagingLogDirection::System, "CLOSED", reason, 0);
+            }
+        }
+    }
+
     /* ----------------------------- WebSocket debugger (PRO-04 / PRO-09) ----------------------------- */
 
     /// Persisted snapshot of the WebSocket debugger inputs + saved requests.
@@ -31110,6 +32103,7 @@ impl ApilogueApp {
         let ws_active = matches!(self.view, View::Main(MainScreen::WebSocket));
         let sse_active = matches!(self.view, View::Main(MainScreen::Sse));
         let grpc_active = matches!(self.view, View::Main(MainScreen::Grpc));
+        let messaging_active = matches!(self.view, View::Main(MainScreen::Messaging));
         let (sync_dot, sync_text) = match &self.sync_status {
             SyncStatus::Idle => (t.text_faint, "WebDAV 未同步".to_string()),
             SyncStatus::Busy(_) => (t.accent, "正在同步…".to_string()),
@@ -31179,6 +32173,22 @@ impl ApilogueApp {
                     .child(icon_btn(
                         Ic::Layers,
                         if grpc_active { t.accent_text } else { t.text_muted },
+                        15.,
+                        28.,
+                        t.panel_2,
+                    )),
+            )
+            .child(
+                div()
+                    .id("tb-messaging")
+                    .role(Role::Button)
+                    .aria_label("消息协议调试（MQTT / Socket.IO）")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.go(View::Main(MainScreen::Messaging), cx)
+                    }))
+                    .child(icon_btn(
+                        Ic::Zap,
+                        if messaging_active { t.accent_text } else { t.text_muted },
                         15.,
                         28.,
                         t.panel_2,
@@ -31345,6 +32355,25 @@ impl ApilogueApp {
                         muted,
                     ));
             }
+            View::Main(MainScreen::Messaging) => {
+                let (protocol, status) = match self.messaging_protocol {
+                    MessagingProtocol::Mqtt => ("MQTT", &self.mqtt_status),
+                    MessagingProtocol::SocketIo => ("Socket.IO", &self.sio_status),
+                };
+                let dot_color = match status {
+                    MessagingStatus::Disconnected => faint,
+                    MessagingStatus::Connecting => t.accent,
+                    MessagingStatus::Connected => t.ok,
+                    MessagingStatus::Error => t.danger,
+                };
+                left = left
+                    .child(icon(Ic::Zap, dot_color, 11.))
+                    .child(normal(
+                        format!("{protocol} · {}", status.label()),
+                        11.,
+                        muted,
+                    ));
+            }
             _ => {
                 left = left
                     .child(icon(Ic::Shield, faint, 11.))
@@ -31398,6 +32427,15 @@ impl ApilogueApp {
                         if self.grpc_use_tls { "gRPC · TLS/h2" } else { "gRPC · h2c" },
                         faint,
                     ))
+                    .child(sync_chip());
+            }
+            View::Main(MainScreen::Messaging) => {
+                let label = match self.messaging_protocol {
+                    MessagingProtocol::Mqtt => "MQTT 3.1.1",
+                    MessagingProtocol::SocketIo => "Socket.IO v4 · Engine.IO v4",
+                };
+                right = right
+                    .child(self.status_item(Some(Ic::Zap), label, faint))
                     .child(sync_chip());
             }
             View::Settings(SettingsTab::Network) => {
@@ -31562,6 +32600,7 @@ impl ApilogueApp {
             View::Main(MainScreen::WebSocket) => screens::websocket::render(self, &t, cx),
             View::Main(MainScreen::Sse) => screens::sse::render(self, &t, cx),
             View::Main(MainScreen::Grpc) => screens::grpc::render(self, &t, cx),
+            View::Main(MainScreen::Messaging) => screens::messaging::render(self, &t, cx),
         }
     }
 }
@@ -33909,6 +34948,11 @@ pub fn search_workspace(
             "打开 SSE 事件流调试",
             "sse eventsource event-stream 事件流 推送 实时 协议",
             SearchAction::OpenSse,
+        ),
+        (
+            "打开 MQTT / Socket.IO 调试",
+            "mqtt socketio socket.io 消息 发布 订阅 实时 协议",
+            SearchAction::OpenMessaging,
         ),
     ];
     for (title, keywords, action) in commands {
@@ -39298,7 +40342,7 @@ paths:
 
         // Empty query shows every built-in command.
         let commands = search_workspace(&collections, &environments, &globals, "   ");
-        assert_eq!(commands.len(), 13);
+        assert_eq!(commands.len(), 14);
         assert!(commands.iter().all(|h| h.kind == SearchKind::Command));
         assert!(commands
             .iter()
@@ -39309,6 +40353,9 @@ paths:
         assert!(commands
             .iter()
             .any(|h| h.action == SearchAction::OpenSse));
+        assert!(commands
+            .iter()
+            .any(|h| h.action == SearchAction::OpenMessaging));
         let sse_hits = search_workspace(&collections, &environments, &globals, "SSE 事件流");
         assert!(sse_hits
             .iter()

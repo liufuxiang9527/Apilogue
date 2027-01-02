@@ -10,6 +10,8 @@ apilogue-core = { path = "../apilogue-core" }
 apilogue-http = { path = "../apilogue-http" }
 apilogue-grpc = { path = "../apilogue-grpc" }
 apilogue-mock = { path = "../apilogue-mock" }
+apilogue-mqtt = { path = "../apilogue-mqtt" }
+apilogue-socketio = { path = "../apilogue-socketio" }
 apilogue-storage = { path = "../apilogue-storage" }
 apilogue-sync = { path = "../apilogue-sync" }
 apilogue-script = { path = "../apilogue-script" }

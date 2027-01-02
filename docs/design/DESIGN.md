@@ -522,6 +522,12 @@ docs/design/
 - 右列：**方法浏览** 卡（按 service 分组的方法行，选中为 `accent_soft` 底 + `accent_line` 描边，类型胶囊：Unary 中性、Server/Client Stream 绿色、Bidi Stream 琥珀）；**调用状态与错误详情** 卡（状态码胶囊 + message + `grpc-status-details-bin` 解码 JSON 滚动块）；**说明** 卡（反射、Metadata `-bin`、TLS/mTLS 与 well-known types 提示）。
 - 图标沿用 `Ic::Layers`（标题栏 `tb-grpc` 与卡片标题）；不新增设计稿，遵循 `DESIGN.md` Token 与卡片圆角 / 边框约定。英文长标签在窄列中允许换行，保持 I18N-07 兼容。
 
+### 消息协议调试页（PRO-08 MQTT / Socket.IO）
+
+- 沿用协议调试页双列布局与卡片体系：页头标题「消息协议调试」+ 说明 + 当前协议状态胶囊 + 清空记录；下方为协议切换 chips（`MQTT 3.1.1` / `Socket.IO v4`）。
+- MQTT：左列 **连接配置** 卡（Broker 地址、TLS 校验证书 chip、连接 / 断开、Client ID、用户名、密码、Keep Alive）、**订阅主题** 卡（主题输入、QoS 0–2 chips、订阅 / 取消订阅、已订阅主题胶囊）、**发布消息** 卡（主题、QoS 0–1 chips、Retain chip、发布、负载多行文本域）与 **消息日志** 卡；右列「当前会话」与「说明」卡，沿用 `Ic::Zap`（标题栏 `tb-messaging` 与卡片图标）。
+- Socket.IO：左列 **连接配置** 卡（服务器地址、命名空间、连接 / 断开、Auth JSON 与握手 Header 多行文本域）、**发送事件** 卡（事件名称与参数 JSON）与 **消息日志** 卡；右列「当前会话」与「说明」卡。日志区分 SEND / RECV / SYS，采用与 gRPC / WebSocket 日志一致的等宽多行样式；不新增设计稿，遵循现有 Token 与卡片圆角 / 边框约定。
+
 ## 8. 范围说明
 
 - 已出具 **P0/MVP 相关全部核心界面**（主工作区、环境与变量、WebDAV 同步、导入迁移、外观与主题）以及 P1 中视觉信息量最大的 Runner/测试与在线更新（06 弹窗已实现检查 / 下载进度 / 校验结果 / 跳过 / 重试的动态状态，关于页提供更新源与自动检查配置）。
