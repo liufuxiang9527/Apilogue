@@ -5168,6 +5168,541 @@ const __apilogue = (() => {
     };
   })();
 
+  // ---- Web URL / URLSearchParams and Node url module ----
+  const nodeUrlModule = (() => {
+    const symbolIterator =
+      typeof Symbol !== 'undefined' && Symbol.iterator ? Symbol.iterator : null;
+    const makeIterator = (values) => {
+      let index = 0;
+      const iterator = {
+        next: () => {
+          if (index < values.length) {
+            const value = values[index++];
+            return { value: value, done: false };
+          }
+          return { value: undefined, done: true };
+        },
+      };
+      if (symbolIterator) iterator[symbolIterator] = () => iterator;
+      return iterator;
+    };
+    const decodeQuery = (value) => {
+      try {
+        return decodeURIComponent(String(value).replace(/\+/g, ' '));
+      } catch (e) {
+        return String(value);
+      }
+    };
+    const encodeQuery = (value) =>
+      encodeURIComponent(String(value))
+        .replace(/[!'()~]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase())
+        .replace(/%20/g, '+');
+    function URLSearchParams(init) {
+      if (!(this instanceof URLSearchParams)) return new URLSearchParams(init);
+      const pairs = [];
+      const self = this;
+      const appendPair = (name, value) => {
+        pairs.push([String(name), String(value)]);
+      };
+      if (init !== undefined && init !== null) {
+        if (typeof init === 'string') {
+          let text = init;
+          if (text.startsWith('?')) text = text.slice(1);
+          if (text !== '') {
+            for (const part of text.split('&')) {
+              if (part === '') continue;
+              const eq = part.indexOf('=');
+              const rawName = eq >= 0 ? part.slice(0, eq) : part;
+              const rawValue = eq >= 0 ? part.slice(eq + 1) : '';
+              appendPair(decodeQuery(rawName), decodeQuery(rawValue));
+            }
+          }
+        } else if (init && typeof init === 'object' && init.__isURLSearchParams) {
+          for (const pair of init._pairs) appendPair(pair[0], pair[1]);
+        } else if (Array.isArray(init)) {
+          for (const pair of init) {
+            if (Array.isArray(pair) || ArrayBuffer.isView(pair)) {
+              appendPair(pair[0], pair[1]);
+            } else if (pair && typeof pair === 'object') {
+              appendPair(pair.name !== undefined ? pair.name : pair[0], pair.value !== undefined ? pair.value : pair[1]);
+            }
+          }
+        } else if (typeof init === 'object') {
+          for (const key of Object.keys(init)) {
+            const value = init[key];
+            if (Array.isArray(value)) {
+              for (const item of value) appendPair(key, item);
+            } else {
+              appendPair(key, value);
+            }
+          }
+        }
+      }
+      Object.defineProperty(self, '__isURLSearchParams', { value: true, enumerable: false });
+      Object.defineProperty(self, '_pairs', { value: pairs, enumerable: false });
+      self.append = (name, value) => {
+        appendPair(name, value);
+      };
+      self.delete = (name) => {
+        const target = String(name);
+        for (let i = pairs.length - 1; i >= 0; i--) {
+          if (pairs[i][0] === target) pairs.splice(i, 1);
+        }
+      };
+      self.get = (name) => {
+        const target = String(name);
+        for (const pair of pairs) {
+          if (pair[0] === target) return pair[1];
+        }
+        return null;
+      };
+      self.getAll = (name) => {
+        const target = String(name);
+        const out = [];
+        for (const pair of pairs) {
+          if (pair[0] === target) out.push(pair[1]);
+        }
+        return out;
+      };
+      self.has = (name) => {
+        const target = String(name);
+        return pairs.some((pair) => pair[0] === target);
+      };
+      self.set = (name, value) => {
+        const target = String(name);
+        const nextValue = String(value);
+        let replaced = false;
+        for (let i = 0; i < pairs.length; i++) {
+          if (pairs[i][0] === target) {
+            if (!replaced) {
+              pairs[i][1] = nextValue;
+              replaced = true;
+            } else {
+              pairs.splice(i, 1);
+              i -= 1;
+            }
+          }
+        }
+        if (!replaced) pairs.push([target, nextValue]);
+      };
+      self.sort = () => {
+        pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+      };
+      self.toString = () =>
+        pairs.map((pair) => encodeQuery(pair[0]) + '=' + encodeQuery(pair[1])).join('&');
+      self.forEach = (callback, thisArg) => {
+        for (const pair of pairs.slice()) {
+          callback.call(thisArg, pair[1], pair[0], self);
+        }
+      };
+      self.keys = () => makeIterator(pairs.map((pair) => pair[0]));
+      self.values = () => makeIterator(pairs.map((pair) => pair[1]));
+      self.entries = () => makeIterator(pairs.map((pair) => pair.slice()));
+      if (symbolIterator) {
+        self[symbolIterator] = () => makeIterator(pairs.map((pair) => pair.slice()));
+      }
+      return self;
+    }
+    const normalizeUrlPath = (rawPath) => {
+      if (!rawPath) return '';
+      const absolute = rawPath.startsWith('/');
+      const out = [];
+      for (const segment of rawPath.split('/')) {
+        if (segment === '.') continue;
+        if (segment === '..') {
+          if (out.length > 0 && out[out.length - 1] !== '..') out.pop();
+          else if (!absolute) out.push('..');
+          continue;
+        }
+        out.push(segment);
+      }
+      let result = out.join('/');
+      if (absolute && !result.startsWith('/')) result = '/' + result;
+      return result;
+    };
+    const parseUrlParts = (raw) => {
+      const match =
+        /^([a-zA-Z][a-zA-Z0-9+.-]*):(?:\/\/([^\/?#]*))?([^?#]*)(?:\?([^#]*))?(?:#([\s\S]*))?$/.exec(
+          raw
+        );
+      if (!match) throw new TypeError('无效 URL：' + raw);
+      const protocol = match[1].toLowerCase() + ':';
+      const authorityPresent = match[2] !== undefined;
+      const authority = authorityPresent ? match[2] : '';
+      const path = match[3] || '';
+      const query = match[4];
+      const hashFragment = match[5];
+      let username = '';
+      let password = '';
+      let hostname = '';
+      let port = '';
+      if (authorityPresent && authority !== '') {
+        let hostPart = authority;
+        const at = authority.lastIndexOf('@');
+        if (at >= 0) {
+          const userinfo = authority.slice(0, at);
+          hostPart = authority.slice(at + 1);
+          const colon = userinfo.indexOf(':');
+          if (colon >= 0) {
+            username = userinfo.slice(0, colon);
+            password = userinfo.slice(colon + 1);
+          } else {
+            username = userinfo;
+          }
+        }
+        if (hostPart.startsWith('[')) {
+          const close = hostPart.indexOf(']');
+          if (close >= 0) {
+            hostname = hostPart.slice(0, close + 1);
+            const rest = hostPart.slice(close + 1);
+            if (rest.startsWith(':')) port = rest.slice(1);
+          } else {
+            hostname = hostPart;
+          }
+        } else {
+          const colon = hostPart.lastIndexOf(':');
+          if (colon >= 0) {
+            hostname = hostPart.slice(0, colon);
+            port = hostPart.slice(colon + 1);
+          } else {
+            hostname = hostPart;
+          }
+        }
+      }
+      return {
+        protocol: protocol,
+        authorityPresent: authorityPresent,
+        username: username,
+        password: password,
+        hostname: hostname.toLowerCase(),
+        port: port,
+        pathname: normalizeUrlPath(path),
+        search: query === undefined ? '' : '?' + query,
+        hash: hashFragment === undefined ? '' : '#' + hashFragment,
+      };
+    };
+    const buildAuthority = (parts) => {
+      let auth = '';
+      if (parts.username || parts.password) {
+        auth += parts.username;
+        if (parts.password) auth += ':' + parts.password;
+        auth += '@';
+      }
+      auth += parts.hostname;
+      if (parts.port) auth += ':' + parts.port;
+      return auth;
+    };
+    const parseUrl = (input, base) => {
+      const raw = String(input === undefined || input === null ? '' : input).trim();
+      if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) return parseUrlParts(raw);
+      if (base === undefined || base === null) {
+        throw new TypeError('无效 URL：' + raw);
+      }
+      const baseParts = parseUrlParts(String(base));
+      if (raw === '') {
+        return {
+          protocol: baseParts.protocol,
+          authorityPresent: baseParts.authorityPresent,
+          username: baseParts.username,
+          password: baseParts.password,
+          hostname: baseParts.hostname,
+          port: baseParts.port,
+          pathname: baseParts.pathname,
+          search: baseParts.search,
+          hash: '',
+        };
+      }
+      if (raw.startsWith('//')) return parseUrlParts(baseParts.protocol + raw);
+      if (raw.startsWith('/')) {
+        return parseUrlParts(
+          baseParts.protocol + '//' + buildAuthority(baseParts) + raw
+        );
+      }
+      if (raw.startsWith('?')) {
+        return parseUrlParts(
+          baseParts.protocol +
+            '//' +
+            buildAuthority(baseParts) +
+            baseParts.pathname +
+            raw
+        );
+      }
+      if (raw.startsWith('#')) {
+        return parseUrlParts(
+          baseParts.protocol +
+            '//' +
+            buildAuthority(baseParts) +
+            baseParts.pathname +
+            baseParts.search +
+            raw
+        );
+      }
+      const basePath = baseParts.pathname || '/';
+      const dir = basePath.slice(0, basePath.lastIndexOf('/') + 1);
+      return parseUrlParts(
+        baseParts.protocol + '//' + buildAuthority(baseParts) + dir + raw
+      );
+    };
+    const serializeUrl = (parts, search, hash) => {
+      const prefix = parts.authorityPresent
+        ? parts.protocol + '//' + buildAuthority(parts)
+        : parts.protocol;
+      return prefix + parts.pathname + search + hash;
+    };
+    function URL(input, base) {
+      if (!(this instanceof URL)) return new URL(input, base);
+      const self = this;
+      let parts = parseUrl(input, base);
+      let params = new URLSearchParams(parts.search);
+      const getSearch = () => {
+        const query = params.toString();
+        return query ? '?' + query : '';
+      };
+      const setParts = (next) => {
+        parts.protocol = next.protocol;
+        parts.authorityPresent = next.authorityPresent;
+        parts.username = next.username;
+        parts.password = next.password;
+        parts.hostname = next.hostname;
+        parts.port = next.port;
+        parts.pathname = next.pathname;
+        parts.hash = next.hash;
+        params = new URLSearchParams(next.search);
+      };
+      Object.defineProperty(self, '__isURL', { value: true, enumerable: false });
+      Object.defineProperties(self, {
+        protocol: {
+          get: () => parts.protocol,
+          set: (value) => {
+            let next = String(value);
+            if (next && !next.endsWith(':')) next += ':';
+            parts.protocol = next.toLowerCase();
+          },
+          enumerable: true,
+        },
+        username: {
+          get: () => parts.username,
+          set: (value) => {
+            parts.username = String(value);
+          },
+          enumerable: true,
+        },
+        password: {
+          get: () => parts.password,
+          set: (value) => {
+            parts.password = String(value);
+          },
+          enumerable: true,
+        },
+        hostname: {
+          get: () => parts.hostname,
+          set: (value) => {
+            parts.hostname = String(value).toLowerCase();
+          },
+          enumerable: true,
+        },
+        port: {
+          get: () => parts.port,
+          set: (value) => {
+            parts.port = String(value === undefined || value === null ? '' : value);
+          },
+          enumerable: true,
+        },
+        host: {
+          get: () => parts.hostname + (parts.port ? ':' + parts.port : ''),
+          set: (value) => {
+            const text = String(value);
+            const colon = text.lastIndexOf(':');
+            if (colon > 0 && !text.endsWith(']')) {
+              parts.hostname = text.slice(0, colon).toLowerCase();
+              parts.port = text.slice(colon + 1);
+            } else {
+              parts.hostname = text.toLowerCase();
+              parts.port = '';
+            }
+          },
+          enumerable: true,
+        },
+        origin: {
+          get: () =>
+            parts.authorityPresent ? parts.protocol + '//' + (parts.hostname + (parts.port ? ':' + parts.port : '')) : 'null',
+          enumerable: true,
+        },
+        pathname: {
+          get: () => parts.pathname,
+          set: (value) => {
+            let next = normalizeUrlPath(String(value));
+            if (parts.authorityPresent && next !== '' && !next.startsWith('/')) {
+              next = '/' + next;
+            }
+            parts.pathname = next;
+          },
+          enumerable: true,
+        },
+        search: {
+          get: getSearch,
+          set: (value) => {
+            let text = String(value === undefined || value === null ? '' : value);
+            if (text.startsWith('?')) text = text.slice(1);
+            params = new URLSearchParams(text);
+          },
+          enumerable: true,
+        },
+        searchParams: {
+          get: () => params,
+          enumerable: true,
+        },
+        hash: {
+          get: () => parts.hash,
+          set: (value) => {
+            const text = String(value === undefined || value === null ? '' : value);
+            if (text === '' || text === '#') parts.hash = '';
+            else parts.hash = text.startsWith('#') ? text : '#' + text;
+          },
+          enumerable: true,
+        },
+        href: {
+          get: () => serializeUrl(parts, getSearch(), parts.hash),
+          set: (value) => {
+            setParts(parseUrlParts(String(value)));
+          },
+          enumerable: true,
+        },
+      });
+      self.toString = () => serializeUrl(parts, getSearch(), parts.hash);
+      self.toJSON = () => serializeUrl(parts, getSearch(), parts.hash);
+      return self;
+    }
+    URL.canParse = (input, base) => {
+      try {
+        new URL(input, base);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    };
+    URLSearchParams.prototype.toString = function () {
+      // Instance methods are own properties; keep a prototype hook for `instanceof`
+      // style checks and manual `URLSearchParams.prototype` use.
+      return '';
+    };
+    const parseLegacy = (input, parseQueryString) => {
+      const raw = String(input === null || input === undefined ? '' : input);
+      if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
+        const parsed = new URL(raw);
+        const search = parsed.search;
+        const queryText = search.startsWith('?') ? search.slice(1) : '';
+        return {
+          protocol: parsed.protocol,
+          slashes: parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'ws:' || parsed.protocol === 'wss:' || parsed.protocol === 'ftp:',
+          auth: parsed.username ? (parsed.password ? parsed.username + ':' + parsed.password : parsed.username) : null,
+          host: parsed.host || null,
+          port: parsed.port || null,
+          hostname: parsed.hostname || null,
+          hash: parsed.hash || null,
+          search: search || null,
+          query: parseQueryString ? querystringModule.parse(queryText) : queryText || null,
+          pathname: parsed.pathname || null,
+          path: (parsed.pathname || '') + search || null,
+          href: parsed.href,
+        };
+      }
+      const match = /^([^?#]*)(?:\?([^#]*))?(?:#(.*))?$/.exec(raw);
+      const pathname = match[1] || null;
+      const search = match[2] !== undefined ? '?' + match[2] : null;
+      const hash = match[3] !== undefined ? '#' + match[3] : null;
+      const queryText = match[2] !== undefined ? match[2] : '';
+      return {
+        protocol: null,
+        slashes: null,
+        auth: null,
+        host: null,
+        port: null,
+        hostname: null,
+        hash: hash,
+        search: search,
+        query: parseQueryString ? querystringModule.parse(queryText) : queryText || null,
+        pathname: pathname,
+        path: raw.split('#')[0] || null,
+        href: raw,
+      };
+    };
+    const formatLegacy = (obj) => {
+      let protocol = obj.protocol ? String(obj.protocol) : '';
+      if (protocol && !protocol.endsWith(':')) protocol += ':';
+      const hierarchical =
+        protocol === 'http:' ||
+        protocol === 'https:' ||
+        protocol === 'ws:' ||
+        protocol === 'wss:' ||
+        protocol === 'ftp:';
+      const slashes = obj.slashes !== undefined ? !!obj.slashes : hierarchical;
+      const auth = obj.auth ? String(obj.auth) + '@' : '';
+      const host =
+        obj.host !== undefined && obj.host !== null
+          ? String(obj.host)
+          : obj.hostname
+            ? String(obj.hostname) + (obj.port ? ':' + String(obj.port) : '')
+            : '';
+      const pathname = obj.pathname ? String(obj.pathname) : '';
+      let search = obj.search !== undefined && obj.search !== null ? String(obj.search) : '';
+      if (!search && obj.query !== undefined && obj.query !== null) {
+        const query =
+          typeof obj.query === 'string'
+            ? obj.query
+            : querystringModule.stringify(obj.query);
+        if (query) search = '?' + query;
+      }
+      if (search && !search.startsWith('?')) search = '?' + search;
+      let hash = obj.hash ? String(obj.hash) : '';
+      if (hash && !hash.startsWith('#')) hash = '#' + hash;
+      return (
+        protocol +
+        (slashes && (host || auth) ? '//' : '') +
+        auth +
+        host +
+        pathname +
+        search +
+        hash
+      );
+    };
+    const urlModule = {
+      URL: URL,
+      URLSearchParams: URLSearchParams,
+      parse: parseLegacy,
+      format: formatLegacy,
+      resolve: (from, to) => new URL(to, from).href,
+      pathToFileURL: (filePath) => {
+        let text = String(filePath).replace(/\\/g, '/');
+        if (!text.startsWith('/')) text = '/' + text;
+        const encoded = text
+          .split('/')
+          .map((segment) => encodeURIComponent(segment))
+          .join('/');
+        return new URL('file://' + encoded);
+      },
+      fileURLToPath: (input) => {
+        const parsed = input instanceof URL ? input : new URL(String(input));
+        if (parsed.protocol !== 'file:') {
+          throw new Error('fileURLToPath 仅支持 file: URL');
+        }
+        return parsed.pathname
+          .split('/')
+          .map((segment) => {
+            try {
+              return decodeURIComponent(segment);
+            } catch (e) {
+              return segment;
+            }
+          })
+          .join('/');
+      },
+    };
+    globalThis.URL = URL;
+    globalThis.URLSearchParams = URLSearchParams;
+    return urlModule;
+  })();
+
   const moduleCache = {};
   globalThis.require = function (name) {
     const raw = String(name == null ? '' : name).trim();
@@ -5198,8 +5733,9 @@ const __apilogue = (() => {
     else if (key === 'path' || key === 'path/posix' || key === 'path/win32') mod = pathModule;
     else if (key === 'assert' || key === 'assert/strict') mod = chaiModule.assert;
     else if (key === 'crypto') mod = nodeCryptoModule;
+    else if (key === 'url') mod = nodeUrlModule;
     else {
-      throw new Error('require("' + raw + '") 暂不兼容：Apilogue 沙箱内置 crypto-js（摘要/HMAC/AES/TripleDES 加解密）、lodash、moment、uuid、cheerio、xml2js、ajv、tv4、qs、he、chai、csv-parse/lib/sync、buffer、querystring、path、assert、crypto；其他 npm 模块尚未支持');
+      throw new Error('require("' + raw + '") 暂不兼容：Apilogue 沙箱内置 crypto-js（摘要/HMAC/AES/TripleDES 加解密）、lodash、moment、uuid、cheerio、xml2js、ajv、tv4、qs、he、chai、csv-parse/lib/sync、buffer、querystring、path、assert、crypto、url；其他 npm 模块尚未支持');
     }
     moduleCache[key] = mod;
     return mod;

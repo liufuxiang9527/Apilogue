@@ -1396,6 +1396,7 @@ pub const SUPPORTED_REQUIRE_MODULES: &[&str] = &[
     "path",
     "assert",
     "crypto",
+    "url",
 ];
 
 /// Unsupported APIs / methods recognized by the compatibility scanner.
@@ -1438,6 +1439,7 @@ pub fn require_module_supported(name: &str) -> bool {
             | "assert"
             | "assert/strict"
             | "crypto"
+            | "url"
     ) || key.starts_with("lodash/")
 }
 
@@ -2763,6 +2765,7 @@ mod tests {
                 pm.expect(msg).to.include("path");
                 pm.expect(msg).to.include("assert");
                 pm.expect(msg).to.include("crypto");
+                pm.expect(msg).to.include("url");
                 let lodashMsg = "";
                 try { require("lodash/notARealFn"); } catch (e) { lodashMsg = String(e.message || e); }
                 pm.expect(lodashMsg).to.include("notARealFn");
@@ -2886,6 +2889,8 @@ mod tests {
         assert!(require_module_supported("assert/strict"));
         assert!(require_module_supported("crypto"));
         assert!(require_module_supported("node:crypto"));
+        assert!(require_module_supported("url"));
+        assert!(require_module_supported("node:url"));
         assert!(!require_module_supported("left-pad"));
         assert!(!require_module_supported("axios"));
     }
@@ -3268,6 +3273,135 @@ mod tests {
         );
         assert!(out.error.is_none(), "{:?}", out.error);
         assert_eq!(out.tests.len(), 4, "{:?}", out.tests);
+        for test in &out.tests {
+            assert!(test.passed, "{} failed: {:?}", test.name, test.error);
+        }
+    }
+
+    #[test]
+    fn web_url_and_node_url_compat_work() {
+        let out = run_tests(
+            r##"
+            const url = require("url");
+            pm.test("URL parses, resolves relative URLs and mutates components", () => {
+                const u = new URL("https://user:pass@Example.com:8443/a/b?x=1&y=two+words#frag");
+                pm.expect(u.protocol).to.equal("https:");
+                pm.expect(u.username).to.equal("user");
+                pm.expect(u.password).to.equal("pass");
+                pm.expect(u.hostname).to.equal("example.com");
+                pm.expect(u.port).to.equal("8443");
+                pm.expect(u.host).to.equal("example.com:8443");
+                pm.expect(u.origin).to.equal("https://example.com:8443");
+                pm.expect(u.pathname).to.equal("/a/b");
+                pm.expect(u.search).to.equal("?x=1&y=two+words");
+                pm.expect(u.hash).to.equal("#frag");
+                pm.expect(u.searchParams.get("y")).to.equal("two words");
+                pm.expect(u.href).to.equal(
+                    "https://user:pass@example.com:8443/a/b?x=1&y=two+words#frag"
+                );
+                u.pathname = "/new";
+                u.searchParams.append("z", "3 4");
+                pm.expect(u.search).to.equal("?x=1&y=two+words&z=3+4");
+                u.searchParams.set("x", "9");
+                pm.expect(u.searchParams.get("x")).to.equal("9");
+                u.hash = "top";
+                u.port = "";
+                pm.expect(u.href).to.equal(
+                    "https://user:pass@example.com/new?x=9&y=two+words&z=3+4#top"
+                );
+                const rel = new URL("../c?q=1", "https://example.com/a/b/d");
+                pm.expect(rel.href).to.equal("https://example.com/a/c?q=1");
+                pm.expect(new URL("/root", "https://example.com/a/b").href)
+                    .to.equal("https://example.com/root");
+                pm.expect(new URL("//cdn.example.com/x", "https://example.com/a").href)
+                    .to.equal("https://cdn.example.com/x");
+                pm.expect(new URL("?z=3", "https://example.com/a?x=1").href)
+                    .to.equal("https://example.com/a?z=3");
+                pm.expect(new URL("#h", "https://example.com/a?x=1").href)
+                    .to.equal("https://example.com/a?x=1#h");
+                pm.expect(URL.canParse("/a", "https://example.com")).to.be.true;
+                pm.expect(URL.canParse("/a")).to.be.false;
+                pm.expect(url.URL).to.equal(URL);
+                pm.expect(url.URLSearchParams).to.equal(URLSearchParams);
+            });
+            pm.test("URLSearchParams handles init forms, mutations and encoding", () => {
+                const p = new URLSearchParams("a=1&b=two+words&a=3");
+                pm.expect(p.get("a")).to.equal("1");
+                pm.expect(p.getAll("a")).to.eql(["1", "3"]);
+                pm.expect(p.has("b")).to.be.true;
+                pm.expect(p.get("b")).to.equal("two words");
+                p.append("c", "x y");
+                p.set("a", "9");
+                p.delete("b");
+                p.sort();
+                pm.expect(p.toString()).to.equal("a=9&c=x+y");
+                pm.expect(p.getAll("a")).to.eql(["9"]);
+                pm.expect(p.get("missing")).to.equal(null);
+                const p2 = new URLSearchParams([["k", "v"], ["k", "w"]]);
+                pm.expect(p2.getAll("k")).to.eql(["v", "w"]);
+                const p3 = new URLSearchParams({ q: "hello world", n: 2 });
+                pm.expect(p3.toString()).to.equal("q=hello+world&n=2");
+                const entries = [];
+                let step;
+                const iterator = p.entries();
+                while (!(step = iterator.next()).done) entries.push(step.value);
+                pm.expect(entries).to.eql([["a", "9"], ["c", "x y"]]);
+                const keys = [];
+                let keyStep;
+                const keyIterator = p.keys();
+                while (!(keyStep = keyIterator.next()).done) keys.push(keyStep.value);
+                pm.expect(keys).to.eql(["a", "c"]);
+                let visited = "";
+                p.forEach((value, name) => { visited += name + "=" + value + ";"; });
+                pm.expect(visited).to.equal("a=9;c=x y;");
+                const copy = new URLSearchParams(p);
+                pm.expect(copy.toString()).to.equal(p.toString());
+            });
+            pm.test("node url module legacy parse, format, resolve and file URLs", () => {
+                const parsed = url.parse("https://user:pass@example.com:8443/p?x=1&x=2#h", true);
+                pm.expect(parsed.protocol).to.equal("https:");
+                pm.expect(parsed.slashes).to.be.true;
+                pm.expect(parsed.auth).to.equal("user:pass");
+                pm.expect(parsed.host).to.equal("example.com:8443");
+                pm.expect(parsed.hostname).to.equal("example.com");
+                pm.expect(parsed.port).to.equal("8443");
+                pm.expect(parsed.pathname).to.equal("/p");
+                pm.expect(parsed.search).to.equal("?x=1&x=2");
+                pm.expect(parsed.query.x).to.eql(["1", "2"]);
+                pm.expect(parsed.hash).to.equal("#h");
+                const parsedNoQuery = url.parse("https://example.com/p?x=1");
+                pm.expect(parsedNoQuery.query).to.equal("x=1");
+                const relative = url.parse("/a/b?x=1");
+                pm.expect(relative.pathname).to.equal("/a/b");
+                pm.expect(relative.search).to.equal("?x=1");
+                pm.expect(relative.protocol).to.equal(null);
+                pm.expect(
+                    url.format({
+                        protocol: "https:",
+                        hostname: "example.com",
+                        port: "443",
+                        pathname: "/a",
+                        search: "?x=1",
+                    })
+                ).to.equal("https://example.com:443/a?x=1");
+                pm.expect(
+                    url.format({
+                        protocol: "https:",
+                        host: "example.com",
+                        pathname: "/a",
+                        query: { x: "1" },
+                    })
+                ).to.equal("https://example.com/a?x=1");
+                pm.expect(url.resolve("https://example.com/a/b", "../c?q=1"))
+                    .to.equal("https://example.com/c?q=1");
+                pm.expect(url.pathToFileURL("/tmp/a b").href)
+                    .to.equal("file:///tmp/a%20b");
+                pm.expect(url.fileURLToPath("file:///tmp/a%20b")).to.equal("/tmp/a b");
+            });
+            "##,
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.tests.len(), 3, "{:?}", out.tests);
         for test in &out.tests {
             assert!(test.passed, "{} failed: {:?}", test.name, test.error);
         }
