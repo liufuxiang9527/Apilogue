@@ -32,6 +32,7 @@ mod runner_data;
 mod sigv4;
 mod snippets;
 mod template;
+mod xml;
 
 pub use cookie::{
     build_cookie_header, cookies_for_url, default_cookie_path, is_valid_cookie_name,
@@ -64,6 +65,9 @@ pub use markdown::{parse_inline, parse_markdown, InlineSpan, MarkdownBlock, Tabl
 pub use model::{
     guess_content_type, human_size, Body, FormField, KeyValue, Method, RequestSpec, StreamBody,
     StreamPart,
+};
+pub use xml::{
+    parse_xml_document, validate_xml_document, XmlAttribute, XmlDocument, XmlElement,
 };
 pub use ntlm::{
     build_ntlm_type3, md4, ntlm_type1_message, ntlm_type3_message, parse_ntlm_type2,

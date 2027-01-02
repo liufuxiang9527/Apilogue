@@ -734,7 +734,11 @@ fn format_markup(text: &str, html: bool) -> Result<String, FormatError> {
 /// Pretty-print well-formed XML with 2-space indentation and report
 /// mismatched / unclosed tags with line and column.
 pub fn format_xml(text: &str) -> Result<String, FormatError> {
-    format_markup(text, false)
+    let formatted = format_markup(text, false)?;
+    if !looks_like_html_markup(text.trim_start()) {
+        crate::xml::validate_xml_document(text)?;
+    }
+    Ok(formatted)
 }
 
 /// Pretty-print HTML with 2-space indentation. Void elements and optional
@@ -874,6 +878,50 @@ mod tests {
         );
         let script = "<html><script>if (a < b) { x(); }</script><body><br/></body></html>";
         assert!(format_xml(script).is_ok());
+
+        let parsed = crate::parse_xml_document(
+            r#"<?xml version="1.0"?><root xmlns:ns="urn:test" ns:id="1" plain="a &amp; b"><ns:item>hi &lt;ok&gt; <![CDATA[raw <tag>]]></ns:item><other/></root>"#,
+        )
+        .expect("namespaced xml");
+        assert_eq!(parsed.root.name, "root");
+        assert_eq!(parsed.root.namespace, None);
+        assert_eq!(parsed.root.attributes.len(), 2);
+        let namespaced = parsed
+            .root
+            .attributes
+            .iter()
+            .find(|attr| attr.name == "id")
+            .unwrap();
+        assert_eq!(namespaced.namespace.as_deref(), Some("urn:test"));
+        assert_eq!(namespaced.value, "1");
+        let plain = parsed
+            .root
+            .attributes
+            .iter()
+            .find(|attr| attr.name == "plain")
+            .unwrap();
+        assert_eq!(plain.value, "a & b");
+        assert_eq!(parsed.root.children.len(), 2);
+        assert_eq!(parsed.root.children[0].name, "item");
+        assert_eq!(
+            parsed.root.children[0].namespace.as_deref(),
+            Some("urn:test")
+        );
+        assert_eq!(parsed.root.children[0].text, "hi <ok> raw <tag>");
+        assert_eq!(parsed.root.children[1].name, "other");
+
+        let default_ns =
+            crate::parse_xml_document(r#"<root xmlns="urn:default"><child/></root>"#).unwrap();
+        assert_eq!(default_ns.root.namespace.as_deref(), Some("urn:default"));
+        assert_eq!(
+            default_ns.root.children[0].namespace.as_deref(),
+            Some("urn:default")
+        );
+
+        let dtd = r#"<!DOCTYPE root [<!ENTITY msg "hello &amp; world">]><root><item>&msg;</item></root>"#;
+        let parsed_dtd = crate::parse_xml_document(dtd).unwrap();
+        assert_eq!(parsed_dtd.root.children[0].text, "hello & world");
+        assert!(format_xml(dtd).is_ok());
     }
 
     #[test]
@@ -917,5 +965,23 @@ mod tests {
         let err = format_xml("<root><!-- open").expect_err("comment");
         assert!(err.message.contains("注释未闭合"));
         assert!(format_xml("   ").unwrap_err().message.contains("XML 内容为空"));
+
+        let err = format_xml("<root><x:item/></root>").expect_err("unknown namespace");
+        assert!(
+            err.message.contains("未绑定的命名空间前缀 `x`"),
+            "{err}"
+        );
+        let err = format_xml("<root>&missing;</root>").expect_err("unknown entity");
+        assert!(
+            err.message.contains("未定义的实体引用 `&missing;`"),
+            "{err}"
+        );
+        let err = format_xml("<root a=\"1\" a=\"2\"/>").expect_err("duplicate attribute");
+        assert!(err.message.contains("属性 `a` 重复"), "{err}");
+        let err = format_xml(
+            "<!DOCTYPE root [<!ENTITY a \"&b;\"><!ENTITY b \"&a;\">]><root>&a;</root>",
+        )
+        .expect_err("entity loop");
+        assert!(err.message.contains("实体引用存在循环"), "{err}");
     }
 }
