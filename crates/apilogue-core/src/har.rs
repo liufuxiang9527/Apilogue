@@ -4,7 +4,7 @@
 //! submit pipeline as Postman and OpenAPI imports.
 
 use crate::postman::{
-    PostmanBody, PostmanCollection, PostmanFormField, PostmanRequest,
+    PostmanBody, PostmanCollection, PostmanFormField, PostmanRequest, PostmanResponse,
 };
 use serde_json::Value;
 
@@ -344,6 +344,7 @@ pub fn parse_har_document(text: &str) -> Result<PostmanCollection, String> {
             .cloned()
             .into_iter()
             .collect::<Vec<_>>();
+        let responses = response_example_from_har(entry).into_iter().collect();
         requests.push(PostmanRequest {
             name,
             description: String::new(),
@@ -357,6 +358,7 @@ pub fn parse_har_document(text: &str) -> Result<PostmanCollection, String> {
             follow_redirects: true,
             pre_request_script: String::new(),
             test_script: String::new(),
+            responses,
         });
     }
     if requests.is_empty() {
@@ -387,6 +389,68 @@ pub fn parse_har_document(text: &str) -> Result<PostmanCollection, String> {
     })
 }
 
+fn response_example_from_har(entry: &Value) -> Option<PostmanResponse> {
+    let response = entry.get("response")?.as_object()?;
+    let status = response
+        .get("status")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u16;
+    let status_text = response
+        .get("statusText")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let headers: Vec<(String, String)> = response
+        .get("headers")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|header| {
+                    let name = header.get("name").and_then(Value::as_str)?.trim();
+                    if name.is_empty() || name.starts_with(':') {
+                        return None;
+                    }
+                    let value = header
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    Some((name.to_string(), value))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let body = response
+        .get("content")
+        .and_then(|content| content.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let elapsed_ms = entry.get("time").and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+    });
+    if status == 0 && status_text.is_empty() && headers.is_empty() && body.is_empty() {
+        return None;
+    }
+    let label = if status_text.is_empty() {
+        format!("HAR {status}")
+    } else {
+        format!("{status} {status_text}")
+    };
+    Some(PostmanResponse {
+        name: label,
+        status,
+        status_text,
+        headers,
+        body,
+        elapsed_ms,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,7 +477,20 @@ mod tests {
                                 { "name": "X-Trace", "value": "abc" }
                             ],
                             "queryString": [{ "name": "page", "value": "2" }]
-                        }
+                        },
+                        "response": {
+                            "status": 200,
+                            "statusText": "OK",
+                            "headers": [
+                                { "name": ":status", "value": "200" },
+                                { "name": "Content-Type", "value": "application/json" }
+                            ],
+                            "content": {
+                                "mimeType": "application/json",
+                                "text": "{\"items\":[]}"
+                            }
+                        },
+                        "time": 123.4
                     },
                     {
                         "pageref": "page_1",
@@ -504,6 +581,16 @@ mod tests {
             ]
         );
         assert_eq!(get.body, PostmanBody::None);
+        assert_eq!(get.responses.len(), 1);
+        assert_eq!(get.responses[0].status, 200);
+        assert_eq!(get.responses[0].status_text, "OK");
+        assert_eq!(
+            get.responses[0].headers,
+            vec![("Content-Type".to_string(), "application/json".to_string())]
+        );
+        assert_eq!(get.responses[0].body, "{\"items\":[]}");
+        assert_eq!(get.responses[0].elapsed_ms, Some(123));
+        assert!(col.requests[1].responses.is_empty());
 
         let post_json = &col.requests[1];
         assert_eq!(post_json.method, "POST");

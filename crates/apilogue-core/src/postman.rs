@@ -71,6 +71,16 @@ pub enum PostmanBody {
     },
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PostmanResponse {
+    pub name: String,
+    pub status: u16,
+    pub status_text: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    pub elapsed_ms: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PostmanRequest {
     pub name: String,
@@ -88,6 +98,8 @@ pub struct PostmanRequest {
     pub follow_redirects: bool,
     pub pre_request_script: String,
     pub test_script: String,
+    /// Saved example responses (`response[]` in Postman v2.x).
+    pub responses: Vec<PostmanResponse>,
 }
 
 impl Default for PostmanRequest {
@@ -105,6 +117,7 @@ impl Default for PostmanRequest {
             follow_redirects: true,
             pre_request_script: String::new(),
             test_script: String::new(),
+            responses: Vec::new(),
         }
     }
 }
@@ -229,6 +242,7 @@ fn collect_items(
                 folders,
                 inherited,
                 obj.get("event"),
+                parse_responses(obj.get("response")),
                 follow,
                 &mut collection.warnings,
             ) {
@@ -276,6 +290,56 @@ fn parse_description_text(value: Option<&Value>) -> String {
         .to_string()
 }
 
+fn parse_responses(value: Option<&Value>) -> Vec<PostmanResponse> {
+    let Some(entries) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let status = obj
+            .get("code")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            })
+            .unwrap_or(200) as u16;
+        let status_text = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let headers = parse_headers(obj.get("header"));
+        let body = obj
+            .get("body")
+            .and_then(value_as_string)
+            .unwrap_or_default();
+        let elapsed_ms = obj.get("responseTime").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f as u64))
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        });
+        out.push(PostmanResponse {
+            name,
+            status,
+            status_text,
+            headers,
+            body,
+            elapsed_ms,
+        });
+    }
+    out
+}
+
 fn parse_request(
     name: &str,
     item_description: &str,
@@ -283,6 +347,7 @@ fn parse_request(
     folders: &[String],
     inherited: Option<&PostmanAuth>,
     item_event: Option<&Value>,
+    responses: Vec<PostmanResponse>,
     follow_override: Option<bool>,
     warnings: &mut Vec<String>,
 ) -> Option<PostmanRequest> {
@@ -391,6 +456,7 @@ fn parse_request(
         follow_redirects: follow_override.unwrap_or(true),
         pre_request_script,
         test_script,
+        responses,
     })
 }
 
@@ -903,7 +969,32 @@ fn export_request_item(request: &PostmanRequest) -> Value {
             json!({ "followRedirects": false }),
         );
     }
+    if !request.responses.is_empty() {
+        item.insert(
+            "response".into(),
+            Value::Array(request.responses.iter().map(export_response).collect()),
+        );
+    }
     Value::Object(item)
+}
+
+fn export_response(response: &PostmanResponse) -> Value {
+    let headers: Vec<Value> = response
+        .headers
+        .iter()
+        .map(|(key, value)| json!({ "key": key, "value": value, "type": "text" }))
+        .collect();
+    let mut obj = serde_json::Map::new();
+    obj.insert("name".into(), json!(response.name));
+    obj.insert("status".into(), json!(response.status_text));
+    obj.insert("code".into(), json!(response.status));
+    obj.insert("_postman_previewlanguage".into(), json!("text"));
+    obj.insert("header".into(), Value::Array(headers));
+    obj.insert("body".into(), json!(response.body));
+    if let Some(ms) = response.elapsed_ms {
+        obj.insert("responseTime".into(), json!(ms));
+    }
+    Value::Object(obj)
 }
 
 fn export_body(body: &PostmanBody) -> Option<Value> {
@@ -1455,6 +1546,7 @@ mod tests {
                     follow_redirects: false,
                     pre_request_script: "pm.environment.set('a', 1);".into(),
                     test_script: "pm.test('ok', () => {});".into(),
+                    responses: Vec::new(),
                 },
                 PostmanRequest {
                     name: "form".into(),
@@ -1488,6 +1580,7 @@ mod tests {
                     follow_redirects: true,
                     pre_request_script: String::new(),
                     test_script: String::new(),
+                    responses: Vec::new(),
                 },
                 PostmanRequest {
                     name: "urlencoded".into(),
@@ -1512,6 +1605,7 @@ mod tests {
                     follow_redirects: true,
                     pre_request_script: String::new(),
                     test_script: String::new(),
+                    responses: Vec::new(),
                 },
                 PostmanRequest {
                     name: "binary".into(),
@@ -1528,6 +1622,7 @@ mod tests {
                     follow_redirects: true,
                     pre_request_script: String::new(),
                     test_script: String::new(),
+                    responses: Vec::new(),
                 },
                 PostmanRequest {
                     name: "graphql".into(),
@@ -1545,6 +1640,7 @@ mod tests {
                     follow_redirects: true,
                     pre_request_script: String::new(),
                     test_script: String::new(),
+                    responses: Vec::new(),
                 },
             ],
         };
@@ -1653,6 +1749,59 @@ mod tests {
         // Explicit `noauth` parses back as "no auth" (inherited-less).
         assert_eq!(parsed.requests[3].auth, None);
         assert_eq!(parsed.requests[4].body, collection.requests[4].body);
+    }
+
+    #[test]
+    fn postman_responses_parse_export_and_roundtrip() {
+        let json = serde_json::json!({
+            "info": {
+                "name": "响应示例",
+                "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+            },
+            "item": [{
+                "name": "Get user",
+                "request": { "method": "GET", "url": "https://api.example.com/user" },
+                "response": [
+                    {
+                        "name": "成功",
+                        "status": "OK",
+                        "code": 200,
+                        "header": [
+                            { "key": "Content-Type", "value": "application/json", "type": "text" }
+                        ],
+                        "body": "{\"id\":1}",
+                        "responseTime": 123
+                    },
+                    {
+                        "name": "失败",
+                        "status": "Not Found",
+                        "code": 404,
+                        "header": [],
+                        "body": "not found"
+                    }
+                ]
+            }]
+        })
+        .to_string();
+        let collection = parse_postman_collection(&json).unwrap();
+        let request = &collection.requests[0];
+        assert_eq!(request.responses.len(), 2);
+        assert_eq!(request.responses[0].name, "成功");
+        assert_eq!(request.responses[0].status, 200);
+        assert_eq!(request.responses[0].status_text, "OK");
+        assert_eq!(request.responses[0].body, "{\"id\":1}");
+        assert_eq!(request.responses[0].elapsed_ms, Some(123));
+        assert_eq!(request.responses[1].status, 404);
+        assert_eq!(request.responses[1].status_text, "Not Found");
+        assert_eq!(request.responses[1].elapsed_ms, None);
+
+        let exported = export_postman_collection(&collection);
+        let root: Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(root["item"][0]["response"][0]["code"], 200);
+        assert_eq!(root["item"][0]["response"][0]["body"], "{\"id\":1}");
+        assert_eq!(root["item"][0]["response"][0]["responseTime"], 123);
+        let reparsed = parse_postman_collection(&exported).unwrap();
+        assert_eq!(reparsed.requests[0].responses, request.responses);
     }
 
     #[test]

@@ -13,7 +13,7 @@ use apilogue_core::{
     export_postman_environment, looks_like_curl_command, looks_like_http_message,
     parse_postman_environment, parse_query, Body, FormField, KeyValue, Method, PasteSource,
     PastedBody, PastedRequest, PostmanAuth, PostmanBody, PostmanCollection, PostmanEnvValue,
-    PostmanEnvironment, PostmanFormField, PostmanRequest, PostmanVariable, RequestSpec,
+    PostmanEnvironment, PostmanFormField, PostmanRequest, PostmanResponse, PostmanVariable, RequestSpec,
     SnippetBody, SnippetLanguage, SnippetRequest,
 };
 use apilogue_storage::{
@@ -14953,7 +14953,7 @@ impl ApilogueApp {
                 proxy: String::new(),
                 http_version: "auto".into(),
                 favorite: false,
-                examples: Vec::new(),
+                examples: response_examples_from_postman(&r.responses),
             });
         }
 
@@ -39163,6 +39163,14 @@ pub fn redact_collection_for_export(collection: &CollectionData) -> (CollectionD
             req.headers_text = redacted_headers;
             changed = true;
         }
+        for example in &mut req.examples {
+            for (name, value) in &mut example.headers {
+                if header_name_is_sensitive(name) && header_value_has_literal_secret(value) {
+                    *value = EXPORT_SECRET_MASK.to_string();
+                    changed = true;
+                }
+            }
+        }
     }
     (out, changed)
 }
@@ -40225,6 +40233,66 @@ mod tests {
         assert!(!text.contains("secret-xyz"));
         assert!(!text.contains("https://api.example.com"));
         assert!(!text.contains("assertion failed"));
+    }
+
+    #[test]
+    fn postman_response_examples_roundtrip_and_redact_headers() {
+        use super::{make_response_example, response_examples_from_postman};
+        let example = make_response_example(
+            "example-1".into(),
+            "成功响应".into(),
+            200,
+            "OK".into(),
+            vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("Set-Cookie".into(), "sid=secret".into()),
+            ],
+            "{\"ok\":true}",
+            42,
+            "2026-01-01T00:00:00Z".into(),
+        );
+        let collection = CollectionData {
+            id: "col-resp".into(),
+            name: "响应示例".into(),
+            requests: vec![RequestData {
+                id: "req-resp".into(),
+                name: "查询用户".into(),
+                method: "GET".into(),
+                url: "https://api.example.com/user".into(),
+                examples: vec![example],
+                ..RequestData::default()
+            }],
+            ..CollectionData::default()
+        };
+        let postman = collection_to_postman(&collection);
+        assert_eq!(postman.requests[0].responses.len(), 1);
+        assert_eq!(postman.requests[0].responses[0].name, "成功响应");
+        assert_eq!(postman.requests[0].responses[0].elapsed_ms, Some(42));
+        let exported = apilogue_core::export_postman_collection(&postman);
+        let parsed = apilogue_core::parse_postman_collection(&exported).unwrap();
+        let examples = response_examples_from_postman(&parsed.requests[0].responses);
+        assert_eq!(examples.len(), 1);
+        assert_eq!(examples[0].name, "成功响应");
+        assert_eq!(examples[0].status, 200);
+        assert_eq!(examples[0].status_text, "OK");
+        assert_eq!(examples[0].body_text, "{\"ok\":true}");
+        assert_eq!(examples[0].elapsed_ms, 42);
+        assert_eq!(examples[0].headers.len(), 2);
+
+        let (redacted, changed) = redact_collection_for_export(&collection);
+        assert!(changed);
+        let mask = redacted.requests[0].examples[0]
+            .headers
+            .iter()
+            .find(|(name, _)| name == "Set-Cookie")
+            .map(|(_, value)| value.as_str());
+        assert_eq!(mask, Some("***"));
+        let kept = redacted.requests[0].examples[0]
+            .headers
+            .iter()
+            .find(|(name, _)| name == "Content-Type")
+            .map(|(_, value)| value.as_str());
+        assert_eq!(kept, Some("application/json"));
     }
 
     #[test]
@@ -47283,7 +47351,43 @@ fn request_to_postman(
         follow_redirects: req.follow_redirects,
         pre_request_script: req.pre_request_script.clone(),
         test_script: req.test_script.clone(),
+        responses: req
+            .examples
+            .iter()
+            .map(|example| PostmanResponse {
+                name: example.name.clone(),
+                status: example.status,
+                status_text: example.status_text.clone(),
+                headers: example.headers.clone(),
+                body: example.body_text.clone(),
+                elapsed_ms: Some(example.elapsed_ms),
+            })
+            .collect(),
     }
+}
+
+fn response_examples_from_postman(responses: &[PostmanResponse]) -> Vec<ResponseExampleData> {
+    responses
+        .iter()
+        .enumerate()
+        .map(|(index, response)| {
+            let name = if response.name.trim().is_empty() {
+                format!("示例 {}", index + 1)
+            } else {
+                response.name.trim().to_string()
+            };
+            make_response_example(
+                new_id("example"),
+                name,
+                response.status,
+                response.status_text.clone(),
+                response.headers.clone(),
+                &response.body,
+                response.elapsed_ms.unwrap_or(0),
+                "导入".to_string(),
+            )
+        })
+        .collect()
 }
 
 fn sanitize_file_stem(name: &str, fallback: &str) -> String {

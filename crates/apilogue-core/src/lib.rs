@@ -94,7 +94,7 @@ pub use path::{
 };
 pub use postman::{
     export_postman_collection, parse_postman_collection, PostmanAuth, PostmanBody,
-    PostmanCollection, PostmanFormField, PostmanRequest, PostmanVariable,
+    PostmanCollection, PostmanFormField, PostmanRequest, PostmanResponse, PostmanVariable,
 };
 pub use postman_dump::{looks_like_postman_dump, parse_postman_dump, PostmanDump};
 pub use postman_env::{

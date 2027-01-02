@@ -999,6 +999,7 @@ fn build_request(
         follow_redirects: true,
         pre_request_script: String::new(),
         test_script,
+        responses: Vec::new(),
     }
 }
 
