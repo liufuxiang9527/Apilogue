@@ -756,6 +756,36 @@ impl Parser {
         })
     }
 
+    /// Whether an implementing field's output type is a valid subtype of the
+    /// interface field's output type (covariant non-null wrappers and list
+    /// element types; leaf named types must match exactly).
+    fn output_type_is_subtype(implementor: &str, interface: &str) -> bool {
+        let implementor = implementor.trim();
+        let interface = interface.trim();
+        if let Some(interface_inner) = interface.strip_suffix('!') {
+            let Some(implementor_inner) = implementor.strip_suffix('!') else {
+                return false;
+            };
+            return Self::output_type_is_subtype(implementor_inner, interface_inner);
+        }
+        if let Some(implementor_inner) = implementor.strip_suffix('!') {
+            return Self::output_type_is_subtype(implementor_inner, interface);
+        }
+        let implementor_list = implementor
+            .strip_prefix('[')
+            .and_then(|inner| inner.strip_suffix(']'));
+        let interface_list = interface
+            .strip_prefix('[')
+            .and_then(|inner| inner.strip_suffix(']'));
+        match (implementor_list, interface_list) {
+            (Some(implementor_inner), Some(interface_inner)) => {
+                Self::output_type_is_subtype(implementor_inner, interface_inner)
+            }
+            (None, None) => implementor == interface,
+            _ => false,
+        }
+    }
+
     fn type_position(&self, name: &str) -> (usize, usize) {
         self.type_positions
             .get(name)
@@ -927,6 +957,83 @@ impl Parser {
                                     "类型 `{}` 字段 `{}` 参数 `{}` 的类型 `{}` 不能作为参数类型（必须是输入类型）",
                                     ty.name, field.name, arg.name, arg.type_text
                                 )));
+                            }
+                        }
+                    }
+                    for interface_name in &ty.interfaces {
+                        let Some(interface_ty) = schema
+                            .types
+                            .iter()
+                            .find(|candidate| candidate.name == *interface_name)
+                        else {
+                            continue;
+                        };
+                        for interface_field in &interface_ty.fields {
+                            let Some(field) = ty
+                                .fields
+                                .iter()
+                                .find(|field| field.name == interface_field.name)
+                            else {
+                                return Err(fail(format!(
+                                    "类型 `{}` 实现接口 `{}` 缺少字段 `{}`",
+                                    ty.name, interface_ty.name, interface_field.name
+                                )));
+                            };
+                            if !Self::output_type_is_subtype(
+                                &field.type_text,
+                                &interface_field.type_text,
+                            ) {
+                                return Err(fail(format!(
+                                    "类型 `{}` 字段 `{}` 与接口 `{}` 同名字段类型不兼容（接口 {}，实际 {}）",
+                                    ty.name,
+                                    interface_field.name,
+                                    interface_ty.name,
+                                    interface_field.type_text,
+                                    field.type_text
+                                )));
+                            }
+                            for interface_arg in &interface_field.args {
+                                let Some(arg) = field
+                                    .args
+                                    .iter()
+                                    .find(|arg| arg.name == interface_arg.name)
+                                else {
+                                    return Err(fail(format!(
+                                        "类型 `{}` 字段 `{}` 实现接口 `{}` 时缺少参数 `{}`",
+                                        ty.name,
+                                        field.name,
+                                        interface_ty.name,
+                                        interface_arg.name
+                                    )));
+                                };
+                                if arg.type_text.trim() != interface_arg.type_text.trim() {
+                                    return Err(fail(format!(
+                                        "类型 `{}` 字段 `{}` 参数 `{}` 与接口 `{}` 类型不兼容（接口 {}，实际 {}）",
+                                        ty.name,
+                                        field.name,
+                                        arg.name,
+                                        interface_ty.name,
+                                        interface_arg.type_text,
+                                        arg.type_text
+                                    )));
+                                }
+                            }
+                            for arg in &field.args {
+                                if interface_field
+                                    .args
+                                    .iter()
+                                    .any(|interface_arg| interface_arg.name == arg.name)
+                                {
+                                    continue;
+                                }
+                                let required = arg.type_text.trim().ends_with('!')
+                                    && !arg.has_default;
+                                if required {
+                                    return Err(fail(format!(
+                                        "类型 `{}` 字段 `{}` 新增参数 `{}` 必须为可空或带默认值（实现接口 `{}`）",
+                                        ty.name, field.name, arg.name, interface_ty.name
+                                    )));
+                                }
                             }
                         }
                     }
@@ -1867,6 +1974,36 @@ type RootMutation {
                 "directive @f(filter: Filter) on FIELD_DEFINITION\ninput Filter @oneOf { a: String b: String }\ntype Query { ok: Boolean @f(filter: { a: \"x\", b: \"y\" }) }",
                 "oneOf 输入对象 `Filter` 必须且只能提供一个字段（实际 2 个）",
             ),
+            (
+                "interface implementation missing field",
+                "interface Node { id: ID! }\ntype User implements Node { name: String }\ntype Query { ok: Boolean }",
+                "类型 `User` 实现接口 `Node` 缺少字段 `id`",
+            ),
+            (
+                "interface implementation incompatible return type",
+                "interface Node { id: ID! }\ntype User implements Node { id: String! }\ntype Query { ok: Boolean }",
+                "类型 `User` 字段 `id` 与接口 `Node` 同名字段类型不兼容（接口 ID!，实际 String!）",
+            ),
+            (
+                "interface implementation missing argument",
+                "interface Node { items(first: Int): [String] }\ntype User implements Node { items: [String] }\ntype Query { ok: Boolean }",
+                "类型 `User` 字段 `items` 实现接口 `Node` 时缺少参数 `first`",
+            ),
+            (
+                "interface implementation incompatible argument type",
+                "interface Node { items(first: Int): [String] }\ntype User implements Node { items(first: String): [String] }\ntype Query { ok: Boolean }",
+                "类型 `User` 字段 `items` 参数 `first` 与接口 `Node` 类型不兼容（接口 Int，实际 String）",
+            ),
+            (
+                "interface implementation extra required argument",
+                "interface Node { items(first: Int): [String] }\ntype User implements Node { items(first: Int, after: String!): [String] }\ntype Query { ok: Boolean }",
+                "类型 `User` 字段 `items` 新增参数 `after` 必须为可空或带默认值（实现接口 `Node`）",
+            ),
+            (
+                "interface extending interface missing field",
+                "interface Node { id: ID! }\ninterface Named implements Node { name: String! }\ntype Query { ok: Boolean }",
+                "类型 `Named` 实现接口 `Node` 缺少字段 `id`",
+            ),
         ];
         for (label, sdl, expected) in cases {
             let err = match parse_graphql_sdl(sdl) {
@@ -1898,6 +2035,10 @@ type RootMutation {
             "enum Role { ADMIN }\ninput Filter { active: Boolean! limit: Int = 10 role: Role = ADMIN }\ndirective @tag(level: Int = 2) on FIELD_DEFINITION\ntype Query { ok(limit: Int = 1, filter: Filter = { active: true }): Boolean @tag }",
         )
         .expect("valid default values");
+        parse_graphql_sdl(
+            "interface Node { id: ID name: String! items(first: Int): [String] }\ntype User implements Node { id: ID! name: String! items(first: Int, after: String, limit: Int = 10): [String!]! }\ntype Query { node: Node }",
+        )
+        .expect("covariant interface fields and optional extra arguments are allowed");
     }
 
     #[test]
