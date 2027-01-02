@@ -8,17 +8,17 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use apilogue_core::{Body, FormField, KeyValue, Method, RequestSpec};
 use base64::Engine as _;
 use apilogue_script::{
-    ScriptOptions, ScriptPhase, ScriptRequest, ScriptResponse, ScriptVariables, VariableMutation,
-    run_script_with_options,
+    NextRequestDirective, ScriptOptions, ScriptPhase, ScriptRequest, ScriptResponse,
+    ScriptVariables, VariableMutation, run_script_with_options,
 };
 use apilogue_storage::{
-    AppStateData, AuthData, CollectionData, EnvironmentData, FolderData, PathVarData, RequestData,
-    VariableData, load_state, state_path,
+    AppStateData, AuthData, CollectionData, EnvironmentData, FolderData, NetworkSettingsData,
+    PathVarData, RequestData, VariableData, load_state, state_path,
 };
 
 use crate::report::{
@@ -27,10 +27,16 @@ use crate::report::{
 
 /// CLI 脚本单脚本超时（与桌面端默认值一致）。
 const SCRIPT_TIMEOUT_MS: u64 = 5_000;
+const SCRIPT_TIMEOUT_MIN_MS: u64 = 50;
+const SCRIPT_TIMEOUT_MAX_MS: u64 = 600_000;
 /// 重试前的固定等待时间。
 const RETRY_DELAY_MS: u64 = 100;
 /// 文件夹祖先链的最大深度（防止环路）。
 const MAX_FOLDER_DEPTH: usize = 32;
+/// `setNextRequest` 流程控制的最大执行步数（防止无限跳转循环）。
+const MAX_RUNNER_STEPS: usize = 10_000;
+/// 本次 CLI 运行内存 Cookie Jar 上限。
+const MAX_JAR_COOKIES: usize = 300;
 
 #[derive(Clone, Debug, Default)]
 pub struct RunOptions {
@@ -44,6 +50,8 @@ pub struct RunOptions {
     pub stop_on_error: bool,
     pub report_json: Option<PathBuf>,
     pub report_junit: Option<PathBuf>,
+    /// 0 = use [`SCRIPT_TIMEOUT_MS`]; otherwise 50–600000 ms.
+    pub script_timeout_ms: u64,
 }
 
 /// 执行 `run` 命令。`Err` 表示用法 / 配置错误（退出码 2）；
@@ -87,28 +95,53 @@ pub fn run_command(options: RunOptions) -> Result<u8, String> {
         (None, None) => 1,
     };
 
+    let script_timeout_ms = if options.script_timeout_ms == 0 {
+        SCRIPT_TIMEOUT_MS
+    } else {
+        options
+            .script_timeout_ms
+            .clamp(SCRIPT_TIMEOUT_MIN_MS, SCRIPT_TIMEOUT_MAX_MS)
+    };
+    let network = CliNetwork::from_settings(&state.network);
     let mut store = VarStore::new(&state, collection, environment);
+    let mut cookie_jar: Vec<apilogue_core::Cookie> = Vec::new();
+    let mut oauth_tokens: BTreeMap<String, apilogue_core::OAuthTokenData> = BTreeMap::new();
 
     let mut results: Vec<RequestResult> = Vec::new();
     let mut executed_any = false;
-    'run: for iteration in 1..=iterations {
+    let requests = &collection.requests;
+    let mut iteration = 1usize;
+    let mut index = 0usize;
+    let mut current_iteration = 0usize;
+    let mut steps = 0usize;
+    'run: while iteration <= iterations && !requests.is_empty() {
+        if current_iteration != iteration {
+            // 每轮迭代重置脚本局部变量（RUN-15）。
+            store.local.clear();
+            current_iteration = iteration;
+        }
         let iteration_data: BTreeMap<String, String> = if options.data_file.is_some() {
             iteration_rows.get(iteration - 1).cloned().unwrap_or_default()
         } else {
             BTreeMap::new()
         };
-        // 每轮迭代重置脚本局部变量（RUN-15）。
-        store.local.clear();
-        for request in &collection.requests {
+        while index < requests.len() {
+            steps += 1;
+            if steps > MAX_RUNNER_STEPS {
+                println!(
+                    "已达到最大执行步数（{MAX_RUNNER_STEPS}），停止运行（可能存在 setNextRequest 循环）"
+                );
+                break 'run;
+            }
             if executed_any && options.delay_ms > 0 {
                 thread::sleep(Duration::from_millis(options.delay_ms));
             }
             executed_any = true;
-
+            let request = &requests[index];
             let scripts = inherited_scripts(collection, request);
             let mut attempt: u32 = 1;
-            loop {
-                let result = run_attempt(
+            let outcome = loop {
+                let outcome = run_attempt(
                     request,
                     collection,
                     &scripts,
@@ -116,27 +149,59 @@ pub fn run_command(options: RunOptions) -> Result<u8, String> {
                     attempt,
                     &iteration_data,
                     &mut store,
+                    &mut cookie_jar,
+                    &network,
+                    &mut oauth_tokens,
+                    script_timeout_ms,
                 );
-                let passed = result.passed();
-                if !passed && attempt <= options.retries {
+                let passed = outcome.result.passed();
+                if !passed && !outcome.result.skipped && attempt <= options.retries {
                     println!(
                         "[迭代 {iteration}] {} {} · 第 {attempt} 次尝试失败（{}），{} ms 后重试",
-                        result.method,
-                        result.request,
-                        result.failure_reason(),
+                        outcome.result.method,
+                        outcome.result.request,
+                        outcome.result.failure_reason(),
                         RETRY_DELAY_MS
                     );
                     attempt += 1;
                     thread::sleep(Duration::from_millis(RETRY_DELAY_MS));
                     continue;
                 }
-                println!("{}", format_result_line(&result));
-                results.push(result);
-                if !passed && options.stop_on_error {
-                    println!("检测到失败，已按 --stop-on-error 停止运行");
+                println!("{}", format_result_line(&outcome.result));
+                break outcome;
+            };
+            let passed = outcome.result.passed();
+            results.push(outcome.result);
+            if !passed && options.stop_on_error {
+                println!("检测到失败，已按 --stop-on-error 停止运行");
+                break 'run;
+            }
+            match outcome.next_request {
+                Some(NextRequestDirective::Stop) => {
+                    println!("[迭代 {iteration}] 脚本请求停止运行（setNextRequest(null)）");
                     break 'run;
                 }
-                break;
+                Some(NextRequestDirective::Name(target)) => {
+                    let target = target.trim();
+                    let by_id = requests.iter().position(|r| r.id == target);
+                    let by_name = requests.iter().position(|r| r.name.trim() == target);
+                    if let Some(next_index) = by_id.or(by_name) {
+                        index = next_index;
+                    } else {
+                        println!(
+                            "[迭代 {iteration}] setNextRequest 未找到请求「{target}」，已停止运行"
+                        );
+                        break 'run;
+                    }
+                }
+                None => {
+                    index += 1;
+                    if index >= requests.len() {
+                        index = 0;
+                        iteration += 1;
+                        break;
+                    }
+                }
             }
         }
     }
@@ -171,9 +236,13 @@ fn write_report(path: &Path, text: &str) -> Result<(), String> {
 }
 
 fn format_result_line(result: &RequestResult) -> String {
-    let status = match result.status {
-        Some(code) => code.to_string(),
-        None => "无响应".to_string(),
+    let status = if result.skipped {
+        "已跳过".to_string()
+    } else {
+        match result.status {
+            Some(code) => code.to_string(),
+            None => "无响应".to_string(),
+        }
     };
     let outcome = if result.passed() {
         "通过".to_string()
@@ -593,7 +662,393 @@ fn first_line(text: &str) -> String {
     text.lines().next().unwrap_or(text).trim().to_string()
 }
 
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Global proxy / TLS / PAC settings resolved once for a CLI run.
+struct CliNetwork {
+    settings: NetworkSettingsData,
+    global_proxy: Option<String>,
+    bypass: Option<String>,
+    pac_script: Option<String>,
+}
+
+impl CliNetwork {
+    fn from_settings(settings: &NetworkSettingsData) -> Self {
+        let global_proxy = match build_global_proxy_url(settings) {
+            Ok(proxy) => proxy,
+            Err(warning) => {
+                eprintln!("提示：{warning}");
+                None
+            }
+        };
+        let bypass = {
+            let value = settings.proxy_bypass.trim();
+            if value.is_empty() {
+                None
+            } else {
+                Some(value.to_string())
+            }
+        };
+        let pac_source = settings.pac_url.trim();
+        let pac_script = if pac_source.is_empty() {
+            None
+        } else {
+            match apilogue_http::fetch_pac_script(pac_source) {
+                Ok(script) => Some(script),
+                Err(err) => {
+                    eprintln!("提示：PAC 加载失败：{err}；本次回退系统 / 环境代理");
+                    None
+                }
+            }
+        };
+        Self {
+            settings: settings.clone(),
+            global_proxy,
+            bypass,
+            pac_script,
+        }
+    }
+
+    fn effective_proxy(&self, request_proxy: &str) -> Option<String> {
+        let trimmed = request_proxy.trim();
+        if !trimmed.is_empty() {
+            Some(trimmed.to_string())
+        } else {
+            self.global_proxy.clone()
+        }
+    }
+
+    fn apply_to_prepared(&self, prepared: &mut apilogue_core::PreparedRequest) {
+        let clean = |value: &str| {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        prepared.ca_cert_path = clean(&self.settings.ca_cert_path);
+        prepared.client_cert_path = clean(&self.settings.client_cert_path);
+        prepared.client_cert_password = if prepared.client_cert_path.is_some() {
+            clean(&self.settings.client_cert_password)
+        } else {
+            None
+        };
+        let Some(script) = &self.pac_script else {
+            return;
+        };
+        let has_proxy = prepared
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty());
+        if has_proxy
+            || apilogue_http::url_bypasses_proxy(&prepared.url, prepared.proxy_bypass.as_deref())
+        {
+            return;
+        }
+        let raw = match apilogue_script::evaluate_pac_script(script, &prepared.url) {
+            Ok(raw) => raw,
+            Err(err) => {
+                eprintln!("提示：PAC 执行失败：{err}；本次回退系统 / 环境代理");
+                return;
+            }
+        };
+        match apilogue_http::parse_pac_result(&raw) {
+            Ok(apilogue_http::PacDecision::Direct) => {
+                prepared.proxy_bypass = Some(match prepared.proxy_bypass.take() {
+                    Some(existing) if !existing.trim().is_empty() => {
+                        format!("{},*", existing.trim())
+                    }
+                    _ => "*".to_string(),
+                });
+            }
+            Ok(apilogue_http::PacDecision::Proxy(url)) => {
+                prepared.proxy = Some(url);
+            }
+            Err(err) => {
+                eprintln!("提示：PAC 返回无法使用的代理（{err}）；本次回退系统 / 环境代理");
+            }
+        }
+    }
+}
+
+fn encode_proxy_userinfo(raw: &str) -> String {
+    let mut out = String::new();
+    for byte in raw.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(*byte as char);
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// Build the global custom proxy URL; `Ok(None)` means system / environment proxy.
+fn build_global_proxy_url(network: &NetworkSettingsData) -> Result<Option<String>, String> {
+    if !network.uses_custom_proxy() {
+        return Ok(None);
+    }
+    let host = network.proxy_host.trim();
+    if host.is_empty() {
+        return Err("已启用全局自定义代理但未填写代理主机，本次按系统 / 环境代理处理".into());
+    }
+    if host.contains("://")
+        || host.contains('/')
+        || host.contains('?')
+        || host.contains('#')
+        || host
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(format!(
+            "全局代理主机 `{host}` 无效：请只填写主机名或 IP（不要包含协议 / 路径 / 空格），本次按系统 / 环境代理处理"
+        ));
+    }
+    let host_part = if host.contains(':') && !host.starts_with('[') && !host.ends_with(']') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let port = network.proxy_port.trim();
+    let port_part = if port.is_empty() {
+        String::new()
+    } else {
+        match port.parse::<u16>() {
+            Ok(value) if value > 0 => format!(":{value}"),
+            _ => {
+                return Err(format!(
+                    "全局代理端口 `{port}` 无效（应为 1–65535），本次按系统 / 环境代理处理"
+                ))
+            }
+        }
+    };
+    let username = network.proxy_username.trim();
+    let auth = if username.is_empty() {
+        String::new()
+    } else {
+        let mut value = encode_proxy_userinfo(username);
+        if !network.proxy_password.is_empty() {
+            value.push(':');
+            value.push_str(&encode_proxy_userinfo(&network.proxy_password));
+        }
+        value.push('@');
+        value
+    };
+    Ok(Some(format!("http://{auth}{host_part}{port_part}")))
+}
+
+fn oauth_cache_key(auth: &AuthData, vars: &BTreeMap<String, String>) -> String {
+    let resolve = |raw: &str| apilogue_core::resolve_template(raw.trim(), vars).text;
+    format!(
+        "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+        resolve(&auth.oauth_token_url),
+        resolve(&auth.oauth_client_id),
+        resolve(&auth.oauth_client_secret),
+        resolve(&auth.oauth_scope),
+        auth.oauth_refresh_token.trim()
+    )
+}
+
+fn apply_oauth_token(auth: &mut AuthData, token: &apilogue_core::OAuthTokenData) {
+    auth.oauth_access_token = token.access_token.clone();
+    if let Some(refresh_token) = &token.refresh_token {
+        auth.oauth_refresh_token = refresh_token.clone();
+    }
+    auth.oauth_expires_at_ms = token.expires_at_ms.unwrap_or(0);
+}
+
+fn fetch_oauth_token(
+    auth: &AuthData,
+    vars: &BTreeMap<String, String>,
+    network: &CliNetwork,
+    now_ms: u64,
+) -> Result<apilogue_core::OAuthTokenData, String> {
+    let token_url = apilogue_core::resolve_template(auth.oauth_token_url.trim(), vars).text;
+    let client_id = apilogue_core::resolve_template(auth.oauth_client_id.trim(), vars).text;
+    let client_secret =
+        apilogue_core::resolve_template(auth.oauth_client_secret.trim(), vars).text;
+    let scope = apilogue_core::resolve_template(auth.oauth_scope.trim(), vars).text;
+    let request = apilogue_core::build_oauth_token_request(
+        &token_url,
+        &client_id,
+        &client_secret,
+        &scope,
+        &auth.oauth_refresh_token,
+        &auth.oauth_access_token,
+        auth.oauth_expires_at_ms,
+        now_ms,
+    )?;
+    let (status, body) = post_oauth_form(&request, network)?;
+    apilogue_core::parse_oauth_token_response(status, &body, now_ms)
+}
+
+fn post_oauth_form(
+    request: &apilogue_core::OAuthTokenRequest,
+    network: &CliNetwork,
+) -> Result<(u16, String), String> {
+    let mut spec = RequestSpec::new(Method::Post, request.url.clone());
+    spec.headers = vec![
+        KeyValue::new("Accept", "application/json"),
+        KeyValue::new("Content-Type", "application/x-www-form-urlencoded"),
+    ];
+    spec.body = Some(Body::Raw {
+        content_type: "application/x-www-form-urlencoded".into(),
+        content: request.body.clone(),
+    });
+    spec.timeout_ms = Some(15_000);
+    spec.follow_redirects = true;
+    spec.verify_tls = network.settings.verify_tls;
+    spec.proxy = network.effective_proxy("");
+    spec.proxy_bypass = network.bypass.clone();
+    spec.allow_dangerous_protocols = network.settings.allow_dangerous_protocols;
+    let (mut prepared, _) = apilogue_core::prepare(&spec, &BTreeMap::new())
+        .map_err(|err| format!("构造 Token 请求失败：{err}"))?;
+    network.apply_to_prepared(&mut prepared);
+    let response = apilogue_http::send(&prepared)
+        .map_err(|err| format!("请求 Token 端点失败：{err}"))?;
+    Ok((response.status, response.body_text))
+}
+
+/// Refresh an expired / missing OAuth2 access token before applying auth.
+fn refresh_oauth_if_needed(
+    auth: &mut AuthData,
+    vars: &BTreeMap<String, String>,
+    network: &CliNetwork,
+    cache: &mut BTreeMap<String, apilogue_core::OAuthTokenData>,
+) -> Result<(), String> {
+    if !matches!(auth.kind.as_str(), "oauth2" | "oauth_2" | "oauth") {
+        return Ok(());
+    }
+    let now_ms = now_unix_ms();
+    let key = oauth_cache_key(auth, vars);
+    if let Some(cached) = cache.get(&key) {
+        apply_oauth_token(auth, cached);
+    }
+    if !apilogue_core::oauth_token_needs_refresh(
+        &auth.oauth_access_token,
+        auth.oauth_expires_at_ms,
+        now_ms,
+    ) {
+        return Ok(());
+    }
+    let used_refresh = !auth.oauth_refresh_token.trim().is_empty();
+    let token = fetch_oauth_token(auth, vars, network, now_ms).map_err(|err| {
+        if used_refresh {
+            format!(
+                "OAuth2 Token 刷新失败：{err}。刷新令牌可能已过期或被撤销，请重新授权（授权码 / 设备码流程）或更新配置"
+            )
+        } else {
+            format!("OAuth2 Token 获取失败：{err}")
+        }
+    })?;
+    apply_oauth_token(auth, &token);
+    cache.insert(key, token);
+    Ok(())
+}
+
+fn cli_script_options(
+    cookies: &[apilogue_core::Cookie],
+    send_request_timeout_ms: u64,
+) -> ScriptOptions {
+    ScriptOptions {
+        cookie_jar: Some(cookies.to_vec()),
+        send_request_timeout_ms: send_request_timeout_ms.max(50),
+        memory_limit_bytes: 0,
+    }
+}
+
+/// Append matching jar cookies to prepared request headers. A manual `Cookie`
+/// header wins for duplicate names; unmatched jar cookies are appended in
+/// path/creation order.
+fn apply_jar_to_prepared_headers(
+    headers: &mut Vec<(String, String)>,
+    jar: &[apilogue_core::Cookie],
+    url: &str,
+    now: i64,
+) {
+    let applicable = apilogue_core::cookies_for_url(jar, url, now);
+    if applicable.is_empty() {
+        return;
+    }
+    let mut existing_names: Vec<String> = Vec::new();
+    for (_, value) in headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+    {
+        for part in value.split(';') {
+            let Some((name, _)) = part.split_once('=') else {
+                continue;
+            };
+            let name = name.trim();
+            if !name.is_empty() && !existing_names.iter().any(|n| n == name) {
+                existing_names.push(name.to_string());
+            }
+        }
+    }
+    let extras: Vec<String> = applicable
+        .iter()
+        .filter(|cookie| !existing_names.iter().any(|name| name == &cookie.name))
+        .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+        .collect();
+    if extras.is_empty() {
+        return;
+    }
+    let joined = extras.join("; ");
+    if let Some((_, value)) = headers
+        .iter_mut()
+        .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+    {
+        if value.trim().is_empty() {
+            *value = joined;
+        } else {
+            value.push_str("; ");
+            value.push_str(&joined);
+        }
+    } else {
+        headers.push(("Cookie".to_string(), joined));
+    }
+}
+
+fn absorb_response_cookies(
+    jar: &mut Vec<apilogue_core::Cookie>,
+    data: &apilogue_http::HttpResponseData,
+) {
+    let now = now_unix();
+    for record in &data.set_cookies {
+        if let Some(cookie) = apilogue_core::parse_set_cookie(&record.value, &record.url, now) {
+            let _ = apilogue_core::store_cookie(jar, cookie, now);
+        }
+    }
+    let _ = apilogue_core::prune_expired_cookies(jar, now);
+    jar.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    if jar.len() > MAX_JAR_COOKIES {
+        let excess = jar.len() - MAX_JAR_COOKIES;
+        jar.drain(0..excess);
+    }
+}
+
+struct AttemptOutcome {
+    result: RequestResult,
+    next_request: Option<NextRequestDirective>,
+}
+
 /// 执行一次请求尝试（Pre-request 脚本 → 发送 HTTP → Tests 脚本）。
+#[allow(clippy::too_many_arguments)]
 fn run_attempt(
     request: &RequestData,
     collection: &CollectionData,
@@ -602,7 +1057,11 @@ fn run_attempt(
     attempt: u32,
     iteration_data: &BTreeMap<String, String>,
     store: &mut VarStore,
-) -> RequestResult {
+    cookies: &mut Vec<apilogue_core::Cookie>,
+    network: &CliNetwork,
+    oauth_tokens: &mut BTreeMap<String, apilogue_core::OAuthTokenData>,
+    script_timeout_ms: u64,
+) -> AttemptOutcome {
     let started = Instant::now();
     let method_upper = request.method.trim().to_ascii_uppercase();
     let method_label = if method_upper.is_empty() {
@@ -612,6 +1071,7 @@ fn run_attempt(
     };
     let method = Method::from_name(&request.method).unwrap_or(Method::Get);
 
+    let mut next_request: Option<NextRequestDirective> = None;
     // 1. Pre-request 脚本（集合 → 文件夹祖先链 → 请求）。
     if !scripts.pre.trim().is_empty() {
         let pre_request = ScriptRequest {
@@ -632,18 +1092,66 @@ fn run_attempt(
             },
         };
         let script_vars = store.script_variables(iteration_data);
+        let script_options = cli_script_options(cookies, request.timeout_ms);
         let outcome = run_script_with_options(
             &scripts.pre,
             ScriptPhase::PreRequest,
             &pre_request,
             None,
             &script_vars,
-            SCRIPT_TIMEOUT_MS,
-            &ScriptOptions::default(),
+            script_timeout_ms,
+            &script_options,
         );
         store.apply_mutations(&outcome.mutations);
+        if let Some(updated) = outcome.cookie_jar {
+            *cookies = updated;
+        }
+        next_request = outcome.next_request.clone();
         if let Some(error) = outcome.error {
-            return RequestResult {
+            return AttemptOutcome {
+                result: RequestResult {
+                    iteration,
+                    attempt,
+                    request: request.name.clone(),
+                    method: method_label,
+                    url: request.url.clone(),
+                    status: None,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    error: Some(format!(
+                        "Pre-request 脚本执行失败：{}",
+                        first_line(&error)
+                    )),
+                    assertions: Vec::new(),
+                    skipped: false,
+                },
+                next_request,
+            };
+        }
+        if outcome.skip_request {
+            return AttemptOutcome {
+                result: RequestResult {
+                    iteration,
+                    attempt,
+                    request: request.name.clone(),
+                    method: method_label,
+                    url: request.url.clone(),
+                    status: None,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    error: None,
+                    assertions: Vec::new(),
+                    skipped: true,
+                },
+                next_request,
+            };
+        }
+    }
+
+    // 2. 构造请求（使用 Pre-request 应用变更后的变量表）。
+    let vars = store.effective(iteration_data);
+    let mut auth = effective_auth(collection, request).clone();
+    if let Err(error) = refresh_oauth_if_needed(&mut auth, &vars, network, oauth_tokens) {
+        return AttemptOutcome {
+            result: RequestResult {
                 iteration,
                 attempt,
                 request: request.name.clone(),
@@ -651,52 +1159,54 @@ fn run_attempt(
                 url: request.url.clone(),
                 status: None,
                 elapsed_ms: started.elapsed().as_millis() as u64,
-                error: Some(format!(
-                    "Pre-request 脚本执行失败：{}",
-                    first_line(&error)
-                )),
+                error: Some(error),
                 assertions: Vec::new(),
-            };
-        }
+                skipped: false,
+            },
+            next_request,
+        };
     }
-
-    // 2. 构造请求（使用 Pre-request 应用变更后的变量表）。
-    let vars = store.effective(iteration_data);
     let mut spec = RequestSpec::new(method, request.url.clone());
     spec.headers = parse_headers_text(&request.headers_text);
     spec.body = runner_body_from_request(request, &vars);
     spec.timeout_ms = Some(request.timeout_ms.max(1));
     spec.follow_redirects = request.follow_redirects;
     spec.max_redirects = request.max_redirects.clamp(1, 50) as usize;
-    spec.verify_tls = request.verify_tls;
-    spec.proxy = {
-        let proxy = request.proxy.trim();
-        if proxy.is_empty() {
-            None
-        } else {
-            Some(proxy.to_string())
-        }
-    };
+    spec.verify_tls = request.verify_tls && network.settings.verify_tls;
+    spec.proxy = network.effective_proxy(&request.proxy);
+    spec.proxy_bypass = network.bypass.clone();
+    spec.allow_dangerous_protocols = network.settings.allow_dangerous_protocols;
     spec.http_version = request.http_version.clone();
     spec.url = substitute_path_vars(&request.url, &request.path_vars, &vars);
-    apply_auth(&mut spec, effective_auth(collection, request), &vars);
+    apply_auth(&mut spec, &auth, &vars);
 
-    let prepared = match apilogue_core::prepare(&spec, &vars) {
+    let mut prepared = match apilogue_core::prepare(&spec, &vars) {
         Ok((prepared, _warnings)) => prepared,
         Err(error) => {
-            return RequestResult {
-                iteration,
-                attempt,
-                request: request.name.clone(),
-                method: method_label,
-                url: spec.url.clone(),
-                status: None,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                error: Some(error.to_string()),
-                assertions: Vec::new(),
+            return AttemptOutcome {
+                result: RequestResult {
+                    iteration,
+                    attempt,
+                    request: request.name.clone(),
+                    method: method_label,
+                    url: spec.url.clone(),
+                    status: None,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    error: Some(error.to_string()),
+                    assertions: Vec::new(),
+                    skipped: false,
+                },
+                next_request,
             };
         }
     };
+    network.apply_to_prepared(&mut prepared);
+    apply_jar_to_prepared_headers(
+        &mut prepared.headers,
+        cookies,
+        &prepared.url,
+        now_unix(),
+    );
     let resolved_url = prepared.url.clone();
     let test_request = ScriptRequest {
         method: prepared.method.as_str().to_string(),
@@ -712,19 +1222,24 @@ fn run_attempt(
     let data = match apilogue_http::send(&prepared) {
         Ok(data) => data,
         Err(error) => {
-            return RequestResult {
-                iteration,
-                attempt,
-                request: request.name.clone(),
-                method: prepared.method.as_str().to_string(),
-                url: resolved_url,
-                status: None,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                error: Some(error.to_string()),
-                assertions: Vec::new(),
+            return AttemptOutcome {
+                result: RequestResult {
+                    iteration,
+                    attempt,
+                    request: request.name.clone(),
+                    method: prepared.method.as_str().to_string(),
+                    url: resolved_url,
+                    status: None,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    error: Some(error.to_string()),
+                    assertions: Vec::new(),
+                    skipped: false,
+                },
+                next_request,
             };
         }
     };
+    absorb_response_cookies(cookies, &data);
 
     // 4. Tests 脚本（集合 → 文件夹祖先链 → 请求），变量变更对后续请求生效。
     let mut assertions: Vec<AssertionResult> = Vec::new();
@@ -739,16 +1254,23 @@ fn run_attempt(
             response_size: data.body_bytes_len,
         };
         let script_vars = store.script_variables(iteration_data);
+        let script_options = cli_script_options(cookies, request.timeout_ms);
         let outcome = run_script_with_options(
             &scripts.test,
             ScriptPhase::Tests,
             &test_request,
             Some(&script_response),
             &script_vars,
-            SCRIPT_TIMEOUT_MS,
-            &ScriptOptions::default(),
+            script_timeout_ms,
+            &script_options,
         );
         store.apply_mutations(&outcome.mutations);
+        if let Some(updated) = outcome.cookie_jar {
+            *cookies = updated;
+        }
+        if outcome.next_request.is_some() {
+            next_request = outcome.next_request.clone();
+        }
         assertions.extend(outcome.tests.into_iter().map(|test| AssertionResult {
             name: test.name,
             passed: test.passed,
@@ -767,15 +1289,100 @@ fn run_attempt(
         }
     }
 
-    RequestResult {
-        iteration,
-        attempt,
-        request: request.name.clone(),
-        method: prepared.method.as_str().to_string(),
-        url: resolved_url,
-        status: Some(data.status),
-        elapsed_ms: data.elapsed_ms as u64,
-        error,
-        assertions,
+    AttemptOutcome {
+        result: RequestResult {
+            iteration,
+            attempt,
+            request: request.name.clone(),
+            method: prepared.method.as_str().to_string(),
+            url: resolved_url,
+            status: Some(data.status),
+            elapsed_ms: data.elapsed_ms as u64,
+            error,
+            assertions,
+            skipped: false,
+        },
+        next_request,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prepared(url: &str) -> apilogue_core::PreparedRequest {
+        let spec = RequestSpec::new(Method::Get, url);
+        apilogue_core::prepare(&spec, &BTreeMap::new())
+            .expect("prepare")
+            .0
+    }
+
+    #[test]
+    fn cli_network_builds_proxy_and_applies_tls_and_pac() {
+        let settings = NetworkSettingsData {
+            proxy_mode: "custom".into(),
+            proxy_host: "127.0.0.1".into(),
+            proxy_port: "7890".into(),
+            proxy_username: "user name".into(),
+            proxy_password: "p@ss".into(),
+            proxy_bypass: " .internal ".into(),
+            verify_tls: false,
+            ca_cert_path: " ca.pem ".into(),
+            client_cert_path: " client.pem ".into(),
+            client_cert_password: "secret".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_global_proxy_url(&settings).unwrap().as_deref(),
+            Some("http://user%20name:p%40ss@127.0.0.1:7890")
+        );
+        let mut invalid = settings.clone();
+        invalid.proxy_port = "99999".into();
+        assert!(build_global_proxy_url(&invalid).is_err());
+        invalid.proxy_port = "7890".into();
+        invalid.proxy_host = "http://host".into();
+        assert!(build_global_proxy_url(&invalid).is_err());
+
+        let script = r#"
+            function FindProxyForURL(url, host) {
+              if (host === "proxied.test") return "PROXY 127.0.0.1:7890";
+              return "DIRECT";
+            }
+        "#;
+        let network = CliNetwork {
+            settings: settings.clone(),
+            global_proxy: None,
+            bypass: Some(".internal".into()),
+            pac_script: Some(script.to_string()),
+        };
+        let mut proxied = prepared("http://proxied.test/a");
+        proxied.proxy_bypass = network.bypass.clone();
+        network.apply_to_prepared(&mut proxied);
+        assert_eq!(proxied.proxy.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(proxied.ca_cert_path.as_deref(), Some("ca.pem"));
+        assert_eq!(proxied.client_cert_path.as_deref(), Some("client.pem"));
+        assert_eq!(proxied.client_cert_password.as_deref(), Some("secret"));
+        assert_eq!(proxied.proxy_bypass.as_deref(), Some(".internal"));
+
+        let mut direct = prepared("http://direct.test/a");
+        direct.proxy_bypass = network.bypass.clone();
+        network.apply_to_prepared(&mut direct);
+        assert_eq!(direct.proxy.as_deref(), None);
+        assert_eq!(direct.proxy_bypass.as_deref(), Some(".internal,*"));
+
+        let no_cert = CliNetwork {
+            settings: NetworkSettingsData {
+                client_cert_path: String::new(),
+                ..settings
+            },
+            global_proxy: None,
+            bypass: None,
+            pac_script: None,
+        };
+        let mut plain = prepared("http://plain.test/a");
+        no_cert.apply_to_prepared(&mut plain);
+        assert_eq!(plain.client_cert_path.as_deref(), None);
+        assert_eq!(plain.client_cert_password.as_deref(), None);
+        assert_eq!(plain.ca_cert_path.as_deref(), Some("ca.pem"));
     }
 }

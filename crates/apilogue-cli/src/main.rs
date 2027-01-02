@@ -70,6 +70,7 @@ run 选项：
   --delay-ms <毫秒>         请求之间的间隔（0–60000，默认 0）
   --retries <N>             失败重试次数（0–10，默认 0；总尝试次数为 1 + N）
   --stop-on-error           请求最终失败后停止后续请求与迭代
+  --script-timeout-ms <毫秒> 单脚本超时（50–600000，默认 5000）
   --report-json <文件>      写出 JSON 运行报告
   --report-junit <文件>     写出 JUnit XML 运行报告
 
@@ -84,7 +85,11 @@ list 选项：
   - 选项同时支持 `--key value` 与 `--key=value` 两种写法。
   - 变量优先级：全局变量 < 集合变量 < 环境变量 < 数据文件当前行 < APILOGUE_BASE_URL（覆盖 base_url）。
   - 每个请求先执行 Pre-request 脚本（集合 → 文件夹祖先链 → 请求），再发送 HTTP 请求，
-    最后执行 Tests 脚本（同一继承顺序）；脚本在 QuickJS 沙箱中运行，单脚本超时 5000 ms。
+    最后执行 Tests 脚本（同一继承顺序）；脚本在 QuickJS 沙箱中运行，单脚本超时默认 5000 ms。
+  - 支持 setNextRequest（按请求名称 / id 跳转或 null 停止）、skipRequest（跳过当前请求）与
+    运行内 Cookie Jar（跨请求自动携带 / 回写 Set-Cookie，pm.sendRequest 共享）。
+  - 沿用 state.json 的全局代理 / 代理绕过 / PAC 脚本 / TLS 校验 / 自定义 CA 与客户端证书；
+    OAuth2 过期令牌在运行中自动刷新（仅内存缓存，不写回 state.json）。
 
 退出码：
   0  全部请求通过
@@ -161,6 +166,7 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
     let mut delay_ms: u64 = 0;
     let mut retries: u32 = 0;
     let mut stop_on_error = false;
+    let mut script_timeout_ms: u64 = 0;
     let mut report_json: Option<PathBuf> = None;
     let mut report_junit: Option<PathBuf> = None;
 
@@ -207,6 +213,10 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
                 }
                 stop_on_error = true;
             }
+            "--script-timeout-ms" => {
+                let raw = take_value(args, &mut index, &key, inline)?;
+                script_timeout_ms = parse_clamped(&key, &raw, 50, 600_000)? as u64;
+            }
             "--report-json" => {
                 let value = take_value(args, &mut index, &key, inline)?;
                 report_json = Some(non_empty(&key, value)?);
@@ -242,6 +252,7 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
         stop_on_error,
         report_json,
         report_junit,
+        script_timeout_ms,
     }))
 }
 

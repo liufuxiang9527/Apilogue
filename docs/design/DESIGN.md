@@ -247,7 +247,7 @@
 - 右列：**当前生效配置**卡（键值行：代理模式 / 全局代理 / 绕过列表 / TLS 校验 / 自定义 CA / 客户端证书（带密码标记），以及本机不同步说明）与 **规则与限制**卡（5 条 Info 图标规则说明，含自定义证书）。状态栏在 Network 页显示 Wifi 图标 +「TLS 校验开启 / 已关闭」（关闭时 `warn_text`）与 WebDAV 同步状态。
 - 取色全部来自 `Tokens`（`accent_soft / accent_line / ok_soft / warn_soft / danger_soft / panel_2 / panel` 等），不使用硬编码颜色。
 
-> 非界面产物（AUTO-01 / AUTO-02 / AUTO-03）：CLI Runner `crates/apilogue-cli` 与 CI 模板 `docs/ci-examples/`（GitHub Actions / GitLab CI）无独立 UI 页面，仅命令行与报告文件；详见 README。
+> 非界面产物（AUTO-01 / AUTO-02 / AUTO-03）：CLI Runner `crates/apilogue-cli` 与 CI 模板 `docs/ci-examples/`（GitHub Actions / GitLab CI）无独立 UI 页面，仅命令行与报告文件；支持 `--script-timeout-ms`、`setNextRequest` / `skipRequest` 流程控制、运行内 Cookie Jar、全局代理 / PAC / TLS 配置、OAuth2 令牌自动刷新与 JSON / JUnit 跳过结果报告；详见 README。
 
 ### 03m 代理自动配置 PAC（SEC-10）
 

@@ -116,6 +116,7 @@ struct MockResponse {
     status: u16,
     content_type: &'static str,
     body: String,
+    extra_headers: Vec<(String, String)>,
 }
 
 impl MockResponse {
@@ -124,7 +125,14 @@ impl MockResponse {
             status,
             content_type: "application/json",
             body: body.to_string(),
+            extra_headers: Vec::new(),
         }
+    }
+
+    fn header(mut self, name: &str, value: &str) -> Self {
+        self.extra_headers
+            .push((name.to_string(), value.to_string()));
+        self
     }
 }
 
@@ -268,13 +276,17 @@ fn write_response(mut stream: TcpStream, response: &MockResponse) -> std::io::Re
         _ => "Status",
     };
     let body = response.body.as_bytes();
-    let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         response.status,
         reason,
         response.content_type,
         body.len()
     );
+    for (name, value) in &response.extra_headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()
@@ -1006,6 +1018,221 @@ fn script_inheritance_runs_collection_folders_then_request() {
 }
 
 #[test]
+fn flow_control_set_next_request_skip_and_stop() {
+    let mock = MockServer::start(|_, _| MockResponse::json(200, r#"{"ok":true}"#));
+    let dir = temp_dir("flow");
+    let mut start = request("r1", "开始", "GET", "{{base_url}}/start");
+    start.pre_request_script = "pm.execution.setNextRequest('r2');".into();
+    let mut skipped = request("r2", "跳过", "GET", "{{base_url}}/skip");
+    skipped.pre_request_script =
+        "pm.execution.skipRequest(); pm.execution.setNextRequest('目标');".into();
+    let mut target = request("r3", "目标", "GET", "{{base_url}}/target");
+    target.test_script = "pm.test('目标成功', () => pm.expect(pm.response.code).to.equal(200));\npm.execution.setNextRequest(null);".into();
+    let after = request("r4", "不应执行", "GET", "{{base_url}}/after");
+    write_state(
+        &dir,
+        &state_with(
+            "env-1",
+            vec![environment("env-1", "测试环境", vec![])],
+            vec![collection(
+                "col-flow",
+                "流程集合",
+                vec![start, skipped, target, after],
+            )],
+        ),
+    );
+    let json_path = dir.join("flow.json");
+    let junit_path = dir.join("flow.xml");
+    let base_url = mock.base_url();
+    let output = run_cli(
+        &[
+            "run",
+            "--data-dir",
+            dir.to_str().unwrap(),
+            "--collection",
+            "col-flow",
+            "--report-json",
+            json_path.to_str().unwrap(),
+            "--report-junit",
+            junit_path.to_str().unwrap(),
+        ],
+        &[("APILOGUE_BASE_URL", &base_url)],
+    );
+    let out = stdout_of(&output);
+    assert_eq!(
+        code_of(&output),
+        0,
+        "stdout:\n{out}\nstderr:\n{}",
+        stderr_of(&output)
+    );
+    assert!(out.contains("已跳过"), "{out}");
+    assert!(out.contains("停止运行"), "{out}");
+    let paths: Vec<String> = mock
+        .hits()
+        .iter()
+        .map(|hit| hit.path().to_string())
+        .collect();
+    assert_eq!(paths, vec!["/start", "/target"]);
+    let report = read_json(&json_path);
+    assert_eq!(report["summary"]["total"], 3);
+    assert_eq!(report["summary"]["passed"], 3);
+    assert_eq!(report["summary"]["failed"], 0);
+    assert_eq!(report["results"][0]["request"], "开始");
+    assert_eq!(report["results"][1]["request"], "跳过");
+    assert_eq!(report["results"][1]["ok"], true);
+    assert_eq!(report["results"][1]["skipped"], true);
+    assert_eq!(report["results"][2]["request"], "目标");
+    assert_eq!(report["results"][2]["status"], 200);
+    assert_eq!(
+        report["results"][2]["assertions"][0]["passed"],
+        true
+    );
+    let junit = std::fs::read_to_string(&junit_path).unwrap();
+    assert!(junit.contains("<skipped/>"), "{junit}");
+}
+
+#[test]
+fn flow_control_unknown_target_stops_run() {
+    let mock = MockServer::start(|_, _| MockResponse::json(200, r#"{"ok":true}"#));
+    let dir = temp_dir("flow-unknown");
+    let mut first = request("r1", "第一", "GET", "{{base_url}}/first");
+    first.pre_request_script = "pm.execution.setNextRequest('不存在');".into();
+    let second = request("r2", "不应执行", "GET", "{{base_url}}/second");
+    write_state(
+        &dir,
+        &state_with(
+            "env-1",
+            vec![environment("env-1", "测试环境", vec![])],
+            vec![collection("col-unknown", "未知目标", vec![first, second])],
+        ),
+    );
+    let json_path = dir.join("unknown.json");
+    let base_url = mock.base_url();
+    let output = run_cli(
+        &[
+            "run",
+            "--data-dir",
+            dir.to_str().unwrap(),
+            "--collection",
+            "col-unknown",
+            "--report-json",
+            json_path.to_str().unwrap(),
+        ],
+        &[("APILOGUE_BASE_URL", &base_url)],
+    );
+    assert_eq!(code_of(&output), 0, "stdout:\n{}\nstderr:\n{}", stdout_of(&output), stderr_of(&output));
+    let out = stdout_of(&output);
+    assert!(out.contains("未找到请求"), "{out}");
+    let paths: Vec<String> = mock
+        .hits()
+        .iter()
+        .map(|hit| hit.path().to_string())
+        .collect();
+    assert_eq!(paths, vec!["/first"]);
+    let report = read_json(&json_path);
+    assert_eq!(report["summary"]["total"], 1);
+}
+
+#[test]
+fn cookie_jar_persists_across_requests_and_respects_manual_cookie() {
+    let mock = MockServer::start(|req, _| match req.path() {
+        "/set" => MockResponse::json(200, r#"{"ok":true}"#)
+            .header("Set-Cookie", "sid=abc; Path=/; HttpOnly"),
+        "/echo" => MockResponse::json(
+            200,
+            &format!(
+                "{{\"cookie\":\"{}\"}}",
+                req.header("cookie").unwrap_or("")
+            ),
+        ),
+        _ => MockResponse::json(404, r#"{"error":"not found"}"#),
+    });
+    let dir = temp_dir("cookie-jar");
+    let set = request("r1", "设置 Cookie", "GET", "{{base_url}}/set");
+    let mut echo = request("r2", "携带 Cookie", "GET", "{{base_url}}/echo");
+    echo.headers_text = "Cookie: manual=1; sid=manual-sid".into();
+    echo.test_script = "pm.test('手动同名 Cookie 优先', () => pm.expect(pm.response.json().cookie).to.include('sid=manual-sid'));\npm.test('保留手动 Cookie', () => pm.expect(pm.response.json().cookie).to.include('manual=1'));\npm.test('未被 Jar 同名覆盖', () => pm.expect(pm.response.json().cookie).to.not.include('sid=abc'));".into();
+    write_state(
+        &dir,
+        &state_with(
+            "env-1",
+            vec![environment("env-1", "测试环境", vec![])],
+            vec![collection("col-cookie", "Cookie 集合", vec![set, echo])],
+        ),
+    );
+    let json_path = dir.join("cookie.json");
+    let base_url = mock.base_url();
+    let output = run_cli(
+        &[
+            "run",
+            "--data-dir",
+            dir.to_str().unwrap(),
+            "--collection",
+            "col-cookie",
+            "--report-json",
+            json_path.to_str().unwrap(),
+        ],
+        &[("APILOGUE_BASE_URL", &base_url)],
+    );
+    let out = stdout_of(&output);
+    assert_eq!(
+        code_of(&output),
+        0,
+        "stdout:\n{out}\nstderr:\n{}",
+        stderr_of(&output)
+    );
+    let hits = mock.hits();
+    assert_eq!(hits.len(), 2);
+    let cookie = hits[1].header("cookie").unwrap_or("");
+    assert!(cookie.contains("manual=1"), "cookie={cookie}");
+    assert!(cookie.contains("sid=manual-sid"), "cookie={cookie}");
+    assert!(!cookie.contains("sid=abc"), "cookie={cookie}");
+    let report = read_json(&json_path);
+    assert_eq!(report["summary"]["passed"], 2);
+    assert_eq!(report["results"][1]["assertions"][0]["passed"], true);
+    assert_eq!(report["results"][1]["assertions"][1]["passed"], true);
+    assert_eq!(report["results"][1]["assertions"][2]["passed"], true);
+}
+
+#[test]
+fn script_timeout_option_limits_script_execution() {
+    let mock = MockServer::start(|_, _| MockResponse::json(200, r#"{"ok":true}"#));
+    let dir = temp_dir("script-timeout");
+    let mut looping = request("r1", "超时脚本", "GET", "{{base_url}}/never");
+    looping.pre_request_script = "while (true) {}".into();
+    write_state(
+        &dir,
+        &state_with(
+            "env-1",
+            vec![environment("env-1", "测试环境", vec![])],
+            vec![collection("col-timeout", "超时集合", vec![looping])],
+        ),
+    );
+    let json_path = dir.join("timeout.json");
+    let base_url = mock.base_url();
+    let output = run_cli(
+        &[
+            "run",
+            "--data-dir",
+            dir.to_str().unwrap(),
+            "--collection",
+            "col-timeout",
+            "--script-timeout-ms",
+            "100",
+            "--report-json",
+            json_path.to_str().unwrap(),
+        ],
+        &[("APILOGUE_BASE_URL", &base_url)],
+    );
+    assert_eq!(code_of(&output), 1);
+    assert!(mock.hits().is_empty());
+    let report = read_json(&json_path);
+    assert_eq!(report["results"][0]["ok"], false);
+    let error = report["results"][0]["error"].as_str().unwrap_or("");
+    assert!(error.contains("超时"), "error={error}");
+}
+
+#[test]
 fn pre_request_script_error_fails_request_without_sending() {
     let mock = MockServer::start(|_, _| MockResponse::json(200, r#"{"ok":true}"#));
 
@@ -1321,5 +1548,160 @@ fn error_paths_exit_with_code_2_and_chinese_messages() {
         stderr_of(&report_failure).contains("无法写入报告文件"),
         "{}",
         stderr_of(&report_failure)
+    );
+}
+
+#[test]
+fn global_network_proxy_bypass_and_request_override_apply() {
+    let proxy = MockServer::start(|_, _| MockResponse::json(200, r#"{"via":"proxy"}"#));
+    let direct = MockServer::start(|_, _| MockResponse::json(200, r#"{"via":"direct"}"#));
+    let override_proxy =
+        MockServer::start(|_, _| MockResponse::json(200, r#"{"via":"override"}"#));
+    let dir = temp_dir("network-proxy");
+    let mut proxied = request("r1", "全局代理", "GET", "http://example.invalid/via-proxy");
+    proxied.test_script =
+        "pm.test('走全局代理', () => pm.expect(pm.response.json().via).to.equal('proxy'));"
+            .into();
+    let mut bypassed = request("r2", "绕过代理", "GET", "{{base_url}}/direct");
+    bypassed.test_script =
+        "pm.test('命中 NO_PROXY 直连', () => pm.expect(pm.response.json().via).to.equal('direct'));"
+            .into();
+    let mut overridden = request("r3", "请求级代理", "GET", "http://example.invalid/override");
+    overridden.proxy = override_proxy.base_url();
+    overridden.test_script =
+        "pm.test('请求代理优先', () => pm.expect(pm.response.json().via).to.equal('override'));"
+            .into();
+    let mut state = state_with(
+        "env-1",
+        vec![environment("env-1", "测试环境", vec![])],
+        vec![collection(
+            "col-network",
+            "网络集合",
+            vec![proxied, bypassed, overridden],
+        )],
+    );
+    state.network.proxy_mode = "custom".into();
+    state.network.proxy_host = "127.0.0.1".into();
+    state.network.proxy_port = proxy.addr.port().to_string();
+    state.network.proxy_bypass = "127.0.0.1".into();
+    write_state(&dir, &state);
+    let json_path = dir.join("network.json");
+    let base_url = direct.base_url();
+    let output = run_cli(
+        &[
+            "run",
+            "--data-dir",
+            dir.to_str().unwrap(),
+            "--collection",
+            "col-network",
+            "--report-json",
+            json_path.to_str().unwrap(),
+        ],
+        &[("APILOGUE_BASE_URL", &base_url)],
+    );
+    let out = stdout_of(&output);
+    assert_eq!(
+        code_of(&output),
+        0,
+        "stdout:\n{out}\nstderr:\n{}",
+        stderr_of(&output)
+    );
+    let report = read_json(&json_path);
+    assert_eq!(report["summary"]["total"], 3);
+    assert_eq!(report["summary"]["failed"], 0);
+    let proxy_hits = proxy.hits();
+    assert_eq!(proxy_hits.len(), 1);
+    assert!(
+        proxy_hits[0].target.contains("http://example.invalid/via-proxy"),
+        "target={}",
+        proxy_hits[0].target
+    );
+    let direct_hits = direct.hits();
+    assert_eq!(direct_hits.len(), 1);
+    assert_eq!(direct_hits[0].path(), "/direct");
+    let override_hits = override_proxy.hits();
+    assert_eq!(override_hits.len(), 1);
+    assert!(
+        override_hits[0].target.contains("http://example.invalid/override"),
+        "target={}",
+        override_hits[0].target
+    );
+}
+
+#[test]
+fn oauth2_expired_token_is_refreshed_and_reused_within_run() {
+    let mock = MockServer::start(|req, _| match req.path() {
+        "/token" => MockResponse::json(
+            200,
+            r#"{"access_token":"fresh-token","refresh_token":"new-refresh","expires_in":3600,"token_type":"Bearer"}"#,
+        ),
+        "/api1" | "/api2" => MockResponse::json(
+            200,
+            &format!(
+                "{{\"authorization\":\"{}\"}}",
+                req.header("authorization").unwrap_or("")
+            ),
+        ),
+        _ => MockResponse::json(404, r#"{"error":"not found"}"#),
+    });
+    let dir = temp_dir("oauth-refresh");
+    let mut first = request("r1", "首次调用", "GET", "{{base_url}}/api1");
+    first.auth.kind = "inherit".into();
+    first.test_script = "pm.test('自动刷新令牌', () => pm.expect(pm.response.json().authorization).to.equal('Bearer fresh-token'));".into();
+    let mut second = request("r2", "复用刷新令牌", "GET", "{{base_url}}/api2");
+    second.auth.kind = "inherit".into();
+    second.test_script = "pm.test('复用缓存令牌', () => pm.expect(pm.response.json().authorization).to.equal('Bearer fresh-token'));".into();
+    let mut col = collection("col-oauth", "OAuth 集合", vec![first, second]);
+    col.auth = AuthData {
+        kind: "oauth2".into(),
+        oauth_token_url: "{{base_url}}/token".into(),
+        oauth_client_id: "cli-client".into(),
+        oauth_client_secret: "cli-secret".into(),
+        oauth_refresh_token: "old-refresh".into(),
+        oauth_access_token: "expired-token".into(),
+        oauth_expires_at_ms: 1,
+        ..Default::default()
+    };
+    write_state(
+        &dir,
+        &state_with(
+            "env-1",
+            vec![environment("env-1", "测试环境", vec![])],
+            vec![col],
+        ),
+    );
+    let json_path = dir.join("oauth.json");
+    let base_url = mock.base_url();
+    let output = run_cli(
+        &[
+            "run",
+            "--data-dir",
+            dir.to_str().unwrap(),
+            "--collection",
+            "col-oauth",
+            "--report-json",
+            json_path.to_str().unwrap(),
+        ],
+        &[("APILOGUE_BASE_URL", &base_url)],
+    );
+    let out = stdout_of(&output);
+    assert_eq!(
+        code_of(&output),
+        0,
+        "stdout:\n{out}\nstderr:\n{}",
+        stderr_of(&output)
+    );
+    assert!(out.contains("通过 2"), "{out}");
+    let hits = mock.hits();
+    let token_hits: Vec<&RecordedRequest> = hits.iter().filter(|h| h.path() == "/token").collect();
+    assert_eq!(token_hits.len(), 1, "token requests: {token_hits:?}");
+    let token_body = &token_hits[0].body;
+    assert!(token_body.contains("grant_type=refresh_token"), "{token_body}");
+    assert!(token_body.contains("refresh_token=old-refresh"), "{token_body}");
+    assert!(token_body.contains("client_id=cli-client"), "{token_body}");
+    assert!(token_body.contains("client_secret=cli-secret"), "{token_body}");
+    assert_eq!(
+        hits.iter().filter(|h| h.path() == "/api1" || h.path() == "/api2").count(),
+        2
     );
 }

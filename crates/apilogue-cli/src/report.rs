@@ -21,6 +21,8 @@ pub struct RequestResult {
     pub elapsed_ms: u64,
     pub error: Option<String>,
     pub assertions: Vec<AssertionResult>,
+    /// True when Pre-request script called `pm.execution.skipRequest()`.
+    pub skipped: bool,
 }
 
 impl RequestResult {
@@ -160,6 +162,7 @@ pub fn build_json_report(
                 "url": r.url,
                 "status": r.status,
                 "ok": r.passed(),
+                "skipped": r.skipped,
                 "elapsed_ms": r.elapsed_ms,
                 "error": r.error,
                 "assertions": assertions,
@@ -227,7 +230,11 @@ pub fn build_junit_report(collection: &str, environment: &str, results: &[Reques
         let classname = xml_escape(&format!("{collection}.{}", result.request));
         let name = xml_escape(&format!("{} [迭代 {}]", result.request, result.iteration));
         let time = format_seconds(result.elapsed_ms);
-        if result.passed() {
+        if result.skipped {
+            out.push_str(&format!(
+                "    <testcase classname=\"{classname}\" name=\"{name}\" time=\"{time}\">\n      <skipped/>\n    </testcase>\n"
+            ));
+        } else if result.passed() {
             out.push_str(&format!(
                 "    <testcase classname=\"{classname}\" name=\"{name}\" time=\"{time}\"/>\n"
             ));
@@ -272,6 +279,7 @@ mod tests {
                     skipped: false,
                     error: None,
                 }],
+                skipped: false,
             },
             RequestResult {
                 iteration: 2,
@@ -296,6 +304,7 @@ mod tests {
                         error: None,
                     },
                 ],
+                skipped: false,
             },
         ]
     }
