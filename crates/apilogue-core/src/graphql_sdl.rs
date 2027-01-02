@@ -665,55 +665,25 @@ impl Parser {
     }
 
     fn builtin_directives() -> Vec<DirectiveDef> {
-        let def = |name: &str, args: Vec<(&str, &str, bool)>, repeatable: bool, locations: &[&str]| {
-            DirectiveDef {
-                name: name.to_string(),
-                args: args
+        crate::graphql::builtin_graphql_directives()
+            .into_iter()
+            .map(|def| DirectiveDef {
+                name: def.name,
+                args: def
+                    .args
                     .into_iter()
-                    .map(|(name, type_text, has_default)| DirectiveArgDef {
-                        name: name.to_string(),
-                        type_text: type_text.to_string(),
-                        has_default,
+                    .map(|arg| DirectiveArgDef {
+                        name: arg.name,
+                        type_text: arg.type_text,
+                        has_default: arg.has_default,
                     })
                     .collect(),
-                repeatable,
-                locations: locations.iter().map(|s| s.to_string()).collect(),
+                repeatable: def.repeatable,
+                locations: def.locations,
                 line: 0,
                 col: 0,
-            }
-        };
-        vec![
-            def(
-                "skip",
-                vec![("if", "Boolean!", false)],
-                false,
-                &["FIELD", "FRAGMENT_SPREAD", "INLINE_FRAGMENT"],
-            ),
-            def(
-                "include",
-                vec![("if", "Boolean!", false)],
-                false,
-                &["FIELD", "FRAGMENT_SPREAD", "INLINE_FRAGMENT"],
-            ),
-            def(
-                "deprecated",
-                vec![("reason", "String", true)],
-                false,
-                &[
-                    "FIELD_DEFINITION",
-                    "ARGUMENT_DEFINITION",
-                    "INPUT_FIELD_DEFINITION",
-                    "ENUM_VALUE",
-                ],
-            ),
-            def(
-                "specifiedBy",
-                vec![("url", "String!", false)],
-                false,
-                &["SCALAR"],
-            ),
-            def("oneOf", vec![], false, &["INPUT_OBJECT"]),
-        ]
+            })
+            .collect()
     }
 
     fn named_type_of(type_text: &str) -> &str {
@@ -1181,6 +1151,24 @@ impl Parser {
         schema.subscription_type = explicit_subscription
             .or_else(|| has_type("Subscription").then(|| "Subscription".into()));
         self.validate_directives(&schema)?;
+        schema.directives = self
+            .directive_defs
+            .iter()
+            .map(|def| crate::graphql::GraphqlDirectiveDef {
+                name: def.name.clone(),
+                args: def
+                    .args
+                    .iter()
+                    .map(|arg| crate::graphql::GraphqlDirectiveArg {
+                        name: arg.name.clone(),
+                        type_text: arg.type_text.clone(),
+                        has_default: arg.has_default,
+                    })
+                    .collect(),
+                repeatable: def.repeatable,
+                locations: def.locations.clone(),
+            })
+            .collect();
         schema.types.sort_by(|a, b| {
             a.name
                 .to_lowercase()

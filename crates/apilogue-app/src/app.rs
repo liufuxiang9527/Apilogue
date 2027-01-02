@@ -1159,6 +1159,23 @@ fn sync_diff_request_fields(
     }
 }
 
+/// PRO-11: live validation error for the GraphQL query editor. When a schema
+/// (introspection / SDL) is loaded, executable directives are validated against
+/// its directive definitions plus the built-in directives.
+fn graphql_query_editor_error(
+    query: &str,
+    schema: Option<&apilogue_core::GraphqlSchema>,
+) -> Option<String> {
+    if query.trim().is_empty() {
+        return None;
+    }
+    let result = match schema {
+        Some(schema) => apilogue_core::validate_graphql_query_with_schema(query, schema),
+        None => apilogue_core::validate_graphql_query(query),
+    };
+    result.err().map(|err| err.to_string())
+}
+
 /// PRO-11: short host label for a GraphQL SDL endpoint (`https://host/path` →
 /// `host`), used in the schema feedback / toast.
 pub fn graphql_sdl_endpoint_host(url: &str) -> String {
@@ -5746,13 +5763,10 @@ impl ApilogueApp {
             |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
                 InputEvent::Change => {
                     let text = this.graphql_query_input.read(cx).value().to_string();
-                    this.graphql_query_error = if text.trim().is_empty() {
-                        None
-                    } else {
-                        apilogue_core::validate_graphql_query(&text)
-                            .err()
-                            .map(|err| err.to_string())
-                    };
+                    this.graphql_query_error = graphql_query_editor_error(
+                        &text,
+                        this.graphql_schema.as_ref(),
+                    );
                     this.mark_dirty(cx);
                     cx.notify();
                 }
@@ -22217,13 +22231,8 @@ impl ApilogueApp {
     /// Re-validate the GraphQL query / variables editors (PRO-07).
     pub fn refresh_graphql_validation(&mut self, cx: &App) {
         let query = self.graphql_query_input.read(cx).value().to_string();
-        self.graphql_query_error = if query.trim().is_empty() {
-            None
-        } else {
-            apilogue_core::validate_graphql_query(&query)
-                .err()
-                .map(|err| err.to_string())
-        };
+        self.graphql_query_error =
+            graphql_query_editor_error(&query, self.graphql_schema.as_ref());
         let variables = self.graphql_variables_input.read(cx).value().to_string();
         self.graphql_variables_error =
             apilogue_core::validate_graphql_variables(&variables).err();
@@ -22349,6 +22358,7 @@ impl ApilogueApp {
                                     this.graphql_schema_generation.wrapping_add(1);
                                 this.graphql_schema_loading = false;
                                 this.graphql_schema = Some(schema);
+                                this.refresh_graphql_validation(cx);
                                 this.graphql_schema_feedback = Some((true, message));
                                 this.push_toast(
                                     ToastTone::Success,
@@ -22512,6 +22522,7 @@ impl ApilogueApp {
                                     "URL · {host} · {type_count} 类型 · {field_count} 字段 · 根 {root}"
                                 );
                                 this.graphql_schema = Some(schema);
+                                this.refresh_graphql_validation(cx);
                                 this.graphql_schema_feedback = Some((true, message));
                                 this.show_graphql_sdl_url = false;
                                 this.graphql_sdl_url_error = None;
@@ -22701,6 +22712,7 @@ impl ApilogueApp {
                                     ),
                                 ));
                                 this.graphql_schema = Some(schema);
+                                this.refresh_graphql_validation(cx);
                                 this.push_toast(
                                     ToastTone::Success,
                                     "GraphQL Schema 已加载",
@@ -38777,7 +38789,8 @@ mod tests {
         tree_button_a11y_label, RUNNER_MAX_CONCURRENCY, runner_job_delay_ms,
         runner_stop_limit_reason, runner_should_retry,
         postman_auth_to_auth_data, postman_collection_file_name, postman_environment_file_name,
-        request_in, request_matches_filter, response_match_ranges, response_search_analysis,
+        graphql_query_editor_error, request_in, request_matches_filter, response_match_ranges,
+        response_search_analysis,
         restore_draft, restore_trashed_entry_into, search_workspace,
         build_snippet_request, substitute_request_path_vars, absorb_set_cookie_records,
         apply_env_batch_text, apply_cookie_jar_to_headers, absorb_core_set_cookies, jar_from_script,
@@ -45426,6 +45439,30 @@ function FindProxyForURL(url, host) {
         assert_eq!(graphql_sdl_endpoint_host("https://example.com"), "example.com");
         assert_eq!(graphql_sdl_endpoint_host(""), "remote");
         assert_eq!(graphql_sdl_endpoint_host("https://"), "remote");
+    }
+
+    #[test]
+    fn graphql_editor_validation_uses_loaded_schema_directives() {
+        use super::graphql_query_editor_error;
+        let schema = apilogue_core::parse_graphql_sdl(
+            "directive @auth(role: String!) on FIELD\ntype Query { ok: Boolean }",
+        )
+        .expect("SDL");
+        assert!(graphql_query_editor_error("", Some(&schema)).is_none());
+        assert!(graphql_query_editor_error("   ", None).is_none());
+        assert!(graphql_query_editor_error(
+            "{ ok @auth(role: \"admin\") }",
+            Some(&schema)
+        )
+        .is_none());
+        let err = graphql_query_editor_error("{ ok @auth(role: 1) }", Some(&schema)).unwrap();
+        assert!(err.contains("GraphQL 指令错误"), "{err}");
+        assert!(err.contains("类型不匹配（期望 String!）"), "{err}");
+        // Without a schema custom directives remain unchecked.
+        assert!(graphql_query_editor_error("{ ok @custom }", None).is_none());
+        // Built-in directives are checked even without a schema.
+        let err = graphql_query_editor_error("{ ok @skip(if: 1) }", None).unwrap();
+        assert!(err.contains("类型不匹配（期望 Boolean!）"), "{err}");
     }
 
     #[test]

@@ -1,7 +1,16 @@
 //! GraphQL query validation, payload building and schema introspection helpers
 //! (PRO-07 / PRO-11).
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
+
+/// Error category used by [`GraphqlError`]'s display prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GraphqlErrorKind {
+    Syntax,
+    Directive,
+}
 
 /// Validation error with 1-based line / column positions.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -9,19 +18,113 @@ pub struct GraphqlError {
     pub message: String,
     pub line: usize,
     pub column: usize,
+    pub kind: GraphqlErrorKind,
+}
+
+impl GraphqlError {
+    fn syntax(message: impl Into<String>, line: usize, column: usize) -> Self {
+        Self {
+            message: message.into(),
+            line,
+            column,
+            kind: GraphqlErrorKind::Syntax,
+        }
+    }
+
+    fn directive(message: impl Into<String>, line: usize, column: usize) -> Self {
+        Self {
+            message: message.into(),
+            line,
+            column,
+            kind: GraphqlErrorKind::Directive,
+        }
+    }
 }
 
 impl std::fmt::Display for GraphqlError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let category = match self.kind {
+            GraphqlErrorKind::Syntax => "语法",
+            GraphqlErrorKind::Directive => "指令",
+        };
         write!(
             f,
-            "GraphQL 语法错误：第 {} 行第 {} 列（{}）",
+            "GraphQL {category}错误：第 {} 行第 {} 列（{}）",
             self.line, self.column, self.message
         )
     }
 }
 
 impl std::error::Error for GraphqlError {}
+
+/// One argument definition of a GraphQL directive (from SDL or introspection).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct GraphqlDirectiveArg {
+    pub name: String,
+    pub type_text: String,
+    pub has_default: bool,
+}
+
+/// GraphQL directive definition retained on [`GraphqlSchema`] so executable
+/// query directives can be validated.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct GraphqlDirectiveDef {
+    pub name: String,
+    pub args: Vec<GraphqlDirectiveArg>,
+    pub repeatable: bool,
+    pub locations: Vec<String>,
+}
+
+/// Built-in executable directive definitions from the GraphQL specification.
+pub(crate) fn builtin_graphql_directives() -> Vec<GraphqlDirectiveDef> {
+    let def = |name: &str, args: Vec<(&str, &str, bool)>, repeatable: bool, locations: &[&str]| {
+        GraphqlDirectiveDef {
+            name: name.to_string(),
+            args: args
+                .into_iter()
+                .map(|(name, type_text, has_default)| GraphqlDirectiveArg {
+                    name: name.to_string(),
+                    type_text: type_text.to_string(),
+                    has_default,
+                })
+                .collect(),
+            repeatable,
+            locations: locations.iter().map(|value| value.to_string()).collect(),
+        }
+    };
+    vec![
+        def(
+            "skip",
+            vec![("if", "Boolean!", false)],
+            false,
+            &["FIELD", "FRAGMENT_SPREAD", "INLINE_FRAGMENT"],
+        ),
+        def(
+            "include",
+            vec![("if", "Boolean!", false)],
+            false,
+            &["FIELD", "FRAGMENT_SPREAD", "INLINE_FRAGMENT"],
+        ),
+        def(
+            "deprecated",
+            vec![("reason", "String", true)],
+            false,
+            &[
+                "FIELD_DEFINITION",
+                "ARGUMENT_DEFINITION",
+                "INPUT_FIELD_DEFINITION",
+                "ENUM_VALUE",
+            ],
+        ),
+        def(
+            "specifiedBy",
+            vec![("url", "String!", false)],
+            false,
+            &["SCALAR"],
+        ),
+        def("oneOf", vec![], false, &["INPUT_OBJECT"]),
+    ]
+}
 
 /* ----------------------------- lexer ----------------------------- */
 
@@ -91,11 +194,11 @@ fn tokenize(source: &str) -> Result<Vec<Token>, GraphqlError> {
                 col += 3;
                 continue;
             }
-            return Err(GraphqlError {
-                message: "意外的字符 `.`（Fragment spread 需要三个点 `...`）".into(),
+            return Err(GraphqlError::syntax(
+                "意外的字符 `.`（Fragment spread 需要三个点 `...`）",
                 line,
-                column: col,
-            });
+                col,
+            ));
         }
         if c == '"' {
             if i + 2 < chars.len() && chars[i + 1] == '"' && chars[i + 2] == '"' {
@@ -133,11 +236,11 @@ fn tokenize(source: &str) -> Result<Vec<Token>, GraphqlError> {
                     i += 1;
                 }
                 if !closed {
-                    return Err(GraphqlError {
-                        message: "块字符串未闭合".into(),
-                        line: token_line,
-                        column: token_col,
-                    });
+                    return Err(GraphqlError::syntax(
+                        "块字符串未闭合",
+                        token_line,
+                        token_col,
+                    ));
                 }
                 out.push(Token {
                     tok: Tok::Str,
@@ -173,12 +276,11 @@ fn tokenize(source: &str) -> Result<Vec<Token>, GraphqlError> {
                                     i += 1;
                                     col += 1;
                                 } else {
-                                    return Err(GraphqlError {
-                                        message: "字符串中的 \\u 转义需要 4 位十六进制数"
-                                            .into(),
+                                    return Err(GraphqlError::syntax(
+                                        "字符串中的 \\u 转义需要 4 位十六进制数",
                                         line,
-                                        column: col,
-                                    });
+                                        col,
+                                    ));
                                 }
                             }
                             continue;
@@ -192,11 +294,11 @@ fn tokenize(source: &str) -> Result<Vec<Token>, GraphqlError> {
                 col += 1;
             }
             if !closed {
-                return Err(GraphqlError {
-                    message: "字符串未闭合".into(),
-                    line: token_line,
-                    column: token_col,
-                });
+                return Err(GraphqlError::syntax(
+                    "字符串未闭合",
+                    token_line,
+                    token_col,
+                ));
             }
             out.push(Token {
                 tok: Tok::Str,
@@ -267,11 +369,11 @@ fn tokenize(source: &str) -> Result<Vec<Token>, GraphqlError> {
             col += 1;
             continue;
         }
-        return Err(GraphqlError {
-            message: format!("意外的字符 `{c}`"),
+        return Err(GraphqlError::syntax(
+            format!("意外的字符 `{c}`"),
             line,
-            column: col,
-        });
+            col,
+        ));
     }
     out.push(Token {
         tok: Tok::Eof,
@@ -283,9 +385,34 @@ fn tokenize(source: &str) -> Result<Vec<Token>, GraphqlError> {
 
 /* ----------------------------- parser ----------------------------- */
 
+#[derive(Clone, Debug)]
+enum QueryValue {
+    Variable(String),
+    Int,
+    Float,
+    String,
+    Boolean(bool),
+    Null,
+    Enum(String),
+    List(Vec<QueryValue>),
+    Object(Vec<(String, QueryValue)>),
+}
+
+#[derive(Clone, Debug)]
+struct QueryDirectiveUse {
+    name: String,
+    args: Vec<(String, QueryValue)>,
+    location: &'static str,
+    node_id: usize,
+    line: usize,
+    column: usize,
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    directive_uses: Vec<QueryDirectiveUse>,
+    next_directive_node: usize,
 }
 
 impl Parser {
@@ -318,11 +445,7 @@ impl Parser {
     }
 
     fn err_at<T>(&self, t: &Token, message: impl Into<String>) -> Result<T, GraphqlError> {
-        Err(GraphqlError {
-            message: message.into(),
-            line: t.line,
-            column: t.column,
-        })
+        Err(GraphqlError::syntax(message, t.line, t.column))
     }
 
     fn expect_punct(&mut self, c: char) -> Result<(), GraphqlError> {
@@ -406,14 +529,22 @@ impl Parser {
     }
 
     fn parse_operation(&mut self) -> Result<(), GraphqlError> {
-        self.bump();
+        let operation = match self.bump().tok {
+            Tok::Name(name) => name,
+            _ => "query".to_string(),
+        };
+        let location = match operation.as_str() {
+            "mutation" => "MUTATION",
+            "subscription" => "SUBSCRIPTION",
+            _ => "QUERY",
+        };
         if matches!(self.peek_tok(), Tok::Name(_)) {
             self.bump();
         }
         if self.at_punct('(') {
             self.parse_variable_definitions()?;
         }
-        self.parse_directives()?;
+        self.parse_directives(location)?;
         self.parse_selection_set()
     }
 
@@ -433,7 +564,7 @@ impl Parser {
                 self.bump();
                 self.parse_value()?;
             }
-            self.parse_directives()?;
+            self.parse_directives("VARIABLE_DEFINITION")?;
         }
         self.expect_punct(')')
     }
@@ -465,7 +596,7 @@ impl Parser {
         }
         self.bump();
         self.expect_name("类型名")?;
-        self.parse_directives()?;
+        self.parse_directives("FRAGMENT_DEFINITION")?;
         self.parse_selection_set()
     }
 
@@ -489,18 +620,18 @@ impl Parser {
             if self.at_name("on") {
                 self.bump();
                 self.expect_name("类型名")?;
-                self.parse_directives()?;
+                self.parse_directives("INLINE_FRAGMENT")?;
                 return self.parse_selection_set();
             }
             if self.at_punct('@') {
-                self.parse_directives()?;
+                self.parse_directives("INLINE_FRAGMENT")?;
                 return self.parse_selection_set();
             }
             if self.at_punct('{') {
                 return self.parse_selection_set();
             }
             self.expect_name("Fragment 名称")?;
-            self.parse_directives()?;
+            self.parse_directives("FRAGMENT_SPREAD")?;
             return Ok(());
         }
         self.expect_name("字段名")?;
@@ -511,67 +642,104 @@ impl Parser {
         if self.at_punct('(') {
             self.parse_arguments()?;
         }
-        self.parse_directives()?;
+        self.parse_directives("FIELD")?;
         if self.at_punct('{') {
             self.parse_selection_set()?;
         }
         Ok(())
     }
 
-    fn parse_arguments(&mut self) -> Result<(), GraphqlError> {
+    fn parse_arguments(&mut self) -> Result<Vec<(String, QueryValue)>, GraphqlError> {
         self.expect_punct('(')?;
         if self.at_punct(')') {
             let t = self.peek().clone();
             return self.err_at(&t, "参数列表不能为空");
         }
+        let mut args = Vec::new();
         while !self.at_punct(')') {
             self.ensure_not_eof("参数或 `)`")?;
-            self.expect_name("参数名")?;
+            let name = self.expect_name("参数名")?;
             self.expect_punct(':')?;
-            self.parse_value()?;
+            let value = self.parse_value()?;
+            args.push((name, value));
         }
-        self.expect_punct(')')
+        self.expect_punct(')')?;
+        Ok(args)
     }
 
-    fn parse_directives(&mut self) -> Result<(), GraphqlError> {
+    fn parse_directives(&mut self, location: &'static str) -> Result<(), GraphqlError> {
+        let node_id = self.next_directive_node;
+        self.next_directive_node += 1;
         while self.at_punct('@') {
-            self.bump();
-            self.expect_name("指令名")?;
-            if self.at_punct('(') {
-                self.parse_arguments()?;
-            }
+            let at = self.bump();
+            let name = self.expect_name("指令名")?;
+            let args = if self.at_punct('(') {
+                self.parse_arguments()?
+            } else {
+                Vec::new()
+            };
+            self.directive_uses.push(QueryDirectiveUse {
+                name,
+                args,
+                location,
+                node_id,
+                line: at.line,
+                column: at.column,
+            });
         }
         Ok(())
     }
 
-    fn parse_value(&mut self) -> Result<(), GraphqlError> {
+    fn parse_value(&mut self) -> Result<QueryValue, GraphqlError> {
         match self.peek_tok().clone() {
             Tok::Punct('$') => {
                 self.bump();
-                self.expect_name("变量名")?;
-                Ok(())
+                let name = self.expect_name("变量名")?;
+                Ok(QueryValue::Variable(name))
             }
-            Tok::Int | Tok::Float | Tok::Str | Tok::Name(_) => {
+            Tok::Int => {
                 self.bump();
-                Ok(())
+                Ok(QueryValue::Int)
+            }
+            Tok::Float => {
+                self.bump();
+                Ok(QueryValue::Float)
+            }
+            Tok::Str => {
+                self.bump();
+                Ok(QueryValue::String)
+            }
+            Tok::Name(name) => {
+                self.bump();
+                Ok(match name.as_str() {
+                    "true" => QueryValue::Boolean(true),
+                    "false" => QueryValue::Boolean(false),
+                    "null" => QueryValue::Null,
+                    _ => QueryValue::Enum(name),
+                })
             }
             Tok::Punct('[') => {
                 self.bump();
+                let mut items = Vec::new();
                 while !self.at_punct(']') {
                     self.ensure_not_eof("`]`")?;
-                    self.parse_value()?;
+                    items.push(self.parse_value()?);
                 }
-                self.expect_punct(']')
+                self.expect_punct(']')?;
+                Ok(QueryValue::List(items))
             }
             Tok::Punct('{') => {
                 self.bump();
+                let mut fields = Vec::new();
                 while !self.at_punct('}') {
                     self.ensure_not_eof("对象字段或 `}`")?;
-                    self.expect_name("对象字段名")?;
+                    let name = self.expect_name("对象字段名")?;
                     self.expect_punct(':')?;
-                    self.parse_value()?;
+                    let value = self.parse_value()?;
+                    fields.push((name, value));
                 }
-                self.expect_punct('}')
+                self.expect_punct('}')?;
+                Ok(QueryValue::Object(fields))
             }
             other => {
                 let t = self.peek().clone();
@@ -584,12 +752,248 @@ impl Parser {
     }
 }
 
-/// Validate a GraphQL executable document (query / mutation / subscription /
-/// fragment definitions). Returns the first syntax error with its position.
-pub fn validate_graphql_query(source: &str) -> Result<(), GraphqlError> {
+fn parse_query_directive_uses(source: &str) -> Result<Vec<QueryDirectiveUse>, GraphqlError> {
     let tokens = tokenize(source)?;
-    let mut parser = Parser { tokens, pos: 0 };
-    parser.parse_document()
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        directive_uses: Vec::new(),
+        next_directive_node: 0,
+    };
+    parser.parse_document()?;
+    Ok(parser.directive_uses)
+}
+
+fn directive_named_type(type_text: &str) -> &str {
+    let mut ty = type_text.trim();
+    loop {
+        if let Some(inner) = ty.strip_suffix('!') {
+            ty = inner.trim();
+        } else if let Some(inner) = ty.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            ty = inner.trim();
+        } else {
+            return ty;
+        }
+    }
+}
+
+fn validate_query_directive_value(
+    type_text: &str,
+    value: &QueryValue,
+    schema: Option<&GraphqlSchema>,
+) -> Result<(), String> {
+    if matches!(value, QueryValue::Variable(_)) {
+        return Ok(());
+    }
+    let ty = type_text.trim();
+    if let Some(inner) = ty.strip_suffix('!') {
+        if matches!(value, QueryValue::Null) {
+            return Err(format!("类型 `{ty}` 非空，不能为 null"));
+        }
+        return validate_query_directive_value(inner, value, schema);
+    }
+    if matches!(value, QueryValue::Null) {
+        return Ok(());
+    }
+    if let Some(inner) = ty.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return match value {
+            QueryValue::List(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    validate_query_directive_value(inner, item, schema)
+                        .map_err(|err| format!("第 {} 项：{err}", index + 1))?;
+                }
+                Ok(())
+            }
+            other => validate_query_directive_value(inner, other, schema),
+        };
+    }
+    match ty {
+        "Int" => match value {
+            QueryValue::Int => Ok(()),
+            _ => Err("期望整数字面量".into()),
+        },
+        "Float" => match value {
+            QueryValue::Float | QueryValue::Int => Ok(()),
+            _ => Err("期望小数字面量（整数也可）".into()),
+        },
+        "String" => match value {
+            QueryValue::String => Ok(()),
+            _ => Err("期望字符串字面量".into()),
+        },
+        "Boolean" => match value {
+            QueryValue::Boolean(_) => Ok(()),
+            _ => Err("期望布尔字面量".into()),
+        },
+        "ID" => match value {
+            QueryValue::String | QueryValue::Int => Ok(()),
+            _ => Err("期望字符串或整数字面量".into()),
+        },
+        _ => {
+            let Some(schema) = schema else {
+                return Err(format!("未知类型 `{ty}`"));
+            };
+            let Some(schema_ty) = schema_type(schema, ty) else {
+                return Err(format!("Schema 中不存在类型 `{ty}`"));
+            };
+            match schema_ty.kind.as_str() {
+                "ENUM" => match value {
+                    QueryValue::Enum(name) => {
+                        if schema_ty.fields.iter().any(|field| field.name == *name) {
+                            Ok(())
+                        } else {
+                            Err(format!("枚举 `{ty}` 不包含值 `{name}`"))
+                        }
+                    }
+                    _ => Err(format!("期望枚举 `{ty}` 的值")),
+                },
+                "SCALAR" => Ok(()),
+                "INPUT_OBJECT" => match value {
+                    QueryValue::Object(fields) => {
+                        let mut seen: Vec<&str> = Vec::new();
+                        for (field_name, field_value) in fields {
+                            if seen.contains(&field_name.as_str()) {
+                                return Err(format!("输入对象 `{ty}` 字段 `{field_name}` 重复"));
+                            }
+                            seen.push(field_name);
+                            let Some(field_def) =
+                                schema_ty.fields.iter().find(|f| f.name == *field_name)
+                            else {
+                                return Err(format!(
+                                    "输入对象 `{ty}` 不存在字段 `{field_name}`"
+                                ));
+                            };
+                            validate_query_directive_value(
+                                &field_def.type_text,
+                                field_value,
+                                Some(schema),
+                            )
+                            .map_err(|err| format!("字段 `{field_name}`：{err}"))?;
+                        }
+                        Ok(())
+                    }
+                    _ => Err(format!("期望输入对象 `{ty}` 值 {{ ... }}")),
+                },
+                other => Err(format!("类型 `{ty}`（{other}）不能作为指令参数类型")),
+            }
+        }
+    }
+}
+
+fn validate_query_directives(
+    uses: &[QueryDirectiveUse],
+    schema: Option<&GraphqlSchema>,
+) -> Result<(), GraphqlError> {
+    let mut defs = builtin_graphql_directives();
+    if let Some(schema) = schema {
+        for directive in &schema.directives {
+            if let Some(existing) = defs.iter_mut().find(|def| def.name == directive.name) {
+                *existing = directive.clone();
+            } else {
+                defs.push(directive.clone());
+            }
+        }
+    }
+    let mut non_repeatable_seen: BTreeMap<(usize, String), usize> = BTreeMap::new();
+    for usage in uses {
+        let Some(def) = defs.iter().find(|def| def.name == usage.name) else {
+            if schema.is_some() {
+                return Err(GraphqlError::directive(
+                    format!("未知指令 `@{}`（未在 Schema 中定义）", usage.name),
+                    usage.line,
+                    usage.column,
+                ));
+            }
+            continue;
+        };
+        if !def.locations.iter().any(|loc| loc == usage.location) {
+            return Err(GraphqlError::directive(
+                format!(
+                    "指令 `@{}` 不能用于 `{}`（允许位置：{}）",
+                    usage.name,
+                    usage.location,
+                    def.locations.join(" | ")
+                ),
+                usage.line,
+                usage.column,
+            ));
+        }
+        if !def.repeatable {
+            let count = non_repeatable_seen
+                .entry((usage.node_id, usage.name.clone()))
+                .or_insert(0);
+            if *count > 0 {
+                return Err(GraphqlError::directive(
+                    format!(
+                        "指令 `@{}` 未声明 repeatable，同一位置不可重复使用",
+                        usage.name
+                    ),
+                    usage.line,
+                    usage.column,
+                ));
+            }
+            *count += 1;
+        }
+        let mut seen_args: Vec<&str> = Vec::new();
+        for (arg_name, value) in &usage.args {
+            if seen_args.contains(&arg_name.as_str()) {
+                return Err(GraphqlError::directive(
+                    format!("指令 `@{}` 参数 `{arg_name}` 重复", usage.name),
+                    usage.line,
+                    usage.column,
+                ));
+            }
+            seen_args.push(arg_name);
+            let Some(arg_def) = def.args.iter().find(|arg| arg.name == *arg_name) else {
+                return Err(GraphqlError::directive(
+                    format!("指令 `@{}` 不支持参数 `{arg_name}`", usage.name),
+                    usage.line,
+                    usage.column,
+                ));
+            };
+            validate_query_directive_value(&arg_def.type_text, value, schema).map_err(|err| {
+                GraphqlError::directive(
+                    format!(
+                        "指令 `@{}` 参数 `{arg_name}` 类型不匹配（期望 {}）：{err}",
+                        usage.name, arg_def.type_text
+                    ),
+                    usage.line,
+                    usage.column,
+                )
+            })?;
+        }
+        for arg_def in &def.args {
+            let required = arg_def.type_text.trim().ends_with('!') && !arg_def.has_default;
+            if required && !usage.args.iter().any(|(name, _)| name == &arg_def.name) {
+                return Err(GraphqlError::directive(
+                    format!(
+                        "指令 `@{}` 缺少必填参数 `{}`（类型 {}）",
+                        usage.name, arg_def.name, arg_def.type_text
+                    ),
+                    usage.line,
+                    usage.column,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a GraphQL executable document (query / mutation / subscription /
+/// fragment definitions). Returns the first syntax or built-in directive error
+/// with its position.
+pub fn validate_graphql_query(source: &str) -> Result<(), GraphqlError> {
+    let uses = parse_query_directive_uses(source)?;
+    validate_query_directives(&uses, None)
+}
+
+/// Validate an executable GraphQL document including directive definitions
+/// from the loaded schema (introspection or SDL) plus the built-in directives.
+pub fn validate_graphql_query_with_schema(
+    source: &str,
+    schema: &GraphqlSchema,
+) -> Result<(), GraphqlError> {
+    let uses = parse_query_directive_uses(source)?;
+    validate_query_directives(&uses, Some(schema))
 }
 
 /// Validate the GraphQL Variables editor: empty or a JSON object.
@@ -706,6 +1110,7 @@ pub struct GraphqlSchema {
     pub mutation_type: Option<String>,
     pub subscription_type: Option<String>,
     pub types: Vec<GraphqlSchemaType>,
+    pub directives: Vec<GraphqlDirectiveDef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -895,11 +1300,74 @@ pub fn parse_graphql_introspection(value: &Value) -> Result<GraphqlSchema, Strin
             .cmp(&b.name.to_lowercase())
             .then_with(|| a.name.cmp(&b.name))
     });
+    let mut directives = Vec::new();
+    if let Some(arr) = schema.get("directives").and_then(Value::as_array) {
+        for directive in arr {
+            let name = directive
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let args = directive
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|arg| {
+                            let arg_name =
+                                arg.get("name").and_then(Value::as_str)?.trim().to_string();
+                            if arg_name.is_empty() {
+                                return None;
+                            }
+                            let type_text = arg
+                                .get("type")
+                                .map(format_type_ref)
+                                .unwrap_or_else(|| "?".into());
+                            let has_default = arg
+                                .get("defaultValue")
+                                .is_some_and(|value| !value.is_null());
+                            Some(GraphqlDirectiveArg {
+                                name: arg_name,
+                                type_text,
+                                has_default,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let locations = directive
+                .get("locations")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            directives.push(GraphqlDirectiveDef {
+                name,
+                args,
+                repeatable: directive
+                    .get("isRepeatable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                locations,
+            });
+        }
+    }
     Ok(GraphqlSchema {
         query_type: name_of("queryType"),
         mutation_type: name_of("mutationType"),
         subscription_type: name_of("subscriptionType"),
         types,
+        directives,
     })
 }
 
@@ -1329,5 +1797,158 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("Unauthorized"));
         assert!(parse_graphql_introspection(&serde_json::json!({"data": {}})).is_err());
+    }
+
+    #[test]
+    fn graphql_query_validates_builtin_and_schema_directives() {
+        // Built-in directive validation without a loaded schema.
+        assert!(validate_graphql_query(
+            "query Q($cond: Boolean!) { a @include(if: $cond) { b } ... on T @skip(if: $cond) { c } ...F @skip(if: true) } fragment F on T { d }"
+        )
+        .is_ok());
+        // Unknown custom directives are tolerated until a schema is loaded.
+        assert!(validate_graphql_query("{ a @custom(flag: 1) }").is_ok());
+
+        let err = validate_graphql_query("query @deprecated { a }").unwrap_err();
+        assert_eq!(err.kind, GraphqlErrorKind::Directive);
+        assert!(err.to_string().contains("GraphQL 指令错误"), "{err}");
+        assert!(err.to_string().contains("不能用于 `QUERY`"), "{err}");
+
+        let err = validate_graphql_query("{ a @skip(if: 1) }").unwrap_err();
+        assert!(err.to_string().contains("类型不匹配（期望 Boolean!）"), "{err}");
+        let err = validate_graphql_query("{ a @skip }").unwrap_err();
+        assert!(err.to_string().contains("缺少必填参数 `if`"), "{err}");
+        let err = validate_graphql_query("{ a @skip(if: true) @skip(if: false) }").unwrap_err();
+        assert!(err.to_string().contains("未声明 repeatable"), "{err}");
+        let err = validate_graphql_query("{ a @skip(if: true, extra: 1) }").unwrap_err();
+        assert!(err.to_string().contains("不支持参数 `extra`"), "{err}");
+        let syntax = validate_graphql_query("{").unwrap_err();
+        assert_eq!(syntax.kind, GraphqlErrorKind::Syntax);
+
+        let sdl = r#"
+            directive @auth(role: String = "user", tags: [String!], filter: FilterInput) repeatable on FIELD | QUERY | FRAGMENT_SPREAD | INLINE_FRAGMENT
+            directive @flag(on: Boolean!) on FIELD
+            directive @once on FIELD
+            input FilterInput { active: Boolean!, mode: Mode }
+            enum Mode { FAST SLOW }
+            type Query { ok: Boolean }
+        "#;
+        let schema = crate::parse_graphql_sdl(sdl).expect("SDL schema");
+        assert_eq!(schema.directives.len(), 3);
+        assert!(schema
+            .directives
+            .iter()
+            .any(|d| d.name == "auth" && d.repeatable && d.args.len() == 3));
+
+        let valid = r#"
+            query Q($role: String!, $cond: Boolean!)
+              @auth(role: $role, filter: {active: true, mode: FAST}) {
+              ok
+                @auth(role: "admin")
+                @auth(tags: ["a", "b"])
+                @flag(on: $cond)
+                @once
+                @include(if: $cond)
+              ...Frag @skip(if: $cond)
+            }
+            fragment Frag on Query { ok }
+        "#;
+        assert!(validate_graphql_query_with_schema(valid, &schema).is_ok());
+
+        let cases: &[(&str, &str)] = &[
+            ("{ ok @nope }", "未知指令 `@nope`"),
+            ("query @once { ok }", "不能用于 `QUERY`"),
+            ("{ ok @once @once }", "未声明 repeatable"),
+            ("{ ok @auth(bad: 1) }", "不支持参数 `bad`"),
+            ("{ ok @auth(role: \"a\", role: \"b\") }", "参数 `role` 重复"),
+            ("{ ok @flag }", "缺少必填参数 `on`"),
+            (
+                "{ ok @flag(on: \"yes\") }",
+                "类型不匹配（期望 Boolean!）：期望布尔字面量",
+            ),
+            ("{ ok @flag(on: null) }", "类型 `Boolean!` 非空，不能为 null"),
+            (
+                "{ ok @auth(filter: {active: true, mode: BAD}) }",
+                "枚举 `Mode` 不包含值 `BAD`",
+            ),
+            (
+                "{ ok @auth(filter: {active: true, nope: 1}) }",
+                "输入对象 `FilterInput` 不存在字段 `nope`",
+            ),
+            (
+                "{ ok @auth(filter: {active: true, active: false}) }",
+                "输入对象 `FilterInput` 字段 `active` 重复",
+            ),
+            (
+                "{ ok @auth(tags: [\"a\", 2]) }",
+                "第 2 项：期望字符串字面量",
+            ),
+        ];
+        for (query, expected) in cases {
+            let err = validate_graphql_query_with_schema(query, &schema).unwrap_err();
+            assert_eq!(err.kind, GraphqlErrorKind::Directive, "{query}");
+            assert!(err.to_string().contains(expected), "{query} => {err}");
+        }
+        // A single value coerces to a list type per GraphQL input coercion.
+        assert!(validate_graphql_query_with_schema("{ ok @auth(tags: \"single\") }", &schema)
+            .is_ok());
+    }
+
+    #[test]
+    fn graphql_introspection_retains_directive_definitions() {
+        let schema_json = serde_json::json!({
+            "data": {
+                "__schema": {
+                    "queryType": { "name": "Query" },
+                    "types": [
+                        {
+                            "kind": "OBJECT",
+                            "name": "Query",
+                            "fields": [
+                                { "name": "ok", "args": [], "type": { "kind": "SCALAR", "name": "Boolean" } }
+                            ]
+                        }
+                    ],
+                    "directives": [
+                        {
+                            "name": "auth",
+                            "isRepeatable": false,
+                            "locations": ["FIELD"],
+                            "args": [
+                                {
+                                    "name": "role",
+                                    "type": { "kind": "SCALAR", "name": "String" },
+                                    "defaultValue": "\"user\""
+                                },
+                                {
+                                    "name": "force",
+                                    "type": { "kind": "NON_NULL", "ofType": { "kind": "SCALAR", "name": "Boolean" } }
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        let schema = parse_graphql_introspection(&schema_json).unwrap();
+        assert_eq!(schema.directives.len(), 1);
+        let directive = &schema.directives[0];
+        assert_eq!(directive.name, "auth");
+        assert_eq!(directive.locations, vec!["FIELD"]);
+        assert_eq!(directive.args.len(), 2);
+        assert!(directive.args[0].has_default);
+        assert!(!directive.args[1].has_default);
+        assert_eq!(directive.args[1].type_text, "Boolean!");
+
+        assert!(validate_graphql_query_with_schema(
+            "{ ok @auth(force: true, role: \"admin\") }",
+            &schema
+        )
+        .is_ok());
+        let err = validate_graphql_query_with_schema("{ ok @auth(role: \"admin\") }", &schema)
+            .unwrap_err();
+        assert!(err.to_string().contains("缺少必填参数 `force`"), "{err}");
+        let err = validate_graphql_query_with_schema("{ ok @auth(force: 1) }", &schema).unwrap_err();
+        assert!(err.to_string().contains("类型不匹配（期望 Boolean!）"), "{err}");
     }
 }

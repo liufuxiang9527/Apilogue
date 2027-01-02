@@ -48,8 +48,9 @@ pub use format::{
 };
 pub use graphql::{
     graphql_all_field_hints, graphql_field_hints, graphql_field_signature, graphql_payload,
-    parse_graphql_introspection, validate_graphql_query, validate_graphql_variables,
-    GraphqlError, GraphqlFieldHint, GraphqlSchema, GraphqlSchemaField, GraphqlSchemaType,
+    parse_graphql_introspection, validate_graphql_query, validate_graphql_query_with_schema,
+    validate_graphql_variables, GraphqlDirectiveArg, GraphqlDirectiveDef, GraphqlError,
+    GraphqlErrorKind, GraphqlFieldHint, GraphqlSchema, GraphqlSchemaField, GraphqlSchemaType,
     GRAPHQL_INTROSPECTION_QUERY,
 };
 pub use graphql_sdl::parse_graphql_sdl;
