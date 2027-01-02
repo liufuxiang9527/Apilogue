@@ -925,15 +925,23 @@ const __apilogue = (() => {
     parse: (s) => makeWordArray(utf16Bytes(s, true)),
     stringify: (w) => bytesToUtf16(toBytes(w), true),
   };
-  function hashResult(algo, msg, key) {
+  function hashResultFor(algoFor, msg, key) {
     const obj = {
       __hashValue: (b64) =>
         typeof __apilogueHash === 'function'
-          ? __apilogueHash(algo, String(msg), key === undefined || key === null ? null : String(key), !!b64)
+          ? __apilogueHash(
+              algoFor(),
+              String(msg),
+              key === undefined || key === null ? null : String(key),
+              !!b64
+            )
           : '',
       toString: (encoder) => obj.__hashValue(encoder === encBase64),
     };
     return obj;
+  }
+  function hashResult(algo, msg, key) {
+    return hashResultFor(() => algo, msg, key);
   }
   const digestAlgo = (algo) => {
     const fn = (msg) => hashResult(algo, msg);
@@ -949,11 +957,31 @@ const __apilogue = (() => {
   const CryptoJS = {
     MD5: digestAlgo('md5'),
     SHA1: digestAlgo('sha1'),
+    SHA224: digestAlgo('sha224'),
     SHA256: digestAlgo('sha256'),
+    SHA384: digestAlgo('sha384'),
     SHA512: digestAlgo('sha512'),
+    SHA3: (msg, cfg) => {
+      const length = cfg && cfg.outputLength !== undefined ? Number(cfg.outputLength) : 512;
+      const algo =
+        length === 224
+          ? 'sha3-224'
+          : length === 256
+            ? 'sha3-256'
+            : length === 384
+              ? 'sha3-384'
+              : length === 512
+                ? 'sha3-512'
+                : null;
+      if (!algo) throw new Error('CryptoJS：SHA3 outputLength 必须为 224 / 256 / 384 / 512');
+      return hashResultFor(() => algo, msg);
+    },
+    RIPEMD160: digestAlgo('ripemd160'),
     HmacMD5: (msg, key) => hashResult('hmac-md5', msg, key),
     HmacSHA1: (msg, key) => hashResult('hmac-sha1', msg, key),
+    HmacSHA224: (msg, key) => hashResult('hmac-sha224', msg, key),
     HmacSHA256: (msg, key) => hashResult('hmac-sha256', msg, key),
+    HmacSHA384: (msg, key) => hashResult('hmac-sha384', msg, key),
     HmacSHA512: (msg, key) => hashResult('hmac-sha512', msg, key),
     enc: {
       Hex: encHex,
@@ -1005,8 +1033,11 @@ const __apilogue = (() => {
   CryptoJS.algo = {
     MD5: CryptoJS.MD5,
     SHA1: CryptoJS.SHA1,
+    SHA224: CryptoJS.SHA224,
     SHA256: CryptoJS.SHA256,
+    SHA384: CryptoJS.SHA384,
     SHA512: CryptoJS.SHA512,
+    RIPEMD160: CryptoJS.RIPEMD160,
   };
   const parseKdfConfig = (cfg, name, defaultHasher) => {
     cfg = cfg || {};

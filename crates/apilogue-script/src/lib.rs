@@ -8,10 +8,12 @@
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use md5::Md5;
+use ripemd::Ripemd160;
 use rquickjs::{Context, Function, Runtime};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
+use sha3::{Keccak224, Keccak256, Keccak384, Keccak512};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
@@ -781,8 +783,15 @@ fn native_hash(algo: &str, text: &str, key: Option<&str>, base64_out: bool) -> S
     let digest: Vec<u8> = match algo.to_ascii_lowercase().as_str() {
         "md5" => Md5::digest(data).to_vec(),
         "sha1" => Sha1::digest(data).to_vec(),
+        "sha224" => Sha224::digest(data).to_vec(),
         "sha256" => Sha256::digest(data).to_vec(),
+        "sha384" => Sha384::digest(data).to_vec(),
         "sha512" => Sha512::digest(data).to_vec(),
+        "sha3-224" => Keccak224::digest(data).to_vec(),
+        "sha3-256" => Keccak256::digest(data).to_vec(),
+        "sha3-384" => Keccak384::digest(data).to_vec(),
+        "sha3-512" => Keccak512::digest(data).to_vec(),
+        "ripemd160" | "rmd160" => Ripemd160::digest(data).to_vec(),
         "hmac-md5" => {
             let mut mac = <Hmac<Md5> as Mac>::new_from_slice(key_bytes)
                 .expect("HMAC accepts keys of any size");
@@ -795,8 +804,20 @@ fn native_hash(algo: &str, text: &str, key: Option<&str>, base64_out: bool) -> S
             mac.update(data);
             mac.finalize().into_bytes().to_vec()
         }
+        "hmac-sha224" => {
+            let mut mac = <Hmac<Sha224> as Mac>::new_from_slice(key_bytes)
+                .expect("HMAC accepts keys of any size");
+            mac.update(data);
+            mac.finalize().into_bytes().to_vec()
+        }
         "hmac-sha256" => {
             let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key_bytes)
+                .expect("HMAC accepts keys of any size");
+            mac.update(data);
+            mac.finalize().into_bytes().to_vec()
+        }
+        "hmac-sha384" => {
+            let mut mac = <Hmac<Sha384> as Mac>::new_from_slice(key_bytes)
                 .expect("HMAC accepts keys of any size");
             mac.update(data);
             mac.finalize().into_bytes().to_vec()
@@ -2299,6 +2320,55 @@ mod tests {
                     .concat(legacy.process(CryptoJS.enc.Hex.parse("0000000000000000")))
                     .concat(legacy.finalize());
                 pm.expect(legacyOut.toString()).to.equal("9b60d002fd5ceb32accd41a0cd0db10c");
+            });
+            "#,
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.tests.len(), 3, "{:?}", out.tests);
+        for test in &out.tests {
+            assert!(test.passed, "{} failed: {:?}", test.name, test.error);
+        }
+    }
+
+    #[test]
+    fn crypto_js_sha224_sha384_sha3_and_ripemd160_match_known_vectors() {
+        let out = run_tests(
+            r#"
+            const CryptoJS = require("crypto-js");
+            pm.test("SHA224 / SHA384 / RIPEMD160 vectors", () => {
+                pm.expect(CryptoJS.SHA224("").toString()).to.equal("d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f");
+                pm.expect(CryptoJS.SHA224("abc").toString()).to.equal("23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7");
+                pm.expect(CryptoJS.SHA384("").toString()).to.equal("38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b");
+                pm.expect(CryptoJS.SHA384("abc").toString()).to.equal("cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7");
+                pm.expect(CryptoJS.RIPEMD160("").toString()).to.equal("9c1185a5c5e9fc54612808977ee8f548b2258d31");
+                pm.expect(CryptoJS.RIPEMD160("The quick brown fox jumps over the lazy dog").toString())
+                    .to.equal("37f332f68db77bd9d7edd4969571ad671cf9dd3b");
+            });
+            pm.test("SHA3 outputLength vectors", () => {
+                pm.expect(CryptoJS.SHA3("", { outputLength: 512 }).toString()).to.equal(
+                    "0eab42de4c3ceb9235fc91acffe746b29c29a8c366b7c60e4e67c466f36a4304c00fa9caf9d87976ba469bcbe06713b435f091ef2769fb160cdab33d3670680e"
+                );
+                pm.expect(CryptoJS.SHA3("", { outputLength: 384 }).toString()).to.equal(
+                    "2c23146a63a29acf99e73b88f8c24eaa7dc60aa771780ccc006afbfa8fe2479b2dd2b21362337441ac12b515911957ff"
+                );
+                pm.expect(CryptoJS.SHA3("", { outputLength: 256 }).toString()).to.equal(
+                    "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+                );
+                pm.expect(CryptoJS.SHA3("", { outputLength: 224 }).toString()).to.equal(
+                    "f71837502ba8e10837bdd8d365adb85591895602fc552b48b7390abd"
+                );
+                pm.expect(CryptoJS.SHA3("abc").toString()).to.equal(
+                    "18587dc2ea106b9a1563e32b3312421ca164c7f1f07bc922a9c83d77cea3a1e5d0c69910739025372dc14ac9642629379540c17e2a65b19d77aa511a9d00bb96"
+                );
+            });
+            pm.test("HMAC SHA224 / SHA384 RFC 4231 vectors", () => {
+                const key = "\x0b".repeat(20);
+                pm.expect(CryptoJS.HmacSHA224("Hi There", key).toString()).to.equal(
+                    "896fb1128abbdf196832107cd49df33f47b4b1169912ba4f53684b22"
+                );
+                pm.expect(CryptoJS.HmacSHA384("Hi There", key).toString()).to.equal(
+                    "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6"
+                );
             });
             "#,
         );
