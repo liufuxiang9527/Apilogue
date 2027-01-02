@@ -444,6 +444,7 @@ struct QueryVariableDef {
 struct QueryFieldUse {
     name: String,
     args: Vec<(String, QueryValue)>,
+    directives: Vec<QueryDirectiveUse>,
     line: usize,
     column: usize,
     selection: Vec<QuerySelection>,
@@ -454,12 +455,14 @@ enum QuerySelection {
     Field(QueryFieldUse),
     InlineFragment {
         type_condition: Option<String>,
+        directives: Vec<QueryDirectiveUse>,
         selection: Vec<QuerySelection>,
         line: usize,
         column: usize,
     },
     FragmentSpread {
         name: String,
+        directives: Vec<QueryDirectiveUse>,
         line: usize,
         column: usize,
     },
@@ -469,6 +472,7 @@ enum QuerySelection {
 struct QueryOperation {
     kind: String,
     variables: Vec<QueryVariableDef>,
+    directives: Vec<QueryDirectiveUse>,
     selection: Vec<QuerySelection>,
     line: usize,
     column: usize,
@@ -478,6 +482,7 @@ struct QueryOperation {
 struct QueryFragmentDef {
     name: String,
     type_condition: String,
+    directives: Vec<QueryDirectiveUse>,
     selection: Vec<QuerySelection>,
     line: usize,
     column: usize,
@@ -599,6 +604,7 @@ impl Parser {
             self.operations.push(QueryOperation {
                 kind: "query".into(),
                 variables: Vec::new(),
+                directives: Vec::new(),
                 selection,
                 line: start.line,
                 column: start.column,
@@ -640,11 +646,12 @@ impl Parser {
         } else {
             Vec::new()
         };
-        self.parse_directives(location)?;
+        let directives = self.parse_directives(location)?;
         let selection = self.parse_selection_set()?;
         self.operations.push(QueryOperation {
             kind: operation,
             variables,
+            directives,
             selection,
             line: start.line,
             column: start.column,
@@ -672,7 +679,7 @@ impl Parser {
             } else {
                 (false, None)
             };
-            self.parse_directives("VARIABLE_DEFINITION")?;
+            let _ = self.parse_directives("VARIABLE_DEFINITION")?;
             defs.push(QueryVariableDef {
                 name,
                 type_text,
@@ -716,11 +723,12 @@ impl Parser {
         }
         self.bump();
         let type_condition = self.expect_name("类型名")?;
-        self.parse_directives("FRAGMENT_DEFINITION")?;
+        let directives = self.parse_directives("FRAGMENT_DEFINITION")?;
         let selection = self.parse_selection_set()?;
         self.fragments.push(QueryFragmentDef {
             name,
             type_condition,
+            directives,
             selection,
             line: start.line,
             column: start.column,
@@ -750,20 +758,22 @@ impl Parser {
             if self.at_name("on") {
                 self.bump();
                 let type_condition = Some(self.expect_name("类型名")?);
-                self.parse_directives("INLINE_FRAGMENT")?;
+                let directives = self.parse_directives("INLINE_FRAGMENT")?;
                 let selection = self.parse_selection_set()?;
                 return Ok(QuerySelection::InlineFragment {
                     type_condition,
+                    directives,
                     selection,
                     line: start.line,
                     column: start.column,
                 });
             }
             if self.at_punct('@') {
-                self.parse_directives("INLINE_FRAGMENT")?;
+                let directives = self.parse_directives("INLINE_FRAGMENT")?;
                 let selection = self.parse_selection_set()?;
                 return Ok(QuerySelection::InlineFragment {
                     type_condition: None,
+                    directives,
                     selection,
                     line: start.line,
                     column: start.column,
@@ -773,15 +783,17 @@ impl Parser {
                 let selection = self.parse_selection_set()?;
                 return Ok(QuerySelection::InlineFragment {
                     type_condition: None,
+                    directives: Vec::new(),
                     selection,
                     line: start.line,
                     column: start.column,
                 });
             }
             let name = self.expect_name("Fragment 名称")?;
-            self.parse_directives("FRAGMENT_SPREAD")?;
+            let directives = self.parse_directives("FRAGMENT_SPREAD")?;
             return Ok(QuerySelection::FragmentSpread {
                 name,
+                directives,
                 line: start.line,
                 column: start.column,
             });
@@ -799,7 +811,7 @@ impl Parser {
         } else {
             Vec::new()
         };
-        self.parse_directives("FIELD")?;
+        let directives = self.parse_directives("FIELD")?;
         let selection = if self.at_punct('{') {
             self.parse_selection_set()?
         } else {
@@ -808,6 +820,7 @@ impl Parser {
         Ok(QuerySelection::Field(QueryFieldUse {
             name,
             args,
+            directives,
             line: start.line,
             column: start.column,
             selection,
@@ -832,9 +845,13 @@ impl Parser {
         Ok(args)
     }
 
-    fn parse_directives(&mut self, location: &'static str) -> Result<(), GraphqlError> {
+    fn parse_directives(
+        &mut self,
+        location: &'static str,
+    ) -> Result<Vec<QueryDirectiveUse>, GraphqlError> {
         let node_id = self.next_directive_node;
         self.next_directive_node += 1;
+        let mut out = Vec::new();
         while self.at_punct('@') {
             let at = self.bump();
             let name = self.expect_name("指令名")?;
@@ -843,16 +860,18 @@ impl Parser {
             } else {
                 Vec::new()
             };
-            self.directive_uses.push(QueryDirectiveUse {
+            let usage = QueryDirectiveUse {
                 name,
                 args,
                 location,
                 node_id,
                 line: at.line,
                 column: at.column,
-            });
+            };
+            self.directive_uses.push(usage.clone());
+            out.push(usage);
         }
-        Ok(())
+        Ok(out)
     }
 
     fn parse_value(&mut self) -> Result<QueryValue, GraphqlError> {
@@ -1050,10 +1069,7 @@ fn validate_query_directive_value(
     }
 }
 
-fn validate_query_directives(
-    uses: &[QueryDirectiveUse],
-    schema: Option<&GraphqlSchema>,
-) -> Result<(), GraphqlError> {
+fn merged_directive_defs(schema: Option<&GraphqlSchema>) -> Vec<GraphqlDirectiveDef> {
     let mut defs = builtin_graphql_directives();
     if let Some(schema) = schema {
         for directive in &schema.directives {
@@ -1064,6 +1080,14 @@ fn validate_query_directives(
             }
         }
     }
+    defs
+}
+
+fn validate_query_directives(
+    uses: &[QueryDirectiveUse],
+    schema: Option<&GraphqlSchema>,
+) -> Result<(), GraphqlError> {
+    let defs = merged_directive_defs(schema);
     let mut non_repeatable_seen: BTreeMap<(usize, String), usize> = BTreeMap::new();
     for usage in uses {
         let Some(def) = defs.iter().find(|def| def.name == usage.name) else {
@@ -1325,6 +1349,40 @@ fn validate_value_variables(
     }
 }
 
+fn validate_directive_variable_usages(
+    directives: &[QueryDirectiveUse],
+    vars: &[QueryVariableDef],
+    schema: &GraphqlSchema,
+) -> Result<(), GraphqlError> {
+    let defs = merged_directive_defs(Some(schema));
+    for usage in directives {
+        let Some(def) = defs.iter().find(|def| def.name == usage.name) else {
+            continue;
+        };
+        for (arg_name, value) in &usage.args {
+            let Some(arg_def) = def.args.iter().find(|arg| arg.name == *arg_name) else {
+                continue;
+            };
+            validate_value_variables(
+                value,
+                &arg_def.type_text,
+                vars,
+                schema,
+                usage.line,
+                usage.column,
+            )
+            .map_err(|err| {
+                GraphqlError::directive(
+                    format!("指令 `@{}` 参数 `{arg_name}`：{}", usage.name, err.message),
+                    usage.line,
+                    usage.column,
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_field_arguments(
     field_def: &GraphqlSchemaField,
     field: &QueryFieldUse,
@@ -1415,6 +1473,7 @@ fn validate_selection_list(
                     ));
                 };
                 validate_field_arguments(field_def, field, vars, schema)?;
+                validate_directive_variable_usages(&field.directives, vars, schema)?;
                 let base = directive_named_type(&field_def.type_text);
                 let is_composite = schema_type(schema, base)
                     .is_some_and(|ty| matches!(ty.kind.as_str(), "OBJECT" | "INTERFACE" | "UNION"));
@@ -1451,10 +1510,12 @@ fn validate_selection_list(
             }
             QuerySelection::InlineFragment {
                 type_condition,
+                directives,
                 selection,
                 line,
                 column,
             } => {
+                validate_directive_variable_usages(directives, vars, schema)?;
                 let target = match type_condition {
                     Some(type_name) => {
                         if schema_type(schema, type_name).is_none() {
@@ -1477,7 +1538,13 @@ fn validate_selection_list(
                     visited_fragments,
                 )?;
             }
-            QuerySelection::FragmentSpread { name, line, column } => {
+            QuerySelection::FragmentSpread {
+                name,
+                directives,
+                line,
+                column,
+            } => {
+                validate_directive_variable_usages(directives, vars, schema)?;
                 let Some(fragment) = fragments.iter().find(|f| f.name == *name) else {
                     return Err(GraphqlError::field(
                         format!("未知 Fragment `...{name}`"),
@@ -1498,6 +1565,7 @@ fn validate_selection_list(
                         fragment.column,
                     ));
                 }
+                validate_directive_variable_usages(&fragment.directives, vars, schema)?;
                 visited_fragments.push(name.clone());
                 validate_selection_list(
                     schema,
@@ -1540,6 +1608,7 @@ fn validate_query_selections(
                 op.column,
             ));
         };
+        validate_directive_variable_usages(&op.directives, &op.variables, schema)?;
         let mut visited_fragments = Vec::new();
         validate_selection_list(
             schema,
@@ -3016,6 +3085,62 @@ mod tests {
             let err = validate_graphql_query_with_schema(query, &schema).unwrap_err();
             assert_eq!(err.kind, GraphqlErrorKind::Field, "{query}");
             assert!(err.to_string().contains("GraphQL 字段错误"), "{query}: {err}");
+            assert!(err.to_string().contains(expected), "{query}: {err}");
+        }
+    }
+
+    #[test]
+    fn graphql_directive_argument_variables_validate_against_schema() {
+        let schema = crate::parse_graphql_sdl(
+            r#"
+            directive @auth(role: String!, level: Int) on FIELD | QUERY | FRAGMENT_SPREAD | INLINE_FRAGMENT | FRAGMENT_DEFINITION
+            type Query { ok: Boolean }
+            "#,
+        )
+        .expect("schema");
+        assert!(validate_graphql_query_with_schema(
+            r#"query Q($role: String! = "user", $flag: Boolean!) {
+                ok @auth(role: $role) @skip(if: $flag)
+                ... on Query @auth(role: $role) { ok }
+                ...F @auth(role: $role)
+            }
+            fragment F on Query @auth(role: $role) { ok }"#,
+            &schema
+        )
+        .is_ok());
+        let cases: &[(&str, &str)] = &[
+            (
+                "{ ok @auth(role: $missing) }",
+                "指令 `@auth` 参数 `role`：未定义变量 `$missing`",
+            ),
+            (
+                "query Q($role: String) { ok @auth(role: $role) }",
+                "指令 `@auth` 参数 `role`：变量 `$role` 的类型 `String` 不能用于期望 `String!` 的位置",
+            ),
+            (
+                "query Q($role: String) @auth(role: $role) { ok }",
+                "指令 `@auth` 参数 `role`：变量 `$role` 的类型 `String`",
+            ),
+            (
+                "query Q($flag: Int!) { ok @skip(if: $flag) }",
+                "指令 `@skip` 参数 `if`：变量 `$flag` 的类型 `Int!` 不能用于期望 `Boolean!` 的位置",
+            ),
+            (
+                "query Q($x: Int) { ...F @skip(if: $x) } fragment F on Query { ok }",
+                "指令 `@skip` 参数 `if`：变量 `$x` 的类型 `Int`",
+            ),
+            (
+                "query Q($role: String) { ok ... on Query @auth(role: $role) { ok } }",
+                "指令 `@auth` 参数 `role`：变量 `$role` 的类型 `String`",
+            ),
+            (
+                "query Q($role: String!) { ...F } fragment F on Query @auth(role: $missing) { ok }",
+                "指令 `@auth` 参数 `role`：未定义变量 `$missing`",
+            ),
+        ];
+        for (query, expected) in cases {
+            let err = validate_graphql_query_with_schema(query, &schema).unwrap_err();
+            assert_eq!(err.kind, GraphqlErrorKind::Directive, "{query}");
             assert!(err.to_string().contains(expected), "{query}: {err}");
         }
     }
