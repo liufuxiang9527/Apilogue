@@ -6331,6 +6331,101 @@ const __apilogue = (() => {
     return { StringDecoder };
   })();
 
+  const nodeZlibModule = (() => {
+    const Buffer = nodeBufferModule.Buffer;
+    const call = (operation, data, level) => {
+      const bytes = Buffer.from(data);
+      const response = JSON.parse(
+        __apilogueZlib(operation, bytes.toString('hex'), level)
+      );
+      if (!response || !response.ok) {
+        throw new Error((response && response.error) || ('zlib ' + operation + ' 失败'));
+      }
+      return Buffer.from(response.hex, 'hex');
+    };
+    const parseLevel = (options) => {
+      let value = -1;
+      if (typeof options === 'number') value = options;
+      else if (options && typeof options === 'object' && options.level !== undefined) {
+        value = Number(options.level);
+      }
+      if (!isFinite(value) || Math.floor(value) !== value || value < -1 || value > 9) {
+        throw new Error('zlib level 必须在 -1 到 9 之间');
+      }
+      return value;
+    };
+    const asyncWrap = (operation, useLevel) =>
+      function (data, options, callback) {
+        let opts = options;
+        let cb = callback;
+        if (typeof opts === 'function') {
+          cb = opts;
+          opts = undefined;
+        }
+        if (typeof cb !== 'function') {
+          throw new TypeError('zlib.' + operation + ' 需要回调函数');
+        }
+        globalThis.setTimeout(() => {
+          try {
+            const level = useLevel ? parseLevel(opts) : -1;
+            const result = call(operation, data, level);
+            cb(null, result);
+          } catch (error) {
+            cb(error);
+          }
+        }, 0);
+      };
+    const unsupportedStream = (name) =>
+      function () {
+        throw new Error('zlib 流式接口 ' + name + ' 暂未兼容');
+      };
+    return {
+      gzipSync: (data, options) => call('gzip', data, parseLevel(options)),
+      gunzipSync: (data) => call('gunzip', data, -1),
+      deflateSync: (data, options) => call('deflate', data, parseLevel(options)),
+      inflateSync: (data) => call('inflate', data, -1),
+      deflateRawSync: (data, options) => call('deflateRaw', data, parseLevel(options)),
+      inflateRawSync: (data) => call('inflateRaw', data, -1),
+      unzipSync: (data) => call('unzip', data, -1),
+      gzip: asyncWrap('gzip', true),
+      gunzip: asyncWrap('gunzip', false),
+      deflate: asyncWrap('deflate', true),
+      inflate: asyncWrap('inflate', false),
+      deflateRaw: asyncWrap('deflateRaw', true),
+      inflateRaw: asyncWrap('inflateRaw', false),
+      unzip: asyncWrap('unzip', false),
+      createGzip: unsupportedStream('createGzip'),
+      createGunzip: unsupportedStream('createGunzip'),
+      createDeflate: unsupportedStream('createDeflate'),
+      createInflate: unsupportedStream('createInflate'),
+      createDeflateRaw: unsupportedStream('createDeflateRaw'),
+      createInflateRaw: unsupportedStream('createInflateRaw'),
+      createUnzip: unsupportedStream('createUnzip'),
+      constants: {
+        Z_NO_COMPRESSION: 0,
+        Z_BEST_SPEED: 1,
+        Z_BEST_COMPRESSION: 9,
+        Z_DEFAULT_COMPRESSION: -1,
+        Z_DEFAULT_STRATEGY: 0,
+        Z_FILTERED: 1,
+        Z_HUFFMAN_ONLY: 2,
+        Z_RLE: 3,
+        Z_FIXED: 4,
+        Z_MIN_WINDOWBITS: 8,
+        Z_MAX_WINDOWBITS: 15,
+        Z_DEFAULT_WINDOWBITS: 15,
+        Z_MIN_CHUNK: 64,
+        Z_DEFAULT_CHUNK: 16384,
+        Z_MIN_MEMLEVEL: 1,
+        Z_MAX_MEMLEVEL: 9,
+        Z_DEFAULT_MEMLEVEL: 8,
+        Z_MIN_LEVEL: -1,
+        Z_MAX_LEVEL: 9,
+        Z_DEFAULT_LEVEL: 6,
+      },
+    };
+  })();
+
   const moduleCache = {};
   globalThis.require = function (name) {
     const raw = String(name == null ? '' : name).trim();
@@ -6366,8 +6461,9 @@ const __apilogue = (() => {
     else if (key === 'events') mod = nodeEventsModule;
     else if (key === 'os') mod = nodeOsModule;
     else if (key === 'string_decoder') mod = stringDecoderModule;
+    else if (key === 'zlib') mod = nodeZlibModule;
     else {
-      throw new Error('require("' + raw + '") 暂不兼容：Apilogue 沙箱内置 crypto-js（摘要/HMAC/AES/TripleDES 加解密）、lodash、moment、uuid、cheerio、xml2js、ajv、tv4、qs、he、chai、csv-parse/lib/sync、buffer、querystring、path、assert、crypto、url、util、events、os、string_decoder；其他 npm 模块尚未支持');
+      throw new Error('require("' + raw + '") 暂不兼容：Apilogue 沙箱内置 crypto-js（摘要/HMAC/AES/TripleDES 加解密）、lodash、moment、uuid、cheerio、xml2js、ajv、tv4、qs、he、chai、csv-parse/lib/sync、buffer、querystring、path、assert、crypto、url、util、events、os、string_decoder、zlib；其他 npm 模块尚未支持');
     }
     moduleCache[key] = mod;
     return mod;

@@ -6,6 +6,9 @@
 //! environment/global variable mutations back into Rust.
 
 use base64::Engine as _;
+use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
+use flate2::Compression;
 use hmac::{Hmac, Mac};
 use md5::Md5;
 use ripemd::Ripemd160;
@@ -17,6 +20,7 @@ use sha3::{
     Keccak224, Keccak256, Keccak384, Keccak512, Sha3_224, Sha3_256, Sha3_384, Sha3_512,
 };
 use std::collections::{BTreeMap, HashSet};
+use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -603,6 +607,14 @@ fn run_script_internal(
         if let Ok(func) = Function::new(ctx.clone(), |len: usize| -> String { random_hex(len) }) {
             let _ = ctx.globals().set("__apilogueRandomHex", func);
         }
+        if let Ok(func) = Function::new(
+            ctx.clone(),
+            |operation: String, data_hex: String, level: i64| -> String {
+                native_zlib(&operation, &data_hex, level)
+            },
+        ) {
+            let _ = ctx.globals().set("__apilogueZlib", func);
+        }
         if let Some(debug) = debug_runtime.clone() {
             let runtime_for_hook = debug.clone();
             if let Ok(func) = Function::new(
@@ -798,6 +810,114 @@ fn run_script_internal(
 }
 
 /// Digest / HMAC helper exposed to `require('crypto-js')` shims.
+/// Maximum decompressed size produced by the `zlib` compatibility module.
+const ZLIB_MAX_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+fn zlib_hex_to_bytes(hex: &str) -> Result<Vec<u8>, String> {
+    let bytes = hex.trim().as_bytes();
+    if bytes.len() % 2 != 0 {
+        return Err("zlib 输入 Hex 长度无效".into());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut index = 0;
+    while index < bytes.len() {
+        let hi = (bytes[index] as char)
+            .to_digit(16)
+            .ok_or_else(|| "zlib 输入 Hex 含非法字符".to_string())?;
+        let lo = (bytes[index + 1] as char)
+            .to_digit(16)
+            .ok_or_else(|| "zlib 输入 Hex 含非法字符".to_string())?;
+        out.push(((hi << 4) | lo) as u8);
+        index += 2;
+    }
+    Ok(out)
+}
+
+fn zlib_bytes_to_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn zlib_read_limited<R: Read>(mut reader: R, label: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let count = reader
+            .read(&mut buffer)
+            .map_err(|err| format!("zlib {label}失败：{err}"))?;
+        if count == 0 {
+            break;
+        }
+        if out.len() + count > ZLIB_MAX_OUTPUT_BYTES {
+            return Err(format!(
+                "zlib 解压输出超过 {} MB 上限",
+                ZLIB_MAX_OUTPUT_BYTES / (1024 * 1024)
+            ));
+        }
+        out.extend_from_slice(&buffer[..count]);
+    }
+    Ok(out)
+}
+
+fn native_zlib(operation: &str, data_hex: &str, level: i64) -> String {
+    let result = (|| -> Result<Vec<u8>, String> {
+        let data = zlib_hex_to_bytes(data_hex)?;
+        let compression_level = if level < 0 { 6 } else { level };
+        if compression_level > 9 {
+            return Err("zlib level 必须在 -1 到 9 之间".into());
+        }
+        let compression = Compression::new(compression_level as u32);
+        let compress = |kind: &str| -> Result<Vec<u8>, String> {
+            match kind {
+                "gzip" => {
+                    let mut encoder = GzEncoder::new(Vec::new(), compression);
+                    encoder
+                        .write_all(&data)
+                        .and_then(|_| encoder.finish())
+                        .map_err(|err| format!("zlib 压缩失败：{err}"))
+                }
+                "deflate" => {
+                    let mut encoder = ZlibEncoder::new(Vec::new(), compression);
+                    encoder
+                        .write_all(&data)
+                        .and_then(|_| encoder.finish())
+                        .map_err(|err| format!("zlib 压缩失败：{err}"))
+                }
+                "deflateRaw" => {
+                    let mut encoder = DeflateEncoder::new(Vec::new(), compression);
+                    encoder
+                        .write_all(&data)
+                        .and_then(|_| encoder.finish())
+                        .map_err(|err| format!("zlib 压缩失败：{err}"))
+                }
+                other => Err(format!("zlib 不支持的压缩操作：{other}")),
+            }
+        };
+        match operation {
+            "gzip" | "deflate" | "deflateRaw" => compress(operation),
+            "gunzip" => zlib_read_limited(GzDecoder::new(data.as_slice()), "解压"),
+            "inflate" => zlib_read_limited(ZlibDecoder::new(data.as_slice()), "解压"),
+            "inflateRaw" => zlib_read_limited(DeflateDecoder::new(data.as_slice()), "解压"),
+            "unzip" => {
+                if data.starts_with(&[0x1f, 0x8b]) {
+                    zlib_read_limited(GzDecoder::new(data.as_slice()), "解压")
+                } else {
+                    zlib_read_limited(ZlibDecoder::new(data.as_slice()), "解压")
+                }
+            }
+            other => Err(format!("zlib 不支持的操作：{other}")),
+        }
+    })();
+    match result {
+        Ok(bytes) => serde_json::json!({ "ok": true, "hex": zlib_bytes_to_hex(&bytes) }).to_string(),
+        Err(error) => serde_json::json!({ "ok": false, "error": error }).to_string(),
+    }
+}
+
 /// Host information exposed to the sandbox for the Node `os` compatibility
 /// module (platform names follow Node.js conventions).
 fn node_host_info() -> serde_json::Value {
@@ -1462,6 +1582,7 @@ pub const SUPPORTED_REQUIRE_MODULES: &[&str] = &[
     "events",
     "os",
     "string_decoder",
+    "zlib",
 ];
 
 /// Unsupported APIs / methods recognized by the compatibility scanner.
@@ -1509,6 +1630,7 @@ pub fn require_module_supported(name: &str) -> bool {
             | "events"
             | "os"
             | "string_decoder"
+            | "zlib"
     ) || key.starts_with("lodash/")
 }
 
@@ -2968,6 +3090,8 @@ mod tests {
         assert!(require_module_supported("node:os"));
         assert!(require_module_supported("string_decoder"));
         assert!(require_module_supported("node:string_decoder"));
+        assert!(require_module_supported("zlib"));
+        assert!(require_module_supported("node:zlib"));
         assert!(!require_module_supported("left-pad"));
         assert!(!require_module_supported("axios"));
     }
@@ -3125,13 +3249,14 @@ mod tests {
     }
 
     #[test]
-    fn node_buffer_querystring_path_and_assert_modules_work() {
+    fn node_buffer_querystring_path_assert_and_zlib_modules_work() {
         let out = run_tests(
             r#"
             const nodeBuffer = require("buffer");
             const qs = require("querystring");
             const path = require("path");
             const assert = require("assert");
+            const zlib = require("zlib");
             pm.test("Buffer encodings, alloc, concat, slice and JSON", () => {
                 const { Buffer } = nodeBuffer;
                 pm.expect(Buffer).to.equal(globalThis.Buffer);
@@ -3242,10 +3367,52 @@ mod tests {
                 try { assert.strictEqual(1, 2); } catch (e) { failed = true; }
                 pm.expect(failed).to.be.true;
             });
+            pm.test("zlib gzip, deflate, raw and async callbacks", async () => {
+                const input = Buffer.from("hello zlib 你好".repeat(20));
+                const gz = zlib.gzipSync(input);
+                pm.expect(gz[0]).to.equal(0x1f);
+                pm.expect(gz[1]).to.equal(0x8b);
+                pm.expect(zlib.gunzipSync(gz).toString()).to.equal(input.toString());
+                pm.expect(zlib.unzipSync(gz).toString()).to.equal(input.toString());
+                const deflated = zlib.deflateSync(input);
+                pm.expect(zlib.inflateSync(deflated).toString()).to.equal(input.toString());
+                pm.expect(zlib.unzipSync(deflated).toString()).to.equal(input.toString());
+                const raw = zlib.deflateRawSync(input);
+                pm.expect(zlib.inflateRawSync(raw).toString()).to.equal(input.toString());
+                const stored = zlib.gzipSync(input, { level: 0 });
+                const best = zlib.gzipSync(input, { level: zlib.constants.Z_BEST_COMPRESSION });
+                pm.expect(stored.length > best.length).to.be.true;
+                const asyncGz = await new Promise((resolve, reject) => {
+                    zlib.gzip(input, (err, out) => (err ? reject(err) : resolve(out)));
+                });
+                pm.expect(zlib.gunzipSync(asyncGz).toString()).to.equal(input.toString());
+                const asyncPlain = await new Promise((resolve, reject) => {
+                    zlib.gunzip(asyncGz, {}, (err, out) => (err ? reject(err) : resolve(out)));
+                });
+                pm.expect(asyncPlain.toString()).to.equal(input.toString());
+                let syncError = "";
+                try { zlib.gunzipSync(Buffer.from("not gzip")); } catch (e) { syncError = String(e.message || e); }
+                pm.expect(syncError.length > 0).to.be.true;
+                let asyncError = "";
+                await new Promise((resolve) => {
+                    zlib.inflate(Buffer.from("broken"), (err) => {
+                        asyncError = err ? String(err.message || err) : "no error";
+                        resolve();
+                    });
+                });
+                pm.expect(asyncError).to.not.equal("no error");
+                pm.expect(require("node:zlib")).to.equal(zlib);
+                let levelError = false;
+                try { zlib.gzipSync(input, { level: 10 }); } catch (e) { levelError = true; }
+                pm.expect(levelError).to.be.true;
+                let streamError = "";
+                try { zlib.createGzip(); } catch (e) { streamError = String(e.message || e); }
+                pm.expect(streamError).to.include("暂未兼容");
+            });
             "#,
         );
         assert!(out.error.is_none(), "{:?}", out.error);
-        assert_eq!(out.tests.len(), 4, "{:?}", out.tests);
+        assert_eq!(out.tests.len(), 5, "{:?}", out.tests);
         for test in &out.tests {
             assert!(test.passed, "{} failed: {:?}", test.name, test.error);
         }
