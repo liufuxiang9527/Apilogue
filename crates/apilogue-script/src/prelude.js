@@ -3226,6 +3226,61 @@ const __apilogue = (() => {
     return mod;
   };
 
+  // SCR-20: debugger hooks (only active when the native pause callback is
+  // installed by a debug run).
+  function __apilogueDebugFormat(v) {
+    let out;
+    if (typeof v === 'string') out = v;
+    else if (typeof v === 'number' || typeof v === 'boolean' || v == null) out = String(v);
+    else if (typeof v === 'function') out = '[Function ' + (v.name || 'anonymous') + ']';
+    else {
+      try {
+        const s = JSON.stringify(v);
+        out = s === undefined ? String(v) : s;
+      } catch (e) {
+        out = String(v);
+      }
+    }
+    return out.length > 2000 ? out.slice(0, 2000) + '…' : out;
+  }
+  function __apilogueDebugSnapshot(locals) {
+    const items = [];
+    if (locals && typeof locals === 'object') {
+      for (const k of Object.keys(locals)) {
+        let value = '';
+        try { value = __apilogueDebugFormat(locals[k]); } catch (e) { value = ''; }
+        items.push({ scope: 'script', name: String(k), value: value });
+      }
+    }
+    const pushMap = (scope, map) => {
+      if (!map || typeof map !== 'object') return;
+      for (const k of Object.keys(map)) {
+        if (!k) continue;
+        let value = '';
+        try { value = __apilogueDebugFormat(map[k]); } catch (e) { value = ''; }
+        items.push({ scope: scope, name: String(k), value: value });
+      }
+    };
+    pushMap('local', local);
+    pushMap('environment', env);
+    pushMap('collection', collection);
+    pushMap('globals', globals);
+    pushMap('iterationData', iterationData);
+    return items;
+  }
+  if (typeof __apilogueDebugPause === 'function') {
+    globalThis.__apilogueDebug = function (line, locals) {
+      let payload = '[]';
+      try {
+        payload = JSON.stringify(__apilogueDebugSnapshot(locals));
+      } catch (e) {
+        payload = '[]';
+      }
+      const result = __apilogueDebugPause(Number(line) || 0, payload);
+      if (result === 'stop') throw new Error('__APILOGUE_DEBUG_STOP__');
+    };
+  }
+
   globalThis.pm = pmApi;
   globalThis.__apilogueState = state;
   globalThis.__apilogueCollect = () => {

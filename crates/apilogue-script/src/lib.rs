@@ -12,10 +12,14 @@ use rquickjs::{Context, Function, Runtime};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod debug_script;
+pub use debug_script::{instrument_script, InstrumentedScript};
 
 mod pac;
 pub use pac::evaluate_pac_script;
@@ -146,6 +150,39 @@ pub struct ScriptOptions {
     pub memory_limit_bytes: usize,
 }
 
+/// SCR-20: one variable shown in the script debugger.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DebugVariable {
+    pub scope: String,
+    pub name: String,
+    pub value: String,
+}
+
+/// SCR-20: emitted when execution pauses at an instrumented line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebugPause {
+    pub line: u32,
+    pub variables: Vec<DebugVariable>,
+}
+
+/// SCR-20: control commands sent by the UI while a debug run is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DebugCommand {
+    Continue,
+    Step,
+    Pause,
+    Stop,
+}
+
+/// SCR-20: options / channels for a debug run. The script runs on a worker
+/// thread; `events` delivers pauses and `commands` resumes / steps / stops.
+pub struct DebugOptions {
+    pub breakpoints: Vec<u32>,
+    pub stop_on_entry: bool,
+    pub commands: Receiver<DebugCommand>,
+    pub events: Sender<DebugPause>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScriptOutcome {
     pub tests: Vec<TestResult>,
@@ -162,6 +199,8 @@ pub struct ScriptOutcome {
     /// Whether `pm.execution.skipRequest()` was called (SCR-09); honored by
     /// the collection runner's pre-request phase only.
     pub skip_request: bool,
+    /// SCR-20: true when the user stopped the debug run with `DebugCommand::Stop`.
+    pub debug_stopped: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -180,6 +219,131 @@ struct RawState {
     next_request: Option<String>,
     #[serde(default)]
     skip_request: bool,
+}
+
+/// SCR-20: shared state for a debug run; the native pause hook blocks the
+/// script worker thread while the UI inspects variables / sends commands.
+struct DebugRuntime {
+    breakpoints: HashSet<u32>,
+    stop_on_entry: bool,
+    first_hook: AtomicBool,
+    step_mode: AtomicBool,
+    stop_requested: AtomicBool,
+    pause_requested: AtomicBool,
+    pause_accumulated_ms: AtomicU64,
+    commands: Mutex<Receiver<DebugCommand>>,
+    events: Sender<DebugPause>,
+}
+
+impl DebugRuntime {
+    fn new(options: DebugOptions) -> Self {
+        Self {
+            breakpoints: options.breakpoints.into_iter().collect(),
+            stop_on_entry: options.stop_on_entry,
+            first_hook: AtomicBool::new(true),
+            step_mode: AtomicBool::new(false),
+            stop_requested: AtomicBool::new(false),
+            pause_requested: AtomicBool::new(false),
+            pause_accumulated_ms: AtomicU64::new(0),
+            commands: Mutex::new(options.commands),
+            events: options.events,
+        }
+    }
+
+    fn drain_commands(&self) {
+        let rx = match self.commands.lock() {
+            Ok(rx) => rx,
+            Err(poison) => poison.into_inner(),
+        };
+        loop {
+            match rx.try_recv() {
+                Ok(DebugCommand::Continue) => {
+                    self.step_mode.store(false, Ordering::SeqCst);
+                    self.pause_requested.store(false, Ordering::SeqCst);
+                }
+                Ok(DebugCommand::Step) => {
+                    self.step_mode.store(true, Ordering::SeqCst);
+                    self.pause_requested.store(false, Ordering::SeqCst);
+                }
+                Ok(DebugCommand::Pause) => {
+                    self.pause_requested.store(true, Ordering::SeqCst);
+                }
+                Ok(DebugCommand::Stop) => {
+                    self.stop_requested.store(true, Ordering::SeqCst);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.stop_requested.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Called from JS before an instrumented line. Returns `true` when the
+    /// script should abort with the internal stop marker.
+    fn hit(&self, line: u32, variables_json: &str) -> bool {
+        self.drain_commands();
+        if self.stop_requested.load(Ordering::SeqCst) {
+            return true;
+        }
+        let first = self.first_hook.swap(false, Ordering::SeqCst);
+        let breakpoint = self.breakpoints.contains(&line);
+        let pause_requested = self.pause_requested.swap(false, Ordering::SeqCst);
+        let step = self.step_mode.swap(false, Ordering::SeqCst);
+        let should_pause =
+            breakpoint || pause_requested || step || (self.stop_on_entry && first);
+        if !should_pause {
+            return false;
+        }
+        let variables: Vec<DebugVariable> =
+            serde_json::from_str(variables_json).unwrap_or_default();
+        let _ = self.events.send(DebugPause { line, variables });
+        let paused_at = Instant::now();
+        let mut decision: Option<DebugCommand> = None;
+        while decision.is_none() {
+            {
+                let rx = match self.commands.lock() {
+                    Ok(rx) => rx,
+                    Err(poison) => poison.into_inner(),
+                };
+                loop {
+                    match rx.try_recv() {
+                        Ok(DebugCommand::Pause) => continue,
+                        Ok(cmd) => {
+                            decision = Some(cmd);
+                            break;
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            decision = Some(DebugCommand::Stop);
+                            break;
+                        }
+                    }
+                }
+            }
+            if decision.is_none() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let paused_ms = paused_at.elapsed().as_millis() as u64;
+        self.pause_accumulated_ms
+            .fetch_add(paused_ms, Ordering::SeqCst);
+        match decision.unwrap_or(DebugCommand::Continue) {
+            DebugCommand::Step => {
+                self.step_mode.store(true, Ordering::SeqCst);
+                false
+            }
+            DebugCommand::Stop => {
+                self.stop_requested.store(true, Ordering::SeqCst);
+                true
+            }
+            _ => {
+                self.step_mode.store(false, Ordering::SeqCst);
+                false
+            }
+        }
+    }
 }
 
 /// Execute a pre-request or test script with default options (no Cookie Jar,
@@ -215,6 +379,53 @@ pub fn run_script_with_options(
     timeout_ms: u64,
     options: &ScriptOptions,
 ) -> ScriptOutcome {
+    run_script_internal(
+        script,
+        phase,
+        request,
+        response,
+        vars,
+        timeout_ms,
+        options,
+        None,
+    )
+}
+
+/// SCR-20: execute a script with breakpoints / stepping / variable inspection.
+/// The caller should run this on a worker thread and poll `events` while
+/// sending `commands`; paused time is not counted against `timeout_ms`.
+pub fn run_script_with_debug(
+    script: &str,
+    phase: ScriptPhase,
+    request: &ScriptRequest,
+    response: Option<&ScriptResponse>,
+    vars: &ScriptVariables,
+    timeout_ms: u64,
+    options: &ScriptOptions,
+    debug: DebugOptions,
+) -> ScriptOutcome {
+    run_script_internal(
+        script,
+        phase,
+        request,
+        response,
+        vars,
+        timeout_ms,
+        options,
+        Some(debug),
+    )
+}
+
+fn run_script_internal(
+    script: &str,
+    phase: ScriptPhase,
+    request: &ScriptRequest,
+    response: Option<&ScriptResponse>,
+    vars: &ScriptVariables,
+    timeout_ms: u64,
+    options: &ScriptOptions,
+    debug: Option<DebugOptions>,
+) -> ScriptOutcome {
     let mut outcome = ScriptOutcome {
         cookie_jar: options.cookie_jar.clone(),
         ..Default::default()
@@ -222,6 +433,13 @@ pub fn run_script_with_options(
     if script.trim().is_empty() {
         return outcome;
     }
+    let (script_source, debug_runtime) = match debug {
+        Some(debug_options) => (
+            instrument_script(script).source,
+            Some(Arc::new(DebugRuntime::new(debug_options))),
+        ),
+        None => (script.to_string(), None),
+    };
     let timeout_ms = timeout_ms.max(50);
     let timed_out = Arc::new(AtomicBool::new(false));
     let jar = options
@@ -247,8 +465,13 @@ pub fn run_script_with_options(
     }
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let flag = timed_out.clone();
+    let debug_for_interrupt = debug_runtime.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || {
-        if Instant::now() >= deadline {
+        let paused_ms = debug_for_interrupt
+            .as_ref()
+            .map(|debug| debug.pause_accumulated_ms.load(Ordering::SeqCst))
+            .unwrap_or(0);
+        if Instant::now() >= deadline + Duration::from_millis(paused_ms) {
             flag.store(true, Ordering::SeqCst);
             true
         } else {
@@ -298,6 +521,22 @@ pub fn run_script_with_options(
         if let Ok(func) = Function::new(ctx.clone(), |len: usize| -> String { random_hex(len) }) {
             let _ = ctx.globals().set("__apilogueRandomHex", func);
         }
+        if let Some(debug) = debug_runtime.clone() {
+            let runtime_for_hook = debug.clone();
+            if let Ok(func) = Function::new(
+                ctx.clone(),
+                move |line: usize, variables_json: String| -> String {
+                    let line = line.min(u32::MAX as usize) as u32;
+                    if runtime_for_hook.hit(line, &variables_json) {
+                        "stop".to_string()
+                    } else {
+                        "ok".to_string()
+                    }
+                },
+            ) {
+                let _ = ctx.globals().set("__apilogueDebugPause", func);
+            }
+        }
 
         let input = serde_json::json!({
             "phase": match phase {
@@ -346,7 +585,7 @@ pub fn run_script_with_options(
         let wrapped = format!(
             "{}\nPromise.resolve().then(async () => {{\n{}\n}}).then(() => {{\n  __apilogueState._completed = true;\n}}, e => {{\n  __apilogueState.error = (e && e.message) ? (String(e.message) + (e.stack ? '\\n' + String(e.stack) : '')) : ((e && e.stack) ? String(e.stack) : String(e));\n  __apilogueState._completed = true;\n}});\n",
             "\n".repeat(SCRIPT_LINE_PADDING),
-            script
+            script_source
         );
         let mut async_error = ctx.eval::<(), _>(wrapped).err().map(|e| format!("{e}"));
         if async_error.is_none() {
@@ -422,6 +661,13 @@ pub fn run_script_with_options(
     runtime.set_interrupt_handler(None);
     if timed_out.load(Ordering::SeqCst) {
         outcome.error = Some(format!("脚本执行超时（超过 {timeout_ms} ms）"));
+    }
+    if debug_runtime
+        .as_ref()
+        .is_some_and(|debug| debug.stop_requested.load(Ordering::SeqCst))
+    {
+        outcome.debug_stopped = true;
+        outcome.error = None;
     }
     if let Some(shared) = &jar {
         outcome.cookie_jar = Some(
@@ -2529,5 +2775,86 @@ mod tests {
         assert!(out.error.is_none(), "error={:?}", out.error);
         assert!(out.tests.iter().all(|t| t.passed), "tests={:?}", out.tests);
         assert!(out.cookie_jar.is_none());
+    }
+
+    #[test]
+    fn script_debugger_pauses_on_breakpoint_steps_and_inspects_variables() {
+        use std::sync::mpsc;
+        let script = "const a = 1;\nconst b = a + 2;\nconsole.log(b);\n";
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            run_script_with_debug(
+                script,
+                ScriptPhase::PreRequest,
+                &req(),
+                None,
+                &vars(),
+                5_000,
+                &ScriptOptions::default(),
+                DebugOptions {
+                    breakpoints: vec![2],
+                    stop_on_entry: false,
+                    commands: cmd_rx,
+                    events: evt_tx,
+                },
+            )
+        });
+        let pause = evt_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("breakpoint pause");
+        assert_eq!(pause.line, 2);
+        assert!(pause
+            .variables
+            .iter()
+            .any(|v| v.scope == "script" && v.name == "a" && v.value == "1"));
+        cmd_tx.send(DebugCommand::Step).unwrap();
+        let pause = evt_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("step pause");
+        assert_eq!(pause.line, 3);
+        assert!(pause
+            .variables
+            .iter()
+            .any(|v| v.scope == "script" && v.name == "b" && v.value == "3"));
+        cmd_tx.send(DebugCommand::Continue).unwrap();
+        let outcome = handle.join().unwrap();
+        assert!(outcome.error.is_none(), "error={:?}", outcome.error);
+        assert!(!outcome.debug_stopped);
+        assert!(outcome.logs.iter().any(|l| l.message == "3"));
+    }
+
+    #[test]
+    fn script_debugger_stops_cleanly_and_marks_debug_stopped() {
+        use std::sync::mpsc;
+        let script = "console.log('first');\nconsole.log('second');\nconsole.log('third');\n";
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            run_script_with_debug(
+                script,
+                ScriptPhase::PreRequest,
+                &req(),
+                None,
+                &vars(),
+                5_000,
+                &ScriptOptions::default(),
+                DebugOptions {
+                    breakpoints: Vec::new(),
+                    stop_on_entry: true,
+                    commands: cmd_rx,
+                    events: evt_tx,
+                },
+            )
+        });
+        let pause = evt_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("entry pause");
+        assert_eq!(pause.line, 1);
+        cmd_tx.send(DebugCommand::Stop).unwrap();
+        let outcome = handle.join().unwrap();
+        assert!(outcome.debug_stopped);
+        assert!(outcome.error.is_none(), "error={:?}", outcome.error);
+        assert!(!outcome.logs.iter().any(|l| l.message == "third"));
     }
 }

@@ -3759,6 +3759,29 @@ fn script_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_runner_stop_on_script_error(cx)))
                 .child(check_box(app.runner_stop_on_script_error))
                 .child(normal("Runner 脚本错误时停止", 10.5, t.text_muted)),
+        )
+        .child(
+            row()
+                .flex_none()
+                .gap(px(6.))
+                .items_center()
+                .child(
+                    button(&t, BtnKind::Secondary, Some(Ic::Play), "调试 Pre", 26., true)
+                        .id("script-debug-open-pre")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_script_debug(
+                                apilogue_script::ScriptPhase::PreRequest,
+                                cx,
+                            )
+                        })),
+                )
+                .child(
+                    button(&t, BtnKind::Secondary, Some(Ic::Play), "调试 Tests", 26., true)
+                        .id("script-debug-open-tests")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_script_debug(apilogue_script::ScriptPhase::Tests, cx)
+                        })),
+                ),
         );
 
     col()

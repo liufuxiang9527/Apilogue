@@ -68,6 +68,7 @@ use crate::messaging::{
 };
 use apilogue_mqtt::MqttConnectOptions;
 use apilogue_socketio::SocketIoConnectOptions;
+use apilogue_script::{DebugCommand, DebugOptions, DebugPause, DebugVariable, ScriptPhase};
 use crate::graphql_ws::{
     graphql_subscribe_payload, graphql_ws_url, GraphqlSubCommand, GraphqlSubEvent,
     GraphqlSubLogEntry, GRAPHQL_SUB_MAX_LOGS, GRAPHQL_WS_SUBPROTOCOLS,
@@ -403,6 +404,37 @@ impl UpdateDownloadControl {
             total: AtomicU64::new(0),
             finished: AtomicBool::new(false),
         }
+    }
+}
+
+/// SCR-20: script debugger session state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptDebugStatus {
+    Idle,
+    Running,
+    Paused,
+    Finished,
+    Stopped,
+    Error,
+}
+
+impl ScriptDebugStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            ScriptDebugStatus::Idle => "未启动",
+            ScriptDebugStatus::Running => "运行中",
+            ScriptDebugStatus::Paused => "已暂停",
+            ScriptDebugStatus::Finished => "已完成",
+            ScriptDebugStatus::Stopped => "已停止",
+            ScriptDebugStatus::Error => "执行错误",
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            ScriptDebugStatus::Running | ScriptDebugStatus::Paused
+        )
     }
 }
 
@@ -4569,6 +4601,22 @@ pub struct ApilogueApp {
     pub snippet_code: String,
     /// Latest snippet inserted into the script editors (SCR-11, session only).
     pub script_snippet_notice: Option<String>,
+    /// SCR-20: script debugger modal + session state (session only).
+    pub show_script_debug: bool,
+    pub script_debug_phase: ScriptPhase,
+    pub script_debug_source: String,
+    pub script_debug_breakpoints: BTreeSet<u32>,
+    pub script_debug_status: ScriptDebugStatus,
+    pub script_debug_paused_line: Option<u32>,
+    pub script_debug_variables: Vec<DebugVariable>,
+    pub script_debug_logs: Vec<apilogue_script::ConsoleEntry>,
+    pub script_debug_tests: Vec<apilogue_script::TestResult>,
+    pub script_debug_error: Option<String>,
+    pub script_debug_summary: Option<String>,
+    script_debug_command_tx: Option<Sender<DebugCommand>>,
+    script_debug_pause_rx: Option<Arc<Mutex<Receiver<DebugPause>>>>,
+    script_debug_done_rx: Option<Arc<Mutex<Receiver<apilogue_script::ScriptOutcome>>>>,
+    script_debug_generation: u64,
     pub snippet_warnings: Vec<String>,
     pub snippet_copied: bool,
     _subscriptions: Vec<Subscription>,
@@ -7516,6 +7564,21 @@ impl ApilogueApp {
             snippet_warnings: Vec::new(),
             snippet_copied: false,
             script_snippet_notice: None,
+            show_script_debug: false,
+            script_debug_phase: ScriptPhase::PreRequest,
+            script_debug_source: String::new(),
+            script_debug_breakpoints: BTreeSet::new(),
+            script_debug_status: ScriptDebugStatus::Idle,
+            script_debug_paused_line: None,
+            script_debug_variables: Vec::new(),
+            script_debug_logs: Vec::new(),
+            script_debug_tests: Vec::new(),
+            script_debug_error: None,
+            script_debug_summary: None,
+            script_debug_command_tx: None,
+            script_debug_pause_rx: None,
+            script_debug_done_rx: None,
+            script_debug_generation: 0,
             _subscriptions: subscriptions,
             _env_subscriptions: Vec::new(),
             _param_subscriptions: Vec::new(),
@@ -12637,6 +12700,324 @@ impl ApilogueApp {
         self.script_snippet_notice = Some(format!("已插入：{title}"));
         self.mark_dirty(cx);
         cx.notify();
+    }
+
+    /* ------------------------------- script debugger (SCR-20) ------------------------------- */
+
+    fn stop_script_debug_worker(&mut self) {
+        if let Some(tx) = self.script_debug_command_tx.take() {
+            let _ = tx.send(DebugCommand::Stop);
+        }
+        self.script_debug_pause_rx = None;
+        self.script_debug_done_rx = None;
+        self.script_debug_generation = self.script_debug_generation.wrapping_add(1);
+    }
+
+    pub fn open_script_debug(&mut self, phase: ScriptPhase, cx: &mut Context<Self>) {
+        self.stop_script_debug_worker();
+        let source = match phase {
+            ScriptPhase::PreRequest => self.pre_script_input.read(cx).value().to_string(),
+            ScriptPhase::Tests => self.test_script_input.read(cx).value().to_string(),
+        };
+        if source.trim().is_empty() {
+            self.push_toast(ToastTone::Error, "当前脚本为空，无法调试", cx);
+            cx.notify();
+            return;
+        }
+        if self.script_debug_phase != phase {
+            self.script_debug_breakpoints.clear();
+        }
+        self.script_debug_phase = phase;
+        self.script_debug_source = source;
+        self.show_script_debug = true;
+        self.script_debug_status = ScriptDebugStatus::Idle;
+        self.script_debug_paused_line = None;
+        self.script_debug_variables.clear();
+        self.script_debug_logs.clear();
+        self.script_debug_tests.clear();
+        self.script_debug_error = None;
+        self.script_debug_summary = None;
+        self.context_menu = None;
+        self.show_tab_menu = false;
+        self.show_env_menu = false;
+        self.show_search = false;
+        self.show_snippets = false;
+        cx.notify();
+    }
+
+    pub fn close_script_debug(&mut self, cx: &mut Context<Self>) {
+        self.stop_script_debug_worker();
+        self.show_script_debug = false;
+        self.script_debug_paused_line = None;
+        self.script_debug_status = ScriptDebugStatus::Idle;
+        cx.notify();
+    }
+
+    pub fn toggle_script_debug_breakpoint(&mut self, line: u32, cx: &mut Context<Self>) {
+        if self.script_debug_status.is_active() || line == 0 {
+            return;
+        }
+        let max_line = self.script_debug_source.lines().count().max(1) as u32;
+        if line > max_line {
+            return;
+        }
+        if !self.script_debug_breakpoints.remove(&line) {
+            self.script_debug_breakpoints.insert(line);
+        }
+        cx.notify();
+    }
+
+    pub fn clear_script_debug_breakpoints(&mut self, cx: &mut Context<Self>) {
+        if self.script_debug_status.is_active() {
+            return;
+        }
+        self.script_debug_breakpoints.clear();
+        cx.notify();
+    }
+
+    pub fn script_debug_send_command(
+        &mut self,
+        command: DebugCommand,
+        cx: &mut Context<Self>,
+    ) {
+        let sent = if let Some(tx) = self.script_debug_command_tx.as_ref() {
+            tx.send(command).is_ok()
+        } else {
+            false
+        };
+        if !sent {
+            return;
+        }
+        match command {
+            DebugCommand::Continue | DebugCommand::Step => {
+                if self.script_debug_status == ScriptDebugStatus::Paused {
+                    self.script_debug_status = ScriptDebugStatus::Running;
+                    self.script_debug_paused_line = None;
+                    self.script_debug_summary = Some(if command == DebugCommand::Step {
+                        "单步执行中…".to_string()
+                    } else {
+                        "继续运行…".to_string()
+                    });
+                }
+            }
+            DebugCommand::Pause => {
+                self.script_debug_summary = Some("已请求暂停（将在下一条可执行语句暂停）".into());
+            }
+            DebugCommand::Stop => {
+                self.script_debug_summary = Some("正在停止脚本调试…".into());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn script_debug_start(&mut self, cx: &mut Context<Self>) {
+        if self.script_debug_status.is_active() {
+            return;
+        }
+        if self.script_debug_source.trim().is_empty() {
+            self.script_debug_status = ScriptDebugStatus::Error;
+            self.script_debug_error = Some("脚本内容为空".into());
+            cx.notify();
+            return;
+        }
+        let phase = self.script_debug_phase;
+        let active_cid = self.active_collection().map(|c| c.id.clone());
+        let script_req = self.script_request_snapshot(cx);
+        let script_vars = self.script_variables_for(active_cid.as_deref(), cx);
+        let response = if phase == ScriptPhase::Tests {
+            match &self.response {
+                ResponseState::Success(data) => Some(apilogue_script::ScriptResponse {
+                    code: data.status,
+                    status: data.status_text.clone(),
+                    headers: data.headers.clone(),
+                    body: data.body_text.clone(),
+                    response_time_ms: data.elapsed_ms as u64,
+                    response_size: data.body_bytes_len,
+                }),
+                _ => {
+                    self.script_debug_status = ScriptDebugStatus::Error;
+                    self.script_debug_error =
+                        Some("Tests 脚本调试需要先发送请求并收到响应".into());
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let (script_timeout_ms, _) = self.script_timeout_setting(cx);
+        let (script_memory_mb, _) = self.script_memory_limit_setting(cx);
+        let mut script_options = script_options_for_jar(
+            &self.cookies,
+            self.cookie_jar_enabled,
+            self.timeout_setting(cx).0,
+        );
+        script_options.memory_limit_bytes = script_memory_mb as usize * 1024 * 1024;
+        let breakpoints: Vec<u32> = self.script_debug_breakpoints.iter().copied().collect();
+        let stop_on_entry = breakpoints.is_empty();
+        let source = self.script_debug_source.clone();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (pause_tx, pause_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let pause_arc = Arc::new(Mutex::new(pause_rx));
+        let done_arc = Arc::new(Mutex::new(done_rx));
+        self.script_debug_generation = self.script_debug_generation.wrapping_add(1);
+        let generation = self.script_debug_generation;
+        self.script_debug_command_tx = Some(cmd_tx);
+        self.script_debug_pause_rx = Some(pause_arc.clone());
+        self.script_debug_done_rx = Some(done_arc.clone());
+        self.script_debug_status = ScriptDebugStatus::Running;
+        self.script_debug_paused_line = None;
+        self.script_debug_variables.clear();
+        self.script_debug_logs.clear();
+        self.script_debug_tests.clear();
+        self.script_debug_error = None;
+        self.script_debug_summary = Some(if stop_on_entry {
+            "从入口暂停开始调试…".to_string()
+        } else {
+            format!("运行中，等待命中 {} 个断点…", breakpoints.len())
+        });
+        std::thread::spawn(move || {
+            let outcome = apilogue_script::run_script_with_debug(
+                &source,
+                phase,
+                &script_req,
+                response.as_ref(),
+                &script_vars,
+                script_timeout_ms,
+                &script_options,
+                DebugOptions {
+                    breakpoints,
+                    stop_on_entry,
+                    commands: cmd_rx,
+                    events: pause_tx,
+                },
+            );
+            let _ = done_tx.send(outcome);
+        });
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(50))
+                .await;
+            let pauses: Vec<DebugPause> = match pause_arc.lock() {
+                Ok(rx) => {
+                    let mut out = Vec::new();
+                    loop {
+                        match rx.try_recv() {
+                            Ok(pause) => out.push(pause),
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                        }
+                    }
+                    out
+                }
+                Err(_) => Vec::new(),
+            };
+            let mut done: Option<apilogue_script::ScriptOutcome> = None;
+            let mut done_closed = false;
+            match done_arc.lock() {
+                Ok(rx) => match rx.try_recv() {
+                    Ok(outcome) => done = Some(outcome),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => done_closed = true,
+                },
+                Err(_) => done_closed = true,
+            }
+            if pauses.is_empty() && done.is_none() && !done_closed {
+                let alive = this
+                    .update(cx, |this, _cx| {
+                        this.script_debug_generation == generation
+                            && this.script_debug_command_tx.is_some()
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+                continue;
+            }
+            let alive = this
+                .update(cx, |this, cx| {
+                    if this.script_debug_generation != generation {
+                        return false;
+                    }
+                    for pause in pauses {
+                        this.script_debug_status = ScriptDebugStatus::Paused;
+                        this.script_debug_paused_line = Some(pause.line);
+                        this.script_debug_variables = pause.variables;
+                        this.script_debug_summary =
+                            Some(format!("已暂停于第 {} 行", pause.line));
+                    }
+                    if let Some(outcome) = done {
+                        let secrets = this.secret_values_for_redaction(cx);
+                        this.script_debug_handle_done(outcome, &secrets);
+                    } else if done_closed && this.script_debug_command_tx.is_some() {
+                        this.script_debug_status = ScriptDebugStatus::Error;
+                        this.script_debug_error = Some("脚本调试线程意外结束".into());
+                        this.script_debug_command_tx = None;
+                        this.script_debug_pause_rx = None;
+                        this.script_debug_done_rx = None;
+                    }
+                    cx.notify();
+                    this.script_debug_generation == generation
+                        && this.script_debug_command_tx.is_some()
+                })
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn script_debug_handle_done(
+        &mut self,
+        mut outcome: apilogue_script::ScriptOutcome,
+        secrets: &[String],
+    ) {
+        redact_console_entries(&mut outcome.logs, secrets);
+        redact_test_results(&mut outcome.tests, secrets);
+        if let Some(err) = &mut outcome.error {
+            *err = redact_log_text(err, secrets);
+        }
+        self.script_debug_logs = outcome.logs;
+        self.script_debug_tests = outcome.tests;
+        self.script_debug_paused_line = None;
+        self.script_debug_variables.clear();
+        self.script_debug_command_tx = None;
+        self.script_debug_pause_rx = None;
+        self.script_debug_done_rx = None;
+        if outcome.debug_stopped {
+            self.script_debug_status = ScriptDebugStatus::Stopped;
+            self.script_debug_error = None;
+            self.script_debug_summary = Some("脚本调试已停止".into());
+        } else if let Some(err) = outcome.error {
+            self.script_debug_status = ScriptDebugStatus::Error;
+            self.script_debug_error = Some(err);
+            self.script_debug_summary = None;
+        } else {
+            self.script_debug_status = ScriptDebugStatus::Finished;
+            self.script_debug_error = None;
+            let passed = self
+                .script_debug_tests
+                .iter()
+                .filter(|t| t.passed && !t.skipped)
+                .count();
+            let failed = self
+                .script_debug_tests
+                .iter()
+                .filter(|t| !t.passed && !t.skipped)
+                .count();
+            let skipped = self
+                .script_debug_tests
+                .iter()
+                .filter(|t| t.skipped)
+                .count();
+            self.script_debug_summary = Some(format!(
+                "执行完成 · 断言 {passed} 通过 / {failed} 失败 / {skipped} 跳过 · {} 条 Console",
+                self.script_debug_logs.len()
+            ));
+        }
     }
 
     pub fn open_curl_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -25837,6 +26218,7 @@ impl ApilogueApp {
             || self.show_collection_docs
             || self.show_examples
             || self.show_curl_import
+            || self.show_script_debug
             || self.show_save_as_request
             || self.show_graphql_sdl_url
             || self.show_oauth_flow
@@ -27554,6 +27936,9 @@ impl ApilogueApp {
         self.show_save_as_request = false;
         self.save_as_source_request_id = None;
         self.save_as_feedback = None;
+        self.show_script_debug = false;
+        self.stop_script_debug_worker();
+        self.script_debug_paused_line = None;
         self.show_graphql_sdl_url = false;
         self.graphql_sdl_url_error = None;
         self.show_examples = false;
@@ -32626,6 +33011,11 @@ impl Render for ApilogueApp {
         } else {
             None
         };
+        let script_debug_modal = if self.show_script_debug {
+            Some(screens::script_debug::script_debug_modal(self, &t, cx))
+        } else {
+            None
+        };
         let save_as_modal = if self.show_save_as_request {
             Some(screens::workspace::save_as_request_modal(self, &t, cx))
         } else {
@@ -32951,6 +33341,9 @@ impl Render for ApilogueApp {
                         } else if this.confirm_dialog.is_some() {
                             cx.stop_propagation();
                             this.close_confirm(cx);
+                        } else if this.show_script_debug {
+                            cx.stop_propagation();
+                            this.close_script_debug(cx);
                         } else if this.show_collection_docs {
                             cx.stop_propagation();
                             this.close_collection_docs(cx);
@@ -33064,6 +33457,9 @@ impl Render for ApilogueApp {
             root = root.child(update);
         }
         if let Some(modal) = curl_import {
+            root = root.child(modal);
+        }
+        if let Some(modal) = script_debug_modal {
             root = root.child(modal);
         }
         if let Some(modal) = save_as_modal {

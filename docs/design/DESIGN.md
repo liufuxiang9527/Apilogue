@@ -522,6 +522,11 @@ docs/design/
 - 右列：**方法浏览** 卡（按 service 分组的方法行，选中为 `accent_soft` 底 + `accent_line` 描边，类型胶囊：Unary 中性、Server/Client Stream 绿色、Bidi Stream 琥珀）；**调用状态与错误详情** 卡（状态码胶囊 + message + `grpc-status-details-bin` 解码 JSON 滚动块）；**说明** 卡（反射、Metadata `-bin`、TLS/mTLS 与 well-known types 提示）。
 - 图标沿用 `Ic::Layers`（标题栏 `tb-grpc` 与卡片标题）；不新增设计稿，遵循 `DESIGN.md` Token 与卡片圆角 / 边框约定。英文长标签在窄列中允许换行，保持 I18N-07 兼容。
 
+### 脚本调试（SCR-20）
+
+- Script 标签约束条右侧新增两个 Secondary 小按钮「调试 Pre」「调试 Tests」；点击打开 1040×680 模态弹窗：左侧为只读脚本源码行（行号 + 断点红点 / 暂停行强调色高亮，点击行切换断点），右侧为调试控制（开始调试 / 暂停 / 继续 / 单步 / 停止 / 清空断点）、变量查看与执行输出三张卡片。
+- 状态胶囊沿用现有协议调试页样式（未启动 / 运行中 / 已暂停 / 已完成 / 已停止 / 执行错误）；变量行使用 scope 小标签 + 等宽 `name = value`；输出使用等宽 Console 与断言结果列表；不新增设计稿。
+
 ### 消息协议调试页（PRO-08 MQTT / Socket.IO）
 
 - 沿用协议调试页双列布局与卡片体系：页头标题「消息协议调试」+ 说明 + 当前协议状态胶囊 + 清空记录；下方为协议切换 chips（`MQTT 3.1.1` / `Socket.IO v4`）。

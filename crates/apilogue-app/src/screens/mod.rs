@@ -19,6 +19,7 @@ pub mod oauth_flow;
 pub mod onboarding;
 pub mod runner;
 pub mod runner_monitor;
+pub mod script_debug;
 pub mod search;
 pub mod settings_common;
 pub mod shortcuts;
