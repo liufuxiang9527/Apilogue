@@ -914,6 +914,14 @@ fn sync_diff_saved_sse_summary(list: &[SseSavedRequestData]) -> String {
     )
 }
 
+fn sync_diff_doc_comments_summary(list: &[DocCommentData]) -> String {
+    if list.is_empty() {
+        return "（空）".into();
+    }
+    let resolved = list.iter().filter(|comment| comment.resolved).count();
+    format!("{} 条文档评论（{} 条已解决）", list.len(), resolved)
+}
+
 fn sync_diff_push(
     diffs: &mut Vec<SyncDiffEntry>,
     kind: &'static str,
@@ -1895,6 +1903,15 @@ pub fn diff_sync_snapshots(
                 "SSE 已保存请求".into(),
                 &sync_diff_saved_sse_summary(&local.sse_saved),
                 &sync_diff_saved_sse_summary(&remote.sse_saved),
+            );
+        }
+        if local.doc_comments != remote.doc_comments {
+            sync_diff_field(
+                &mut diffs,
+                cat,
+                "文档评论".into(),
+                &sync_diff_doc_comments_summary(&local.doc_comments),
+                &sync_diff_doc_comments_summary(&remote.doc_comments),
             );
         }
     }
@@ -15918,6 +15935,7 @@ impl ApilogueApp {
                 self.history = state.history;
                 self.ws_saved = state.websocket.saved;
                 self.sse_saved = state.sse.saved;
+                self.doc_comments = state.doc_comments;
                 if !self
                     .environments
                     .iter()
@@ -16015,6 +16033,7 @@ impl ApilogueApp {
                     runner_stop_on_script_error: state.runner_stop_on_script_error,
                     websocket_saved: state.websocket.saved.clone(),
                     sse_saved: state.sse.saved.clone(),
+                    doc_comments: state.doc_comments.clone(),
                     includes_settings: true,
                     history: None,
                     tombstones: sync_tombstones_from_trash(&state.trash),
@@ -20497,6 +20516,7 @@ impl ApilogueApp {
             runner_stop_on_script_error: self.runner_stop_on_script_error,
             websocket_saved: self.ws_saved.clone(),
             sse_saved: self.sse_saved.clone(),
+            doc_comments: self.doc_comments.clone(),
             includes_settings: true,
             history: Some(self.history.clone()),
             tombstones: sync_tombstones_from_trash(&self.trash),
@@ -20625,6 +20645,7 @@ impl ApilogueApp {
             self.ws_saved.truncate(50);
             self.sse_saved = snapshot.sse_saved.clone();
             self.sse_saved.truncate(50);
+            self.doc_comments = snapshot.doc_comments.clone();
             self.viewing_global = false;
         }
         if plan.environments {
@@ -33564,7 +33585,7 @@ impl ApilogueApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.go(View::Main(MainScreen::Workspace), cx)
                     }))
-                    .child(icon_box(Ic::LogoA, t.on_accent, 16., 26., 8., t.accent))
+                    .child(icon_box(Ic::Prompt, t.accent, 16., 26., 8., t.panel_2))
                     .child(bold("Apilogue", 14., t.text)),
             )
             .child(vline(&t, 16.))
@@ -46834,7 +46855,7 @@ function FindProxyForURL(url, host) {
     #[test]
     fn sync_diff_snapshots_reports_field_level_changes_without_leaking_secrets() {
         use super::diff_sync_snapshots;
-        use apilogue_storage::{SseSavedRequestData, WebSocketSavedRequestData};
+        use apilogue_storage::{DocCommentData, SseSavedRequestData, WebSocketSavedRequestData};
         use apilogue_sync::{SyncScope, SyncSnapshot};
         let local = SyncSnapshot {
             collections: vec![CollectionData {
@@ -46896,6 +46917,16 @@ function FindProxyForURL(url, host) {
                 url: "https://api.example.com/events?api_key=local-sse-url-secret".into(),
                 headers_text: "X-Api-Key: local-sse-header-secret".into(),
             }],
+            doc_comments: vec![DocCommentData {
+                id: "doc-local".into(),
+                collection_id: "col-1".into(),
+                target_kind: "request".into(),
+                target_id: "req-1".into(),
+                author: "本地审阅者".into(),
+                content: "local-comment-secret".into(),
+                created_at_ms: 1,
+                resolved: false,
+            }],
             ..SyncSnapshot::default()
         };
         let mut remote = local.clone();
@@ -46935,6 +46966,16 @@ function FindProxyForURL(url, host) {
             url: "https://api.example.com/events?api_key=remote-sse-url-secret".into(),
             headers_text: "X-Api-Key: remote-sse-header-secret".into(),
         });
+        remote.doc_comments.push(DocCommentData {
+            id: "doc-remote".into(),
+            collection_id: "col-1".into(),
+            target_kind: "collection".into(),
+            target_id: String::new(),
+            author: "远端审阅者".into(),
+            content: "remote-comment-secret".into(),
+            created_at_ms: 2,
+            resolved: true,
+        });
 
         let diffs = diff_sync_snapshots(&local, &remote, SyncScope::ALL);
         assert!(!diffs.is_empty());
@@ -46959,6 +47000,8 @@ function FindProxyForURL(url, host) {
             "remote-sse-url-secret",
             "local-sse-header-secret",
             "remote-sse-header-secret",
+            "local-comment-secret",
+            "remote-comment-secret",
         ] {
             assert!(!joined.contains(secret), "leaked {secret}: {joined}");
         }
@@ -47002,6 +47045,12 @@ function FindProxyForURL(url, host) {
                 && d.path.contains("SSE 已保存请求")
                 && d.local.contains("api_key=***")
                 && d.remote.contains("api_key=***")));
+        assert!(diffs
+            .iter()
+            .any(|d| d.category == "工作区设置"
+                && d.path.contains("文档评论")
+                && d.local.contains("1 条文档评论（0 条已解决）")
+                && d.remote.contains("2 条文档评论（1 条已解决）")));
 
         // Scope filtering hides unselected modules.
         let only_globals = SyncScope {

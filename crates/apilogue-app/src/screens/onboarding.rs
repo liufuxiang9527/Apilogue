@@ -138,7 +138,7 @@ pub fn onboarding_modal(
         .px(px(20.))
         .pt(px(18.))
         .pb(px(12.))
-        .child(icon_box(Ic::LogoA, t.accent_text, 22., 42., 12., t.accent_soft))
+        .child(div().flex_none().size(px(42.)).rounded(px(12.)).bg(t.panel_2).border_1().border_color(t.line_2).flex().items_center().justify_center().child(icon(Ic::Prompt, t.accent, 22.)))
         .child(
             col()
                 .flex_1()

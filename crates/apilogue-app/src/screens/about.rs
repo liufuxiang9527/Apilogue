@@ -64,13 +64,13 @@ fn hero_card(t: &Tokens) -> AnyElement {
         .flex_none()
         .size(px(52.))
         .rounded(px(14.))
-        .bg(t.accent_soft)
+        .bg(t.panel_2)
         .border_1()
-        .border_color(t.accent_line)
+        .border_color(t.line_2)
         .flex()
         .items_center()
         .justify_center()
-        .child(icon(Ic::Terminal, t.accent_text, 24.));
+        .child(icon(Ic::Prompt, t.accent, 26.));
 
     let heading = row()
         .items_center()
