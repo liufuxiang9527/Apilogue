@@ -53,8 +53,9 @@ use crate::sse::{
     SSE_STREAM_READ_TIMEOUT_MS,
 };
 use crate::grpc::{
-    grpc_methods_from_schema, grpc_schema_summary, grpc_status_summary, parse_grpc_deadline_ms,
-    parse_grpc_import_paths, parse_grpc_metadata, GrpcCallPhase, GrpcLogDirection, GrpcLogEntry,
+    grpc_decode_json_response, grpc_json_payload_bytes, grpc_methods_from_schema,
+    grpc_schema_summary, grpc_status_summary, parse_grpc_deadline_ms, parse_grpc_import_paths,
+    parse_grpc_metadata, GrpcCallPhase, GrpcLogDirection, GrpcLogEntry, GrpcPayloadEncoding,
     GRPC_DEFAULT_DEADLINE_MS, GRPC_MAX_LOGS,
 };
 use apilogue_grpc::{
@@ -4305,6 +4306,7 @@ pub struct ApilogueApp {
     pub grpc_use_tls: bool,
     pub grpc_verify_tls: bool,
     pub grpc_compression: GrpcCompression,
+    pub grpc_payload_encoding: GrpcPayloadEncoding,
     pub grpc_schema: Option<GrpcSchema>,
     pub grpc_methods: Vec<GrpcMethodInfo>,
     pub grpc_selected_method: Option<String>,
@@ -7428,6 +7430,7 @@ impl ApilogueApp {
             grpc_use_tls: saved_grpc.use_tls,
             grpc_verify_tls: saved_grpc.verify_tls,
             grpc_compression: GrpcCompression::from_id(&saved_grpc.compression),
+            grpc_payload_encoding: GrpcPayloadEncoding::from_id(&saved_grpc.payload_encoding),
             grpc_schema: None,
             grpc_methods: Vec::new(),
             grpc_selected_method: if saved_grpc.selected_method.trim().is_empty() {
@@ -30763,6 +30766,7 @@ impl ApilogueApp {
             verify_tls: self.grpc_verify_tls,
             deadline_ms,
             compression: self.grpc_compression.id().to_string(),
+            payload_encoding: self.grpc_payload_encoding.id().to_string(),
             selected_method: self.grpc_selected_method.clone().unwrap_or_default(),
         }
         .normalized()
@@ -30829,6 +30833,28 @@ impl ApilogueApp {
             } else {
                 "已关闭 gRPC 请求压缩（identity）".into()
             },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn set_grpc_payload_encoding(
+        &mut self,
+        encoding: GrpcPayloadEncoding,
+        cx: &mut Context<Self>,
+    ) {
+        if self.grpc_payload_encoding == encoding {
+            return;
+        }
+        self.grpc_payload_encoding = encoding;
+        self.persist_grpc_fields(cx);
+        self.push_toast(
+            ToastTone::Info,
+            format!(
+                "已切换 gRPC 负载编码：{}（{}）",
+                encoding.label(),
+                encoding.content_type()
+            ),
             cx,
         );
         cx.notify();
@@ -31113,8 +31139,11 @@ impl ApilogueApp {
         }
         let value: serde_json::Value = serde_json::from_str(trimmed)
             .map_err(|e| format!("请求消息 JSON 解析失败：{e}"))?;
-        let bytes = apilogue_grpc::encode_request(schema, method_path, &value)
-            .map_err(|e| format!("请求消息编码失败：{e}"))?;
+        let bytes = match self.grpc_payload_encoding {
+            GrpcPayloadEncoding::Proto => apilogue_grpc::encode_request(schema, method_path, &value)
+                .map_err(|e| format!("请求消息编码失败：{e}"))?,
+            GrpcPayloadEncoding::Json => grpc_json_payload_bytes(&value)?,
+        };
         let pretty = serde_json::to_string_pretty(&value).unwrap_or_else(|_| trimmed.to_string());
         Ok((value, pretty, bytes))
     }
@@ -31164,7 +31193,7 @@ impl ApilogueApp {
                 return;
             }
         };
-        let metadata = match self.grpc_parse_metadata(cx) {
+        let mut metadata = match self.grpc_parse_metadata(cx) {
             Ok(meta) => meta,
             Err(message) => {
                 self.grpc_feedback = Some((false, message.clone()));
@@ -31173,6 +31202,11 @@ impl ApilogueApp {
                 return;
             }
         };
+        metadata.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
+        metadata.push((
+            "content-type".to_string(),
+            self.grpc_payload_encoding.content_type().to_string(),
+        ));
         let deadline_raw = self.grpc_deadline_input.read(cx).value();
         let (deadline_ms, deadline_warn) =
             parse_grpc_deadline_ms(&deadline_raw, GRPC_DEFAULT_DEADLINE_MS);
@@ -31245,6 +31279,10 @@ impl ApilogueApp {
                         if endpoint.tls { "，TLS" } else { "，明文" }
                     ) + &if self.grpc_compression.is_enabled() {
                         format!("，请求压缩 {}", self.grpc_compression.label())
+                    } else {
+                        String::new()
+                    } + &if self.grpc_payload_encoding == GrpcPayloadEncoding::Json {
+                        "，负载 application/grpc+json".to_string()
                     } else {
                         String::new()
                     },
@@ -31425,27 +31463,31 @@ impl ApilogueApp {
             }
             GrpcEvent::Message { bytes } => {
                 let size = bytes.len();
-                let (text, ok) = match (
-                    self.grpc_schema.as_ref(),
-                    self.grpc_selected_method.as_deref(),
-                ) {
-                    (Some(schema), Some(method)) => {
-                        match apilogue_grpc::decode_response(schema, method, &bytes) {
-                            Ok(value) => (
-                                serde_json::to_string_pretty(&value)
-                                    .unwrap_or_else(|_| value.to_string()),
-                                true,
-                            ),
-                            Err(err) => (
-                                format!(
-                                    "（响应解码失败：{err}）\nhex: {}",
-                                    hex_preview(&bytes)
+                let (text, ok) = if self.grpc_payload_encoding == GrpcPayloadEncoding::Json {
+                    grpc_decode_json_response(&bytes)
+                } else {
+                    match (
+                        self.grpc_schema.as_ref(),
+                        self.grpc_selected_method.as_deref(),
+                    ) {
+                        (Some(schema), Some(method)) => {
+                            match apilogue_grpc::decode_response(schema, method, &bytes) {
+                                Ok(value) => (
+                                    serde_json::to_string_pretty(&value)
+                                        .unwrap_or_else(|_| value.to_string()),
+                                    true,
                                 ),
-                                false,
-                            ),
+                                Err(err) => (
+                                    format!(
+                                        "（响应解码失败：{err}）\nhex: {}",
+                                        hex_preview(&bytes)
+                                    ),
+                                    false,
+                                ),
+                            }
                         }
+                        _ => (hex_preview(&bytes), false),
                     }
-                    _ => (hex_preview(&bytes), false),
                 };
                 self.grpc_append_log(
                     GrpcLogDirection::Incoming,

@@ -466,7 +466,6 @@ fn build_request(
         .method("POST")
         .uri(uri)
         .version(http::Version::HTTP_2)
-        .header("content-type", "application/grpc+proto")
         .header("te", "trailers")
         .header("grpc-accept-encoding", "gzip, deflate, zstd, snappy")
         .header("user-agent", format!("Apilogue/{}", env!("CARGO_PKG_VERSION")))
@@ -474,11 +473,18 @@ fn build_request(
     if compression.is_enabled() {
         builder = builder.header("grpc-encoding", compression.id());
     }
+    let mut content_type = "application/grpc+proto".to_string();
     for (key, value) in metadata {
         let lower = key.trim().to_ascii_lowercase();
+        if lower == "content-type" {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                content_type = trimmed.to_string();
+            }
+            continue;
+        }
         if lower.is_empty()
             || lower.starts_with(':')
-            || lower == "content-type"
             || lower == "te"
             || lower == "grpc-timeout"
             || lower == "grpc-encoding"
@@ -490,6 +496,7 @@ fn build_request(
             .map_err(|_| err(format!("Metadata 名称无效：`{key}`")))?;
         builder = builder.header(name, normalize_metadata_value(&lower, value)?);
     }
+    builder = builder.header("content-type", content_type);
     builder
         .body(())
         .map_err(|e| err(format!("构造 gRPC 请求失败：{e}")))
@@ -1529,6 +1536,22 @@ mod tests {
         assert_eq!(
             request.headers().get("grpc-accept-encoding").unwrap(),
             "gzip, deflate, zstd, snappy"
+        );
+        assert_eq!(
+            request.headers().get("content-type").unwrap(),
+            "application/grpc+proto"
+        );
+        let json_request = build_request(
+            &target,
+            "/demo.Echo/Say",
+            &[("content-type".into(), "application/grpc+json".into())],
+            1000,
+            GrpcCompression::None,
+        )
+        .unwrap();
+        assert_eq!(
+            json_request.headers().get("content-type").unwrap(),
+            "application/grpc+json"
         );
         assert_eq!(GrpcCompression::from_id("zstd"), GrpcCompression::Zstd);
         assert_eq!(

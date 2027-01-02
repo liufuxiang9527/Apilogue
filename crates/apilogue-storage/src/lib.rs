@@ -710,6 +710,8 @@ pub struct GrpcSettingsData {
     pub deadline_ms: u64,
     /// Outgoing gRPC request compression: `identity` / `gzip` / `deflate` / `zstd` / `snappy`.
     pub compression: String,
+    /// gRPC payload encoding: `proto` (`application/grpc+proto`) / `json` (`application/grpc+json`).
+    pub payload_encoding: String,
     /// Last selected method full path (`/package.Service/Method`).
     pub selected_method: String,
 }
@@ -726,6 +728,7 @@ impl Default for GrpcSettingsData {
             verify_tls: true,
             deadline_ms: 30_000,
             compression: "identity".into(),
+            payload_encoding: "proto".into(),
             selected_method: String::new(),
         }
     }
@@ -740,6 +743,10 @@ impl GrpcSettingsData {
             "snappy" | "x-snappy" => "snappy",
             _ => "identity",
         };
+        let payload_encoding = match self.payload_encoding.trim().to_ascii_lowercase().as_str() {
+            "json" | "grpc+json" | "application/grpc+json" => "json",
+            _ => "proto",
+        };
         Self {
             target: self.target.trim().to_string(),
             proto_path: self.proto_path.trim().to_string(),
@@ -750,6 +757,7 @@ impl GrpcSettingsData {
             verify_tls: self.verify_tls,
             deadline_ms: self.deadline_ms.clamp(100, 3_600_000),
             compression: compression.to_string(),
+            payload_encoding: payload_encoding.to_string(),
             selected_method: self.selected_method.trim().to_string(),
         }
     }
@@ -3205,6 +3213,7 @@ mod tests {
                 verify_tls: true,
                 deadline_ms: 12_345,
                 compression: "gzip".into(),
+                payload_encoding: "json".into(),
                 selected_method: "/demo.Echo/Say".into(),
             },
             doc_comments: vec![DocCommentData {
@@ -3558,9 +3567,29 @@ mod tests {
         assert_eq!(loaded.grpc, state.grpc);
         assert_eq!(loaded.grpc.deadline_ms, 12_345);
         assert_eq!(loaded.grpc.compression, "gzip");
+        assert_eq!(loaded.grpc.payload_encoding, "json");
         assert!(!loaded.grpc.use_tls);
         assert_eq!(GrpcSettingsData::default().deadline_ms, 30_000);
         assert_eq!(GrpcSettingsData::default().compression, "identity");
+        assert_eq!(GrpcSettingsData::default().payload_encoding, "proto");
+        assert_eq!(
+            GrpcSettingsData {
+                payload_encoding: "application/grpc+json".into(),
+                ..Default::default()
+            }
+            .normalized()
+            .payload_encoding,
+            "json"
+        );
+        assert_eq!(
+            GrpcSettingsData {
+                payload_encoding: "unknown".into(),
+                ..Default::default()
+            }
+            .normalized()
+            .payload_encoding,
+            "proto"
+        );
         assert_eq!(
             GrpcSettingsData {
                 compression: "deflate".into(),

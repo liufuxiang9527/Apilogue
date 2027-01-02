@@ -78,6 +78,67 @@ impl GrpcLogEntry {
 pub const GRPC_MAX_LOGS: usize = 200;
 pub const GRPC_DEFAULT_DEADLINE_MS: u64 = 30_000;
 
+/// gRPC payload encoding selected for outgoing requests / response decoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrpcPayloadEncoding {
+    Proto,
+    Json,
+}
+
+impl GrpcPayloadEncoding {
+    pub const ALL: [Self; 2] = [Self::Proto, Self::Json];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Proto => "proto",
+            Self::Json => "json",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Proto => "Protobuf",
+            Self::Json => "JSON",
+        }
+    }
+
+    pub fn content_type(self) -> &'static str {
+        match self {
+            Self::Proto => "application/grpc+proto",
+            Self::Json => "application/grpc+json",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "json" | "grpc+json" | "application/grpc+json" => Self::Json,
+            _ => Self::Proto,
+        }
+    }
+}
+
+/// Encode a JSON request value as raw `application/grpc+json` payload bytes.
+pub fn grpc_json_payload_bytes(value: &serde_json::Value) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(value).map_err(|err| format!("JSON 负载编码失败：{err}"))
+}
+
+/// Decode an `application/grpc+json` response payload as pretty JSON text.
+pub fn grpc_decode_json_response(bytes: &[u8]) -> (String, bool) {
+    match serde_json::from_slice::<serde_json::Value>(bytes) {
+        Ok(value) => (
+            serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string()),
+            true,
+        ),
+        Err(err) => (
+            format!(
+                "（JSON 响应解析失败：{err}）\n{}",
+                String::from_utf8_lossy(bytes)
+            ),
+            false,
+        ),
+    }
+}
+
 /// Parse `name: value` metadata lines. Invalid lines return a Chinese error.
 pub fn parse_grpc_metadata(text: &str) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
@@ -179,6 +240,30 @@ pub fn grpc_kind_label(kind: GrpcCallKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grpc_payload_encoding_helpers_encode_and_decode_json() {
+        assert_eq!(GrpcPayloadEncoding::Proto.content_type(), "application/grpc+proto");
+        assert_eq!(GrpcPayloadEncoding::Json.content_type(), "application/grpc+json");
+        assert_eq!(GrpcPayloadEncoding::from_id("json"), GrpcPayloadEncoding::Json);
+        assert_eq!(
+            GrpcPayloadEncoding::from_id("application/grpc+json"),
+            GrpcPayloadEncoding::Json
+        );
+        assert_eq!(GrpcPayloadEncoding::from_id("proto"), GrpcPayloadEncoding::Proto);
+        assert_eq!(GrpcPayloadEncoding::from_id("unknown"), GrpcPayloadEncoding::Proto);
+        let value = serde_json::json!({"message":"hello","n":1});
+        let bytes = grpc_json_payload_bytes(&value).unwrap();
+        let decoded: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded, value);
+        let (pretty, ok) = grpc_decode_json_response(&bytes);
+        assert!(ok);
+        assert!(pretty.contains("\"message\": \"hello\""));
+        let (fallback, ok) = grpc_decode_json_response(b"not-json");
+        assert!(!ok);
+        assert!(fallback.contains("JSON 响应解析失败"));
+        assert!(fallback.contains("not-json"));
+    }
 
     #[test]
     fn grpc_helpers_parse_metadata_paths_and_deadline() {
