@@ -1085,6 +1085,7 @@ const __apilogue = (() => {
     const mode = (cfg.mode && cfg.mode.name) || 'CBC';
     const padding = (cfg.padding && cfg.padding.name) || 'Pkcs7';
     const isRc4 = algorithm === 'RC4' || algorithm === 'RC4Drop';
+    const isRabbit = algorithm === 'Rabbit';
     const dataBytes = toBytes(message);
     const request = {
       op: 'encrypt',
@@ -1106,7 +1107,9 @@ const __apilogue = (() => {
       request.salt_hex = bytesToHex(saltBytes);
     } else {
       request.key_hex = bytesToHex(toBytes(key));
-      if (!isRc4 && mode !== 'ECB') {
+      if (isRabbit) {
+        if (cfg.iv) request.iv_hex = bytesToHex(toBytes(cfg.iv));
+      } else if (!isRc4 && mode !== 'ECB') {
         const ivBytes = cfg.iv ? toBytes(cfg.iv) : null;
         if (!ivBytes) throw new Error('CryptoJS：' + mode + ' 模式需要提供 iv');
         request.iv_hex = bytesToHex(ivBytes);
@@ -1135,6 +1138,7 @@ const __apilogue = (() => {
     const mode = (cfg.mode && cfg.mode.name) || 'CBC';
     const padding = (cfg.padding && cfg.padding.name) || 'Pkcs7';
     const isRc4 = algorithm === 'RC4' || algorithm === 'RC4Drop';
+    const isRabbit = algorithm === 'Rabbit';
     let cipherBytes;
     let saltBytes = null;
     let ivObj = cfg.iv || null;
@@ -1166,7 +1170,9 @@ const __apilogue = (() => {
       request.salt_hex = bytesToHex(saltBytes);
     } else {
       request.key_hex = bytesToHex(toBytes(key));
-      if (!isRc4 && mode !== 'ECB') {
+      if (isRabbit) {
+        if (ivObj) request.iv_hex = bytesToHex(toBytes(ivObj));
+      } else if (!isRc4 && mode !== 'ECB') {
         if (!ivObj) throw new Error('CryptoJS：' + mode + ' 模式需要提供 iv');
         request.iv_hex = bytesToHex(toBytes(ivObj));
       }
@@ -1189,6 +1195,10 @@ const __apilogue = (() => {
   CryptoJS.RC4Drop = {
     encrypt: (message, key, cfg) => cipherEncrypt('RC4Drop', message, key, cfg),
     decrypt: (cipherInput, key, cfg) => cipherDecrypt('RC4Drop', cipherInput, key, cfg),
+  };
+  CryptoJS.Rabbit = {
+    encrypt: (message, key, cfg) => cipherEncrypt('Rabbit', message, key, cfg),
+    decrypt: (cipherInput, key, cfg) => cipherDecrypt('Rabbit', cipherInput, key, cfg),
   };
 
   // ---- lodash (common collection / object helpers subset) ----

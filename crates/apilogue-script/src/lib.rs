@@ -2184,6 +2184,49 @@ mod tests {
     }
 
     #[test]
+    fn crypto_js_rabbit_matches_rfc_vectors() {
+        let out = run_tests(
+            r#"
+            const CryptoJS = require("crypto-js");
+            pm.test("Rabbit RFC 4503 vectors", () => {
+                const zeroKey = CryptoJS.enc.Hex.parse("00000000000000000000000000000000");
+                const zeroIv = CryptoJS.enc.Hex.parse("0000000000000000");
+                const zeros = CryptoJS.enc.Hex.parse("00".repeat(48));
+                const noIv = CryptoJS.Rabbit.encrypt(zeros, zeroKey);
+                pm.expect(noIv.toString(CryptoJS.enc.Hex)).to.equal(
+                    "b15754f036a5d6ecf56b45261c4af702" +
+                    "88e8d815c59c0c397b696c4789c68aa7" +
+                    "f416a1c3700cd451da68d1881673d696"
+                );
+                const withIv = CryptoJS.Rabbit.encrypt(zeros, zeroKey, { iv: zeroIv });
+                pm.expect(withIv.toString(CryptoJS.enc.Hex)).to.equal(
+                    "c6a7275ef85495d87ccd5d376705b7ed" +
+                    "5f29a6ac04f5efd47b8f293270dc4a8d" +
+                    "2ade822b29de6c1ee52bdb8a47bf8f66"
+                );
+            });
+            pm.test("Rabbit roundtrip", () => {
+                const key = CryptoJS.enc.Hex.parse("0123456789abcdeffedcba9876543210");
+                const iv = CryptoJS.enc.Hex.parse("0011223344556677");
+                const encrypted = CryptoJS.Rabbit.encrypt("hello rabbit", key, { iv });
+                pm.expect(CryptoJS.Rabbit.decrypt(encrypted, key, { iv }).toString(CryptoJS.enc.Utf8))
+                    .to.equal("hello rabbit");
+                const salt = CryptoJS.enc.Hex.parse("0011223344556677");
+                const pass = CryptoJS.Rabbit.encrypt("pass rabbit", "secret", { salt });
+                pm.expect(pass.toString().startsWith("U2FsdGVkX1")).to.be.true;
+                pm.expect(CryptoJS.Rabbit.decrypt(pass, "secret").toString(CryptoJS.enc.Utf8))
+                    .to.equal("pass rabbit");
+            });
+            "#,
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.tests.len(), 2, "{:?}", out.tests);
+        for test in &out.tests {
+            assert!(test.passed, "{} failed: {:?}", test.name, test.error);
+        }
+    }
+
+    #[test]
     fn crypto_js_aes_and_tripledes_match_known_vectors() {
         let out = run_tests(
             r#"

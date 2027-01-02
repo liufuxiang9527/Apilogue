@@ -517,6 +517,171 @@ fn rc4_apply(key: &[u8], data: &[u8], drop_bytes: usize) -> Vec<u8> {
     data.iter().map(|&byte| byte ^ next_byte()).collect()
 }
 
+const RABBIT_A: [u32; 8] = [
+    0x4D34D34D, 0xD34D34D3, 0x34D34D34, 0x4D34D34D, 0xD34D34D3, 0x34D34D34, 0x4D34D34D,
+    0xD34D34D3,
+];
+
+struct RabbitState {
+    x: [u32; 8],
+    c: [u32; 8],
+    carry: u32,
+}
+
+impl RabbitState {
+    fn new(key: &[u8]) -> Result<Self, String> {
+        if key.len() != 16 {
+            return Err(format!(
+                "Rabbit 密钥长度必须为 16 字节（实际 {} 字节）",
+                key.len()
+            ));
+        }
+        let mut k = [0u16; 8];
+        for (j, subkey) in k.iter_mut().enumerate() {
+            let index = 14 - j * 2;
+            *subkey = u16::from_be_bytes([key[index], key[index + 1]]);
+        }
+        let mut x = [0u32; 8];
+        let mut c = [0u32; 8];
+        for j in 0..8 {
+            let (xj_hi, xj_lo, cj_hi, cj_lo) = if j % 2 == 0 {
+                (
+                    k[(j + 1) % 8],
+                    k[j],
+                    k[(j + 4) % 8],
+                    k[(j + 5) % 8],
+                )
+            } else {
+                (
+                    k[(j + 5) % 8],
+                    k[(j + 4) % 8],
+                    k[j],
+                    k[(j + 1) % 8],
+                )
+            };
+            x[j] = ((xj_hi as u32) << 16) | xj_lo as u32;
+            c[j] = ((cj_hi as u32) << 16) | cj_lo as u32;
+        }
+        let mut state = Self { x, c, carry: 0 };
+        for _ in 0..4 {
+            state.counter_update();
+            state.next_state();
+        }
+        for j in 0..8 {
+            state.c[j] ^= state.x[(j + 4) % 8];
+        }
+        Ok(state)
+    }
+
+    fn iv_setup(&mut self, iv: &[u8]) -> Result<(), String> {
+        if iv.len() != 8 {
+            return Err(format!(
+                "Rabbit IV 长度必须为 8 字节（实际 {} 字节）",
+                iv.len()
+            ));
+        }
+        let high = u32::from_be_bytes([iv[0], iv[1], iv[2], iv[3]]);
+        let low = u32::from_be_bytes([iv[4], iv[5], iv[6], iv[7]]);
+        let v0 = low;
+        let v1 = ((high >> 16) << 16) | (low >> 16);
+        let v2 = high;
+        let v3 = ((high & 0xffff) << 16) | (low & 0xffff);
+        self.c[0] ^= v0;
+        self.c[1] ^= v1;
+        self.c[2] ^= v2;
+        self.c[3] ^= v3;
+        self.c[4] ^= v0;
+        self.c[5] ^= v1;
+        self.c[6] ^= v2;
+        self.c[7] ^= v3;
+        for _ in 0..4 {
+            self.counter_update();
+            self.next_state();
+        }
+        Ok(())
+    }
+
+    fn counter_update(&mut self) {
+        let mut carry = self.carry as u64;
+        for j in 0..8 {
+            let sum = self.c[j] as u64 + RABBIT_A[j] as u64 + carry;
+            self.c[j] = sum as u32;
+            carry = sum >> 32;
+        }
+        self.carry = carry as u32;
+    }
+
+    fn next_state(&mut self) {
+        let mut g = [0u32; 8];
+        for j in 0..8 {
+            let sum = self.x[j].wrapping_add(self.c[j]) as u64;
+            let square = sum.wrapping_mul(sum);
+            g[j] = (square as u32) ^ ((square >> 32) as u32);
+        }
+        self.x[0] = g[0]
+            .wrapping_add(g[7].rotate_left(16))
+            .wrapping_add(g[6].rotate_left(16));
+        self.x[1] = g[1]
+            .wrapping_add(g[0].rotate_left(8))
+            .wrapping_add(g[7]);
+        self.x[2] = g[2]
+            .wrapping_add(g[1].rotate_left(16))
+            .wrapping_add(g[0].rotate_left(16));
+        self.x[3] = g[3]
+            .wrapping_add(g[2].rotate_left(8))
+            .wrapping_add(g[1]);
+        self.x[4] = g[4]
+            .wrapping_add(g[3].rotate_left(16))
+            .wrapping_add(g[2].rotate_left(16));
+        self.x[5] = g[5]
+            .wrapping_add(g[4].rotate_left(8))
+            .wrapping_add(g[3]);
+        self.x[6] = g[6]
+            .wrapping_add(g[5].rotate_left(16))
+            .wrapping_add(g[4].rotate_left(16));
+        self.x[7] = g[7]
+            .wrapping_add(g[6].rotate_left(8))
+            .wrapping_add(g[5]);
+    }
+
+    fn next_block(&mut self) -> [u8; 16] {
+        self.counter_update();
+        self.next_state();
+        let x = &self.x;
+        let s0 = ((x[0] & 0xffff) ^ (x[5] >> 16))
+            | (((x[0] >> 16) ^ (x[3] & 0xffff)) << 16);
+        let s1 = ((x[2] & 0xffff) ^ (x[7] >> 16))
+            | (((x[2] >> 16) ^ (x[5] & 0xffff)) << 16);
+        let s2 = ((x[4] & 0xffff) ^ (x[1] >> 16))
+            | (((x[4] >> 16) ^ (x[7] & 0xffff)) << 16);
+        let s3 = ((x[6] & 0xffff) ^ (x[3] >> 16))
+            | (((x[6] >> 16) ^ (x[1] & 0xffff)) << 16);
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&s3.to_be_bytes());
+        out[4..8].copy_from_slice(&s2.to_be_bytes());
+        out[8..12].copy_from_slice(&s1.to_be_bytes());
+        out[12..16].copy_from_slice(&s0.to_be_bytes());
+        out
+    }
+}
+
+fn rabbit_apply(key: &[u8], iv: Option<&[u8]>, data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut state = RabbitState::new(key)?;
+    if let Some(iv) = iv {
+        if !iv.is_empty() {
+            state.iv_setup(iv)?;
+        }
+    }
+    let mut out = Vec::with_capacity(data.len());
+    for chunk in data.chunks(16) {
+        let block = state.next_block();
+        for (index, byte) in chunk.iter().enumerate() {
+            out.push(byte ^ block[index]);
+        }
+    }
+    Ok(out)
+}
+
 fn cipher_impl(request_json: &str) -> Result<String, String> {
     let request: CipherRequest = serde_json::from_str(request_json)
         .map_err(|err| format!("CryptoJS 参数无效：{err}"))?;
@@ -531,12 +696,15 @@ fn cipher_impl(request_json: &str) -> Result<String, String> {
         "AES" | "AES128" | "AES192" | "AES256"
     );
     let is_rc4 = matches!(algorithm_upper.as_str(), "RC4" | "RC4DROP");
+    let is_rabbit = algorithm_upper == "RABBIT";
     let algorithm = if is_aes {
         "AES".to_string()
     } else if algorithm_upper == "TRIPLEDES" {
         "TripleDES".to_string()
     } else if is_rc4 {
         algorithm_upper.clone()
+    } else if is_rabbit {
+        "Rabbit".to_string()
     } else {
         return Err(format!("不支持的 CryptoJS 算法 `{}`", request.algorithm));
     };
@@ -562,6 +730,8 @@ fn cipher_impl(request_json: &str) -> Result<String, String> {
             (32, 16)
         } else if is_rc4 {
             (32, 0)
+        } else if is_rabbit {
+            (16, 8)
         } else {
             (24, 8)
         };
@@ -593,6 +763,15 @@ fn cipher_impl(request_json: &str) -> Result<String, String> {
         }
         let drop_bytes = (drop_words as usize).saturating_mul(4);
         let output = rc4_apply(&key, &data, drop_bytes);
+        return Ok(bytes_to_hex(&output));
+    }
+    if is_rabbit {
+        let iv_option = if iv.is_empty() {
+            None
+        } else {
+            Some(iv.as_slice())
+        };
+        let output = rabbit_apply(&key, iv_option, &data)?;
         return Ok(bytes_to_hex(&output));
     }
     let cipher = build_cipher(&algorithm, &key)?;
@@ -770,6 +949,43 @@ mod tests {
         assert_eq!(
             call("encrypt", "RC4", "", "", "57696b69", "", "7065646961").unwrap(),
             "1021bf0420"
+        );
+        // Rabbit RFC 4503 vectors (zero key, 3 blocks of zero plaintext).
+        let zeros = "00".repeat(48);
+        assert_eq!(
+            call(
+                "encrypt",
+                "Rabbit",
+                "",
+                "",
+                "00000000000000000000000000000000",
+                "",
+                &zeros,
+            )
+            .unwrap(),
+            concat!(
+                "b15754f036a5d6ecf56b45261c4af702",
+                "88e8d815c59c0c397b696c4789c68aa7",
+                "f416a1c3700cd451da68d1881673d696"
+            )
+        );
+        // Rabbit with IV setup (zero key + zero IV).
+        assert_eq!(
+            call(
+                "encrypt",
+                "Rabbit",
+                "",
+                "",
+                "00000000000000000000000000000000",
+                "0000000000000000",
+                &zeros,
+            )
+            .unwrap(),
+            concat!(
+                "c6a7275ef85495d87ccd5d376705b7ed",
+                "5f29a6ac04f5efd47b8f293270dc4a8d",
+                "2ade822b29de6c1ee52bdb8a47bf8f66"
+            )
         );
         // Error paths.
         assert!(call("encrypt", "AES", "CBC", "Pkcs7", "00", "", "00").is_err());
