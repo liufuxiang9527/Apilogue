@@ -1492,15 +1492,115 @@ fn parent_types_mutually_exclusive(
     }
 }
 
+fn field_return_type(
+    schema: &GraphqlSchema,
+    field: &QueryFieldUse,
+    origin: Option<&str>,
+) -> Option<String> {
+    if field.name == "__typename" {
+        return Some("String!".to_string());
+    }
+    let parent = schema_type(schema, origin?)?;
+    let field_def = parent
+        .fields
+        .iter()
+        .find(|item| item.name == field.name)?;
+    Some(field_def.type_text.clone())
+}
+
+fn schema_named_type_is_composite(schema: &GraphqlSchema, name: &str) -> bool {
+    schema_type(schema, name)
+        .is_some_and(|ty| matches!(ty.kind.as_str(), "OBJECT" | "INTERFACE" | "UNION"))
+}
+
+/// Compare GraphQL type wrappers (`!` / `[]`) and leaf named types for
+/// SameResponseShape. Distinct composite types are allowed to overlap through
+/// their sub-selections.
+fn graphql_response_shape_compatible(
+    schema: &GraphqlSchema,
+    left: &str,
+    right: &str,
+) -> Result<(), String> {
+    let left = left.trim();
+    let right = right.trim();
+    let left_non_null = left.strip_suffix('!');
+    let right_non_null = right.strip_suffix('!');
+    match (left_non_null, right_non_null) {
+        (Some(left_inner), Some(right_inner)) => {
+            return graphql_response_shape_compatible(schema, left_inner, right_inner);
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(format!(
+                "类型 `{left}` 与 `{right}` 的非空修饰不一致"
+            ));
+        }
+        (None, None) => {}
+    }
+    let left_list = left
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'));
+    let right_list = right
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'));
+    match (left_list, right_list) {
+        (Some(left_inner), Some(right_inner)) => {
+            return graphql_response_shape_compatible(schema, left_inner, right_inner);
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(format!("类型 `{left}` 与 `{right}` 的列表包装不一致"));
+        }
+        (None, None) => {}
+    }
+    if left == right {
+        return Ok(());
+    }
+    let left_composite = schema_named_type_is_composite(schema, left);
+    let right_composite = schema_named_type_is_composite(schema, right);
+    if left_composite && right_composite {
+        return Ok(());
+    }
+    if left_composite != right_composite {
+        return Err(format!(
+            "类型 `{left}` 与 `{right}` 的返回形状不一致（复合类型与标量 / 枚举）"
+        ));
+    }
+    Err(format!("标量 / 枚举类型 `{left}` 与 `{right}` 不一致"))
+}
+
+fn validate_pair_response_shape(
+    schema: &GraphqlSchema,
+    left: &QueryFieldUse,
+    left_origin: Option<&str>,
+    right: &QueryFieldUse,
+    right_origin: Option<&str>,
+    response_key: &str,
+) -> Result<(), GraphqlError> {
+    let (Some(left_type), Some(right_type)) = (
+        field_return_type(schema, left, left_origin),
+        field_return_type(schema, right, right_origin),
+    ) else {
+        return Ok(());
+    };
+    graphql_response_shape_compatible(schema, &left_type, &right_type).map_err(|detail| {
+        GraphqlError::field(
+            format!(
+                "响应名 `{response_key}` 冲突：字段 `{}` 与 `{}` 返回类型不兼容：{detail}",
+                left.name, right.name
+            ),
+            right.line,
+            right.column,
+        )
+    })
+}
+
 fn merged_field_child_type(
     schema: Option<&GraphqlSchema>,
     group: &[(&QueryFieldUse, Option<String>)],
 ) -> Option<String> {
     let schema = schema?;
     let (field, origin) = group.first()?;
-    let parent = schema_type(schema, origin.as_deref()?)?;
-    let field_def = parent.fields.iter().find(|item| item.name == field.name)?;
-    Some(directive_named_type(&field_def.type_text).to_string())
+    let return_type = field_return_type(schema, field, origin.as_deref())?;
+    Some(directive_named_type(&return_type).to_string())
 }
 
 /// GraphQL spec 5.3.2 (simplified FieldsInSetCanMerge): fields sharing a
@@ -1536,6 +1636,16 @@ fn validate_selection_merges(
             for j in (i + 1)..group.len() {
                 let (left, left_origin) = &group[i];
                 let (right, right_origin) = &group[j];
+                if let Some(schema) = schema {
+                    validate_pair_response_shape(
+                        schema,
+                        left,
+                        left_origin.as_deref(),
+                        right,
+                        right_origin.as_deref(),
+                        response_key,
+                    )?;
+                }
                 let exclusive = parent_types_mutually_exclusive(
                     schema,
                     left_origin.as_deref(),
@@ -3862,8 +3972,8 @@ mod tests {
 
         let schema = crate::parse_graphql_sdl(
             r#"
-            type Dog { name: String nickname: String }
-            type Cat { name: String nickname: String }
+            type Dog { name: String nickname: String friend: Dog scores: [Int] }
+            type Cat { name: String nickname: String friend: Cat scores: [Int] }
             union Pet = Dog | Cat
             type User { id: ID! name: String }
             type Query {
@@ -3883,12 +3993,45 @@ mod tests {
             &schema
         )
         .is_ok());
+        assert!(validate_graphql_query_with_schema(
+            "{ pet { ... on Dog { label: friend { name } } ... on Cat { label: friend { name } } } }",
+            &schema
+        )
+        .is_ok());
+        assert!(validate_graphql_query_with_schema(
+            "{ pet { ... on Dog { scores } ... on Cat { scores } } }",
+            &schema
+        )
+        .is_ok());
         let err = validate_graphql_query_with_schema(
             "{ pet { ... on Dog { label: name label: nickname } } }",
             &schema,
         )
         .unwrap_err();
         assert!(err.message.contains("响应名 `label` 冲突"), "{err}");
+        let err = validate_graphql_query_with_schema(
+            "{ pet { ... on Dog { label: name } ... on Cat { label: scores } } }",
+            &schema,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("返回类型不兼容"), "{err}");
+        assert!(err.message.contains("`String` 与 `[Int]`"), "{err}");
+        let schema_with_id = crate::parse_graphql_sdl(
+            r#"
+            type Dog { name: String friend: Dog }
+            type Cat { age: Int friend: Cat }
+            union Pet = Dog | Cat
+            type Query { pet: Pet }
+            "#,
+        )
+        .expect("schema");
+        let err = validate_graphql_query_with_schema(
+            "{ pet { ... on Dog { label: name } ... on Cat { label: age } } }",
+            &schema_with_id,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("返回类型不兼容"), "{err}");
+        assert!(err.message.contains("`String` 与 `Int`"), "{err}");
         let err = validate_graphql_query_with_schema(
             "{ user(id: \"1\") { p: id } user(id: \"1\") { p: name } }",
             &schema,
