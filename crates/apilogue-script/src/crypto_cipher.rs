@@ -529,39 +529,44 @@ struct RabbitState {
 }
 
 impl RabbitState {
-    fn new(key: &[u8]) -> Result<Self, String> {
+    fn new(key: &[u8], legacy: bool) -> Result<Self, String> {
         if key.len() != 16 {
             return Err(format!(
                 "Rabbit 密钥长度必须为 16 字节（实际 {} 字节）",
                 key.len()
             ));
         }
-        let mut k = [0u16; 8];
-        for (j, subkey) in k.iter_mut().enumerate() {
-            let index = 14 - j * 2;
-            *subkey = u16::from_be_bytes([key[index], key[index + 1]]);
+        let mut k = [0u32; 4];
+        for (index, word) in k.iter_mut().enumerate() {
+            let start = index * 4;
+            let raw = u32::from_be_bytes([
+                key[start],
+                key[start + 1],
+                key[start + 2],
+                key[start + 3],
+            ]);
+            *word = if legacy { raw } else { raw.swap_bytes() };
         }
-        let mut x = [0u32; 8];
-        let mut c = [0u32; 8];
-        for j in 0..8 {
-            let (xj_hi, xj_lo, cj_hi, cj_lo) = if j % 2 == 0 {
-                (
-                    k[(j + 1) % 8],
-                    k[j],
-                    k[(j + 4) % 8],
-                    k[(j + 5) % 8],
-                )
-            } else {
-                (
-                    k[(j + 5) % 8],
-                    k[(j + 4) % 8],
-                    k[j],
-                    k[(j + 1) % 8],
-                )
-            };
-            x[j] = ((xj_hi as u32) << 16) | xj_lo as u32;
-            c[j] = ((cj_hi as u32) << 16) | cj_lo as u32;
-        }
+        let x = [
+            k[0],
+            (k[3] << 16) | (k[2] >> 16),
+            k[1],
+            (k[0] << 16) | (k[3] >> 16),
+            k[2],
+            (k[1] << 16) | (k[0] >> 16),
+            k[3],
+            (k[2] << 16) | (k[1] >> 16),
+        ];
+        let c = [
+            (k[2] << 16) | (k[2] >> 16),
+            (k[0] & 0xffff_0000) | (k[1] & 0x0000_ffff),
+            (k[3] << 16) | (k[3] >> 16),
+            (k[1] & 0xffff_0000) | (k[2] & 0x0000_ffff),
+            (k[0] << 16) | (k[0] >> 16),
+            (k[2] & 0xffff_0000) | (k[3] & 0x0000_ffff),
+            (k[1] << 16) | (k[1] >> 16),
+            (k[3] & 0xffff_0000) | (k[0] & 0x0000_ffff),
+        ];
         let mut state = Self { x, c, carry: 0 };
         for _ in 0..4 {
             state.counter_update();
@@ -580,20 +585,21 @@ impl RabbitState {
                 iv.len()
             ));
         }
-        let high = u32::from_be_bytes([iv[0], iv[1], iv[2], iv[3]]);
-        let low = u32::from_be_bytes([iv[4], iv[5], iv[6], iv[7]]);
-        let v0 = low;
-        let v1 = ((high >> 16) << 16) | (low >> 16);
-        let v2 = high;
-        let v3 = ((high & 0xffff) << 16) | (low & 0xffff);
-        self.c[0] ^= v0;
-        self.c[1] ^= v1;
-        self.c[2] ^= v2;
-        self.c[3] ^= v3;
-        self.c[4] ^= v0;
-        self.c[5] ^= v1;
-        self.c[6] ^= v2;
-        self.c[7] ^= v3;
+        // CryptoJS treats IV words as big-endian then byte-swaps each word.
+        let iv0 = u32::from_le_bytes([iv[0], iv[1], iv[2], iv[3]]);
+        let iv1 = u32::from_le_bytes([iv[4], iv[5], iv[6], iv[7]]);
+        let i0 = iv0;
+        let i2 = iv1;
+        let i1 = (i0 >> 16) | (i2 & 0xffff_0000);
+        let i3 = (i2 << 16) | (i0 & 0x0000_ffff);
+        self.c[0] ^= i0;
+        self.c[1] ^= i1;
+        self.c[2] ^= i2;
+        self.c[3] ^= i3;
+        self.c[4] ^= i0;
+        self.c[5] ^= i1;
+        self.c[6] ^= i2;
+        self.c[7] ^= i3;
         for _ in 0..4 {
             self.counter_update();
             self.next_state();
@@ -657,16 +663,21 @@ impl RabbitState {
         let s3 = ((x[6] & 0xffff) ^ (x[3] >> 16))
             | (((x[6] >> 16) ^ (x[1] & 0xffff)) << 16);
         let mut out = [0u8; 16];
-        out[0..4].copy_from_slice(&s3.to_be_bytes());
-        out[4..8].copy_from_slice(&s2.to_be_bytes());
-        out[8..12].copy_from_slice(&s1.to_be_bytes());
-        out[12..16].copy_from_slice(&s0.to_be_bytes());
+        out[0..4].copy_from_slice(&s0.to_le_bytes());
+        out[4..8].copy_from_slice(&s1.to_le_bytes());
+        out[8..12].copy_from_slice(&s2.to_le_bytes());
+        out[12..16].copy_from_slice(&s3.to_le_bytes());
         out
     }
 }
 
-fn rabbit_apply(key: &[u8], iv: Option<&[u8]>, data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut state = RabbitState::new(key)?;
+fn rabbit_apply(
+    key: &[u8],
+    iv: Option<&[u8]>,
+    data: &[u8],
+    legacy: bool,
+) -> Result<Vec<u8>, String> {
+    let mut state = RabbitState::new(key, legacy)?;
     if let Some(iv) = iv {
         if !iv.is_empty() {
             state.iv_setup(iv)?;
@@ -696,7 +707,8 @@ fn cipher_impl(request_json: &str) -> Result<String, String> {
         "AES" | "AES128" | "AES192" | "AES256"
     );
     let is_rc4 = matches!(algorithm_upper.as_str(), "RC4" | "RC4DROP");
-    let is_rabbit = algorithm_upper == "RABBIT";
+    let is_rabbit = matches!(algorithm_upper.as_str(), "RABBIT" | "RABBITLEGACY");
+    let is_rabbit_legacy = algorithm_upper == "RABBITLEGACY";
     let algorithm = if is_aes {
         "AES".to_string()
     } else if algorithm_upper == "TRIPLEDES" {
@@ -704,7 +716,11 @@ fn cipher_impl(request_json: &str) -> Result<String, String> {
     } else if is_rc4 {
         algorithm_upper.clone()
     } else if is_rabbit {
-        "Rabbit".to_string()
+        if is_rabbit_legacy {
+            "RabbitLegacy".to_string()
+        } else {
+            "Rabbit".to_string()
+        }
     } else {
         return Err(format!("不支持的 CryptoJS 算法 `{}`", request.algorithm));
     };
@@ -771,7 +787,7 @@ fn cipher_impl(request_json: &str) -> Result<String, String> {
         } else {
             Some(iv.as_slice())
         };
-        let output = rabbit_apply(&key, iv_option, &data)?;
+        let output = rabbit_apply(&key, iv_option, &data, is_rabbit_legacy)?;
         return Ok(bytes_to_hex(&output));
     }
     let cipher = build_cipher(&algorithm, &key)?;
@@ -950,8 +966,8 @@ mod tests {
             call("encrypt", "RC4", "", "", "57696b69", "", "7065646961").unwrap(),
             "1021bf0420"
         );
-        // Rabbit RFC 4503 vectors (zero key, 3 blocks of zero plaintext).
-        let zeros = "00".repeat(48);
+        // CryptoJS Rabbit / RabbitLegacy official test vectors.
+        let zeros = "00".repeat(16);
         assert_eq!(
             call(
                 "encrypt",
@@ -963,17 +979,64 @@ mod tests {
                 &zeros,
             )
             .unwrap(),
-            concat!(
-                "b15754f036a5d6ecf56b45261c4af702",
-                "88e8d815c59c0c397b696c4789c68aa7",
-                "f416a1c3700cd451da68d1881673d696"
-            )
+            "02f74a1c26456bf5ecd6a536f05457b1"
         );
-        // Rabbit with IV setup (zero key + zero IV).
+        assert_eq!(
+            call(
+                "encrypt",
+                "RabbitLegacy",
+                "",
+                "",
+                "00000000000000000000000000000000",
+                "",
+                &zeros,
+            )
+            .unwrap(),
+            "02f74a1c26456bf5ecd6a536f05457b1"
+        );
         assert_eq!(
             call(
                 "encrypt",
                 "Rabbit",
+                "",
+                "",
+                "c21fcf3881cd5ee8628accb0a9890df8",
+                "",
+                &zeros,
+            )
+            .unwrap(),
+            "3d02e0c730559112b473b790dee018df"
+        );
+        assert_eq!(
+            call(
+                "encrypt",
+                "RabbitLegacy",
+                "",
+                "",
+                "dc51c3ac3bfc62f12e3d36fe91281329",
+                "",
+                &zeros,
+            )
+            .unwrap(),
+            "9c51e28784c37fe9a127f63ec8f32d3d"
+        );
+        assert_eq!(
+            call(
+                "encrypt",
+                "Rabbit",
+                "",
+                "",
+                "0053a6f94c9ff24598eb3e91e4378add",
+                "0d74db42a91077de",
+                &zeros,
+            )
+            .unwrap(),
+            "75d186d6bc6905c64f1b2dfdd51f7bfc"
+        );
+        assert_eq!(
+            call(
+                "encrypt",
+                "RabbitLegacy",
                 "",
                 "",
                 "00000000000000000000000000000000",
@@ -981,11 +1044,7 @@ mod tests {
                 &zeros,
             )
             .unwrap(),
-            concat!(
-                "c6a7275ef85495d87ccd5d376705b7ed",
-                "5f29a6ac04f5efd47b8f293270dc4a8d",
-                "2ade822b29de6c1ee52bdb8a47bf8f66"
-            )
+            "edb70567375dcd7cd89554f85e27a7c6"
         );
         // Error paths.
         assert!(call("encrypt", "AES", "CBC", "Pkcs7", "00", "", "00").is_err());

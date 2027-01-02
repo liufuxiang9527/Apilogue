@@ -1085,7 +1085,7 @@ const __apilogue = (() => {
     const mode = (cfg.mode && cfg.mode.name) || 'CBC';
     const padding = (cfg.padding && cfg.padding.name) || 'Pkcs7';
     const isRc4 = algorithm === 'RC4' || algorithm === 'RC4Drop';
-    const isRabbit = algorithm === 'Rabbit';
+    const isRabbit = algorithm === 'Rabbit' || algorithm === 'RabbitLegacy';
     const dataBytes = toBytes(message);
     const request = {
       op: 'encrypt',
@@ -1138,7 +1138,7 @@ const __apilogue = (() => {
     const mode = (cfg.mode && cfg.mode.name) || 'CBC';
     const padding = (cfg.padding && cfg.padding.name) || 'Pkcs7';
     const isRc4 = algorithm === 'RC4' || algorithm === 'RC4Drop';
-    const isRabbit = algorithm === 'Rabbit';
+    const isRabbit = algorithm === 'Rabbit' || algorithm === 'RabbitLegacy';
     let cipherBytes;
     let saltBytes = null;
     let ivObj = cfg.iv || null;
@@ -1199,6 +1199,10 @@ const __apilogue = (() => {
   CryptoJS.Rabbit = {
     encrypt: (message, key, cfg) => cipherEncrypt('Rabbit', message, key, cfg),
     decrypt: (cipherInput, key, cfg) => cipherDecrypt('Rabbit', cipherInput, key, cfg),
+  };
+  CryptoJS.RabbitLegacy = {
+    encrypt: (message, key, cfg) => cipherEncrypt('RabbitLegacy', message, key, cfg),
+    decrypt: (cipherInput, key, cfg) => cipherDecrypt('RabbitLegacy', cipherInput, key, cfg),
   };
 
   // ---- lodash (common collection / object helpers subset) ----

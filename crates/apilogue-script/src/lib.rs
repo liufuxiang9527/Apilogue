@@ -2184,43 +2184,64 @@ mod tests {
     }
 
     #[test]
-    fn crypto_js_rabbit_matches_rfc_vectors() {
+    fn crypto_js_rabbit_and_rabbitlegacy_match_vectors() {
         let out = run_tests(
             r#"
             const CryptoJS = require("crypto-js");
-            pm.test("Rabbit RFC 4503 vectors", () => {
-                const zeroKey = CryptoJS.enc.Hex.parse("00000000000000000000000000000000");
-                const zeroIv = CryptoJS.enc.Hex.parse("0000000000000000");
-                const zeros = CryptoJS.enc.Hex.parse("00".repeat(48));
-                const noIv = CryptoJS.Rabbit.encrypt(zeros, zeroKey);
-                pm.expect(noIv.toString(CryptoJS.enc.Hex)).to.equal(
-                    "b15754f036a5d6ecf56b45261c4af702" +
-                    "88e8d815c59c0c397b696c4789c68aa7" +
-                    "f416a1c3700cd451da68d1881673d696"
-                );
-                const withIv = CryptoJS.Rabbit.encrypt(zeros, zeroKey, { iv: zeroIv });
-                pm.expect(withIv.toString(CryptoJS.enc.Hex)).to.equal(
-                    "c6a7275ef85495d87ccd5d376705b7ed" +
-                    "5f29a6ac04f5efd47b8f293270dc4a8d" +
-                    "2ade822b29de6c1ee52bdb8a47bf8f66"
-                );
+            pm.test("Rabbit vectors", () => {
+                const zeroKey = CryptoJS.enc.Hex.parse("00".repeat(16));
+                const zeros = CryptoJS.enc.Hex.parse("00".repeat(16));
+                const cases = [
+                    [zeroKey, undefined, "02f74a1c26456bf5ecd6a536f05457b1"],
+                    [CryptoJS.enc.Hex.parse("c21fcf3881cd5ee8628accb0a9890df8"), undefined, "3d02e0c730559112b473b790dee018df"],
+                    [CryptoJS.enc.Hex.parse("1d272c6a2d8e3dfcac14056b78d633a0"), undefined, "a3a97abb80393820b7e50c4abb53823d"],
+                    [CryptoJS.enc.Hex.parse("0053a6f94c9ff24598eb3e91e4378add"), CryptoJS.enc.Hex.parse("0d74db42a91077de"), "75d186d6bc6905c64f1b2dfdd51f7bfc"],
+                    [CryptoJS.enc.Hex.parse("0558abfe51a4f74a9df04396e93c8fe2"), CryptoJS.enc.Hex.parse("167de44bb21980e7"), "476e2750c73856c93563b5f546f56a6a"],
+                    [CryptoJS.enc.Hex.parse("0a5db00356a9fc4fa2f5489bee4194e7"), CryptoJS.enc.Hex.parse("1f86ed54bb2289f0"), "921fcf4983891365a7dc901924b5e24b"],
+                ];
+                for (const [key, iv, expected] of cases) {
+                    const cfg = iv ? { iv } : undefined;
+                    pm.expect(CryptoJS.Rabbit.encrypt(zeros, key, cfg).ciphertext.toString())
+                        .to.equal(expected);
+                }
+            });
+            pm.test("RabbitLegacy vectors", () => {
+                const zeroKey = CryptoJS.enc.Hex.parse("00".repeat(16));
+                const zeros = CryptoJS.enc.Hex.parse("00".repeat(16));
+                const cases = [
+                    [zeroKey, undefined, "02f74a1c26456bf5ecd6a536f05457b1"],
+                    [CryptoJS.enc.Hex.parse("dc51c3ac3bfc62f12e3d36fe91281329"), undefined, "9c51e28784c37fe9a127f63ec8f32d3d"],
+                    [CryptoJS.enc.Hex.parse("c09b0043e9e9ab0187e0c73383957415"), undefined, "9b60d002fd5ceb32accd41a0cd0db10c"],
+                    [zeroKey, CryptoJS.enc.Hex.parse("0000000000000000"), "edb70567375dcd7cd89554f85e27a7c6"],
+                    [zeroKey, CryptoJS.enc.Hex.parse("597e26c175f573c3"), "6d7d012292ccdce0e2120058b94ecd1f"],
+                    [zeroKey, CryptoJS.enc.Hex.parse("2717f4d21a56eba6"), "4d1051a123afb670bf8d8505c8d85a44"],
+                ];
+                for (const [key, iv, expected] of cases) {
+                    const cfg = iv ? { iv } : undefined;
+                    pm.expect(CryptoJS.RabbitLegacy.encrypt(zeros, key, cfg).ciphertext.toString())
+                        .to.equal(expected);
+                }
             });
             pm.test("Rabbit roundtrip", () => {
                 const key = CryptoJS.enc.Hex.parse("0123456789abcdeffedcba9876543210");
                 const iv = CryptoJS.enc.Hex.parse("0011223344556677");
-                const encrypted = CryptoJS.Rabbit.encrypt("hello rabbit", key, { iv });
-                pm.expect(CryptoJS.Rabbit.decrypt(encrypted, key, { iv }).toString(CryptoJS.enc.Utf8))
-                    .to.equal("hello rabbit");
+                for (const cipher of [CryptoJS.Rabbit, CryptoJS.RabbitLegacy]) {
+                    const encrypted = cipher.encrypt("hello rabbit", key, { iv });
+                    pm.expect(cipher.decrypt(encrypted, key, { iv }).toString(CryptoJS.enc.Utf8))
+                        .to.equal("hello rabbit");
+                }
                 const salt = CryptoJS.enc.Hex.parse("0011223344556677");
-                const pass = CryptoJS.Rabbit.encrypt("pass rabbit", "secret", { salt });
-                pm.expect(pass.toString().startsWith("U2FsdGVkX1")).to.be.true;
-                pm.expect(CryptoJS.Rabbit.decrypt(pass, "secret").toString(CryptoJS.enc.Utf8))
-                    .to.equal("pass rabbit");
+                for (const cipher of [CryptoJS.Rabbit, CryptoJS.RabbitLegacy]) {
+                    const pass = cipher.encrypt("pass rabbit", "secret", { salt });
+                    pm.expect(pass.toString().startsWith("U2FsdGVkX1")).to.be.true;
+                    pm.expect(cipher.decrypt(pass, "secret").toString(CryptoJS.enc.Utf8))
+                        .to.equal("pass rabbit");
+                }
             });
             "#,
         );
         assert!(out.error.is_none(), "{:?}", out.error);
-        assert_eq!(out.tests.len(), 2, "{:?}", out.tests);
+        assert_eq!(out.tests.len(), 3, "{:?}", out.tests);
         for test in &out.tests {
             assert!(test.passed, "{} failed: {:?}", test.name, test.error);
         }
