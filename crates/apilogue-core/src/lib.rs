@@ -558,6 +558,7 @@ pub fn prepare(
             http_version: match request.http_version.as_str() {
                 "http1" => "http1".to_string(),
                 "http2" => "http2".to_string(),
+                "http3" => "http3".to_string(),
                 _ => "auto".to_string(),
             },
             ca_cert_path: None,
@@ -1074,6 +1075,9 @@ mod tests {
         assert!(!prepared.verify_tls);
         assert_eq!(prepared.proxy.as_deref(), Some("http://127.0.0.1:7890"));
         assert_eq!(prepared.http_version, "http2");
+        req.http_version = "http3".into();
+        let (prepared_h3, _) = prepare(&req, &BTreeMap::new()).unwrap();
+        assert_eq!(prepared_h3.http_version, "http3");
 
         let mut high = RequestSpec::new(Method::Get, "https://example.com/");
         high.max_redirects = 99;

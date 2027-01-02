@@ -522,6 +522,10 @@ docs/design/
 - 右列：**方法浏览** 卡（按 service 分组的方法行，选中为 `accent_soft` 底 + `accent_line` 描边，类型胶囊：Unary 中性、Server/Client Stream 绿色、Bidi Stream 琥珀）；**调用状态与错误详情** 卡（状态码胶囊 + message + `grpc-status-details-bin` 解码 JSON 滚动块）；**说明** 卡（反射、Metadata `-bin`、TLS/mTLS 与 well-known types 提示）。
 - 图标沿用 `Ic::Layers`（标题栏 `tb-grpc` 与卡片标题）；不新增设计稿，遵循 `DESIGN.md` Token 与卡片圆角 / 边框约定。英文长标签在窄列中允许换行，保持 I18N-07 兼容。
 
+### HTTP/3 请求（PRO-03）
+
+- 请求「设置」标签的 HTTP 版本 chips 增加第四项 `HTTP/3`（id `setting-http-http3`），与自动 / HTTP/1.1 / HTTP/2 同一 chip 样式；下方提示说明 QUIC、仅 `https://`、直连且不支持代理与流式上传。响应区继续使用现有协议版本元数据展示 `HTTP/3`，无需新增独立页面。
+
 ### 文档发布与评论（MOCK-06）
 
 - 集合文档模态保持 980px 面板：统计行增加「N 条评论」tag；新增「文档 / 评论 N」标签 chips；站点栏提供「发布本地文档站 / 重新发布」按钮，发布后显示 URL 以及「打开文档站」「停止」「复制地址」操作。

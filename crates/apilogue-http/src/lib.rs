@@ -9,6 +9,8 @@ use reqwest::blocking::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
 use std::fmt;
+
+mod http3;
 use std::fs::File;
 use std::io::{self, Cursor, Read};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
@@ -1156,6 +1158,9 @@ fn send_internal(
         )));
     }
     let max_body_bytes = max_body_bytes.max(1);
+    if req.http_version == "http3" {
+        return http3::send_http3(req, max_body_bytes);
+    }
     let mut method = reqwest::Method::from_bytes(req.method.as_str().as_bytes())
         .map_err(|e| HttpError::RequestBuild(e.to_string()))?;
     let mut headers = header_map(&req.headers)?;

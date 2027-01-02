@@ -3563,6 +3563,7 @@ pub enum RequestHttpVersion {
     Auto,
     Http1,
     Http2,
+    Http3,
 }
 
 impl RequestHttpVersion {
@@ -3571,6 +3572,7 @@ impl RequestHttpVersion {
             RequestHttpVersion::Auto => "auto",
             RequestHttpVersion::Http1 => "http1",
             RequestHttpVersion::Http2 => "http2",
+            RequestHttpVersion::Http3 => "http3",
         }
     }
 
@@ -3579,6 +3581,7 @@ impl RequestHttpVersion {
             RequestHttpVersion::Auto => "自动",
             RequestHttpVersion::Http1 => "HTTP/1.1",
             RequestHttpVersion::Http2 => "HTTP/2",
+            RequestHttpVersion::Http3 => "HTTP/3",
         }
     }
 
@@ -3586,6 +3589,7 @@ impl RequestHttpVersion {
         match id {
             "http1" => RequestHttpVersion::Http1,
             "http2" => RequestHttpVersion::Http2,
+            "http3" => RequestHttpVersion::Http3,
             _ => RequestHttpVersion::Auto,
         }
     }
