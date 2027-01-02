@@ -1744,12 +1744,149 @@ fn validate_query_merges(
     Ok(())
 }
 
-/// GraphQL spec 5.8.4: every variable defined by an operation must be used by
-/// that operation or by a fragment it transitively spreads.
+struct QueryVariableUsage {
+    name: String,
+    line: usize,
+    column: usize,
+}
+
+fn collect_value_variable_uses(
+    value: &QueryValue,
+    line: usize,
+    column: usize,
+    out: &mut Vec<QueryVariableUsage>,
+) {
+    match value {
+        QueryValue::Variable(name) => out.push(QueryVariableUsage {
+            name: name.clone(),
+            line,
+            column,
+        }),
+        QueryValue::List(items) => {
+            for item in items {
+                collect_value_variable_uses(item, line, column, out);
+            }
+        }
+        QueryValue::Object(fields) => {
+            for (_, field_value) in fields {
+                collect_value_variable_uses(field_value, line, column, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_directive_variable_uses(
+    directives: &[QueryDirectiveUse],
+    out: &mut Vec<QueryVariableUsage>,
+) {
+    for usage in directives {
+        for (_, value) in &usage.args {
+            collect_value_variable_uses(value, usage.line, usage.column, out);
+        }
+    }
+}
+
+fn collect_selection_variable_uses(
+    selections: &[QuerySelection],
+    fragments: &[QueryFragmentDef],
+    visited_fragments: &mut BTreeSet<String>,
+    out: &mut Vec<QueryVariableUsage>,
+) {
+    for selection in selections {
+        match selection {
+            QuerySelection::Field(field) => {
+                for (_, value) in &field.args {
+                    collect_value_variable_uses(value, field.line, field.column, out);
+                }
+                collect_directive_variable_uses(&field.directives, out);
+                collect_selection_variable_uses(
+                    &field.selection,
+                    fragments,
+                    visited_fragments,
+                    out,
+                );
+            }
+            QuerySelection::InlineFragment {
+                directives,
+                selection,
+                ..
+            } => {
+                collect_directive_variable_uses(directives, out);
+                collect_selection_variable_uses(selection, fragments, visited_fragments, out);
+            }
+            QuerySelection::FragmentSpread {
+                name, directives, ..
+            } => {
+                collect_directive_variable_uses(directives, out);
+                if !visited_fragments.insert(name.clone()) {
+                    continue;
+                }
+                if let Some(fragment) = fragments.iter().find(|fragment| fragment.name == *name) {
+                    collect_directive_variable_uses(&fragment.directives, out);
+                    collect_selection_variable_uses(
+                        &fragment.selection,
+                        fragments,
+                        visited_fragments,
+                        out,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn validate_plain_variable_definitions(
+    parsed: &ParsedQueryDocument,
+) -> Result<(), GraphqlError> {
+    for op in &parsed.operations {
+        let mut seen = BTreeSet::new();
+        for def in &op.variables {
+            if !seen.insert(def.name.as_str()) {
+                return Err(GraphqlError::variable(
+                    format!("变量 `${}` 重复定义", def.name),
+                    def.line,
+                    def.column,
+                ));
+            }
+            if matches!(def.default, Some(QueryValue::Variable(_))) {
+                return Err(GraphqlError::variable(
+                    format!("变量 `${}` 的默认值不能引用变量", def.name),
+                    def.line,
+                    def.column,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// GraphQL spec 5.8.2 / 5.8.3: every variable used by an operation (including
+/// through fragments) must be defined, and every defined variable must be used
+/// by that operation or by a fragment it transitively spreads.
 fn validate_operation_variable_usages(
     parsed: &ParsedQueryDocument,
 ) -> Result<(), GraphqlError> {
     for op in &parsed.operations {
+        let mut usages = Vec::new();
+        collect_directive_variable_uses(&op.directives, &mut usages);
+        let mut visited_usage_fragments = BTreeSet::new();
+        collect_selection_variable_uses(
+            &op.selection,
+            &parsed.fragments,
+            &mut visited_usage_fragments,
+            &mut usages,
+        );
+        for usage in usages {
+            if !op.variables.iter().any(|def| def.name == usage.name) {
+                return Err(GraphqlError::variable(
+                    format!("未定义变量 `${}`", usage.name),
+                    usage.line,
+                    usage.column,
+                ));
+            }
+        }
+
         let mut used = BTreeSet::new();
         collect_directive_variables(&op.directives, &mut used);
         let mut visited_fragments = BTreeSet::new();
@@ -1779,6 +1916,7 @@ pub fn validate_graphql_query(source: &str) -> Result<(), GraphqlError> {
     let parsed = parse_query_document(source)?;
     validate_query_directives(&parsed.directive_uses, None)?;
     validate_fragment_definitions(&parsed)?;
+    validate_plain_variable_definitions(&parsed)?;
     validate_query_merges(&parsed, None)?;
     validate_operation_variable_usages(&parsed)
 }
@@ -3758,6 +3896,50 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind, GraphqlErrorKind::Variable);
         assert!(err.message.contains("变量 `$id` 未被使用"), "{err}");
+    }
+
+    #[test]
+    fn graphql_variable_uses_are_defined_and_plain_definitions_checked() {
+        let err = validate_graphql_query("query Q { field(a: $missing) }").unwrap_err();
+        assert_eq!(err.kind, GraphqlErrorKind::Variable);
+        assert_eq!(err.line, 1);
+        assert!(err.message.contains("未定义变量 `$missing`"), "{err}");
+        assert!(err.to_string().starts_with("GraphQL 变量错误："), "{err}");
+
+        let err = validate_graphql_query("{ a @custom(x: $missing) }").unwrap_err();
+        assert!(err.message.contains("未定义变量 `$missing`"), "{err}");
+        assert!(validate_graphql_query(
+            "query Q($x: Int) { field(a: $x) @custom(x: [{k: $x}]) }"
+        )
+        .is_ok());
+        assert!(validate_graphql_query(
+            "query Q($id: ID!) { ...F } fragment F on Query { user(id: $id) { id } }"
+        )
+        .is_ok());
+
+        let err = validate_graphql_query(
+            "{ ...F } fragment F on Query { user(id: $id) { id } }",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("未定义变量 `$id`"), "{err}");
+
+        let err = validate_graphql_query("query Q($a: Int, $a: Int) { x(a: $a) }").unwrap_err();
+        assert!(err.message.contains("变量 `$a` 重复定义"), "{err}");
+        let err = validate_graphql_query(
+            "query Q($a: Int = $b, $b: Int) { x(a: $a, b: $b) }",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("默认值不能引用变量"), "{err}");
+
+        assert!(validate_graphql_query(
+            "query A($id: ID!) { ...F } query B($id: ID!) { ...F } fragment F on Query { user(id: $id) { id } }"
+        )
+        .is_ok());
+        let err = validate_graphql_query(
+            "query A($id: ID!) { ...F } query B { ...F } fragment F on Query { user(id: $id) { id } }",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("未定义变量 `$id`"), "{err}");
     }
 
     #[test]
