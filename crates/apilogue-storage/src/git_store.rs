@@ -106,7 +106,7 @@ fn header_name_is_sensitive(name: &str) -> bool {
         || lower.contains("api-key")
 }
 
-fn scrub_headers_text_for_git(text: &str) -> String {
+pub(crate) fn scrub_headers_text_for_git(text: &str) -> String {
     text.lines()
         .map(|line| {
             let trimmed = line.trim();
@@ -160,7 +160,7 @@ fn sensitive_query_key(key: &str) -> bool {
         || lower.contains("api_key")
 }
 
-fn scrub_url_for_git(url: &str) -> String {
+pub(crate) fn scrub_url_for_git(url: &str) -> String {
     let (main, fragment) = match url.split_once('#') {
         Some((main, fragment)) => (main, Some(fragment)),
         None => (url, None),

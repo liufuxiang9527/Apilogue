@@ -886,6 +886,34 @@ fn sync_diff_variable_value(value: &str, secret: bool) -> String {
     }
 }
 
+fn sync_diff_saved_ws_summary(list: &[WebSocketSavedRequestData]) -> String {
+    if list.is_empty() {
+        return "（空）".into();
+    }
+    format!(
+        "{} 个 · {}",
+        list.len(),
+        list.iter()
+            .map(|item| format!("{} ({})", sync_diff_clip(&item.name), sync_diff_url(&item.url)))
+            .collect::<Vec<_>>()
+            .join(" / ")
+    )
+}
+
+fn sync_diff_saved_sse_summary(list: &[SseSavedRequestData]) -> String {
+    if list.is_empty() {
+        return "（空）".into();
+    }
+    format!(
+        "{} 个 · {}",
+        list.len(),
+        list.iter()
+            .map(|item| format!("{} ({})", sync_diff_clip(&item.name), sync_diff_url(&item.url)))
+            .collect::<Vec<_>>()
+            .join(" / ")
+    )
+}
+
 fn sync_diff_push(
     diffs: &mut Vec<SyncDiffEntry>,
     kind: &'static str,
@@ -1851,6 +1879,24 @@ pub fn diff_sync_snapshots(
                 remote.runner_stop_on_script_error
             ),
         );
+        if local.websocket_saved != remote.websocket_saved {
+            sync_diff_field(
+                &mut diffs,
+                cat,
+                "WebSocket 已保存请求".into(),
+                &sync_diff_saved_ws_summary(&local.websocket_saved),
+                &sync_diff_saved_ws_summary(&remote.websocket_saved),
+            );
+        }
+        if local.sse_saved != remote.sse_saved {
+            sync_diff_field(
+                &mut diffs,
+                cat,
+                "SSE 已保存请求".into(),
+                &sync_diff_saved_sse_summary(&local.sse_saved),
+                &sync_diff_saved_sse_summary(&remote.sse_saved),
+            );
+        }
     }
 
     diffs
@@ -15870,6 +15916,8 @@ impl ApilogueApp {
                 self.environments = state.environments;
                 self.globals = state.globals;
                 self.history = state.history;
+                self.ws_saved = state.websocket.saved;
+                self.sse_saved = state.sse.saved;
                 if !self
                     .environments
                     .iter()
@@ -15965,6 +16013,8 @@ impl ApilogueApp {
                     script_memory_limit_mb: state.script_memory_limit_mb,
                     scripts_enabled: state.scripts_enabled,
                     runner_stop_on_script_error: state.runner_stop_on_script_error,
+                    websocket_saved: state.websocket.saved.clone(),
+                    sse_saved: state.sse.saved.clone(),
                     includes_settings: true,
                     history: None,
                     tombstones: sync_tombstones_from_trash(&state.trash),
@@ -20445,6 +20495,8 @@ impl ApilogueApp {
             script_memory_limit_mb: self.script_memory_limit_setting(cx).0,
             scripts_enabled: self.scripts_enabled,
             runner_stop_on_script_error: self.runner_stop_on_script_error,
+            websocket_saved: self.ws_saved.clone(),
+            sse_saved: self.sse_saved.clone(),
             includes_settings: true,
             history: Some(self.history.clone()),
             tombstones: sync_tombstones_from_trash(&self.trash),
@@ -20569,6 +20621,10 @@ impl ApilogueApp {
             });
             self.scripts_enabled = snapshot.scripts_enabled;
             self.runner_stop_on_script_error = snapshot.runner_stop_on_script_error;
+            self.ws_saved = snapshot.websocket_saved.clone();
+            self.ws_saved.truncate(50);
+            self.sse_saved = snapshot.sse_saved.clone();
+            self.sse_saved.truncate(50);
             self.viewing_global = false;
         }
         if plan.environments {
@@ -46778,6 +46834,7 @@ function FindProxyForURL(url, host) {
     #[test]
     fn sync_diff_snapshots_reports_field_level_changes_without_leaking_secrets() {
         use super::diff_sync_snapshots;
+        use apilogue_storage::{SseSavedRequestData, WebSocketSavedRequestData};
         use apilogue_sync::{SyncScope, SyncSnapshot};
         let local = SyncSnapshot {
             collections: vec![CollectionData {
@@ -46826,6 +46883,19 @@ function FindProxyForURL(url, host) {
                 enabled: true,
                 ..VariableData::default()
             }],
+            websocket_saved: vec![WebSocketSavedRequestData {
+                id: "ws-diff".into(),
+                name: "本地 WS".into(),
+                url: "wss://ws.example.com/socket?token=local-ws-url-secret".into(),
+                headers_text: "Authorization: Bearer local-ws-header-secret".into(),
+                subprotocol: "chat".into(),
+            }],
+            sse_saved: vec![SseSavedRequestData {
+                id: "sse-diff".into(),
+                name: "本地 SSE".into(),
+                url: "https://api.example.com/events?api_key=local-sse-url-secret".into(),
+                headers_text: "X-Api-Key: local-sse-header-secret".into(),
+            }],
             ..SyncSnapshot::default()
         };
         let mut remote = local.clone();
@@ -46854,6 +46924,17 @@ function FindProxyForURL(url, host) {
             ..VariableData::default()
         });
         remote.globals[0].value = "us".into();
+        remote.websocket_saved[0].name = "远端 WS".into();
+        remote.websocket_saved[0].url =
+            "wss://ws.example.com/socket?token=remote-ws-url-secret".into();
+        remote.websocket_saved[0].headers_text =
+            "Authorization: Bearer remote-ws-header-secret".into();
+        remote.sse_saved.push(SseSavedRequestData {
+            id: "sse-remote".into(),
+            name: "远端 SSE".into(),
+            url: "https://api.example.com/events?api_key=remote-sse-url-secret".into(),
+            headers_text: "X-Api-Key: remote-sse-header-secret".into(),
+        });
 
         let diffs = diff_sync_snapshots(&local, &remote, SyncScope::ALL);
         assert!(!diffs.is_empty());
@@ -46870,6 +46951,14 @@ function FindProxyForURL(url, host) {
             "local-body-secret",
             "remote-body-secret",
             "body-secret",
+            "local-ws-url-secret",
+            "remote-ws-url-secret",
+            "local-ws-header-secret",
+            "remote-ws-header-secret",
+            "local-sse-url-secret",
+            "remote-sse-url-secret",
+            "local-sse-header-secret",
+            "remote-sse-header-secret",
         ] {
             assert!(!joined.contains(secret), "leaked {secret}: {joined}");
         }
@@ -46901,6 +46990,18 @@ function FindProxyForURL(url, host) {
         assert!(diffs
             .iter()
             .any(|d| d.category == "变量" && d.path.contains("region")));
+        assert!(diffs
+            .iter()
+            .any(|d| d.category == "工作区设置"
+                && d.path.contains("WebSocket 已保存请求")
+                && d.local.contains("token=***")
+                && d.remote.contains("token=***")));
+        assert!(diffs
+            .iter()
+            .any(|d| d.category == "工作区设置"
+                && d.path.contains("SSE 已保存请求")
+                && d.local.contains("api_key=***")
+                && d.remote.contains("api_key=***")));
 
         // Scope filtering hides unselected modules.
         let only_globals = SyncScope {

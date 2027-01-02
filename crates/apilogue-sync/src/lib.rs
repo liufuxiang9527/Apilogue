@@ -3,9 +3,9 @@
 //!
 //! Remote layout (under `<base>/<remote_dir>/`), DAV-13 split layout:
 //! ```text
-//! manifest.json         # schema_version 7, layout="split", overall sha256, parts{path→sha256,size}
+//! manifest.json         # schema_version 8, layout="split", overall sha256, parts{path→sha256,size}
 //! manifest.backup.json  # DAV-23 redundant manifest copy (used when manifest.json is corrupt/missing)
-//! settings.json         # workspace settings block (collections/env/globals/history cleared)
+//! settings.json         # workspace settings block incl. saved WebSocket / SSE presets (collections/env/globals/history cleared)
 //! collections/0000-<id>.json  # one file per collection (only changed files are uploaded)
 //! environments/0000-<id>.json # one file per environment
 //! globals.json          # global variables
@@ -19,8 +19,8 @@
 //! settings are never synced.
 
 use apilogue_storage::{
-    AuthData, CollectionData, EnvironmentData, FormFieldData, HistoryEntry, VariableData,
-    WebDavData,
+    AuthData, CollectionData, EnvironmentData, FormFieldData, HistoryEntry, SseSavedRequestData,
+    VariableData, WebDavData, WebSocketSavedRequestData,
 };
 use reqwest::blocking::Client;
 use reqwest::header::CONTENT_TYPE;
@@ -51,7 +51,7 @@ pub const LAYOUT_SPLIT: &str = "split";
 pub const LAYOUT_ENCRYPTED: &str = "encrypted";
 /// DAV-17: remote directory holding content-addressed encrypted snapshot payloads.
 pub const ENCRYPTED_DIR: &str = "encrypted";
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 7;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 8;
 /// DAV-11: maximum deletion tombstones carried in a sync snapshot.
 pub const SYNC_TOMBSTONE_LIMIT: usize = 200;
 
@@ -124,6 +124,10 @@ pub struct SyncSnapshot {
     pub script_memory_limit_mb: u32,
     pub scripts_enabled: bool,
     pub runner_stop_on_script_error: bool,
+    /// Saved WebSocket request presets (workspace settings block, schema 8).
+    pub websocket_saved: Vec<WebSocketSavedRequestData>,
+    /// Saved SSE request presets (workspace settings block, schema 8).
+    pub sse_saved: Vec<SseSavedRequestData>,
     /// Whether the workspace settings block above is part of this snapshot
     /// (DAV-04). Snapshots written before schema 5 always carried settings, so
     /// the default is `true`.
@@ -165,6 +169,8 @@ impl Default for SyncSnapshot {
             script_memory_limit_mb: 64,
             scripts_enabled: true,
             runner_stop_on_script_error: false,
+            websocket_saved: Vec::new(),
+            sse_saved: Vec::new(),
             includes_settings: true,
             history: None,
             tombstones: Vec::new(),
@@ -444,6 +450,8 @@ pub fn summarize_snapshot_diff(
             old.script_memory_limit_mb != new.script_memory_limit_mb,
             old.scripts_enabled != new.scripts_enabled,
             old.runner_stop_on_script_error != new.runner_stop_on_script_error,
+            old.websocket_saved != new.websocket_saved,
+            old.sse_saved != new.sse_saved,
         ];
         changed += checks.iter().filter(|&&c| c).count();
         summary.updated += changed;
@@ -475,6 +483,8 @@ fn copy_settings_block(dst: &mut SyncSnapshot, src: &SyncSnapshot) {
     dst.script_memory_limit_mb = src.script_memory_limit_mb;
     dst.scripts_enabled = src.scripts_enabled;
     dst.runner_stop_on_script_error = src.runner_stop_on_script_error;
+    dst.websocket_saved = src.websocket_saved.clone();
+    dst.sse_saved = src.sse_saved.clone();
     dst.includes_settings = true;
 }
 
@@ -2937,6 +2947,19 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
                 enabled: true,
                 initial_value: None,
             }],
+            websocket_saved: vec![WebSocketSavedRequestData {
+                id: "ws-sample".into(),
+                name: "示例 WebSocket".into(),
+                url: "wss://api.apilogue.dev/ws".into(),
+                headers_text: "X-Trace: sample".into(),
+                subprotocol: "chat".into(),
+            }],
+            sse_saved: vec![SseSavedRequestData {
+                id: "sse-sample".into(),
+                name: "示例 SSE".into(),
+                url: "https://api.apilogue.dev/events".into(),
+                headers_text: "Accept: text/event-stream".into(),
+            }],
             collections: vec![apilogue_storage::CollectionData {
                 id: "col-users".into(),
                 name: "用户服务".into(),
@@ -4180,11 +4203,37 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
         local.timeout_ms = 12_345;
         local.active_environment = "local-env".into();
         local.history = Some(vec![history_entry("https://local.example.com")]);
+        local.websocket_saved = vec![WebSocketSavedRequestData {
+            id: "local-ws".into(),
+            name: "本地 WebSocket".into(),
+            url: "wss://local.example.com/ws".into(),
+            headers_text: "X-Trace: local".into(),
+            subprotocol: "chat".into(),
+        }];
+        local.sse_saved = vec![SseSavedRequestData {
+            id: "local-sse".into(),
+            name: "本地 SSE".into(),
+            url: "https://local.example.com/events".into(),
+            headers_text: "Accept: text/event-stream".into(),
+        }];
         let mut remote = sample_snapshot("remote");
         remote.url = "{{base_url}}/v1/remote".into();
         remote.timeout_ms = 45_000;
         remote.active_environment = "remote-env".into();
         remote.history = Some(vec![history_entry("https://remote.example.com")]);
+        remote.websocket_saved = vec![WebSocketSavedRequestData {
+            id: "remote-ws".into(),
+            name: "远端 WebSocket".into(),
+            url: "wss://remote.example.com/ws".into(),
+            headers_text: String::new(),
+            subprotocol: String::new(),
+        }];
+        remote.sse_saved = vec![SseSavedRequestData {
+            id: "remote-sse".into(),
+            name: "远端 SSE".into(),
+            url: "https://remote.example.com/events".into(),
+            headers_text: String::new(),
+        }];
 
         let only_collections = SyncScope {
             collections: true,
@@ -4200,6 +4249,8 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
         assert_eq!(merged.url, remote.url);
         assert_eq!(merged.timeout_ms, remote.timeout_ms);
         assert_eq!(merged.history, remote.history);
+        assert_eq!(merged.websocket_saved, remote.websocket_saved);
+        assert_eq!(merged.sse_saved, remote.sse_saved);
         assert!(merged.includes_settings);
 
         let only_environments = SyncScope {
@@ -4230,6 +4281,8 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
         assert_eq!(merged.timeout_ms, 12_345);
         assert_eq!(merged.active_environment, "local-env");
         assert_eq!(merged.history, local.history);
+        assert_eq!(merged.websocket_saved, local.websocket_saved);
+        assert_eq!(merged.sse_saved, local.sse_saved);
         assert!(merged.includes_settings);
 
         // First upload (no remote) with only collections selected leaves the
@@ -4246,6 +4299,8 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
         assert!(fresh.collections.is_empty());
         assert_eq!(fresh.url, local.url);
         assert!(fresh.includes_settings);
+        assert_eq!(fresh.websocket_saved, local.websocket_saved);
+        assert_eq!(fresh.sse_saved, local.sse_saved);
         assert_eq!(fresh.history, local.history);
 
         // Full scope replaces every module from local.
@@ -4359,16 +4414,29 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
             history_entry("https://a.test"),
             history_entry("https://b.test"),
         ]);
-        // Settings: url + timeout changed.
+        // Settings: url + timeout + saved WebSocket / SSE presets changed.
         new.url = "{{base_url}}/v1/changed".into();
         new.timeout_ms = 60_000;
+        new.websocket_saved.push(WebSocketSavedRequestData {
+            id: "ws-new".into(),
+            name: "新 WebSocket".into(),
+            url: "wss://new.example.com/ws".into(),
+            headers_text: String::new(),
+            subprotocol: String::new(),
+        });
+        new.sse_saved.push(SseSavedRequestData {
+            id: "sse-new".into(),
+            name: "新 SSE".into(),
+            url: "https://new.example.com/events".into(),
+            headers_text: String::new(),
+        });
 
         let full = summarize_snapshot_diff(&old, &new, SyncScope::ALL);
         assert_eq!(full.added, 7, "{full:?}");
-        assert_eq!(full.updated, 7, "{full:?}");
+        assert_eq!(full.updated, 9, "{full:?}");
         assert_eq!(full.removed, 4, "{full:?}");
         assert_eq!(full.conflicts, 0);
-        assert_eq!(full.label(), "新增 7 · 更新 7 · 删除 4 · 冲突 0");
+        assert_eq!(full.label(), "新增 7 · 更新 9 · 删除 4 · 冲突 0");
         assert!(!full.is_empty());
 
         // Settings and history are excluded by the default scope.
@@ -4445,6 +4513,19 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
 
         let mut local = sample_snapshot("local");
         local.history = Some(vec![history_entry("https://local.example.com")]);
+        local.websocket_saved = vec![WebSocketSavedRequestData {
+            id: "local-ws".into(),
+            name: "本地 WebSocket".into(),
+            url: "wss://local.example.com/ws".into(),
+            headers_text: "X-Trace: local".into(),
+            subprotocol: "chat".into(),
+        }];
+        local.sse_saved = vec![SseSavedRequestData {
+            id: "local-sse".into(),
+            name: "本地 SSE".into(),
+            url: "https://local.example.com/events".into(),
+            headers_text: "Accept: text/event-stream".into(),
+        }];
         let only_collections = SyncScope {
             collections: true,
             environments: false,
@@ -4473,6 +4554,8 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
                 assert_eq!(after.environments, remote.environments);
                 assert_eq!(after.url, remote.url);
                 assert_eq!(after.history, remote.history);
+                assert_eq!(after.websocket_saved, remote.websocket_saved);
+                assert_eq!(after.sse_saved, remote.sse_saved);
                 assert_ne!(m.sha256, first.sha256);
             }
             other => panic!("expected upload, got {other:?}"),

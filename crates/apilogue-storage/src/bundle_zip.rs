@@ -11,7 +11,8 @@ use crate::bundle::{
     BUNDLE_FORMAT, BUNDLE_SCHEMA_VERSION, BUNDLE_VERSION,
 };
 use crate::{
-    BundleData, BundleSettings, CollectionData, EnvironmentData, HistoryEntry, VariableData,
+    BundleData, BundleSettings, CollectionData, EnvironmentData, HistoryEntry, SseSavedRequestData,
+    VariableData, WebSocketSavedRequestData,
 };
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
@@ -127,6 +128,18 @@ pub fn bundle_to_zip_with_signature(
     ));
     if bundle.includes_history {
         files.push(("history.json".into(), stable_json_bytes(&bundle.history)?));
+    }
+    if !bundle.websocket_saved.is_empty() {
+        files.push((
+            "websocket_saved.json".into(),
+            stable_json_bytes(&bundle.websocket_saved)?,
+        ));
+    }
+    if !bundle.sse_saved.is_empty() {
+        files.push((
+            "sse_saved.json".into(),
+            stable_json_bytes(&bundle.sse_saved)?,
+        ));
     }
     let checksums: BTreeMap<String, String> = files
         .iter()
@@ -264,6 +277,19 @@ pub fn parse_bundle_zip(bytes: &[u8]) -> Result<BundleData, String> {
     } else {
         Vec::new()
     };
+    let websocket_saved: Vec<WebSocketSavedRequestData> =
+        if entries.contains_key("websocket_saved.json") {
+            serde_json::from_slice(parse_json("websocket_saved.json")?)
+                .map_err(|err| format!("ZIP 数据包 websocket_saved.json 无效：{err}"))?
+        } else {
+            Vec::new()
+        };
+    let sse_saved: Vec<SseSavedRequestData> = if entries.contains_key("sse_saved.json") {
+        serde_json::from_slice(parse_json("sse_saved.json")?)
+            .map_err(|err| format!("ZIP 数据包 sse_saved.json 无效：{err}"))?
+    } else {
+        Vec::new()
+    };
     let mut collections: Vec<CollectionData> = Vec::new();
     let mut collection_names: Vec<&str> = data_files
         .keys()
@@ -300,6 +326,8 @@ pub fn parse_bundle_zip(bytes: &[u8]) -> Result<BundleData, String> {
         let known = *name == "globals.json"
             || *name == "settings.json"
             || *name == "history.json"
+            || *name == "websocket_saved.json"
+            || *name == "sse_saved.json"
             || (name.starts_with("collections/") && name.ends_with(".json"))
             || (name.starts_with("environments/") && name.ends_with(".json"));
         if !known {
@@ -320,6 +348,8 @@ pub fn parse_bundle_zip(bytes: &[u8]) -> Result<BundleData, String> {
         globals,
         settings,
         history,
+        websocket_saved,
+        sse_saved,
         signature: None,
         validation_notes: Vec::new(),
     };
@@ -625,6 +655,19 @@ mod tests {
                 ..BundleSettings::default()
             },
             history: Vec::new(),
+            websocket_saved: vec![WebSocketSavedRequestData {
+                id: "ws-1".into(),
+                name: "聊天".into(),
+                url: "wss://ws.example.com/socket".into(),
+                headers_text: "X-Trace: keep".into(),
+                subprotocol: "chat".into(),
+            }],
+            sse_saved: vec![SseSavedRequestData {
+                id: "sse-1".into(),
+                name: "事件流".into(),
+                url: "https://api.example.com/events".into(),
+                headers_text: "Accept: text/event-stream".into(),
+            }],
             ..BundleData::default()
         }
     }
@@ -642,6 +685,8 @@ mod tests {
             "globals.json",
             "settings.json",
             "history.json",
+            "websocket_saved.json",
+            "sse_saved.json",
         ] {
             assert!(entries.contains_key(required), "missing {required}");
         }
@@ -653,13 +698,16 @@ mod tests {
         assert!(manifest.includes.history);
         assert!(!manifest.includes.credentials);
         assert!(manifest.includes.globals && manifest.includes.settings);
-        assert_eq!(manifest.checksums.len(), 3);
+        assert_eq!(manifest.checksums.len(), 5);
         assert!(manifest.checksums.contains_key("globals.json"));
 
         let parsed = parse_bundle_zip(&zip).unwrap();
         assert_eq!(parsed.globals.len(), 1);
         assert_eq!(parsed.globals[0].key, "base_url");
         assert_eq!(parsed.settings.theme, "daylight");
+        assert_eq!(parsed.websocket_saved[0].id, "ws-1");
+        assert_eq!(parsed.websocket_saved[0].subprotocol, "chat");
+        assert_eq!(parsed.sse_saved[0].id, "sse-1");
         assert!(parsed.includes_history);
         assert_eq!(parsed.app_version, "0.6.2-test");
         assert_eq!(parsed.exported_at, 1_700_000_000_123);

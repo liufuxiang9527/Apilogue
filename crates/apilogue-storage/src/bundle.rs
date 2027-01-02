@@ -8,7 +8,7 @@
 
 use crate::{
     AppStateData, AuthData, CollectionData, EnvironmentData, FormFieldData, HistoryEntry,
-    VariableData, WebDavData,
+    SseSavedRequestData, VariableData, WebDavData, WebSocketSavedRequestData,
 };
 use base64::Engine as _;
 use ring::rand::SystemRandom;
@@ -125,6 +125,12 @@ pub struct BundleData {
     pub globals: Vec<VariableData>,
     pub settings: BundleSettings,
     pub history: Vec<HistoryEntry>,
+    /// Saved WebSocket request presets (`state.websocket.saved`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub websocket_saved: Vec<WebSocketSavedRequestData>,
+    /// Saved SSE request presets (`state.sse.saved`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sse_saved: Vec<SseSavedRequestData>,
     /// Optional Ed25519 source signature over the payload checksum.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<BundleSignature>,
@@ -149,6 +155,8 @@ impl Default for BundleData {
             globals: Vec::new(),
             settings: BundleSettings::default(),
             history: Vec::new(),
+            websocket_saved: Vec::new(),
+            sse_saved: Vec::new(),
             signature: None,
             validation_notes: Vec::new(),
         }
@@ -310,6 +318,8 @@ pub fn bundle_from_state(state: &AppStateData, options: BundleExportOptions) -> 
         } else {
             Vec::new()
         },
+        websocket_saved: state.websocket.saved.clone(),
+        sse_saved: state.sse.saved.clone(),
         ..BundleData::default()
     };
     bundle.version = BUNDLE_VERSION;
@@ -399,6 +409,16 @@ fn scrub_bundle_credentials(bundle: &mut BundleData) {
             var.value.clear();
             var.initial_value = None;
         }
+    }
+    for saved in &mut bundle.websocket_saved {
+        saved.url = crate::git_store::scrub_url_for_git(&saved.url);
+        saved.headers_text =
+            crate::git_store::scrub_headers_text_for_git(&saved.headers_text);
+    }
+    for saved in &mut bundle.sse_saved {
+        saved.url = crate::git_store::scrub_url_for_git(&saved.url);
+        saved.headers_text =
+            crate::git_store::scrub_headers_text_for_git(&saved.headers_text);
     }
 }
 
@@ -706,6 +726,18 @@ pub fn apply_bundle_with_selection(
             }
             let history_max = state.cleanup.normalized().history_max as usize;
             state.history.truncate(history_max);
+            for saved in &bundle.websocket_saved {
+                if !state.websocket.saved.iter().any(|existing| existing.id == saved.id) {
+                    state.websocket.saved.push(saved.clone());
+                }
+            }
+            state.websocket.saved.truncate(50);
+            for saved in &bundle.sse_saved {
+                if !state.sse.saved.iter().any(|existing| existing.id == saved.id) {
+                    state.sse.saved.push(saved.clone());
+                }
+            }
+            state.sse.saved.truncate(50);
         }
         BundleImportMode::Replace => {
             if selection.selects_all(bundle) {
@@ -755,6 +787,14 @@ pub fn apply_bundle_with_selection(
                 if bundle.includes_history {
                     summary.history_added = bundle.history.len();
                     state.history = bundle.history.clone();
+                }
+                if !bundle.websocket_saved.is_empty() {
+                    state.websocket.saved = bundle.websocket_saved.clone();
+                    state.websocket.saved.truncate(50);
+                }
+                if !bundle.sse_saved.is_empty() {
+                    state.sse.saved = bundle.sse_saved.clone();
+                    state.sse.saved.truncate(50);
                 }
                 summary.collections_added = bundle.collections.len();
                 summary.requests_added = bundle.collections.iter().map(|c| c.requests.len()).sum();
@@ -866,6 +906,42 @@ pub fn apply_bundle_with_selection(
                 summary.globals_added += 1;
                 state.globals.push(copy);
             }
+            for saved in &bundle.websocket_saved {
+                let mut copy = saved.clone();
+                copy.id = next_id("ws-saved");
+                let names: Vec<String> = state
+                    .websocket
+                    .saved
+                    .iter()
+                    .map(|existing| existing.name.clone())
+                    .collect();
+                let base = if saved.name.trim().is_empty() {
+                    "WebSocket 请求".to_string()
+                } else {
+                    saved.name.clone()
+                };
+                copy.name = unique_copy_name(&names, &base);
+                state.websocket.saved.push(copy);
+            }
+            state.websocket.saved.truncate(50);
+            for saved in &bundle.sse_saved {
+                let mut copy = saved.clone();
+                copy.id = next_id("sse-saved");
+                let names: Vec<String> = state
+                    .sse
+                    .saved
+                    .iter()
+                    .map(|existing| existing.name.clone())
+                    .collect();
+                let base = if saved.name.trim().is_empty() {
+                    "SSE 请求".to_string()
+                } else {
+                    saved.name.clone()
+                };
+                copy.name = unique_copy_name(&names, &base);
+                state.sse.saved.push(copy);
+            }
+            state.sse.saved.truncate(50);
         }
     }
     summary
@@ -1011,6 +1087,25 @@ mod tests {
                 ok: true,
                 request: None,
             }],
+            websocket: crate::WebSocketSettingsData {
+                saved: vec![WebSocketSavedRequestData {
+                    id: "ws-saved-1".into(),
+                    name: "聊天".into(),
+                    url: "wss://ws.example.com/socket?token=ws-url-secret&ok=1".into(),
+                    headers_text: "Authorization: Bearer ws-header-secret\nX-Trace: keep".into(),
+                    subprotocol: "chat".into(),
+                }],
+                ..Default::default()
+            },
+            sse: crate::SseSettingsData {
+                saved: vec![SseSavedRequestData {
+                    id: "sse-saved-1".into(),
+                    name: "事件流".into(),
+                    url: "https://api.example.com/events?api_key=sse-url-secret&since=1".into(),
+                    headers_text: "X-Api-Key: sse-header-secret\nAccept: text/event-stream".into(),
+                }],
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
@@ -1048,6 +1143,21 @@ mod tests {
         assert_eq!(env_vars[1].value, "");
         assert!(env_vars[1].secret);
         assert_eq!(bundle.globals[0].value, "");
+        let saved_ws = &bundle.websocket_saved[0];
+        assert_eq!(
+            saved_ws.url,
+            "wss://ws.example.com/socket?token=***&ok=1"
+        );
+        assert_eq!(saved_ws.headers_text, "Authorization: ***\nX-Trace: keep");
+        let saved_sse = &bundle.sse_saved[0];
+        assert_eq!(
+            saved_sse.url,
+            "https://api.example.com/events?api_key=***&since=1"
+        );
+        assert_eq!(
+            saved_sse.headers_text,
+            "X-Api-Key: ***\nAccept: text/event-stream"
+        );
 
         let full = bundle_from_state(
             &state,
@@ -1064,6 +1174,22 @@ mod tests {
         assert_eq!(full.collections[0].requests[0].auth.password, "request-password");
         assert_eq!(full.collections[0].auth.token, "collection-token");
         assert_eq!(full.collections[0].variables[1].value, "collection-secret-value");
+        assert_eq!(
+            full.websocket_saved[0].url,
+            "wss://ws.example.com/socket?token=ws-url-secret&ok=1"
+        );
+        assert_eq!(
+            full.websocket_saved[0].headers_text,
+            "Authorization: Bearer ws-header-secret\nX-Trace: keep"
+        );
+        assert_eq!(
+            full.sse_saved[0].url,
+            "https://api.example.com/events?api_key=sse-url-secret&since=1"
+        );
+        assert_eq!(
+            full.sse_saved[0].headers_text,
+            "X-Api-Key: sse-header-secret\nAccept: text/event-stream"
+        );
     }
 
     #[test]
@@ -1347,6 +1473,8 @@ mod tests {
     fn replace_bundle_restores_settings_and_respects_included_history() {
         let mut state = sample_state();
         state.history.clear();
+        state.websocket.saved.clear();
+        state.sse.saved.clear();
         let bundle = bundle_from_state(
             &sample_state(),
             BundleExportOptions {
@@ -1397,6 +1525,10 @@ mod tests {
         assert_eq!(state.webdav.base_url, "https://dav.example.com/dav/");
         assert_eq!(state.active_environment, "dev");
         assert_eq!(state.pre_request_script, "console.log('pre');");
+        assert_eq!(state.websocket.saved.len(), 1);
+        assert_eq!(state.websocket.saved[0].id, "ws-saved-1");
+        assert_eq!(state.sse.saved.len(), 1);
+        assert_eq!(state.sse.saved[0].id, "sse-saved-1");
     }
 
     #[test]
@@ -1438,6 +1570,12 @@ mod tests {
         assert_eq!(state.globals.len(), 2);
         assert_eq!(state.globals[1].key, "global_secret_2");
         assert_eq!(state.active_environment, "dev");
+        assert_eq!(state.websocket.saved.len(), 2);
+        assert_eq!(state.websocket.saved[1].id, "ws-saved-copy-5");
+        assert_eq!(state.websocket.saved[1].name, "聊天 (2)");
+        assert_eq!(state.sse.saved.len(), 2);
+        assert_eq!(state.sse.saved[1].id, "sse-saved-copy-6");
+        assert_eq!(state.sse.saved[1].name, "事件流 (2)");
 
         // A second copy gets a numbered name instead of colliding.
         let summary = apply_bundle(&mut state, &bundle, BundleImportMode::Copy, &mut next_id);
