@@ -13,7 +13,9 @@ use rquickjs::{Context, Function, Runtime};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
-use sha3::{Keccak224, Keccak256, Keccak384, Keccak512};
+use sha3::{
+    Keccak224, Keccak256, Keccak384, Keccak512, Sha3_224, Sha3_256, Sha3_384, Sha3_512,
+};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
@@ -555,6 +557,18 @@ fn run_script_internal(
         ) {
             let _ = ctx.globals().set("__apilogueHash", func);
         }
+        if let Ok(func) = Function::new(
+            ctx.clone(),
+            |algo: String,
+             data_hex: String,
+             key_hex: Option<String>,
+             base64_out: bool|
+             -> String {
+                native_hash_hex(&algo, &data_hex, key_hex.as_deref(), base64_out)
+            },
+        ) {
+            let _ = ctx.globals().set("__apilogueHashBytes", func);
+        }
         if let Ok(func) = Function::new(ctx.clone(), |request: String| -> String {
             native_cipher(&request)
         }) {
@@ -778,8 +792,34 @@ fn run_script_internal(
 
 /// Digest / HMAC helper exposed to `require('crypto-js')` shims.
 fn native_hash(algo: &str, text: &str, key: Option<&str>, base64_out: bool) -> String {
-    let data = text.as_bytes();
-    let key_bytes = key.unwrap_or("").as_bytes();
+    native_hash_bytes(
+        algo,
+        text.as_bytes(),
+        key.unwrap_or("").as_bytes(),
+        base64_out,
+    )
+}
+
+fn native_hash_hex(
+    algo: &str,
+    data_hex: &str,
+    key_hex: Option<&str>,
+    base64_out: bool,
+) -> String {
+    let Some(data) = decode_hex_bytes(data_hex) else {
+        return String::new();
+    };
+    let key = match key_hex {
+        Some(hex) => match decode_hex_bytes(hex) {
+            Some(bytes) => bytes,
+            None => return String::new(),
+        },
+        None => Vec::new(),
+    };
+    native_hash_bytes(algo, &data, &key, base64_out)
+}
+
+fn native_hash_bytes(algo: &str, data: &[u8], key_bytes: &[u8], base64_out: bool) -> String {
     let digest: Vec<u8> = match algo.to_ascii_lowercase().as_str() {
         "md5" => Md5::digest(data).to_vec(),
         "sha1" => Sha1::digest(data).to_vec(),
@@ -791,6 +831,10 @@ fn native_hash(algo: &str, text: &str, key: Option<&str>, base64_out: bool) -> S
         "sha3-256" => Keccak256::digest(data).to_vec(),
         "sha3-384" => Keccak384::digest(data).to_vec(),
         "sha3-512" => Keccak512::digest(data).to_vec(),
+        "fips-sha3-224" => Sha3_224::digest(data).to_vec(),
+        "fips-sha3-256" => Sha3_256::digest(data).to_vec(),
+        "fips-sha3-384" => Sha3_384::digest(data).to_vec(),
+        "fips-sha3-512" => Sha3_512::digest(data).to_vec(),
         "ripemd160" | "rmd160" => Ripemd160::digest(data).to_vec(),
         "hmac-md5" => {
             let mut mac = <Hmac<Md5> as Mac>::new_from_slice(key_bytes)
@@ -1351,6 +1395,7 @@ pub const SUPPORTED_REQUIRE_MODULES: &[&str] = &[
     "querystring",
     "path",
     "assert",
+    "crypto",
 ];
 
 /// Unsupported APIs / methods recognized by the compatibility scanner.
@@ -1392,6 +1437,7 @@ pub fn require_module_supported(name: &str) -> bool {
             | "path/win32"
             | "assert"
             | "assert/strict"
+            | "crypto"
     ) || key.starts_with("lodash/")
 }
 
@@ -2716,6 +2762,7 @@ mod tests {
                 pm.expect(msg).to.include("querystring");
                 pm.expect(msg).to.include("path");
                 pm.expect(msg).to.include("assert");
+                pm.expect(msg).to.include("crypto");
                 let lodashMsg = "";
                 try { require("lodash/notARealFn"); } catch (e) { lodashMsg = String(e.message || e); }
                 pm.expect(lodashMsg).to.include("notARealFn");
@@ -2837,6 +2884,8 @@ mod tests {
         assert!(require_module_supported("path"));
         assert!(require_module_supported("assert"));
         assert!(require_module_supported("assert/strict"));
+        assert!(require_module_supported("crypto"));
+        assert!(require_module_supported("node:crypto"));
         assert!(!require_module_supported("left-pad"));
         assert!(!require_module_supported("axios"));
     }
@@ -3110,6 +3159,110 @@ mod tests {
                 let failed = false;
                 try { assert.strictEqual(1, 2); } catch (e) { failed = true; }
                 pm.expect(failed).to.be.true;
+            });
+            "#,
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.tests.len(), 4, "{:?}", out.tests);
+        for test in &out.tests {
+            assert!(test.passed, "{} failed: {:?}", test.name, test.error);
+        }
+    }
+
+    #[test]
+    fn node_crypto_module_hashes_hmac_pbkdf2_and_random_work() {
+        let out = run_tests(
+            r#"
+            const crypto = require("crypto");
+            const nodeCrypto = require("node:crypto");
+            const { Buffer } = require("buffer");
+            const uuid = require("uuid");
+            pm.test("createHash SHA-256 / MD5 / SHA-1 / Buffer / encodings", () => {
+                pm.expect(nodeCrypto).to.equal(crypto);
+                const h = crypto.createHash("sha256");
+                pm.expect(h.update("a").update("bc").digest("hex"))
+                    .to.equal("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+                pm.expect(crypto.createHash("sha-256").update("abc").digest("base64"))
+                    .to.equal("ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=");
+                pm.expect(crypto.createHash("md5").update("abc").digest("hex"))
+                    .to.equal("900150983cd24fb0d6963f7d28e17f72");
+                pm.expect(crypto.createHash("sha1").update("abc").digest("hex"))
+                    .to.equal("a9993e364706816aba3e25717850c26c9cd0d89d");
+                const empty = crypto.createHash("sha256").digest();
+                pm.expect(Buffer.isBuffer(empty)).to.be.true;
+                pm.expect(empty.toString("hex"))
+                    .to.equal("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+                pm.expect(crypto.createHash("sha256").update(Buffer.from("abc")).digest("hex"))
+                    .to.equal("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+                pm.expect(crypto.createHash("sha256").update("YWJj", "base64").digest("hex"))
+                    .to.equal("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+                pm.expect(crypto.createHash("sha3-256").update("abc").digest("hex"))
+                    .to.equal("3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532");
+                let error = "";
+                try { crypto.createHash("sha256").update("a").digest("hex"); } catch (e) { error = String(e.message || e); }
+                pm.expect(error).to.equal("");
+                let unknown = "";
+                try { crypto.createHash("nope"); } catch (e) { unknown = String(e.message || e); }
+                pm.expect(unknown).to.include("不支持的摘要算法");
+                let finalized = "";
+                try {
+                    const digest = crypto.createHash("sha256");
+                    digest.update("a");
+                    digest.digest("hex");
+                    digest.digest("hex");
+                } catch (e) { finalized = String(e.message || e); }
+                pm.expect(finalized).to.include("只能调用一次");
+            });
+            pm.test("createHmac vectors and binary keys", () => {
+                pm.expect(crypto.createHmac("sha256", "key")
+                    .update("The quick brown fox jumps over the lazy dog")
+                    .digest("hex"))
+                    .to.equal("f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");
+                const key = Buffer.alloc(20, 0x0b);
+                pm.expect(crypto.createHmac("sha1", key).update("Hi There").digest("hex"))
+                    .to.equal("b617318655057264e28bc0b6fb378c8ef146be00");
+                pm.expect(crypto.createHmac("sha-256", "key")
+                    .update("The quick brown fox jumps over the lazy dog")
+                    .digest("base64"))
+                    .to.equal("97yD9DBThCSxMpjmqm+xQ+9NWaFJRhdZl0edvC0aPNg=");
+            });
+            pm.test("pbkdf2Sync RFC 6070 and PBKDF2-SHA256 vectors", () => {
+                pm.expect(crypto.pbkdf2Sync("password", "salt", 1, 20, "sha1").toString("hex"))
+                    .to.equal("0c60c80f961f0e71f3a9b524af6012062fe037a6");
+                pm.expect(crypto.pbkdf2Sync("password", "salt", 2, 20, "sha-1").toString("hex"))
+                    .to.equal("ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957");
+                pm.expect(crypto.pbkdf2Sync("password", "salt", 1, 32, "sha256").toString("hex"))
+                    .to.equal("120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+                pm.expect(crypto.pbkdf2Sync(Buffer.from("password"), Buffer.from("salt"), 1, 20, "sha1").toString("hex"))
+                    .to.equal("0c60c80f961f0e71f3a9b524af6012062fe037a6");
+            });
+            pm.test("randomBytes, randomFillSync, randomUUID and timingSafeEqual", () => {
+                const a = crypto.randomBytes(16);
+                const b = crypto.randomBytes(16);
+                pm.expect(Buffer.isBuffer(a)).to.be.true;
+                pm.expect(a.length).to.equal(16);
+                pm.expect(a.equals(b)).to.be.false;
+                let callbackBuffer = null;
+                const returned = crypto.randomBytes(4, (err, buf) => {
+                    pm.expect(err).to.equal(null);
+                    callbackBuffer = buf;
+                });
+                pm.expect(returned).to.equal(undefined);
+                pm.expect(Buffer.isBuffer(callbackBuffer)).to.be.true;
+                pm.expect(callbackBuffer.length).to.equal(4);
+                const filled = Buffer.alloc(8);
+                pm.expect(crypto.randomFillSync(filled, 2, 4)).to.equal(filled);
+                pm.expect(filled.slice(0, 2).toString("hex")).to.equal("0000");
+                const id = crypto.randomUUID();
+                pm.expect(uuid.validate(id)).to.be.true;
+                pm.expect(uuid.version(id)).to.equal(4);
+                pm.expect(crypto.randomUUID()).to.not.equal(id);
+                pm.expect(crypto.timingSafeEqual(Buffer.from("abc"), Buffer.from("abc"))).to.be.true;
+                pm.expect(crypto.timingSafeEqual(Buffer.from("abc"), Buffer.from("abd"))).to.be.false;
+                let lengthError = false;
+                try { crypto.timingSafeEqual(Buffer.from("abc"), Buffer.from("ab")); } catch (e) { lengthError = true; }
+                pm.expect(lengthError).to.be.true;
+                pm.expect(crypto.getHashes()).to.include("sha256");
             });
             "#,
         );

@@ -5007,6 +5007,167 @@ const __apilogue = (() => {
     return api;
   })();
 
+  // ---- Node crypto (digest / HMAC / PBKDF2 / random helpers subset) ----
+  const nodeCryptoModule = (() => {
+    const ALGO_ALIASES = {
+      'sha-1': 'sha1',
+      'sha-224': 'sha224',
+      'sha-256': 'sha256',
+      'sha-384': 'sha384',
+      'sha-512': 'sha512',
+      'sha-3-224': 'sha3-224',
+      'sha-3-256': 'sha3-256',
+      'sha-3-384': 'sha3-384',
+      'sha-3-512': 'sha3-512',
+      'rmd160': 'ripemd160',
+      'sha512-256': 'sha512',
+    };
+    const SUPPORTED_HASHES = [
+      'md5',
+      'sha1',
+      'sha224',
+      'sha256',
+      'sha384',
+      'sha512',
+      'sha3-224',
+      'sha3-256',
+      'sha3-384',
+      'sha3-512',
+      'ripemd160',
+    ];
+    const normalizeAlgo = (algorithm) => {
+      const raw = String(algorithm == null ? '' : algorithm)
+        .trim()
+        .toLowerCase()
+        .replace(/_/g, '-');
+      return ALGO_ALIASES[raw] || raw;
+    };
+    const requireHashAlgo = (algorithm) => {
+      const normalized = normalizeAlgo(algorithm);
+      if (!SUPPORTED_HASHES.includes(normalized)) {
+        throw new Error('crypto 不支持的摘要算法：' + algorithm);
+      }
+      return normalized;
+    };
+    const toBytes = (value, encoding) => {
+      if (value && value.__isBuffer) return value._bytes.slice();
+      if (Array.isArray(value)) return value.map((b) => Number(b) & 0xff);
+      if (value && typeof value === 'object' && typeof ArrayBuffer !== 'undefined') {
+        if (value instanceof ArrayBuffer) return Array.from(new Uint8Array(value));
+        if (typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(value)) {
+          return Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+        }
+      }
+      return globalThis.Buffer.from(String(value == null ? '' : value), encoding || 'utf8')._bytes.slice();
+    };
+    const makeHasher = (algo, keyBytes) => {
+      let chunks = [];
+      let finalized = false;
+      const api = {
+        update: (data, encoding) => {
+          if (finalized) throw new Error('crypto 摘要已结束，不能再 update');
+          const bytes = toBytes(data, encoding);
+          for (let i = 0; i < bytes.length; i++) chunks.push(bytes[i]);
+          return api;
+        },
+        digest: (encoding) => {
+          if (finalized) throw new Error('crypto 摘要的 digest 只能调用一次');
+          finalized = true;
+          if (typeof __apilogueHashBytes !== 'function') {
+            throw new Error('crypto 摘要不可用：缺少原生支持');
+          }
+          const keyHex = keyBytes ? bytesToHex(keyBytes) : null;
+          const encoded = String(
+            __apilogueHashBytes(algo, bytesToHex(chunks), keyHex, true)
+          );
+          if (!encoded) throw new Error('crypto 摘要失败');
+          const result = globalThis.Buffer.from(encoded, 'base64');
+          if (encoding === undefined || encoding === null) return result;
+          return result.toString(encoding);
+        },
+      };
+      return api;
+    };
+    const nativeHashAlgo = (algo) => (algo.startsWith('sha3-') ? 'fips-' + algo : algo);
+    const createHash = (algorithm) =>
+      makeHasher(nativeHashAlgo(requireHashAlgo(algorithm)), null);
+    const createHmac = (algorithm, key) => {
+      const algo = requireHashAlgo(algorithm);
+      return makeHasher('hmac-' + algo, toBytes(key, 'utf8'));
+    };
+    const pbkdf2Sync = (password, salt, iterations, keylen, digest) => {
+      const algo = requireHashAlgo(digest);
+      const rounds = Math.max(1, Math.floor(Number(iterations) || 1));
+      const length = Math.max(0, Math.floor(Number(keylen) || 0));
+      const hex = String(
+        __apiloguePbkdf2(
+          algo,
+          bytesToHex(toBytes(password, 'utf8')),
+          bytesToHex(toBytes(salt, 'utf8')),
+          rounds,
+          length
+        )
+      );
+      if (!hex) throw new Error('crypto.pbkdf2Sync 不支持的算法或参数：' + digest);
+      return globalThis.Buffer.from(hex, 'hex');
+    };
+    const randomBytes = (size, callback) => {
+      const length = Math.floor(Number(size));
+      if (!isFinite(length) || length < 0) {
+        throw new Error('crypto.randomBytes 大小无效');
+      }
+      const hex = String(__apilogueRandomHex(length) || '');
+      const buffer = globalThis.Buffer.from(hex.slice(0, length * 2), 'hex');
+      if (typeof callback === 'function') {
+        callback(null, buffer);
+        return undefined;
+      }
+      return buffer;
+    };
+    const randomFillSync = (buffer, offset, size) => {
+      if (!buffer || !buffer.__isBuffer) throw new Error('crypto.randomFillSync 需要 Buffer');
+      const start = offset === undefined ? 0 : Number(offset);
+      const length =
+        size === undefined ? buffer._bytes.length - start : Number(size);
+      if (!isFinite(start) || start < 0 || !isFinite(length) || length < 0 || start + length > buffer._bytes.length) {
+        throw new Error('crypto.randomFillSync 范围无效');
+      }
+      const random = randomBytes(length);
+      random.copy(buffer, start);
+      return buffer;
+    };
+    const randomUUID = () => {
+      const bytes = randomBytes(16)._bytes.slice();
+      bytes[6] = (bytes[6] & 0x0f) | 0x40;
+      bytes[8] = (bytes[8] & 0x3f) | 0x80;
+      const h = bytes.map((b) => b.toString(16).padStart(2, '0'));
+      return (
+        h[0] + h[1] + h[2] + h[3] + '-' + h[4] + h[5] + '-' + h[6] + h[7] + '-' + h[8] + h[9] + '-' +
+        h[10] + h[11] + h[12] + h[13] + h[14] + h[15]
+      );
+    };
+    const timingSafeEqual = (left, right) => {
+      const a = toBytes(left, 'utf8');
+      const b = toBytes(right, 'utf8');
+      if (a.length !== b.length) {
+        throw new Error('crypto.timingSafeEqual 参数长度必须一致');
+      }
+      let diff = 0;
+      for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+      return diff === 0;
+    };
+    return {
+      createHash,
+      createHmac,
+      pbkdf2Sync,
+      randomBytes,
+      randomFillSync,
+      randomUUID,
+      timingSafeEqual,
+      getHashes: () => SUPPORTED_HASHES.slice(),
+    };
+  })();
+
   const moduleCache = {};
   globalThis.require = function (name) {
     const raw = String(name == null ? '' : name).trim();
@@ -5036,8 +5197,9 @@ const __apilogue = (() => {
     else if (key === 'querystring') mod = querystringModule;
     else if (key === 'path' || key === 'path/posix' || key === 'path/win32') mod = pathModule;
     else if (key === 'assert' || key === 'assert/strict') mod = chaiModule.assert;
+    else if (key === 'crypto') mod = nodeCryptoModule;
     else {
-      throw new Error('require("' + raw + '") 暂不兼容：Apilogue 沙箱内置 crypto-js（摘要/HMAC/AES/TripleDES 加解密）、lodash、moment、uuid、cheerio、xml2js、ajv、tv4、qs、he、chai、csv-parse/lib/sync、buffer、querystring、path、assert；其他 npm 模块尚未支持');
+      throw new Error('require("' + raw + '") 暂不兼容：Apilogue 沙箱内置 crypto-js（摘要/HMAC/AES/TripleDES 加解密）、lodash、moment、uuid、cheerio、xml2js、ajv、tv4、qs、he、chai、csv-parse/lib/sync、buffer、querystring、path、assert、crypto；其他 npm 模块尚未支持');
     }
     moduleCache[key] = mod;
     return mod;
