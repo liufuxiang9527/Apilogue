@@ -6250,7 +6250,9 @@ impl ApilogueApp {
                 .placeholder(crate::i18n::tr("单条事件上限字节（1024–16777216）"))
         });
         let sse_filter_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(crate::i18n::tr("筛选事件（类型 / id / 内容）"))
+            InputState::new(window, cx)
+                .default_value(saved_sse.filter.clone())
+                .placeholder(crate::i18n::tr("筛选事件（类型 / id / 内容）"))
         });
         // PRO-06 / PRO-10 gRPC debugger inputs.
         let saved_grpc = saved.grpc.normalized();
@@ -6682,10 +6684,10 @@ impl ApilogueApp {
         form_subs.push(cx.subscribe_in(
             &sse_filter_input,
             window,
-            |_this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
+            |this: &mut ApilogueApp, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::Blur => this.persist_sse_fields(cx),
+                _ => {}
             },
         ));
         for input in [&sse_url_input, &sse_retry_input, &sse_max_event_input] {
@@ -7409,7 +7411,7 @@ impl ApilogueApp {
             sse_auto_reconnect: saved_sse.auto_reconnect,
             sse_auto_scroll: saved_sse.auto_scroll,
             sse_scroll_handle: ScrollHandle::new(),
-            sse_paused: false,
+            sse_paused: saved_sse.paused,
             sse_filter_input,
             sse_status: SseStatus::Disconnected,
             sse_events: sse_logs_from_history(&saved_sse.events, SSE_MAX_EVENTS),
@@ -32952,6 +32954,8 @@ impl ApilogueApp {
             headers_text: self.sse_headers_input.read(cx).value().trim_end().to_string(),
             auto_reconnect: self.sse_auto_reconnect,
             auto_scroll: self.sse_auto_scroll,
+            filter: self.sse_filter_input.read(cx).value().to_string(),
+            paused: self.sse_paused,
             retry_ms,
             max_event_bytes: max_bytes,
             saved: self.sse_saved.clone(),
@@ -32994,6 +32998,7 @@ impl ApilogueApp {
     /// closing the SSE connection.
     pub fn toggle_sse_pause(&mut self, cx: &mut Context<Self>) {
         self.sse_paused = !self.sse_paused;
+        self.persist_sse_fields(cx);
         let message = if self.sse_paused {
             "已暂停事件列表更新（连接保持，新事件仍由后台接收但不写入列表）"
         } else {

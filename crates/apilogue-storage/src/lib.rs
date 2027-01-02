@@ -954,6 +954,10 @@ pub struct SseSettingsData {
     pub auto_reconnect: bool,
     /// PRO-12: automatically scroll the event list to the newest event.
     pub auto_scroll: bool,
+    /// Event list filter text (type / id / data).
+    pub filter: String,
+    /// Paused state for appending incoming events.
+    pub paused: bool,
     /// 0 = use server `retry:` field or default 3000 ms.
     pub retry_ms: u64,
     pub max_event_bytes: usize,
@@ -969,6 +973,8 @@ impl Default for SseSettingsData {
             headers_text: String::new(),
             auto_reconnect: true,
             auto_scroll: true,
+            filter: String::new(),
+            paused: false,
             retry_ms: 0,
             max_event_bytes: 1024 * 1024,
             saved: Vec::new(),
@@ -984,6 +990,8 @@ impl SseSettingsData {
             headers_text: self.headers_text.trim_end().to_string(),
             auto_reconnect: self.auto_reconnect,
             auto_scroll: self.auto_scroll,
+            filter: self.filter.trim().to_string(),
+            paused: self.paused,
             retry_ms: self.retry_ms.min(600_000),
             max_event_bytes: self.max_event_bytes.clamp(1024, 16 * 1024 * 1024),
             saved: self.saved.into_iter().take(50).collect(),
@@ -3382,6 +3390,8 @@ mod tests {
         let sse_default = SseSettingsData::default();
         assert!(sse_default.auto_reconnect);
         assert!(sse_default.auto_scroll);
+        assert_eq!(sse_default.filter, "");
+        assert!(!sse_default.paused);
         assert_eq!(sse_default.retry_ms, 0);
         assert_eq!(sse_default.max_event_bytes, 1024 * 1024);
         assert!(sse_default.saved.is_empty());
@@ -3397,6 +3407,8 @@ mod tests {
             headers_text: "Authorization: Bearer demo".into(),
             auto_reconnect: false,
             auto_scroll: false,
+            filter: "error".into(),
+            paused: true,
             retry_ms: 2000,
             max_event_bytes: 8192,
             saved: vec![SseSavedRequestData {
@@ -3472,6 +3484,8 @@ mod tests {
         assert_eq!(loaded.update, state.update);
         assert_eq!(loaded.websocket, state.websocket);
         assert_eq!(loaded.sse, state.sse);
+        assert_eq!(loaded.sse.filter, "error");
+        assert!(loaded.sse.paused);
         assert_eq!(loaded.history.len(), 1);
         assert_eq!(loaded.history[0].status, Some(201));
         let snapshot = loaded.history[0].request.as_ref().expect("history request snapshot");
