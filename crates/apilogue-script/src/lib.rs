@@ -1341,6 +1341,8 @@ pub const SUPPORTED_REQUIRE_MODULES: &[&str] = &[
     "xml2js",
     "ajv",
     "tv4",
+    "qs",
+    "he",
 ];
 
 /// Unsupported APIs / methods recognized by the compatibility scanner.
@@ -1367,6 +1369,8 @@ pub fn require_module_supported(name: &str) -> bool {
             | "xml2js"
             | "ajv"
             | "tv4"
+            | "qs"
+            | "he"
     ) || key.starts_with("lodash/")
 }
 
@@ -2683,6 +2687,8 @@ mod tests {
                 pm.expect(msg).to.include("xml2js");
                 pm.expect(msg).to.include("ajv");
                 pm.expect(msg).to.include("tv4");
+                pm.expect(msg).to.include("qs");
+                pm.expect(msg).to.include("he");
                 let lodashMsg = "";
                 try { require("lodash/notARealFn"); } catch (e) { lodashMsg = String(e.message || e); }
                 pm.expect(lodashMsg).to.include("notARealFn");
@@ -2710,6 +2716,8 @@ mod tests {
             const cheerio = require('cheerio');
             const ajv = require("ajv");
             const tv4 = require("tv4");
+            const qs = require("qs");
+            const he = require("he");
             pm.sendRequest("http://example.com");
             require('left-pad');
             pm.execution.skipRequest();
@@ -2738,6 +2746,8 @@ mod tests {
                 ("cheerio", true),
                 ("ajv", true),
                 ("tv4", true),
+                ("qs", true),
+                ("he", true),
             ]
         );
         assert!(!report
@@ -2758,7 +2768,7 @@ mod tests {
         assert!(!report.warnings.iter().any(|w| w.contains("CryptoJS")));
         assert!(report.warnings.iter().any(|w| w.contains("pm.visualizer")));
         assert!(report.has_issues());
-        assert_eq!(report.supported_require_count(), 6);
+        assert_eq!(report.supported_require_count(), 8);
         assert_eq!(report.unsupported_require_count(), 1);
         assert_eq!(report.issues_count(), 2);
     }
@@ -2784,8 +2794,75 @@ mod tests {
         assert!(require_module_supported("lodash/get"));
         assert!(require_module_supported("crypto-js"));
         assert!(require_module_supported("uuid/v4"));
+        assert!(require_module_supported("qs"));
+        assert!(require_module_supported("he"));
         assert!(!require_module_supported("left-pad"));
         assert!(!require_module_supported("axios"));
+    }
+
+    #[test]
+    fn qs_and_he_modules_parse_stringify_and_decode_entities() {
+        let out = run_tests(
+            r#"
+            const qs = require("qs");
+            const he = require("he");
+            pm.test("qs parse flat, nested and repeated keys", () => {
+                const flat = qs.parse("a=1&b=two+words&c=");
+                pm.expect(flat).to.eql({ a: "1", b: "two words", c: "" });
+                const nested = qs.parse("user[name]=Ada&user[roles][0]=admin&user[roles][1]=dev");
+                pm.expect(nested.user.name).to.equal("Ada");
+                pm.expect(nested.user.roles).to.eql(["admin", "dev"]);
+                const repeated = qs.parse("a=1&a=2&tags[]=x&tags[]=y&encoded%5Bkey%5D=v");
+                pm.expect(repeated.a).to.eql(["1", "2"]);
+                pm.expect(repeated.tags).to.eql(["x", "y"]);
+                pm.expect(repeated.encoded.key).to.equal("v");
+                pm.expect(qs.parse("a.b.c=1", { allowDots: true }).a.b.c).to.equal("1");
+                pm.expect(qs.parse("vals=1,2,3", { comma: true }).vals).to.eql(["1", "2", "3"]);
+                pm.expect(qs.parse("?x=1", { ignoreQueryPrefix: true }).x).to.equal("1");
+                pm.expect(qs.parse("a=1&b=2&c=3", { parameterLimit: 2 })).to.eql({ a: "1", b: "2" });
+                const safe = qs.parse("__proto__[polluted]=1&constructor[prototype][x]=2&ok=3");
+                pm.expect(({}).polluted).to.equal(undefined);
+                pm.expect(safe.ok).to.equal("3");
+            });
+            pm.test("qs stringify supports nesting, arrays and options", () => {
+                pm.expect(qs.stringify({ a: "1", b: "two words" })).to.equal("a=1&b=two%20words");
+                pm.expect(qs.stringify({ a: { b: "c" }, tags: ["x", "y"] }, { encodeValuesOnly: true }))
+                    .to.equal("a[b]=c&tags[0]=x&tags[1]=y");
+                pm.expect(qs.stringify({ tags: ["x", "y"] }, { arrayFormat: "brackets", encodeValuesOnly: true }))
+                    .to.equal("tags[]=x&tags[]=y");
+                pm.expect(qs.stringify({ tags: ["x", "y"] }, { arrayFormat: "repeat", encodeValuesOnly: true }))
+                    .to.equal("tags=x&tags=y");
+                pm.expect(qs.stringify({ tags: ["x", "y"] }, { arrayFormat: "comma", encodeValuesOnly: true }))
+                    .to.equal("tags=x,y");
+                pm.expect(qs.stringify({ a: { b: "c" } }, { allowDots: true, encodeValuesOnly: true }))
+                    .to.equal("a.b=c");
+                pm.expect(qs.stringify({ a: null, b: 1 }, { skipNulls: true })).to.equal("b=1");
+                pm.expect(qs.stringify({ a: null, b: 1 }, { strictNullHandling: true })).to.equal("a&b=1");
+                pm.expect(qs.stringify({ a: "two words" }, { encode: false })).to.equal("a=two words");
+                pm.expect(qs.stringify({ a: "1" }, { encoder: (s, def, cs, type) => type + ":" + s.toUpperCase() }))
+                    .to.equal("key:A=value:1");
+            });
+            pm.test("he decode / encode handles numeric, named and special entities", () => {
+                pm.expect(he.decode("Tom &amp; Jerry &lt;3 &#65; &#x1F600; &copy; &nbsp;"))
+                    .to.equal("Tom & Jerry <3 A " + String.fromCodePoint(0x1f600) + " \u00a9 \u00a0");
+                pm.expect(he.decode("&#xD800;&#99999999;")).to.equal("\uFFFD\uFFFD");
+                pm.expect(he.decode("a &amp b &AMP; c", { isAttributeValue: true }))
+                    .to.equal("a & b & c");
+                pm.expect(he.unescape("&hearts;")).to.equal("\u2665");
+                pm.expect(he.encode('<a href="x">&</a>')).to.equal("&lt;a href=&quot;x&quot;&gt;&amp;&lt;/a&gt;");
+                pm.expect(he.encode("\u00a9")).to.equal("&#xA9;");
+                pm.expect(he.encode("\u00a9", { useNamedReferences: true })).to.equal("&copy;");
+                pm.expect(he.encode("\u00a9", { decimal: true })).to.equal("&#169;");
+                pm.expect(he.encode("caf\u00e9", { useNamedReferences: true })).to.equal("caf&eacute;");
+                pm.expect(he.escape("<a>&\"'")).to.equal("&lt;a&gt;&amp;&quot;&#x27;");
+            });
+            "#,
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.tests.len(), 3, "{:?}", out.tests);
+        for test in &out.tests {
+            assert!(test.passed, "{} failed: {:?}", test.name, test.error);
+        }
     }
 
     #[test]

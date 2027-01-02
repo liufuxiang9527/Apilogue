@@ -3674,6 +3674,399 @@ const __apilogue = (() => {
     return tv4;
   })();
 
+  // ---- qs (query string parse / stringify subset) ----
+  const qsModule = (() => {
+    const has = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+    const isObject = (v) => v !== null && typeof v === 'object';
+    const isPlainObject = (v) => isObject(v) && !Array.isArray(v);
+    const isArrayIndex = (seg) => /^(?:0|[1-9]\d*)$/.test(seg) && Number(seg) <= 9007199254740991;
+    const decodeComponent = (raw) => decodeURIComponent(String(raw).replace(/\+/g, ' '));
+    const encodeComponent = (raw) =>
+      encodeURIComponent(String(raw)).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+    const forbidden = (seg, opts) =>
+      !opts.allowPrototypes && (seg === '__proto__' || seg === 'constructor' || seg === 'prototype');
+    const newContainer = (nextSeg, opts) => {
+      if (opts.plainObjects) return Object.create(null);
+      if (opts.parseArrays !== false && (nextSeg === '' || isArrayIndex(nextSeg))) return [];
+      return {};
+    };
+    const mergeValue = (holder, key, value) => {
+      const existing = holder[key];
+      if (existing === undefined) {
+        holder[key] = value;
+        return;
+      }
+      if (Array.isArray(existing)) {
+        if (Array.isArray(value)) {
+          for (let i = 0; i < value.length; i++) existing.push(value[i]);
+        } else {
+          existing.push(value);
+        }
+        return;
+      }
+      if (isPlainObject(existing) && isPlainObject(value)) {
+        for (const k of Object.keys(value)) mergeValue(existing, k, value[k]);
+        return;
+      }
+      holder[key] = Array.isArray(value) ? [existing].concat(value) : [existing, value];
+    };
+    const parsePath = (rawKey, opts) => {
+      let key;
+      if (typeof opts.decoder === 'function') {
+        key = String(opts.decoder(String(rawKey), decodeComponent, opts.charset || 'utf-8', 'key'));
+      } else {
+        key = decodeComponent(rawKey);
+      }
+      if (key === '') return [];
+      const segments = [];
+      let cur = '';
+      let depth = 0;
+      const pushSegment = (value) => {
+        if (opts.allowDots) {
+          const parts = value.split('.');
+          for (let i = 0; i < parts.length; i++) segments.push(parts[i]);
+        } else {
+          segments.push(value);
+        }
+      };
+      for (let i = 0; i < key.length; i++) {
+        const ch = key[i];
+        if (ch === '[') {
+          if (depth === 0) {
+            if (cur !== '') pushSegment(cur);
+            cur = '';
+          } else {
+            cur += ch;
+          }
+          depth++;
+        } else if (ch === ']') {
+          if (depth > 0) {
+            depth--;
+            if (depth === 0) {
+              segments.push(cur);
+              cur = '';
+            } else {
+              cur += ch;
+            }
+          } else {
+            cur += ch;
+          }
+        } else if (ch === '.' && depth === 0 && opts.allowDots) {
+          if (cur !== '') {
+            segments.push(cur);
+            cur = '';
+          }
+        } else {
+          cur += ch;
+        }
+      }
+      if (cur !== '') pushSegment(cur);
+      return segments;
+    };
+    const setPath = (root, path, value, opts) => {
+      if (path.length === 0) return;
+      const arrayLimit = opts.arrayLimit === undefined ? 20 : Number(opts.arrayLimit);
+      let current = root;
+      for (let i = 0; i < path.length; i++) {
+        const seg = path[i];
+        if (forbidden(seg, opts)) return;
+        const last = i === path.length - 1;
+        if (last) {
+          if (Array.isArray(current)) {
+            if (seg === '') {
+              current.push(value);
+            } else if (isArrayIndex(seg) && Number(seg) <= arrayLimit) {
+              const idx = Number(seg);
+              if (idx >= current.length) current.length = idx + 1;
+              if (current[idx] === undefined) current[idx] = value;
+              else mergeValue(current, String(idx), value);
+            } else {
+              mergeValue(current, seg, value);
+            }
+          } else {
+            mergeValue(current, seg, value);
+          }
+          return;
+        }
+        const nextSeg = path[i + 1];
+        if (Array.isArray(current)) {
+          if (seg === '') {
+            const idx = current.length;
+            current.push(newContainer(nextSeg, opts));
+            current = current[idx];
+          } else if (isArrayIndex(seg) && Number(seg) <= arrayLimit) {
+            const idx = Number(seg);
+            if (!isObject(current[idx])) current[idx] = newContainer(nextSeg, opts);
+            current = current[idx];
+          } else {
+            if (!isObject(current[seg])) current[seg] = newContainer(nextSeg, opts);
+            current = current[seg];
+          }
+        } else {
+          if (!isObject(current[seg])) current[seg] = newContainer(nextSeg, opts);
+          current = current[seg];
+        }
+      }
+    };
+    const parse = (input, options) => {
+      const opts = Object.assign({}, options || {});
+      const root = opts.plainObjects ? Object.create(null) : {};
+      let str = String(input == null ? '' : input);
+      if (str === '') return root;
+      if (opts.ignoreQueryPrefix && str.charAt(0) === '?') str = str.slice(1);
+      if (str === '') return root;
+      const delimiter = opts.delimiter === undefined ? '&' : opts.delimiter;
+      const pairs = str.split(delimiter);
+      const limit = opts.parameterLimit === undefined ? 1000 : Number(opts.parameterLimit);
+      if (isFinite(limit) && limit > 0 && pairs.length > limit) pairs.length = limit;
+      const maxDepth = opts.depth === undefined ? 5 : Number(opts.depth);
+      for (let i = 0; i < pairs.length; i++) {
+        const pair = pairs[i];
+        if (pair === '') continue;
+        const eq = pair.indexOf('=');
+        const rawKey = eq >= 0 ? pair.slice(0, eq) : pair;
+        const rawValue = eq >= 0 ? pair.slice(eq + 1) : '';
+        if (rawKey === '') continue;
+        let path = parsePath(rawKey, opts);
+        if (path.length === 0) continue;
+        if (isFinite(maxDepth) && maxDepth >= 0 && path.length > maxDepth + 1) {
+          path = path.slice(0, maxDepth + 1);
+          path.push(
+            parsePath(rawKey, opts)
+              .slice(maxDepth + 1)
+              .map((s) => '[' + s + ']')
+              .join('')
+          );
+        }
+        let value;
+        if (eq < 0 && opts.strictNullHandling) value = null;
+        else if (typeof opts.decoder === 'function') {
+          value = String(opts.decoder(String(rawValue), decodeComponent, opts.charset || 'utf-8', 'value'));
+        } else {
+          value = decodeComponent(rawValue);
+        }
+        if (opts.comma && typeof value === 'string' && value.indexOf(',') >= 0) {
+          value = value.split(',');
+        }
+        setPath(root, path, value, opts);
+      }
+      return root;
+    };
+    const stringify = (input, options) => {
+      const opts = Object.assign({}, options || {});
+      const delimiter = opts.delimiter === undefined ? '&' : opts.delimiter;
+      const encode = opts.encode !== false;
+      const charset = opts.charset || 'utf-8';
+      const customEncoder = typeof opts.encoder === 'function' ? opts.encoder : null;
+      const defaultEncoder = (v) => (encode ? encodeComponent(v) : String(v));
+      const encodeValue = (v, type) => {
+        if (!encode && !customEncoder) return String(v);
+        if (customEncoder) {
+          const out = customEncoder(String(v), defaultEncoder, charset, type);
+          return out === undefined ? String(v) : String(out);
+        }
+        return defaultEncoder(v);
+      };
+      const formatKey = (key) => {
+        if (opts.encodeValuesOnly) return String(key);
+        if (!encode && !customEncoder) return String(key);
+        if (customEncoder) {
+          const out = customEncoder(String(key), defaultEncoder, charset, 'key');
+          return out === undefined ? String(key) : String(out);
+        }
+        return defaultEncoder(key);
+      };
+      const pairs = [];
+      const visit = (prefix, value, isArrayItem) => {
+        if (value === undefined) return;
+        if (value === null) {
+          if (opts.skipNulls) return;
+          if (opts.strictNullHandling) {
+            pairs.push(formatKey(prefix));
+            return;
+          }
+          value = '';
+        }
+        if (value instanceof Date) value = value.toISOString();
+        if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
+          pairs.push(formatKey(prefix) + '=' + encodeValue(value, 'value'));
+          return;
+        }
+        if (Array.isArray(value)) {
+          if (value.length === 0) return;
+          if (opts.arrayFormat === 'comma' && value.every((v) => v === null || typeof v !== 'object')) {
+            const parts = [];
+            for (let i = 0; i < value.length; i++) {
+              const v = value[i];
+              if (v === undefined) continue;
+              parts.push(v === null ? '' : encodeValue(v, 'value'));
+            }
+            if (parts.length > 0) pairs.push(formatKey(prefix) + '=' + parts.join(','));
+            return;
+          }
+          const format = opts.arrayFormat || 'indices';
+          for (let i = 0; i < value.length; i++) {
+            const item = value[i];
+            if (item === undefined) continue;
+            let child;
+            if (format === 'brackets') child = prefix + '[]';
+            else if (format === 'repeat') child = prefix;
+            else child = prefix === '' ? String(i) : prefix + '[' + i + ']';
+            visit(child, item, true);
+          }
+          return;
+        }
+        if (isObject(value)) {
+          const keys = Object.keys(value);
+          if (keys.length === 0) return;
+          for (let i = 0; i < keys.length; i++) {
+            const key = keys[i];
+            const segment = prefix === '' ? key : opts.allowDots ? '.' + key : '[' + key + ']';
+            visit(prefix + segment, value[key], false);
+          }
+          return;
+        }
+        pairs.push(formatKey(prefix) + '=' + encodeValue(String(value), 'value'));
+      };
+      if (Array.isArray(input)) {
+        for (let i = 0; i < input.length; i++) visit(String(i), input[i], true);
+      } else if (isObject(input)) {
+        const keys = Object.keys(input);
+        for (let i = 0; i < keys.length; i++) visit(keys[i], input[keys[i]], false);
+      } else if (input !== undefined) {
+        visit('', input, false);
+      }
+      return pairs.join(delimiter);
+    };
+    return { parse, stringify };
+  })();
+
+  // ---- he (HTML entity encode / decode subset) ----
+  const heModule = (() => {
+    const namedList = [
+      ['amp', 38], ['lt', 60], ['gt', 62], ['quot', 34], ['apos', 39], ['nbsp', 160],
+      ['copy', 169], ['reg', 174], ['trade', 8482], ['euro', 8364], ['pound', 163], ['yen', 165], ['cent', 162],
+      ['sect', 167], ['deg', 176], ['plusmn', 177], ['times', 215], ['divide', 247], ['middot', 183],
+      ['hellip', 8230], ['mdash', 8212], ['ndash', 8211], ['lsquo', 8216], ['rsquo', 8217], ['ldquo', 8220], ['rdquo', 8221],
+      ['laquo', 171], ['raquo', 187], ['bull', 8226], ['dagger', 8224], ['Dagger', 8225], ['permil', 8240],
+      ['iexcl', 161], ['curren', 164], ['brvbar', 166], ['uml', 168], ['ordf', 170], ['not', 172], ['shy', 173],
+      ['macr', 175], ['sup2', 178], ['sup3', 179], ['acute', 180], ['micro', 181], ['para', 182], ['cedil', 184],
+      ['sup1', 185], ['ordm', 186], ['frac14', 188], ['frac12', 189], ['frac34', 190], ['iquest', 191],
+      ['Agrave', 192], ['Aacute', 193], ['Acirc', 194], ['Atilde', 195], ['Auml', 196], ['Aring', 197], ['AElig', 198],
+      ['Ccedil', 199], ['Egrave', 200], ['Eacute', 201], ['Ecirc', 202], ['Euml', 203], ['Igrave', 204], ['Iacute', 205],
+      ['Icirc', 206], ['Iuml', 207], ['ETH', 208], ['Ntilde', 209], ['Ograve', 210], ['Oacute', 211], ['Ocirc', 212],
+      ['Otilde', 213], ['Ouml', 214], ['Oslash', 216], ['Ugrave', 217], ['Uacute', 218], ['Ucirc', 219], ['Uuml', 220],
+      ['Yacute', 221], ['THORN', 222], ['szlig', 223], ['agrave', 224], ['aacute', 225], ['acirc', 226], ['atilde', 227],
+      ['auml', 228], ['aring', 229], ['aelig', 230], ['ccedil', 231], ['egrave', 232], ['eacute', 233], ['ecirc', 234],
+      ['euml', 235], ['igrave', 236], ['iacute', 237], ['icirc', 238], ['iuml', 239], ['eth', 240], ['ntilde', 241],
+      ['ograve', 242], ['oacute', 243], ['ocirc', 244], ['otilde', 245], ['ouml', 246], ['oslash', 248], ['ugrave', 249],
+      ['uacute', 250], ['ucirc', 251], ['uuml', 252], ['yacute', 253], ['thorn', 254], ['yuml', 255],
+      ['OElig', 338], ['oelig', 339], ['Scaron', 352], ['scaron', 353], ['Yuml', 376], ['fnof', 402],
+      ['circ', 710], ['tilde', 732], ['Alpha', 913], ['Beta', 914], ['Gamma', 915], ['Delta', 916], ['Epsilon', 917],
+      ['Zeta', 918], ['Eta', 919], ['Theta', 920], ['Iota', 921], ['Kappa', 922], ['Lambda', 923], ['Mu', 924],
+      ['Nu', 925], ['Xi', 926], ['Omicron', 927], ['Pi', 928], ['Rho', 929], ['Sigma', 931], ['Tau', 932],
+      ['Upsilon', 933], ['Phi', 934], ['Chi', 935], ['Psi', 936], ['Omega', 937], ['alpha', 945], ['beta', 946],
+      ['gamma', 947], ['delta', 948], ['epsilon', 949], ['zeta', 950], ['eta', 951], ['theta', 952], ['iota', 953],
+      ['kappa', 954], ['lambda', 955], ['mu', 956], ['nu', 957], ['xi', 958], ['omicron', 959], ['pi', 960],
+      ['rho', 961], ['sigmaf', 962], ['sigma', 963], ['tau', 964], ['upsilon', 965], ['phi', 966], ['chi', 967],
+      ['psi', 968], ['omega', 969], ['thetasym', 977], ['upsih', 978], ['piv', 982],
+      ['ensp', 8194], ['emsp', 8195], ['thinsp', 8201], ['zwnj', 8204], ['zwj', 8205], ['lrm', 8206], ['rlm', 8207],
+      ['sbquo', 8218], ['bdquo', 8222], ['prime', 8242], ['Prime', 8243], ['lsaquo', 8249], ['rsaquo', 8250],
+      ['oline', 8254], ['frasl', 8260], ['image', 8465], ['weierp', 8472], ['real', 8476], ['alefsym', 8501],
+      ['larr', 8592], ['uarr', 8593], ['rarr', 8594], ['darr', 8595], ['harr', 8596], ['crarr', 8629],
+      ['lArr', 8656], ['uArr', 8657], ['rArr', 8658], ['dArr', 8659], ['hArr', 8660], ['forall', 8704], ['part', 8706],
+      ['exist', 8707], ['empty', 8709], ['nabla', 8711], ['isin', 8712], ['notin', 8713], ['ni', 8715], ['prod', 8719],
+      ['sum', 8721], ['minus', 8722], ['lowast', 8727], ['radic', 8730], ['prop', 8733], ['infin', 8734], ['ang', 8736],
+      ['and', 8743], ['or', 8744], ['cap', 8745], ['cup', 8746], ['int', 8747], ['there4', 8756], ['sim', 8764],
+      ['cong', 8773], ['asymp', 8776], ['ne', 8800], ['equiv', 8801], ['le', 8804], ['ge', 8805], ['sub', 8834],
+      ['sup', 8835], ['nsub', 8836], ['sube', 8838], ['supe', 8839], ['oplus', 8853], ['otimes', 8855], ['perp', 8869],
+      ['sdot', 8901], ['lceil', 8968], ['rceil', 8969], ['lfloor', 8970], ['rfloor', 8971], ['lang', 9001],
+      ['rang', 9002], ['loz', 9674], ['spades', 9824], ['clubs', 9827], ['hearts', 9829], ['diams', 9830],
+    ];
+    const named = Object.create(null);
+    const reverse = Object.create(null);
+    for (let i = 0; i < namedList.length; i++) {
+      const pair = namedList[i];
+      named[pair[0]] = pair[1];
+      if (reverse[pair[1]] === undefined) reverse[pair[1]] = pair[0];
+    }
+    named.AMP = 38;
+    named.LT = 60;
+    named.GT = 62;
+    named.QUOT = 34;
+    named.COPY = 169;
+    named.REG = 174;
+    const noSemicolon = Object.create(null);
+    for (const n of ['amp', 'AMP', 'lt', 'LT', 'gt', 'GT', 'quot', 'QUOT', 'apos', 'nbsp']) noSemicolon[n] = true;
+    const validCodePoint = (cp) =>
+      Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff);
+    const decode = (input, options) => {
+      const opts = options || {};
+      const attr = !!opts.isAttributeValue;
+      return String(input == null ? '' : input).replace(
+        /&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|([a-zA-Z][a-zA-Z0-9]*))(;?)/g,
+        (match, dec, hex, name, semi, offset, whole) => {
+          if (name) {
+            if (!semi) {
+              if (!noSemicolon[name]) return match;
+              if (attr) {
+                const next = whole.charAt(offset + match.length);
+                if (next === '=' || /[a-zA-Z0-9]/.test(next)) return match;
+              }
+            }
+            const cp = named[name];
+            return cp === undefined ? match : String.fromCodePoint(cp);
+          }
+          const cp = dec !== undefined ? parseInt(dec, 10) : parseInt(hex, 16);
+          return validCodePoint(cp) ? String.fromCodePoint(cp) : '\uFFFD';
+        }
+      );
+    };
+    const encodeChar = (ch, cp, options) => {
+      if (cp === 38) return '&amp;';
+      if (cp === 60) return '&lt;';
+      if (cp === 62) return '&gt;';
+      if (cp === 34) return '&quot;';
+      if (cp === 39) return '&#x27;';
+      const needs = cp > 0x7e || cp < 0x20;
+      if (!needs) return ch;
+      if (options.useNamedReferences) {
+        const name = reverse[cp];
+        if (name) return '&' + name + ';';
+      }
+      if (options.decimal) return '&#' + cp + ';';
+      return '&#x' + cp.toString(16).toUpperCase() + ';';
+    };
+    const encode = (input, options) => {
+      const opts = options || {};
+      let out = '';
+      for (const ch of String(input == null ? '' : input)) {
+        out += encodeChar(ch, ch.codePointAt(0), opts);
+      }
+      return out;
+    };
+    const escapeHtml = (input) => {
+      let out = '';
+      for (const ch of String(input == null ? '' : input)) {
+        const cp = ch.codePointAt(0);
+        if (cp === 38) out += '&amp;';
+        else if (cp === 60) out += '&lt;';
+        else if (cp === 62) out += '&gt;';
+        else if (cp === 34) out += '&quot;';
+        else if (cp === 39) out += '&#x27;';
+        else out += ch;
+      }
+      return out;
+    };
+    return {
+      version: '1.2.0-apilogue',
+      decode,
+      encode,
+      escape: escapeHtml,
+      unescape: (input) => decode(input),
+    };
+  })();
+
   const moduleCache = {};
   globalThis.require = function (name) {
     const raw = String(name == null ? '' : name).trim();
@@ -3694,8 +4087,10 @@ const __apilogue = (() => {
     else if (key === 'xml2js') mod = xml2jsModule;
     else if (key === 'ajv') mod = ajvModule;
     else if (key === 'tv4') mod = tv4Module;
+    else if (key === 'qs') mod = qsModule;
+    else if (key === 'he') mod = heModule;
     else {
-      throw new Error('require("' + raw + '") 暂不兼容：Apilogue 沙箱内置 crypto-js（摘要/HMAC/AES/TripleDES 加解密）、lodash、moment、uuid、cheerio、xml2js、ajv、tv4；其他 npm 模块尚未支持');
+      throw new Error('require("' + raw + '") 暂不兼容：Apilogue 沙箱内置 crypto-js（摘要/HMAC/AES/TripleDES 加解密）、lodash、moment、uuid、cheerio、xml2js、ajv、tv4、qs、he；其他 npm 模块尚未支持');
     }
     moduleCache[key] = mod;
     return mod;
