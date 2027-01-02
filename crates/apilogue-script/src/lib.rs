@@ -1397,6 +1397,8 @@ pub const SUPPORTED_REQUIRE_MODULES: &[&str] = &[
     "assert",
     "crypto",
     "url",
+    "util",
+    "events",
 ];
 
 /// Unsupported APIs / methods recognized by the compatibility scanner.
@@ -1440,6 +1442,8 @@ pub fn require_module_supported(name: &str) -> bool {
             | "assert/strict"
             | "crypto"
             | "url"
+            | "util"
+            | "events"
     ) || key.starts_with("lodash/")
 }
 
@@ -2766,6 +2770,8 @@ mod tests {
                 pm.expect(msg).to.include("assert");
                 pm.expect(msg).to.include("crypto");
                 pm.expect(msg).to.include("url");
+                pm.expect(msg).to.include("util");
+                pm.expect(msg).to.include("events");
                 let lodashMsg = "";
                 try { require("lodash/notARealFn"); } catch (e) { lodashMsg = String(e.message || e); }
                 pm.expect(lodashMsg).to.include("notARealFn");
@@ -2891,6 +2897,8 @@ mod tests {
         assert!(require_module_supported("node:crypto"));
         assert!(require_module_supported("url"));
         assert!(require_module_supported("node:url"));
+        assert!(require_module_supported("util"));
+        assert!(require_module_supported("events"));
         assert!(!require_module_supported("left-pad"));
         assert!(!require_module_supported("axios"));
     }
@@ -3458,6 +3466,102 @@ mod tests {
                 pm.expect(order).to.equal("micro;immediate;");
             });
             "#,
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.tests.len(), 2, "{:?}", out.tests);
+        for test in &out.tests {
+            assert!(test.passed, "{} failed: {:?}", test.name, test.error);
+        }
+    }
+
+    #[test]
+    fn node_util_and_events_modules_work() {
+        let out = run_tests(
+            r##"
+            const util = require("util");
+            const events = require("events");
+            pm.test("util format, inspect, isDeepStrictEqual, promisify, inherits", async () => {
+                pm.expect(util.format("hello %s %d %i %f %%", "world", "42", 3.9, "1.5"))
+                    .to.equal("hello world 42 3 1.5 %");
+                pm.expect(util.format("json %j", { a: 1 })).to.equal('json {"a":1}');
+                pm.expect(util.format("obj %o", { a: [1, 2] }))
+                    .to.equal("obj { a: [ 1, 2 ] }");
+                pm.expect(util.format("extra", 1, "two", { a: 1 }))
+                    .to.equal("extra 1 two { a: 1 }");
+                pm.expect(util.format("no args %s")).to.equal("no args %s");
+                const circular = { name: "x" };
+                circular.self = circular;
+                const inspected = util.inspect(circular);
+                pm.expect(inspected).to.include("name: 'x'");
+                pm.expect(inspected).to.include("[Circular]");
+                pm.expect(util.inspect(Buffer.from("ab"))).to.equal("<Buffer 6162>");
+                pm.expect(util.inspect({ a: { b: { c: { d: 1 } } } }, { depth: 1 }))
+                    .to.include("[Object]");
+                pm.expect(util.isDeepStrictEqual({ a: [1, 2] }, { a: [1, 2] })).to.be.true;
+                pm.expect(util.isDeepStrictEqual({ a: 1 }, { a: "1" })).to.be.false;
+                const promisified = util.promisify((a, b, cb) => cb(null, a + b));
+                pm.expect(await promisified(2, 3)).to.equal(5);
+                const failing = util.promisify((cb) => cb(new Error("bad")));
+                let errMsg = "";
+                try { await failing(); } catch (e) { errMsg = String(e.message || e); }
+                pm.expect(errMsg).to.include("bad");
+                function Parent() {}
+                Parent.prototype.kind = () => "parent";
+                function Child() {}
+                util.inherits(Child, Parent);
+                const child = new Child();
+                pm.expect(child.kind()).to.equal("parent");
+                pm.expect(child instanceof Parent).to.be.true;
+                pm.expect(Child.super_).to.equal(Parent);
+                const deprecated = util.deprecate((x) => x * 2, "deprecated fn");
+                pm.expect(deprecated(4)).to.equal(8);
+                let badPromisify = false;
+                try { util.promisify(123); } catch (e) { badPromisify = true; }
+                pm.expect(badPromisify).to.be.true;
+            });
+            pm.test("EventEmitter subscribe, emit, once, remove and events.once", async () => {
+                const EventEmitter = events.EventEmitter;
+                pm.expect(require("node:events")).to.equal(EventEmitter);
+                const emitter = new EventEmitter();
+                pm.expect(emitter.setMaxListeners(20)).to.equal(emitter);
+                pm.expect(emitter.getMaxListeners()).to.equal(20);
+                const seen = [];
+                const onEvent = (a, b) => seen.push("a:" + a + ":" + b);
+                emitter.on("event", onEvent);
+                emitter.once("event", (a) => seen.push("once:" + a));
+                emitter.prependListener("event", () => seen.push("pre"));
+                pm.expect(emitter.listenerCount("event")).to.equal(3);
+                pm.expect(emitter.eventNames()).to.eql(["event"]);
+                pm.expect(emitter.emit("event", 1, 2)).to.be.true;
+                pm.expect(seen).to.eql(["pre", "a:1:2", "once:1"]);
+                pm.expect(emitter.listenerCount("event")).to.equal(2);
+                emitter.emit("event", 3, 4);
+                pm.expect(seen).to.eql(["pre", "a:1:2", "once:1", "pre", "a:3:4"]);
+                pm.expect(emitter.listeners("event")[1]).to.equal(onEvent);
+                pm.expect(emitter.rawListeners("event").length).to.equal(2);
+                emitter.off("event", onEvent);
+                pm.expect(emitter.listenerCount("event")).to.equal(1);
+                pm.expect(emitter.removeAllListeners()).to.equal(emitter);
+                pm.expect(emitter.emit("event", 9)).to.be.false;
+                pm.expect(emitter.eventNames()).to.eql([]);
+                let errorCaught = "";
+                try { emitter.emit("error", new Error("boom")); } catch (e) { errorCaught = String(e.message || e); }
+                pm.expect(errorCaught).to.include("boom");
+                const ready = events.once(emitter, "ready");
+                pm.expect(emitter.emit("ready", "ok", 42)).to.be.true;
+                pm.expect(await ready).to.eql(["ok", 42]);
+                const failing = events.once(emitter, "done");
+                pm.expect(emitter.emit("error", new Error("no"))).to.be.true;
+                let onceError = "";
+                try { await failing; } catch (e) { onceError = String(e.message || e); }
+                pm.expect(onceError).to.include("no");
+                const emitter2 = new (require("events"))();
+                let received = 0;
+                emitter2.on("x", (value) => { received = value; });
+                emitter2.emit("x", 7);
+                pm.expect(received).to.equal(7);
+            });
+            "##,
         );
         assert!(out.error.is_none(), "{:?}", out.error);
         assert_eq!(out.tests.len(), 2, "{:?}", out.tests);

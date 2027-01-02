@@ -5815,6 +5815,328 @@ const __apilogue = (() => {
     Promise.resolve().then(fn);
   };
 
+  // ---- Node util / events compatibility subsets ----
+  const nodeUtilModule = (() => {
+    const inspect = (value, options) => {
+      const opts = options || {};
+      const depthLimit = typeof opts.depth === 'number' ? opts.depth : 2;
+      const seen = [];
+      const quote = (text) =>
+        "'" +
+        String(text)
+          .replace(/\\/g, '\\\\')
+          .replace(/'/g, "\\'")
+          .replace(/\n/g, '\\n')
+          .replace(/\r/g, '\\r')
+          .replace(/\t/g, '\\t') +
+        "'";
+      const walk = (item, depth) => {
+        if (item === null) return 'null';
+        if (item === undefined) return 'undefined';
+        const type = typeof item;
+        if (type === 'string') return quote(item);
+        if (type === 'number' || type === 'boolean' || type === 'bigint') return String(item);
+        if (type === 'function') return '[Function ' + (item.name || 'anonymous') + ']';
+        if (type === 'symbol') return String(item);
+        if (item && item.__isBuffer) return '<Buffer ' + item.toString('hex') + '>';
+        if (item instanceof Date) return item.toISOString();
+        if (item instanceof RegExp) return String(item);
+        if (seen.includes(item)) return '[Circular]';
+        if (depth > depthLimit) return Array.isArray(item) ? '[Array]' : '[Object]';
+        seen.push(item);
+        let out;
+        if (Array.isArray(item)) {
+          const parts = [];
+          for (let i = 0; i < item.length; i++) {
+            if (i in item) parts.push(walk(item[i], depth + 1));
+            else parts.push('<1 empty item>');
+          }
+          out = parts.length ? '[ ' + parts.join(', ') + ' ]' : '[]';
+        } else {
+          const keys = Object.keys(item);
+          const parts = keys.map(
+            (key) =>
+              (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key) ? key : quote(key)) +
+              ': ' +
+              walk(item[key], depth + 1)
+          );
+          out = parts.length ? '{ ' + parts.join(', ') + ' }' : '{}';
+        }
+        seen.pop();
+        return out;
+      };
+      return walk(value, 0);
+    };
+    const format = (first, ...args) => {
+      if (typeof first !== 'string') {
+        return [first, ...args]
+          .map((value) => (typeof value === 'string' ? value : inspect(value)))
+          .join(' ');
+      }
+      let out = '';
+      let argIndex = 0;
+      for (let i = 0; i < first.length; i++) {
+        const ch = first[i];
+        if (ch !== '%' || i + 1 >= first.length) {
+          out += ch;
+          continue;
+        }
+        const spec = first[i + 1];
+        if (spec === '%') {
+          out += '%';
+          i += 1;
+          continue;
+        }
+        if (argIndex >= args.length) {
+          out += ch;
+          continue;
+        }
+        if (spec === 's') {
+          const value = args[argIndex++];
+          out += typeof value === 'string' ? value : typeof value === 'object' && value !== null ? inspect(value) : String(value);
+          i += 1;
+        } else if (spec === 'd' || spec === 'i' || spec === 'f') {
+          const value = args[argIndex++];
+          if (typeof value === 'bigint') out += String(value);
+          else {
+            const number = Number(value);
+            out += Number.isNaN(number) ? 'NaN' : spec === 'i' ? String(Math.trunc(number)) : String(number);
+          }
+          i += 1;
+        } else if (spec === 'j') {
+          const value = args[argIndex++];
+          try {
+            out += JSON.stringify(value);
+          } catch (e) {
+            out += '[Circular]';
+          }
+          i += 1;
+        } else if (spec === 'o' || spec === 'O') {
+          out += inspect(args[argIndex++]);
+          i += 1;
+        } else if (spec === 'c') {
+          argIndex++;
+          i += 1;
+        } else {
+          out += ch;
+        }
+      }
+      while (argIndex < args.length) {
+        const value = args[argIndex++];
+        out += ' ' + (typeof value === 'string' ? value : inspect(value));
+      }
+      return out;
+    };
+    const promisify = (fn) => {
+      if (typeof fn !== 'function') throw new TypeError('util.promisify 需要函数');
+      const wrapped = function (...args) {
+        const receiver = this;
+        return new Promise((resolve, reject) => {
+          let settled = false;
+          const callback = (error, value) => {
+            if (settled) return;
+            settled = true;
+            if (error) reject(error);
+            else resolve(value);
+          };
+          try {
+            fn.call(receiver, ...args, callback);
+          } catch (error) {
+            reject(error);
+          }
+        });
+      };
+      wrapped.promisified = true;
+      return wrapped;
+    };
+    const deprecate = (fn, message) => {
+      if (typeof fn !== 'function') throw new TypeError('util.deprecate 需要函数');
+      let warned = false;
+      return function (...args) {
+        if (!warned) {
+          warned = true;
+          if (globalThis.console && typeof globalThis.console.warn === 'function') {
+            globalThis.console.warn(String(message));
+          }
+        }
+        return fn.apply(this, args);
+      };
+    };
+    const inherits = (constructor, superConstructor) => {
+      if (typeof constructor !== 'function' || typeof superConstructor !== 'function') {
+        throw new TypeError('util.inherits 需要构造函数');
+      }
+      constructor.super_ = superConstructor;
+      constructor.prototype = Object.create(superConstructor.prototype, {
+        constructor: { value: constructor, enumerable: false, writable: true, configurable: true },
+      });
+    };
+    return {
+      format,
+      formatWithOptions: (_options, ...args) => format(...args),
+      inspect,
+      isDeepStrictEqual: (left, right) => deepEqual(left, right),
+      promisify,
+      deprecate,
+      inherits,
+    };
+  })();
+
+  const nodeEventsModule = (() => {
+    function EventEmitter() {
+      if (!(this instanceof EventEmitter)) return new EventEmitter();
+      Object.defineProperty(this, '_events', {
+        value: Object.create(null),
+        enumerable: false,
+        writable: true,
+      });
+      Object.defineProperty(this, '_maxListeners', {
+        value: 10,
+        enumerable: false,
+        writable: true,
+      });
+    }
+    EventEmitter.prototype.on = function (name, listener) {
+      if (typeof listener !== 'function') throw new TypeError('事件监听器必须是函数');
+      const key = String(name);
+      if (!this._events[key]) this._events[key] = [];
+      this._events[key].push({ fn: listener, listener: listener, once: false });
+      return this;
+    };
+    EventEmitter.prototype.addListener = EventEmitter.prototype.on;
+    EventEmitter.prototype.prependListener = function (name, listener) {
+      if (typeof listener !== 'function') throw new TypeError('事件监听器必须是函数');
+      const key = String(name);
+      if (!this._events[key]) this._events[key] = [];
+      this._events[key].unshift({ fn: listener, listener: listener, once: false });
+      return this;
+    };
+    EventEmitter.prototype.once = function (name, listener) {
+      if (typeof listener !== 'function') throw new TypeError('事件监听器必须是函数');
+      const key = String(name);
+      const emitter = this;
+      let called = false;
+      const wrapped = function (...args) {
+        if (called) return undefined;
+        called = true;
+        emitter.removeListener(key, wrapped);
+        return listener.apply(this, args);
+      };
+      if (!this._events[key]) this._events[key] = [];
+      this._events[key].push({ fn: wrapped, listener: listener, once: true });
+      return this;
+    };
+    EventEmitter.prototype.prependOnceListener = function (name, listener) {
+      if (typeof listener !== 'function') throw new TypeError('事件监听器必须是函数');
+      const key = String(name);
+      const emitter = this;
+      let called = false;
+      const wrapped = function (...args) {
+        if (called) return undefined;
+        called = true;
+        emitter.removeListener(key, wrapped);
+        return listener.apply(this, args);
+      };
+      if (!this._events[key]) this._events[key] = [];
+      this._events[key].unshift({ fn: wrapped, listener: listener, once: true });
+      return this;
+    };
+    EventEmitter.prototype.removeListener = function (name, listener) {
+      const key = String(name);
+      const entries = this._events[key];
+      if (!entries) return this;
+      for (let i = entries.length - 1; i >= 0; i--) {
+        if (entries[i].fn === listener || entries[i].listener === listener) {
+          entries.splice(i, 1);
+          break;
+        }
+      }
+      if (entries.length === 0) delete this._events[key];
+      return this;
+    };
+    EventEmitter.prototype.off = EventEmitter.prototype.removeListener;
+    EventEmitter.prototype.removeAllListeners = function (name) {
+      if (name === undefined) {
+        this._events = Object.create(null);
+      } else {
+        delete this._events[String(name)];
+      }
+      return this;
+    };
+    EventEmitter.prototype.emit = function (name, ...args) {
+      const key = String(name);
+      const entries = this._events[key];
+      if (!entries || entries.length === 0) {
+        if (key === 'error') {
+          const error = args[0] instanceof Error ? args[0] : new Error(String(args[0]));
+          throw error;
+        }
+        return false;
+      }
+      for (const entry of entries.slice()) {
+        if (entry.once) {
+          const live = this._events[key];
+          if (live) {
+            const index = live.indexOf(entry);
+            if (index >= 0) live.splice(index, 1);
+            if (live.length === 0) delete this._events[key];
+          }
+        }
+        entry.fn.apply(this, args);
+      }
+      return true;
+    };
+    EventEmitter.prototype.listeners = function (name) {
+      const entries = this._events[String(name)] || [];
+      return entries.map((entry) => entry.listener);
+    };
+    EventEmitter.prototype.rawListeners = function (name) {
+      const entries = this._events[String(name)] || [];
+      return entries.map((entry) => entry.fn);
+    };
+    EventEmitter.prototype.listenerCount = function (name) {
+      const entries = this._events[String(name)];
+      return entries ? entries.length : 0;
+    };
+    EventEmitter.prototype.eventNames = function () {
+      return Object.keys(this._events).filter(
+        (key) => this._events[key] && this._events[key].length > 0
+      );
+    };
+    EventEmitter.prototype.setMaxListeners = function (count) {
+      const value = Number(count);
+      if (!isFinite(value) || value < 0) throw new RangeError('maxListeners 必须为非负数');
+      this._maxListeners = value;
+      return this;
+    };
+    EventEmitter.prototype.getMaxListeners = function () {
+      return this._maxListeners;
+    };
+    const once = (emitter, name) =>
+      new Promise((resolve, reject) => {
+        if (!emitter || typeof emitter.once !== 'function') {
+          reject(new TypeError('events.once 需要 EventEmitter'));
+          return;
+        }
+        const eventName = String(name);
+        const onEvent = (...args) => {
+          emitter.removeListener('error', onError);
+          resolve(args);
+        };
+        const onError = (error) => {
+          emitter.removeListener(eventName, onEvent);
+          reject(error);
+        };
+        emitter.once(eventName, onEvent);
+        if (eventName !== 'error' && typeof emitter.once === 'function') {
+          emitter.once('error', onError);
+        }
+      });
+    EventEmitter.EventEmitter = EventEmitter;
+    EventEmitter.once = once;
+    return EventEmitter;
+  })();
+
   const moduleCache = {};
   globalThis.require = function (name) {
     const raw = String(name == null ? '' : name).trim();
@@ -5846,8 +6168,10 @@ const __apilogue = (() => {
     else if (key === 'assert' || key === 'assert/strict') mod = chaiModule.assert;
     else if (key === 'crypto') mod = nodeCryptoModule;
     else if (key === 'url') mod = nodeUrlModule;
+    else if (key === 'util') mod = nodeUtilModule;
+    else if (key === 'events') mod = nodeEventsModule;
     else {
-      throw new Error('require("' + raw + '") 暂不兼容：Apilogue 沙箱内置 crypto-js（摘要/HMAC/AES/TripleDES 加解密）、lodash、moment、uuid、cheerio、xml2js、ajv、tv4、qs、he、chai、csv-parse/lib/sync、buffer、querystring、path、assert、crypto、url；其他 npm 模块尚未支持');
+      throw new Error('require("' + raw + '") 暂不兼容：Apilogue 沙箱内置 crypto-js（摘要/HMAC/AES/TripleDES 加解密）、lodash、moment、uuid、cheerio、xml2js、ajv、tv4、qs、he、chai、csv-parse/lib/sync、buffer、querystring、path、assert、crypto、url、util、events；其他 npm 模块尚未支持');
     }
     moduleCache[key] = mod;
     return mod;
