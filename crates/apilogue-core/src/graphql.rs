@@ -1087,6 +1087,20 @@ fn validate_query_directive_value(
                             )
                             .map_err(|err| format!("字段 `{field_name}`：{err}"))?;
                         }
+                        if schema_ty.is_one_of {
+                            if fields.len() != 1 {
+                                return Err(format!(
+                                    "oneOf 输入对象 `{ty}` 必须且只能提供一个字段（实际 {} 个）",
+                                    fields.len()
+                                ));
+                            }
+                            if matches!(fields[0].1, QueryValue::Null) {
+                                return Err(format!(
+                                    "oneOf 输入对象 `{ty}` 字段 `{}` 不能为 null",
+                                    fields[0].0
+                                ));
+                            }
+                        }
                         Ok(())
                     }
                     _ => Err(format!("期望输入对象 `{ty}` 值 {{ ... }}")),
@@ -2758,6 +2772,7 @@ fn synthetic_enum_type(name: &str, values: &[&str]) -> GraphqlSchemaType {
             .collect(),
         interfaces: Vec::new(),
         possible_types: Vec::new(),
+        is_one_of: false,
     }
 }
 
@@ -2769,6 +2784,7 @@ fn synthetic_object_type(name: &str, fields: Vec<GraphqlSchemaField>) -> Graphql
         fields,
         interfaces: Vec::new(),
         possible_types: Vec::new(),
+        is_one_of: false,
     }
 }
 
@@ -3115,6 +3131,20 @@ fn validate_json_variable_value(
                             ));
                         }
                     }
+                    if schema_ty.is_one_of {
+                        if map.len() != 1 {
+                            return Err(format!(
+                                "oneOf 输入对象 `{ty}` 必须且只能提供一个字段（实际 {} 个）",
+                                map.len()
+                            ));
+                        }
+                        let (field_name, field_value) = map.iter().next().unwrap();
+                        if field_value.is_null() {
+                            return Err(format!(
+                                "oneOf 输入对象 `{ty}` 字段 `{field_name}` 不能为 null"
+                            ));
+                        }
+                    }
                     Ok(())
                 }
                 other => Err(format!("类型 `{ty}`（{other}）不能作为变量类型")),
@@ -3286,6 +3316,8 @@ pub struct GraphqlSchemaType {
     pub interfaces: Vec<String>,
     /// Union members / possible object types (SDL union, introspection possibleTypes).
     pub possible_types: Vec<String>,
+    /// `@oneOf` input object (SDL / introspection `isOneOf`).
+    pub is_one_of: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -3513,6 +3545,10 @@ pub fn parse_graphql_introspection(value: &Value) -> Result<GraphqlSchema, Strin
                         .collect()
                 })
                 .unwrap_or_default();
+            let is_one_of = t
+                .get("isOneOf")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             types.push(GraphqlSchemaType {
                 name,
                 kind,
@@ -3520,6 +3556,7 @@ pub fn parse_graphql_introspection(value: &Value) -> Result<GraphqlSchema, Strin
                 fields,
                 interfaces,
                 possible_types,
+                is_one_of,
             });
         }
     }
@@ -4579,6 +4616,89 @@ mod tests {
             &intro_schema
         )
         .is_ok());
+
+        let one_of_schema = crate::parse_graphql_sdl(
+            "type Query { search(by: SearchBy): String }\ninput SearchBy @oneOf { id: ID email: String }",
+        )
+        .expect("oneOf schema");
+        assert!(
+            one_of_schema
+                .types
+                .iter()
+                .find(|ty| ty.name == "SearchBy")
+                .unwrap()
+                .is_one_of
+        );
+        assert!(validate_graphql_query_with_schema(
+            "query Q($by: SearchBy) { search(by: $by) }",
+            &one_of_schema
+        )
+        .is_ok());
+        assert!(validate_graphql_query_with_schema(
+            "{ search(by: { id: \"1\" }) }",
+            &one_of_schema
+        )
+        .is_ok());
+        for (query, needle) in [
+            ("{ search(by: {}) }", "必须且只能提供一个字段"),
+            (
+                "{ search(by: { id: \"1\", email: \"a@b\" }) }",
+                "必须且只能提供一个字段（实际 2 个）",
+            ),
+            ("{ search(by: { id: null }) }", "不能为 null"),
+        ] {
+            let err = validate_graphql_query_with_schema(query, &one_of_schema).unwrap_err();
+            assert!(err.message.contains(needle), "{query}: {err}");
+        }
+        assert!(validate_graphql_variables_with_schema(
+            "query Q($by: SearchBy) { search(by: $by) }",
+            r#"{"by":{"email":"a@b.c"}}"#,
+            &one_of_schema
+        )
+        .is_ok());
+        for (vars, needle) in [
+            (r#"{"by":{}}"#, "必须且只能提供一个字段"),
+            (
+                r#"{"by":{"id":"1","email":"a"}}"#,
+                "必须且只能提供一个字段（实际 2 个）",
+            ),
+            (r#"{"by":{"id":null}}"#, "不能为 null"),
+        ] {
+            let err = validate_graphql_variables_with_schema(
+                "query Q($by: SearchBy) { search(by: $by) }",
+                vars,
+                &one_of_schema,
+            )
+            .unwrap_err();
+            assert!(err.contains(needle), "{vars}: {err}");
+        }
+        let intro = crate::parse_graphql_introspection(&serde_json::json!({
+            "data": {
+                "__schema": {
+                    "queryType": { "name": "Query" },
+                    "types": [
+                        {
+                            "kind": "INPUT_OBJECT",
+                            "name": "Pick",
+                            "isOneOf": true,
+                            "inputFields": [
+                                { "name": "a", "type": { "kind": "SCALAR", "name": "String" } }
+                            ]
+                        },
+                        { "kind": "OBJECT", "name": "Query", "fields": [] }
+                    ]
+                }
+            }
+        }))
+        .expect("introspection oneOf schema");
+        assert!(
+            intro
+                .types
+                .iter()
+                .find(|ty| ty.name == "Pick")
+                .unwrap()
+                .is_one_of
+        );
     }
 
     #[test]

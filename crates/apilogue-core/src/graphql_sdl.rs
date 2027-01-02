@@ -1031,6 +1031,7 @@ impl Parser {
             if existing.description.is_empty() {
                 existing.description = ty.description;
             }
+            existing.is_one_of = existing.is_one_of || ty.is_one_of;
         } else if extend {
             return Err(self.error(format!("extend 的类型 `{}` 尚未定义", ty.name)));
         } else {
@@ -1098,12 +1099,17 @@ impl Parser {
                             fields,
                             interfaces,
                             possible_types: Vec::new(),
+                            is_one_of: false,
                         },
                     )?;
                 }
                 "input" => {
                     let name = self.expect_name()?;
+                    let before_uses = self.directive_uses.len();
                     self.parse_directives("INPUT_OBJECT")?;
+                    let is_one_of = self.directive_uses[before_uses..]
+                        .iter()
+                        .any(|usage| usage.name == "oneOf");
                     let fields = self.parse_input_fields()?;
                     self.upsert_type(
                         &mut schema,
@@ -1115,6 +1121,7 @@ impl Parser {
                             fields,
                             interfaces: Vec::new(),
                             possible_types: Vec::new(),
+                            is_one_of,
                         },
                     )?;
                 }
@@ -1132,6 +1139,7 @@ impl Parser {
                             fields,
                             interfaces: Vec::new(),
                             possible_types: Vec::new(),
+                            is_one_of: false,
                         },
                     )?;
                 }
@@ -1156,6 +1164,7 @@ impl Parser {
                             fields: Vec::new(),
                             interfaces: Vec::new(),
                             possible_types,
+                            is_one_of: false,
                         },
                     )?;
                 }
@@ -1172,6 +1181,7 @@ impl Parser {
                             fields: Vec::new(),
                             interfaces: Vec::new(),
                             possible_types: Vec::new(),
+                            is_one_of: false,
                         },
                     )?;
                 }
