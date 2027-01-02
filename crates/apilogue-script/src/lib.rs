@@ -669,6 +669,13 @@ fn run_script_internal(
             outcome.error = Some(format!("脚本环境初始化失败：{e}"));
             return;
         }
+        if let Err(e) = ctx
+            .globals()
+            .set("__apilogueHostInfo", node_host_info().to_string())
+        {
+            outcome.error = Some(format!("脚本环境初始化失败：{e}"));
+            return;
+        }
         let conditions_json = debug_runtime
             .as_ref()
             .map(|debug| {
@@ -791,6 +798,60 @@ fn run_script_internal(
 }
 
 /// Digest / HMAC helper exposed to `require('crypto-js')` shims.
+/// Host information exposed to the sandbox for the Node `os` compatibility
+/// module (platform names follow Node.js conventions).
+fn node_host_info() -> serde_json::Value {
+    let platform = match std::env::consts::OS {
+        "windows" => "win32",
+        "macos" => "darwin",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "x86" => "ia32",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    let os_type = match std::env::consts::OS {
+        "windows" => "Windows_NT",
+        "macos" => "Darwin",
+        "linux" => "Linux",
+        other => other,
+    };
+    let trim_trailing_sep = |mut path: String| {
+        while path.len() > 1 && (path.ends_with('\\') || path.ends_with('/')) {
+            path.pop();
+        }
+        path
+    };
+    let tmpdir = trim_trailing_sep(std::env::temp_dir().to_string_lossy().to_string());
+    let homedir = if cfg!(windows) {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    } else {
+        std::env::var_os("HOME")
+    }
+    .map(|value| value.to_string_lossy().to_string())
+    .unwrap_or_default();
+    let homedir = trim_trailing_sep(homedir);
+    let hostname = if cfg!(windows) {
+        std::env::var_os("COMPUTERNAME")
+    } else {
+        std::env::var_os("HOSTNAME")
+    }
+    .map(|value| value.to_string_lossy().to_string())
+    .unwrap_or_default();
+    serde_json::json!({
+        "platform": platform,
+        "arch": arch,
+        "type": os_type,
+        "eol": if cfg!(windows) { "\r\n" } else { "\n" },
+        "endianness": if cfg!(target_endian = "big") { "BE" } else { "LE" },
+        "tmpdir": tmpdir,
+        "homedir": homedir,
+        "hostname": hostname,
+    })
+}
+
 fn native_hash(algo: &str, text: &str, key: Option<&str>, base64_out: bool) -> String {
     native_hash_bytes(
         algo,
@@ -1399,6 +1460,8 @@ pub const SUPPORTED_REQUIRE_MODULES: &[&str] = &[
     "url",
     "util",
     "events",
+    "os",
+    "string_decoder",
 ];
 
 /// Unsupported APIs / methods recognized by the compatibility scanner.
@@ -1444,6 +1507,8 @@ pub fn require_module_supported(name: &str) -> bool {
             | "url"
             | "util"
             | "events"
+            | "os"
+            | "string_decoder"
     ) || key.starts_with("lodash/")
 }
 
@@ -2899,6 +2964,10 @@ mod tests {
         assert!(require_module_supported("node:url"));
         assert!(require_module_supported("util"));
         assert!(require_module_supported("events"));
+        assert!(require_module_supported("os"));
+        assert!(require_module_supported("node:os"));
+        assert!(require_module_supported("string_decoder"));
+        assert!(require_module_supported("node:string_decoder"));
         assert!(!require_module_supported("left-pad"));
         assert!(!require_module_supported("axios"));
     }
@@ -3475,11 +3544,23 @@ mod tests {
     }
 
     #[test]
-    fn node_util_and_events_modules_work() {
+    fn node_util_events_os_and_string_decoder_modules_work() {
+        let host = node_host_info();
+        assert!(matches!(
+            host["platform"].as_str(),
+            Some("win32" | "linux" | "darwin")
+        ));
+        assert!(!host["arch"].as_str().unwrap_or_default().is_empty());
+        assert_eq!(
+            host["eol"].as_str(),
+            Some(if cfg!(windows) { "\r\n" } else { "\n" })
+        );
         let out = run_tests(
             r##"
             const util = require("util");
             const events = require("events");
+            const os = require("os");
+            const stringDecoder = require("string_decoder");
             pm.test("util format, inspect, isDeepStrictEqual, promisify, inherits", async () => {
                 pm.expect(util.format("hello %s %d %i %f %%", "world", "42", 3.9, "1.5"))
                     .to.equal("hello world 42 3 1.5 %");
@@ -3561,10 +3642,61 @@ mod tests {
                 emitter2.emit("x", 7);
                 pm.expect(received).to.equal(7);
             });
+            pm.test("os exposes host platform, arch, eol and dirs", () => {
+                const expected = JSON.parse(globalThis.__apilogueHostInfo);
+                pm.expect(require("node:os")).to.equal(os);
+                pm.expect(os.platform()).to.equal(expected.platform);
+                pm.expect(os.arch()).to.equal(expected.arch);
+                pm.expect(os.type()).to.equal(expected.type);
+                pm.expect(os.endianness()).to.equal(expected.endianness);
+                pm.expect(os.EOL).to.equal(expected.eol);
+                pm.expect(os.tmpdir()).to.equal(expected.tmpdir);
+                pm.expect(os.homedir()).to.equal(expected.homedir);
+                pm.expect(os.hostname()).to.equal(expected.hostname);
+                pm.expect(os.devNull).to.equal(expected.platform === "win32" ? "\\\\.\\nul" : "/dev/null");
+                pm.expect(["win32", "linux", "darwin"].includes(os.platform())).to.be.true;
+            });
+            pm.test("string_decoder streams utf8, utf16le, base64 and hex", () => {
+                const { StringDecoder } = stringDecoder;
+                pm.expect(require("node:string_decoder").StringDecoder).to.equal(StringDecoder);
+                const dec = new StringDecoder("utf8");
+                const bytes = Buffer.from("你好世界");
+                let text = dec.write(bytes.slice(0, 1));
+                pm.expect(text).to.equal("");
+                text += dec.write(bytes.slice(1, 4));
+                pm.expect(text).to.equal("你");
+                text += dec.write(bytes.slice(4, 8));
+                pm.expect(text).to.equal("你好");
+                text += dec.write(bytes.slice(8));
+                text += dec.end();
+                pm.expect(text).to.equal("你好世界");
+                const emoji = new StringDecoder("utf-8");
+                const emojiBytes = Buffer.from("😀!");
+                pm.expect(emoji.write(emojiBytes.slice(0, 2))).to.equal("");
+                pm.expect(emoji.write(emojiBytes.slice(2, 4))).to.equal("😀");
+                pm.expect(emoji.end(emojiBytes.slice(4))).to.equal("!");
+                const truncated = new StringDecoder("utf8");
+                pm.expect(truncated.write(Buffer.from([0xe4, 0xbd]))).to.equal("");
+                pm.expect(truncated.end()).to.equal("\ufffd");
+                const utf16 = new StringDecoder("utf16le");
+                pm.expect(utf16.write(Buffer.from([0x48, 0x00, 0x69]))).to.equal("H");
+                pm.expect(utf16.end(Buffer.from([0x00]))).to.equal("i");
+                const base64 = new StringDecoder("base64");
+                pm.expect(base64.write(Buffer.from([1, 2]))).to.equal("");
+                pm.expect(base64.write(Buffer.from([3, 4]))).to.equal("AQID");
+                pm.expect(base64.end()).to.equal("BA==");
+                const hex = new StringDecoder("hex");
+                pm.expect(hex.write(Buffer.from([0x0a, 0xff]))).to.equal("0aff");
+                const latin = new StringDecoder("latin1");
+                pm.expect(latin.end(Buffer.from([0x41, 0xe9]))).to.equal("Aé");
+                let invalid = false;
+                try { new StringDecoder("nope"); } catch (e) { invalid = /不支持的编码/.test(String(e.message || e)); }
+                pm.expect(invalid).to.be.true;
+            });
             "##,
         );
         assert!(out.error.is_none(), "{:?}", out.error);
-        assert_eq!(out.tests.len(), 2, "{:?}", out.tests);
+        assert_eq!(out.tests.len(), 4, "{:?}", out.tests);
         for test in &out.tests {
             assert!(test.passed, "{} failed: {:?}", test.name, test.error);
         }

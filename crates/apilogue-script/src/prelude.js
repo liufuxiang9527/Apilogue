@@ -6137,6 +6137,200 @@ const __apilogue = (() => {
     return EventEmitter;
   })();
 
+  // ---- Node os / string_decoder compatibility subsets ----
+  const nodeOsModule = (() => {
+    let info = {};
+    try {
+      info = JSON.parse(globalThis.__apilogueHostInfo || '{}') || {};
+    } catch (e) {
+      info = {};
+    }
+    const platform = String(info.platform || 'unknown');
+    return {
+      EOL: String(info.eol || '\n'),
+      devNull: platform === 'win32' ? '\\\\.\\nul' : '/dev/null',
+      platform: () => platform,
+      arch: () => String(info.arch || 'unknown'),
+      type: () => String(info.type || platform),
+      endianness: () => String(info.endianness || 'LE'),
+      tmpdir: () => String(info.tmpdir || ''),
+      homedir: () => String(info.homedir || ''),
+      hostname: () => String(info.hostname || ''),
+    };
+  })();
+
+  const stringDecoderModule = (() => {
+    const Buffer = nodeBufferModule.Buffer;
+    const canonicalEncoding = (encoding) => {
+      const raw = String(encoding === undefined || encoding === null ? 'utf8' : encoding)
+        .trim()
+        .toLowerCase()
+        .replace(/_/g, '-');
+      if (raw === '' || raw === 'utf8' || raw === 'utf-8') return 'utf8';
+      if (
+        raw === 'utf16le' ||
+        raw === 'utf-16le' ||
+        raw === 'ucs2' ||
+        raw === 'ucs-2'
+      ) {
+        return 'utf16le';
+      }
+      if (raw === 'latin1' || raw === 'binary') return 'latin1';
+      if (raw === 'ascii') return 'ascii';
+      if (raw === 'hex') return 'hex';
+      if (raw === 'base64') return 'base64';
+      if (raw === 'base64url') return 'base64url';
+      throw new Error('StringDecoder 不支持的编码：' + encoding);
+    };
+    const decodeUtf8 = (bytes) => {
+      let out = '';
+      for (let i = 0; i < bytes.length; ) {
+        const b = bytes[i] & 0xff;
+        if (b < 0x80) {
+          out += String.fromCharCode(b);
+          i += 1;
+          continue;
+        }
+        let need = -1;
+        let cp = 0;
+        if (b >= 0xc2 && b <= 0xdf) {
+          need = 1;
+          cp = b & 0x1f;
+        } else if (b >= 0xe0 && b <= 0xef) {
+          need = 2;
+          cp = b & 0x0f;
+        } else if (b >= 0xf0 && b <= 0xf4) {
+          need = 3;
+          cp = b & 0x07;
+        }
+        if (need < 0) {
+          out += '\ufffd';
+          i += 1;
+          continue;
+        }
+        if (i + need >= bytes.length) {
+          out += '\ufffd';
+          break;
+        }
+        let valid = true;
+        for (let j = 1; j <= need; j++) {
+          const c = bytes[i + j] & 0xff;
+          if ((c & 0xc0) !== 0x80) {
+            valid = false;
+            break;
+          }
+          cp = (cp << 6) | (c & 0x3f);
+        }
+        if (
+          !valid ||
+          (need === 2 && cp < 0x800) ||
+          (need === 3 && cp < 0x10000) ||
+          cp > 0x10ffff ||
+          (cp >= 0xd800 && cp <= 0xdfff)
+        ) {
+          out += '\ufffd';
+          i += 1;
+          continue;
+        }
+        if (cp >= 0x10000) {
+          cp -= 0x10000;
+          out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+        } else {
+          out += String.fromCharCode(cp);
+        }
+        i += need + 1;
+      }
+      return out;
+    };
+    const utf8CompleteLength = (bytes) => {
+      let i = 0;
+      while (i < bytes.length) {
+        const b = bytes[i] & 0xff;
+        let need = 0;
+        if (b >= 0xc2 && b <= 0xdf) need = 1;
+        else if (b >= 0xe0 && b <= 0xef) need = 2;
+        else if (b >= 0xf0 && b <= 0xf4) need = 3;
+        if (need === 0) {
+          i += 1;
+          continue;
+        }
+        let validPrefix = true;
+        for (let j = 1; j <= need; j++) {
+          if (i + j >= bytes.length) {
+            if (validPrefix) return i;
+            break;
+          }
+          if (((bytes[i + j] & 0xff) & 0xc0) !== 0x80) {
+            validPrefix = false;
+            break;
+          }
+        }
+        if (!validPrefix) {
+          i += 1;
+          continue;
+        }
+        i += need + 1;
+      }
+      return bytes.length;
+    };
+    const toBytes = (input) => {
+      if (input === undefined || input === null) return [];
+      const buffer = Buffer.from(input);
+      return buffer._bytes ? buffer._bytes.slice() : [];
+    };
+    function StringDecoder(encoding) {
+      if (!(this instanceof StringDecoder)) return new StringDecoder(encoding);
+      this.encoding = canonicalEncoding(encoding);
+      Object.defineProperty(this, '_pending', {
+        value: [],
+        enumerable: false,
+        writable: true,
+      });
+    }
+    StringDecoder.prototype.write = function (input) {
+      const incoming = toBytes(input);
+      const combined = this._pending.concat(incoming);
+      this._pending = [];
+      if (this.encoding === 'utf8') {
+        const cut = utf8CompleteLength(combined);
+        this._pending = combined.slice(cut);
+        return decodeUtf8(combined.slice(0, cut));
+      }
+      if (this.encoding === 'utf16le') {
+        const cut = combined.length - (combined.length % 2);
+        this._pending = combined.slice(cut);
+        return Buffer.from(combined.slice(0, cut)).toString('utf16le');
+      }
+      if (this.encoding === 'base64' || this.encoding === 'base64url') {
+        const cut = combined.length - (combined.length % 3);
+        this._pending = combined.slice(cut);
+        return Buffer.from(combined.slice(0, cut)).toString(this.encoding);
+      }
+      return Buffer.from(combined).toString(this.encoding);
+    };
+    StringDecoder.prototype.end = function (input) {
+      let out = '';
+      if (input !== undefined && input !== null) out = this.write(input);
+      const pending = this._pending;
+      this._pending = [];
+      if (pending.length === 0) return out;
+      if (this.encoding === 'utf8') {
+        return out + decodeUtf8(pending);
+      }
+      if (this.encoding === 'utf16le') {
+        const even = pending.length - (pending.length % 2);
+        let text = even > 0 ? Buffer.from(pending.slice(0, even)).toString('utf16le') : '';
+        if (pending.length % 2 === 1) text += '\ufffd';
+        return out + text;
+      }
+      return out + Buffer.from(pending).toString(this.encoding);
+    };
+    StringDecoder.prototype.text = function (input) {
+      return this.write(input);
+    };
+    return { StringDecoder };
+  })();
+
   const moduleCache = {};
   globalThis.require = function (name) {
     const raw = String(name == null ? '' : name).trim();
@@ -6170,8 +6364,10 @@ const __apilogue = (() => {
     else if (key === 'url') mod = nodeUrlModule;
     else if (key === 'util') mod = nodeUtilModule;
     else if (key === 'events') mod = nodeEventsModule;
+    else if (key === 'os') mod = nodeOsModule;
+    else if (key === 'string_decoder') mod = stringDecoderModule;
     else {
-      throw new Error('require("' + raw + '") 暂不兼容：Apilogue 沙箱内置 crypto-js（摘要/HMAC/AES/TripleDES 加解密）、lodash、moment、uuid、cheerio、xml2js、ajv、tv4、qs、he、chai、csv-parse/lib/sync、buffer、querystring、path、assert、crypto、url、util、events；其他 npm 模块尚未支持');
+      throw new Error('require("' + raw + '") 暂不兼容：Apilogue 沙箱内置 crypto-js（摘要/HMAC/AES/TripleDES 加解密）、lodash、moment、uuid、cheerio、xml2js、ajv、tv4、qs、he、chai、csv-parse/lib/sync、buffer、querystring、path、assert、crypto、url、util、events、os、string_decoder；其他 npm 模块尚未支持');
     }
     moduleCache[key] = mod;
     return mod;
