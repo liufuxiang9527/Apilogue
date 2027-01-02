@@ -1347,6 +1347,10 @@ pub const SUPPORTED_REQUIRE_MODULES: &[&str] = &[
     "csv-parse/lib/sync",
     "csv-parse/sync",
     "csv-parse",
+    "buffer",
+    "querystring",
+    "path",
+    "assert",
 ];
 
 /// Unsupported APIs / methods recognized by the compatibility scanner.
@@ -1358,9 +1362,10 @@ const UNSUPPORTED_SCRIPT_APIS: &[(&str, &str)] = &[
 
 /// Whether `require(name)` is accepted by the sandbox.
 pub fn require_module_supported(name: &str) -> bool {
-    let key = name.trim().to_ascii_lowercase();
+    let raw = name.trim().to_ascii_lowercase();
+    let key = raw.strip_prefix("node:").unwrap_or(&raw);
     matches!(
-        key.as_str(),
+        key,
         "crypto-js"
             | "cryptojs"
             | "lodash"
@@ -1379,6 +1384,14 @@ pub fn require_module_supported(name: &str) -> bool {
             | "csv-parse/lib/sync"
             | "csv-parse/sync"
             | "csv-parse"
+            | "buffer"
+            | "buffer/"
+            | "querystring"
+            | "path"
+            | "path/posix"
+            | "path/win32"
+            | "assert"
+            | "assert/strict"
     ) || key.starts_with("lodash/")
 }
 
@@ -2699,6 +2712,10 @@ mod tests {
                 pm.expect(msg).to.include("he");
                 pm.expect(msg).to.include("chai");
                 pm.expect(msg).to.include("csv-parse/lib/sync");
+                pm.expect(msg).to.include("buffer");
+                pm.expect(msg).to.include("querystring");
+                pm.expect(msg).to.include("path");
+                pm.expect(msg).to.include("assert");
                 let lodashMsg = "";
                 try { require("lodash/notARealFn"); } catch (e) { lodashMsg = String(e.message || e); }
                 pm.expect(lodashMsg).to.include("notARealFn");
@@ -2814,6 +2831,12 @@ mod tests {
         assert!(require_module_supported("csv-parse/lib/sync"));
         assert!(require_module_supported("csv-parse/sync"));
         assert!(require_module_supported("csv-parse"));
+        assert!(require_module_supported("buffer"));
+        assert!(require_module_supported("node:buffer"));
+        assert!(require_module_supported("querystring"));
+        assert!(require_module_supported("path"));
+        assert!(require_module_supported("assert"));
+        assert!(require_module_supported("assert/strict"));
         assert!(!require_module_supported("left-pad"));
         assert!(!require_module_supported("axios"));
     }
@@ -2965,6 +2988,133 @@ mod tests {
         );
         assert!(out.error.is_none(), "{:?}", out.error);
         assert_eq!(out.tests.len(), 2, "{:?}", out.tests);
+        for test in &out.tests {
+            assert!(test.passed, "{} failed: {:?}", test.name, test.error);
+        }
+    }
+
+    #[test]
+    fn node_buffer_querystring_path_and_assert_modules_work() {
+        let out = run_tests(
+            r#"
+            const nodeBuffer = require("buffer");
+            const qs = require("querystring");
+            const path = require("path");
+            const assert = require("assert");
+            pm.test("Buffer encodings, alloc, concat, slice and JSON", () => {
+                const { Buffer } = nodeBuffer;
+                pm.expect(Buffer).to.equal(globalThis.Buffer);
+                pm.expect(require("node:buffer").Buffer).to.equal(Buffer);
+                pm.expect(Buffer.from("hello").toString("hex")).to.equal("68656c6c6f");
+                pm.expect(Buffer.from("hello").toString("base64")).to.equal("aGVsbG8=");
+                pm.expect(Buffer.from("68656c6c6f", "hex").toString()).to.equal("hello");
+                pm.expect(Buffer.from("aGVsbG8=", "base64").toString()).to.equal("hello");
+                pm.expect(Buffer.from("aGVsbG8", "base64url").toString()).to.equal("hello");
+                pm.expect(Buffer.from("hello").toString("base64url")).to.equal("aGVsbG8");
+                pm.expect(Buffer.from("你好", "utf8").toString("utf8")).to.equal("你好");
+                pm.expect(Buffer.byteLength("你好")).to.equal(6);
+                pm.expect(Buffer.from([1, 2, 3]).toString("hex")).to.equal("010203");
+                pm.expect(Buffer.alloc(4, 0xab).toString("hex")).to.equal("abababab");
+                const joined = Buffer.concat([Buffer.from("ab"), Buffer.from([0x63])]);
+                pm.expect(joined.toString()).to.equal("abc");
+                pm.expect(joined.slice(1).toString()).to.equal("bc");
+                pm.expect(joined.subarray(0, 2).toString()).to.equal("ab");
+                pm.expect(Buffer.isBuffer(joined)).to.be.true;
+                pm.expect(Buffer.isBuffer("abc")).to.be.false;
+                pm.expect(Buffer.isEncoding("utf8")).to.be.true;
+                pm.expect(Buffer.isEncoding("nope")).to.be.false;
+                const json = JSON.parse(JSON.stringify(Buffer.from([1, 2, 3])));
+                pm.expect(json).to.eql({ type: "Buffer", data: [1, 2, 3] });
+                const utf16 = Buffer.from("Hi", "utf16le");
+                pm.expect(utf16.toString("hex")).to.equal("48006900");
+                pm.expect(utf16.toString("utf16le")).to.equal("Hi");
+            });
+            pm.test("Buffer numeric reads/writes, fill, copy, indexOf, compare", () => {
+                const Buffer = globalThis.Buffer;
+                const b = Buffer.alloc(8);
+                b.writeUInt16BE(0x1234, 0);
+                b.writeUInt16LE(0xabcd, 2);
+                b.writeUInt32BE(0x01020304, 4);
+                pm.expect(b.toString("hex")).to.equal("1234cdab01020304");
+                pm.expect(b.readUInt16BE(0)).to.equal(0x1234);
+                pm.expect(b.readUInt16LE(2)).to.equal(0xabcd);
+                pm.expect(b.readUInt32BE(4)).to.equal(0x01020304);
+                b.writeUInt8(0xff, 0);
+                b.writeUInt32LE(0xdeadbeef, 4);
+                pm.expect(b.readUInt8(0)).to.equal(0xff);
+                pm.expect(b.readInt8(0)).to.equal(-1);
+                pm.expect(b.readUInt32LE(4)).to.equal(0xdeadbeef);
+                const signed = Buffer.alloc(4);
+                signed.writeUInt32BE(0xfffffffe, 0);
+                pm.expect(signed.readInt32BE(0)).to.equal(-2);
+                pm.expect(signed.readInt16BE(0)).to.equal(-1);
+                const text = Buffer.from("  abc  ");
+                text.fill(0x2d, 0, 2);
+                pm.expect(text.toString()).to.equal("--abc  ");
+                const dest = Buffer.alloc(5, 0x20);
+                pm.expect(Buffer.from("xyz").copy(dest, 1)).to.equal(3);
+                pm.expect(dest.toString()).to.equal(" xyz ");
+                pm.expect(Buffer.from("hello").indexOf("ll")).to.equal(2);
+                pm.expect(Buffer.from("hello").includes(Buffer.from("lo"))).to.be.true;
+                pm.expect(Buffer.compare(Buffer.from("a"), Buffer.from("b"))).to.equal(-1);
+                pm.expect(Buffer.from("same").equals(Buffer.from("same"))).to.be.true;
+                pm.expect(Buffer.from("hello").write("hi", 1)).to.equal(2);
+                pm.expect(Buffer.from("hello").write("hi", 1, 2, "utf8")).to.equal(2);
+            });
+            pm.test("querystring parse, stringify, custom separators and limits", () => {
+                const parsed = qs.parse("a=1&b=two+words&a=3&c=");
+                pm.expect(parsed.a).to.eql(["1", "3"]);
+                pm.expect(parsed.b).to.equal("two words");
+                pm.expect(parsed.c).to.equal("");
+                const custom = qs.parse("x:1;y:2;x:3", ";", ":");
+                pm.expect(custom.x).to.eql(["1", "3"]);
+                pm.expect(custom.y).to.equal("2");
+                const limited = qs.parse("a=1&b=2&c=3", "&", "=", { maxKeys: 2 });
+                pm.expect(Object.keys(limited)).to.eql(["a", "b"]);
+                pm.expect(qs.stringify({ a: "1", b: ["x", "y"], c: "two words" }))
+                    .to.equal("a=1&b=x&b=y&c=two%20words");
+                pm.expect(qs.stringify({ a: { x: 1 } })).to.equal("a=%5Bobject%20Object%5D");
+                pm.expect(qs.stringify({ a: null, b: undefined, c: 2 })).to.equal("a=&b=&c=2");
+                pm.expect(qs.stringify({ a: "1", b: "2" }, ";", ":")).to.equal("a:1;b:2");
+                pm.expect(qs.escape("a b&c")).to.equal("a%20b%26c");
+                pm.expect(qs.unescape("a%20b%26c")).to.equal("a b&c");
+            });
+            pm.test("path posix helpers and node assert alias", () => {
+                pm.expect(path.join("/a", "b", "../c")).to.equal("/a/c");
+                pm.expect(path.normalize("/a//b/./c/../d")).to.equal("/a/b/d");
+                pm.expect(path.resolve("/a", "b")).to.equal("/a/b");
+                pm.expect(path.resolve("a", "b")).to.equal("/a/b");
+                pm.expect(path.isAbsolute("/a")).to.be.true;
+                pm.expect(path.isAbsolute("a")).to.be.false;
+                pm.expect(path.dirname("/a/b/c.txt")).to.equal("/a/b");
+                pm.expect(path.dirname("c.txt")).to.equal(".");
+                pm.expect(path.basename("/a/b/c.txt")).to.equal("c.txt");
+                pm.expect(path.basename("/a/b/c.txt", ".txt")).to.equal("c");
+                pm.expect(path.extname("a.tar.gz")).to.equal(".gz");
+                pm.expect(path.relative("/a/b", "/a/b/c/d")).to.equal("c/d");
+                pm.expect(path.relative("/a/b/c", "/a/b")).to.equal("..");
+                pm.expect(path.parse("/a/b/c.txt")).to.eql({
+                    root: "/",
+                    dir: "/a/b",
+                    base: "c.txt",
+                    ext: ".txt",
+                    name: "c",
+                });
+                pm.expect(path.format({ dir: "/a/b", base: "x.js" })).to.equal("/a/b/x.js");
+                pm.expect(path.sep).to.equal("/");
+                pm.expect(require("node:path").posix.normalize("/a/../b")).to.equal("/b");
+                assert.strictEqual(path.posix.normalize("/a/../b"), "/b");
+                assert.equal("2", 2);
+                assert.deepStrictEqual({ a: [1] }, { a: [1] });
+                assert.throws(() => { throw new Error("boom"); }, /boom/);
+                let failed = false;
+                try { assert.strictEqual(1, 2); } catch (e) { failed = true; }
+                pm.expect(failed).to.be.true;
+            });
+            "#,
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.tests.len(), 4, "{:?}", out.tests);
         for test in &out.tests {
             assert!(test.passed, "{} failed: {:?}", test.name, test.error);
         }

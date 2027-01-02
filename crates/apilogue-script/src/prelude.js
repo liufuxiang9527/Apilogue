@@ -4392,10 +4392,625 @@ const __apilogue = (() => {
     return { parse: parseCsv };
   })();
 
+  // ---- Node Buffer / querystring / path / assert compatibility subsets ----
+  const nodeBufferModule = (() => {
+    const normalizeEncoding = (encoding) => {
+      const raw = String(encoding === undefined || encoding === null ? 'utf8' : encoding)
+        .trim()
+        .toLowerCase();
+      if (raw === '' || raw === 'utf8' || raw === 'utf-8') return 'utf8';
+      if (raw === 'hex') return 'hex';
+      if (raw === 'base64') return 'base64';
+      if (raw === 'base64url') return 'base64url';
+      if (raw === 'latin1' || raw === 'binary') return 'latin1';
+      if (raw === 'ascii') return 'ascii';
+      if (raw === 'utf16le' || raw === 'utf-16le' || raw === 'ucs2' || raw === 'ucs-2') {
+        return 'utf16le';
+      }
+      throw new Error('Buffer 不支持的编码：' + encoding);
+    };
+    const isEncoding = (encoding) => {
+      try {
+        normalizeEncoding(encoding);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    };
+    const encodeString = (input, encoding) => {
+      const enc = normalizeEncoding(encoding);
+      const text = String(input);
+      if (enc === 'utf8') return utf8Bytes(text);
+      if (enc === 'hex') {
+        const out = [];
+        const clean = text.replace(/\s+/g, '');
+        for (let i = 0; i + 1 < clean.length; i += 2) {
+          const pair = clean.slice(i, i + 2);
+          if (!/^[0-9a-fA-F]{2}$/.test(pair)) break;
+          out.push(parseInt(pair, 16));
+        }
+        return out;
+      }
+      if (enc === 'base64' || enc === 'base64url') {
+        let value = text.trim();
+        if (enc === 'base64url') {
+          value = value.replace(/-/g, '+').replace(/_/g, '/');
+          while (value.length % 4 !== 0) value += '=';
+        }
+        try {
+          return base64ToBytes(value);
+        } catch (e) {
+          return [];
+        }
+      }
+      if (enc === 'latin1') return binaryStrToBytes(text);
+      if (enc === 'ascii') {
+        const out = [];
+        for (let i = 0; i < text.length; i++) out.push(text.charCodeAt(i) & 0x7f);
+        return out;
+      }
+      if (enc === 'utf16le') {
+        const out = [];
+        for (let i = 0; i < text.length; i++) {
+          const code = text.charCodeAt(i) & 0xffff;
+          out.push(code & 0xff, (code >>> 8) & 0xff);
+        }
+        return out;
+      }
+      return utf8Bytes(text);
+    };
+    const decodeString = (bytes, encoding) => {
+      const enc = normalizeEncoding(encoding);
+      if (enc === 'utf8') return binaryToUtf8(bytesToBinaryStr(bytes));
+      if (enc === 'hex') return bytesToHex(bytes);
+      if (enc === 'base64') return bytesToBase64(bytes);
+      if (enc === 'base64url') {
+        return bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+      }
+      if (enc === 'latin1') return bytesToBinaryStr(bytes);
+      if (enc === 'ascii') {
+        let out = '';
+        for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i] & 0x7f);
+        return out;
+      }
+      if (enc === 'utf16le') {
+        let out = '';
+        for (let i = 0; i + 1 < bytes.length; i += 2) {
+          out += String.fromCharCode((bytes[i] | (bytes[i + 1] << 8)) & 0xffff);
+        }
+        return out;
+      }
+      return binaryToUtf8(bytesToBinaryStr(bytes));
+    };
+    const byteArray = (value) => {
+      if (value && value.__isBuffer) return value._bytes.slice();
+      if (typeof value === 'string') return encodeString(value, 'utf8');
+      if (Array.isArray(value)) return value.map((b) => Number(b) & 0xff);
+      if (value && typeof value === 'object') {
+        if (typeof ArrayBuffer !== 'undefined') {
+          if (value instanceof ArrayBuffer) return Array.from(new Uint8Array(value));
+          if (typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(value)) {
+            return Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+          }
+        }
+        if (typeof value.length === 'number') {
+          const out = [];
+          for (let i = 0; i < value.length; i++) out.push(Number(value[i]) & 0xff);
+          return out;
+        }
+      }
+      throw new Error('Buffer.from 需要字符串、数组或 Buffer');
+    };
+    const makeBuffer = (inputBytes) => {
+      const bytes = inputBytes.map((b) => Number(b) & 0xff);
+      const syncIndexes = () => {
+        for (let i = 0; i < bytes.length; i++) buf[i] = bytes[i];
+      };
+      const checkOffset = (offset, length, label) => {
+        const start = Number(offset === undefined ? 0 : offset);
+        if (!isFinite(start) || start < 0 || start >= bytes.length) {
+          throw new Error('Buffer.' + label + ' 偏移超出范围');
+        }
+        return start;
+      };
+      const sliceRange = (start, end) => {
+        let s = start === undefined ? 0 : Number(start);
+        let e = end === undefined ? bytes.length : Number(end);
+        if (!isFinite(s)) s = 0;
+        if (!isFinite(e)) e = bytes.length;
+        if (s < 0) s = Math.max(0, bytes.length + s);
+        if (e < 0) e = Math.max(0, bytes.length + e);
+        s = Math.max(0, Math.min(bytes.length, s));
+        e = Math.max(s, Math.min(bytes.length, e));
+        return [s, e];
+      };
+      const buf = {
+        __isBuffer: true,
+        _bytes: bytes,
+        length: bytes.length,
+        toString: (encoding, start, end) => {
+          const range = sliceRange(start, end);
+          return decodeString(bytes.slice(range[0], range[1]), encoding);
+        },
+        toJSON: () => ({ type: 'Buffer', data: bytes.slice() }),
+        slice: (start, end) => {
+          const range = sliceRange(start, end);
+          return makeBuffer(bytes.slice(range[0], range[1]));
+        },
+        subarray: (start, end) => {
+          const range = sliceRange(start, end);
+          return makeBuffer(bytes.slice(range[0], range[1]));
+        },
+        equals: (other) => {
+          if (!other || !other.__isBuffer || other.length !== bytes.length) return false;
+          for (let i = 0; i < bytes.length; i++) {
+            if (bytes[i] !== other._bytes[i]) return false;
+          }
+          return true;
+        },
+        compare: (other) => {
+          const target = byteArray(other);
+          const len = Math.min(bytes.length, target.length);
+          for (let i = 0; i < len; i++) {
+            if (bytes[i] !== target[i]) return bytes[i] < target[i] ? -1 : 1;
+          }
+          if (bytes.length === target.length) return 0;
+          return bytes.length < target.length ? -1 : 1;
+        },
+        copy: (target, targetStart, sourceStart, sourceEnd) => {
+          if (!target || !target.__isBuffer) throw new Error('Buffer.copy 目标必须是 Buffer');
+          const ts = Math.max(0, Number(targetStart === undefined ? 0 : targetStart));
+          const ss = Math.max(0, Number(sourceStart === undefined ? 0 : sourceStart));
+          const se = Math.max(ss, Math.min(bytes.length, sourceEnd === undefined ? bytes.length : Number(sourceEnd)));
+          const count = Math.min(se - ss, target._bytes.length - ts);
+          if (count <= 0) return 0;
+          for (let i = 0; i < count; i++) {
+            target._bytes[ts + i] = bytes[ss + i];
+            target[ts + i] = bytes[ss + i];
+          }
+          return count;
+        },
+        fill: (value, offset, end, encoding) => {
+          let fillBytes;
+          if (typeof value === 'number') {
+            fillBytes = [value & 0xff];
+          } else if (typeof value === 'string') {
+            if (typeof end === 'string') {
+              encoding = end;
+              end = undefined;
+            }
+            fillBytes = encodeString(value, encoding);
+          } else if (value && value.__isBuffer) {
+            fillBytes = value._bytes.slice();
+          } else {
+            fillBytes = [Number(value) & 0xff];
+          }
+          if (fillBytes.length === 0) return buf;
+          const range = sliceRange(offset, end);
+          for (let i = range[0]; i < range[1]; i++) {
+            bytes[i] = fillBytes[(i - range[0]) % fillBytes.length];
+          }
+          syncIndexes();
+          return buf;
+        },
+        indexOf: (value, byteOffset, encoding) => {
+          let needle;
+          if (typeof value === 'number') needle = [value & 0xff];
+          else if (typeof value === 'string') needle = encodeString(value, encoding);
+          else if (value && value.__isBuffer) needle = value._bytes.slice();
+          else throw new Error('Buffer.indexOf 值类型无效');
+          if (needle.length === 0) return Math.max(0, Math.min(bytes.length, Number(byteOffset) || 0));
+          const start = Math.max(0, Number(byteOffset) || 0);
+          for (let i = start; i + needle.length <= bytes.length; i++) {
+            let ok = true;
+            for (let j = 0; j < needle.length; j++) {
+              if (bytes[i + j] !== needle[j]) {
+                ok = false;
+                break;
+              }
+            }
+            if (ok) return i;
+          }
+          return -1;
+        },
+        includes: (value, byteOffset, encoding) => buf.indexOf(value, byteOffset, encoding) >= 0,
+        write: (string, offset, length, encoding) => {
+          let off = offset;
+          let len = length;
+          let enc = encoding;
+          if (typeof off === 'string') {
+            enc = off;
+            off = 0;
+            len = undefined;
+          } else if (typeof len === 'string') {
+            enc = len;
+            len = undefined;
+          }
+          const start = off === undefined ? 0 : Number(off);
+          if (!isFinite(start) || start < 0 || start > bytes.length) {
+            throw new Error('Buffer.write 偏移超出范围');
+          }
+          const encoded = encodeString(string, enc);
+          const count = Math.min(
+            encoded.length,
+            len === undefined ? bytes.length - start : Number(len),
+            bytes.length - start
+          );
+          for (let i = 0; i < Math.max(0, count); i++) {
+            bytes[start + i] = encoded[i];
+            buf[start + i] = encoded[i];
+          }
+          return Math.max(0, count);
+        },
+        readUInt8: (offset) => bytes[checkOffset(offset, 1, 'readUInt8')],
+        readInt8: (offset) => {
+          const value = bytes[checkOffset(offset, 1, 'readInt8')];
+          return value > 127 ? value - 256 : value;
+        },
+        readUInt16BE: (offset) => {
+          const i = checkOffset(offset, 2, 'readUInt16BE');
+          return (bytes[i] << 8) | bytes[i + 1];
+        },
+        readUInt16LE: (offset) => {
+          const i = checkOffset(offset, 2, 'readUInt16LE');
+          return bytes[i] | (bytes[i + 1] << 8);
+        },
+        readInt16BE: (offset) => {
+          const v = buf.readUInt16BE(offset);
+          return v > 32767 ? v - 65536 : v;
+        },
+        readInt16LE: (offset) => {
+          const v = buf.readUInt16LE(offset);
+          return v > 32767 ? v - 65536 : v;
+        },
+        readUInt32BE: (offset) => {
+          const i = checkOffset(offset, 4, 'readUInt32BE');
+          return bytes[i] * 0x1000000 + ((bytes[i + 1] << 16) | (bytes[i + 2] << 8) | bytes[i + 3]);
+        },
+        readUInt32LE: (offset) => {
+          const i = checkOffset(offset, 4, 'readUInt32LE');
+          return bytes[i] + (bytes[i + 1] << 8) + (bytes[i + 2] << 16) + bytes[i + 3] * 0x1000000;
+        },
+        readInt32BE: (offset) => {
+          const v = buf.readUInt32BE(offset);
+          return v >= 0x80000000 ? v - 0x100000000 : v;
+        },
+        readInt32LE: (offset) => {
+          const v = buf.readUInt32LE(offset);
+          return v >= 0x80000000 ? v - 0x100000000 : v;
+        },
+        writeUInt8: (value, offset) => {
+          const i = checkOffset(offset, 1, 'writeUInt8');
+          bytes[i] = value & 0xff;
+          buf[i] = bytes[i];
+          return i + 1;
+        },
+        writeUInt16BE: (value, offset) => {
+          const i = checkOffset(offset, 2, 'writeUInt16BE');
+          bytes[i] = (value >>> 8) & 0xff;
+          bytes[i + 1] = value & 0xff;
+          syncIndexes();
+          return i + 2;
+        },
+        writeUInt16LE: (value, offset) => {
+          const i = checkOffset(offset, 2, 'writeUInt16LE');
+          bytes[i] = value & 0xff;
+          bytes[i + 1] = (value >>> 8) & 0xff;
+          syncIndexes();
+          return i + 2;
+        },
+        writeUInt32BE: (value, offset) => {
+          const i = checkOffset(offset, 4, 'writeUInt32BE');
+          bytes[i] = (value >>> 24) & 0xff;
+          bytes[i + 1] = (value >>> 16) & 0xff;
+          bytes[i + 2] = (value >>> 8) & 0xff;
+          bytes[i + 3] = value & 0xff;
+          syncIndexes();
+          return i + 4;
+        },
+        writeUInt32LE: (value, offset) => {
+          const i = checkOffset(offset, 4, 'writeUInt32LE');
+          bytes[i] = value & 0xff;
+          bytes[i + 1] = (value >>> 8) & 0xff;
+          bytes[i + 2] = (value >>> 16) & 0xff;
+          bytes[i + 3] = (value >>> 24) & 0xff;
+          syncIndexes();
+          return i + 4;
+        },
+      };
+      syncIndexes();
+      return buf;
+    };
+    const from = (value, encodingOrOffset, length) => {
+      if (typeof value === 'string') return makeBuffer(encodeString(value, encodingOrOffset));
+      if (value && value.__isBuffer) return makeBuffer(value._bytes.slice());
+      if (typeof ArrayBuffer !== 'undefined' && value instanceof ArrayBuffer) {
+        return makeBuffer(Array.from(new Uint8Array(value)));
+      }
+      if (
+        typeof ArrayBuffer !== 'undefined' &&
+        typeof ArrayBuffer.isView === 'function' &&
+        ArrayBuffer.isView(value)
+      ) {
+        const offset = encodingOrOffset === undefined ? 0 : Number(encodingOrOffset);
+        const len =
+          length === undefined
+            ? value.byteLength - offset
+            : Number(length);
+        return makeBuffer(Array.from(new Uint8Array(value.buffer, offset, len)));
+      }
+      if (Array.isArray(value)) return makeBuffer(value);
+      if (value && typeof value === 'object' && typeof value.length === 'number') {
+        return makeBuffer(Array.from(value));
+      }
+      throw new Error('Buffer.from 需要字符串、数组或 Buffer');
+    };
+    const alloc = (size, fill, encoding) => {
+      const len = Number(size);
+      if (!isFinite(len) || len < 0 || Math.floor(len) !== len) {
+        throw new Error('Buffer.alloc 大小无效');
+      }
+      const buf = makeBuffer(new Array(len).fill(0));
+      if (fill !== undefined) buf.fill(fill, 0, len, encoding);
+      return buf;
+    };
+    const concat = (list, totalLength) => {
+      if (!Array.isArray(list)) throw new Error('Buffer.concat 需要数组');
+      const chunks = list.map((item) => {
+        if (!item || !item.__isBuffer) throw new Error('Buffer.concat 元素必须是 Buffer');
+        return item._bytes;
+      });
+      const sum = chunks.reduce((acc, bytes) => acc + bytes.length, 0);
+      const total = totalLength === undefined ? sum : Math.max(0, Number(totalLength));
+      const out = new Array(total).fill(0);
+      let offset = 0;
+      for (const bytes of chunks) {
+        for (let i = 0; i < bytes.length && offset < total; i++) out[offset++] = bytes[i];
+      }
+      return makeBuffer(out);
+    };
+    const compare = (left, right) => {
+      if (!left || !left.__isBuffer || !right || !right.__isBuffer) {
+        throw new Error('Buffer.compare 需要两个 Buffer');
+      }
+      return left.compare(right);
+    };
+    const byteLength = (value, encoding) => {
+      if (value && value.__isBuffer) return value.length;
+      return encodeString(String(value), encoding).length;
+    };
+    const Buffer = {
+      from,
+      alloc,
+      allocUnsafe: alloc,
+      allocUnsafeSlow: alloc,
+      concat,
+      compare,
+      isBuffer: (value) => !!(value && value.__isBuffer),
+      byteLength,
+      isEncoding,
+    };
+    globalThis.Buffer = Buffer;
+    return { Buffer, SlowBuffer: Buffer, INSPECT_MAX_BYTES: 50 };
+  })();
+
+  const querystringModule = (() => {
+    const decode = (value) => {
+      try {
+        return decodeURIComponent(String(value).replace(/\+/g, ' '));
+      } catch (e) {
+        return String(value);
+      }
+    };
+    const parse = (input, sep, eq, options) => {
+      let delimiter = sep;
+      let equals = eq;
+      let opts = options;
+      if (delimiter && typeof delimiter === 'object') {
+        opts = delimiter;
+        delimiter = '&';
+        equals = '=';
+      } else if (equals && typeof equals === 'object') {
+        opts = equals;
+        equals = '=';
+      }
+      delimiter = delimiter === undefined ? '&' : String(delimiter);
+      equals = equals === undefined ? '=' : String(equals);
+      const maxKeys =
+        opts && opts.maxKeys !== undefined ? Number(opts.maxKeys) : 1000;
+      const out = Object.create(null);
+      const text = String(input == null ? '' : input);
+      if (text === '') return out;
+      const pairs = text.split(delimiter);
+      let count = 0;
+      for (let i = 0; i < pairs.length; i++) {
+        const pair = pairs[i];
+        if (pair === '') continue;
+        if (isFinite(maxKeys) && maxKeys >= 0 && count >= maxKeys) break;
+        const index = pair.indexOf(equals);
+        const rawKey = index >= 0 ? pair.slice(0, index) : pair;
+        const rawValue = index >= 0 ? pair.slice(index + equals.length) : '';
+        if (rawKey === '') continue;
+        const key = decode(rawKey);
+        const value = decode(rawValue);
+        if (Object.prototype.hasOwnProperty.call(out, key)) {
+          if (Array.isArray(out[key])) out[key].push(value);
+          else out[key] = [out[key], value];
+        } else {
+          out[key] = value;
+        }
+        count += 1;
+      }
+      return out;
+    };
+    const stringify = (value, sep, eq, options) => {
+      let delimiter = typeof sep === 'string' ? sep : '&';
+      let equals = typeof eq === 'string' ? eq : '=';
+      if (sep && typeof sep === 'object') {
+        options = sep;
+        delimiter = '&';
+        equals = '=';
+      } else if (eq && typeof eq === 'object') {
+        options = eq;
+        equals = '=';
+      }
+      void options;
+      if (value === null || typeof value !== 'object') return '';
+      const encode = (v) => encodeURIComponent(String(v));
+      const pairs = [];
+      for (const key of Object.keys(value)) {
+        const item = value[key];
+        const values = Array.isArray(item) ? item : [item];
+        for (const entry of values) {
+          const text =
+            entry === undefined || entry === null
+              ? ''
+              : typeof entry === 'string' ||
+                  typeof entry === 'number' ||
+                  typeof entry === 'boolean' ||
+                  typeof entry === 'bigint'
+                ? String(entry)
+                : String(entry);
+          pairs.push(encode(key) + equals + encode(text));
+        }
+      }
+      return pairs.join(delimiter);
+    };
+    return {
+      parse,
+      stringify,
+      escape: (value) => encodeURIComponent(String(value)),
+      unescape: decode,
+      decode,
+      encode: (value) => encodeURIComponent(String(value)),
+    };
+  })();
+
+  const pathModule = (() => {
+    const normalize = (input) => {
+      const value = String(input);
+      if (value === '') return '.';
+      const absolute = value.startsWith('/');
+      const parts = value.replace(/\\/g, '/').split('/');
+      const out = [];
+      for (const part of parts) {
+        if (part === '' || part === '.') continue;
+        if (part === '..') {
+          if (out.length > 0 && out[out.length - 1] !== '..') out.pop();
+          else if (!absolute) out.push('..');
+        } else {
+          out.push(part);
+        }
+      }
+      const joined = out.join('/');
+      if (absolute) return '/' + joined;
+      return joined === '' ? '.' : joined;
+    };
+    const join = (...parts) => {
+      const filtered = parts
+        .map((part) => String(part))
+        .filter((part) => part.length > 0);
+      if (filtered.length === 0) return '.';
+      return normalize(filtered.join('/'));
+    };
+    const resolve = (...parts) => {
+      let resolved = '';
+      for (let i = parts.length - 1; i >= -1; i--) {
+        const part = i === -1 ? '/' : String(parts[i]);
+        if (!part) continue;
+        resolved = resolved ? part + '/' + resolved : part;
+        if (part.startsWith('/')) break;
+      }
+      const normalized = normalize(resolved || '/');
+      return normalized.startsWith('/') ? normalized : '/' + normalized;
+    };
+    const isAbsolute = (input) => String(input).startsWith('/');
+    const trimTrailing = (input) => {
+      let value = String(input);
+      while (value.length > 1 && value.endsWith('/')) value = value.slice(0, -1);
+      return value;
+    };
+    const dirname = (input) => {
+      const value = trimTrailing(String(input));
+      if (value === '' || value === '/') return value === '/' ? '/' : '.';
+      const index = value.lastIndexOf('/');
+      if (index < 0) return '.';
+      if (index === 0) return '/';
+      return value.slice(0, index);
+    };
+    const basename = (input, ext) => {
+      const value = trimTrailing(String(input));
+      const index = value.lastIndexOf('/');
+      let base = index < 0 ? value : value.slice(index + 1);
+      if (ext && base.endsWith(String(ext)) && base.length > String(ext).length) {
+        base = base.slice(0, base.length - String(ext).length);
+      }
+      return base;
+    };
+    const extname = (input) => {
+      const base = basename(input);
+      const index = base.lastIndexOf('.');
+      if (index <= 0) return '';
+      return base.slice(index);
+    };
+    const relative = (from, to) => {
+      const fromParts = normalize(String(from)).split('/').filter((p) => p !== '');
+      const toParts = normalize(String(to)).split('/').filter((p) => p !== '');
+      let common = 0;
+      while (
+        common < fromParts.length &&
+        common < toParts.length &&
+        fromParts[common] === toParts[common]
+      ) {
+        common++;
+      }
+      const up = new Array(fromParts.length - common).fill('..');
+      const down = toParts.slice(common);
+      const out = up.concat(down).join('/');
+      return out;
+    };
+    const parse = (input) => {
+      const value = String(input);
+      const root = value.startsWith('/') ? '/' : '';
+      const dir = dirname(value);
+      const base = basename(value);
+      const ext = extname(base);
+      const name = ext ? base.slice(0, base.length - ext.length) : base;
+      return { root, dir: dir === '.' && root ? '/' : dir, base, ext, name };
+    };
+    const format = (obj) => {
+      const dir = obj.dir ? String(obj.dir) : '';
+      const base =
+        obj.base !== undefined
+          ? String(obj.base)
+          : String(obj.name || '') + String(obj.ext || '');
+      if (!dir) return base;
+      return dir.endsWith('/') ? dir + base : dir + '/' + base;
+    };
+    const api = {
+      sep: '/',
+      delimiter: ':',
+      normalize,
+      join,
+      resolve,
+      isAbsolute,
+      dirname,
+      basename,
+      extname,
+      relative,
+      parse,
+      format,
+      toNamespacedPath: (value) => value,
+    };
+    api.posix = api;
+    api.win32 = api;
+    return api;
+  })();
+
   const moduleCache = {};
   globalThis.require = function (name) {
     const raw = String(name == null ? '' : name).trim();
-    const key = raw.toLowerCase();
+    const key = raw.toLowerCase().replace(/^node:/, '');
     if (moduleCache[key] !== undefined) return moduleCache[key];
     let mod;
     if (key === 'crypto-js' || key === 'cryptojs') mod = CryptoJS;
@@ -4417,8 +5032,12 @@ const __apilogue = (() => {
     else if (key === 'chai') mod = chaiModule;
     else if (key === 'csv-parse/lib/sync' || key === 'csv-parse/sync') mod = csvParseModule.parse;
     else if (key === 'csv-parse') mod = csvParseModule;
+    else if (key === 'buffer' || key === 'buffer/') mod = nodeBufferModule;
+    else if (key === 'querystring') mod = querystringModule;
+    else if (key === 'path' || key === 'path/posix' || key === 'path/win32') mod = pathModule;
+    else if (key === 'assert' || key === 'assert/strict') mod = chaiModule.assert;
     else {
-      throw new Error('require("' + raw + '") 暂不兼容：Apilogue 沙箱内置 crypto-js（摘要/HMAC/AES/TripleDES 加解密）、lodash、moment、uuid、cheerio、xml2js、ajv、tv4、qs、he、chai、csv-parse/lib/sync；其他 npm 模块尚未支持');
+      throw new Error('require("' + raw + '") 暂不兼容：Apilogue 沙箱内置 crypto-js（摘要/HMAC/AES/TripleDES 加解密）、lodash、moment、uuid、cheerio、xml2js、ajv、tv4、qs、he、chai、csv-parse/lib/sync、buffer、querystring、path、assert；其他 npm 模块尚未支持');
     }
     moduleCache[key] = mod;
     return mod;
