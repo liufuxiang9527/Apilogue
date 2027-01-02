@@ -1204,6 +1204,14 @@ const __apilogue = (() => {
     encrypt: (message, key, cfg) => cipherEncrypt('RabbitLegacy', message, key, cfg),
     decrypt: (cipherInput, key, cfg) => cipherDecrypt('RabbitLegacy', cipherInput, key, cfg),
   };
+  CryptoJS.DES = {
+    encrypt: (message, key, cfg) => cipherEncrypt('DES', message, key, cfg),
+    decrypt: (cipherInput, key, cfg) => cipherDecrypt('DES', cipherInput, key, cfg),
+  };
+  CryptoJS.Blowfish = {
+    encrypt: (message, key, cfg) => cipherEncrypt('Blowfish', message, key, cfg),
+    decrypt: (cipherInput, key, cfg) => cipherDecrypt('Blowfish', cipherInput, key, cfg),
+  };
   function makeStreamCipher(name) {
     const collect = (chunks, data) => {
       const bytes = toBytes(data);
@@ -1241,6 +1249,8 @@ const __apilogue = (() => {
   CryptoJS.algo.RC4Drop = makeStreamCipher('RC4Drop');
   CryptoJS.algo.Rabbit = makeStreamCipher('Rabbit');
   CryptoJS.algo.RabbitLegacy = makeStreamCipher('RabbitLegacy');
+  CryptoJS.algo.DES = makeStreamCipher('DES');
+  CryptoJS.algo.Blowfish = makeStreamCipher('Blowfish');
 
   // ---- lodash (common collection / object helpers subset) ----
   const lodashModule = (() => {

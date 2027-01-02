@@ -2310,6 +2310,63 @@ mod tests {
     }
 
     #[test]
+    fn crypto_js_des_and_blowfish_match_known_vectors() {
+        let out = run_tests(
+            r#"
+            const CryptoJS = require("crypto-js");
+            pm.test("DES ECB vectors", () => {
+                const cfg = { mode: CryptoJS.mode.ECB, padding: CryptoJS.pad.NoPadding };
+                const cases = [
+                    ["8000000000000000", "0000000000000000", "95a8d72813daa94d"],
+                    ["0000000000002000", "0000000000000000", "1de5279dae3bed6f"],
+                    ["0000000000000000", "0000000000002000", "1d1ca853ae7c0c5f"],
+                    ["3232323232323232", "3232323232323232", "ac978c247863388f"],
+                ];
+                for (const [keyHex, dataHex, expected] of cases) {
+                    const key = CryptoJS.enc.Hex.parse(keyHex);
+                    const encrypted = CryptoJS.DES.encrypt(CryptoJS.enc.Hex.parse(dataHex), key, cfg);
+                    pm.expect(encrypted.ciphertext.toString()).to.equal(expected);
+                    pm.expect(CryptoJS.DES.decrypt(encrypted, key, cfg).toString()).to.equal(dataHex);
+                }
+            });
+            pm.test("Blowfish ECB vectors and streaming", () => {
+                const cfg = { mode: CryptoJS.mode.ECB, padding: CryptoJS.pad.NoPadding };
+                const key = CryptoJS.enc.Hex.parse("0000000000000000");
+                const encrypted = CryptoJS.Blowfish.encrypt(CryptoJS.enc.Hex.parse("0000000000000000"), key, cfg);
+                pm.expect(encrypted.ciphertext.toString()).to.equal("4ef997456198dd78");
+                pm.expect(CryptoJS.Blowfish.decrypt(encrypted, key, cfg).toString()).to.equal("0000000000000000");
+                const ffKey = CryptoJS.enc.Hex.parse("ffffffffffffffff");
+                pm.expect(CryptoJS.Blowfish.encrypt(CryptoJS.enc.Hex.parse("ffffffffffffffff"), ffKey, cfg).ciphertext.toString())
+                    .to.equal("51866fd5b85ecb8a");
+
+                const enc = CryptoJS.algo.Blowfish.createEncryptor(key, cfg);
+                const streamed = enc
+                    .process(CryptoJS.enc.Hex.parse("00000000"))
+                    .concat(enc.process(CryptoJS.enc.Hex.parse("00000000")))
+                    .concat(enc.finalize());
+                pm.expect(streamed.toString()).to.equal("4ef997456198dd78");
+            });
+            pm.test("DES / Blowfish passphrase roundtrip", () => {
+                const salt = CryptoJS.enc.Hex.parse("0011223344556677");
+                const des = CryptoJS.DES.encrypt("hello des", "secret", { salt });
+                pm.expect(des.toString().startsWith("U2FsdGVkX1")).to.be.true;
+                pm.expect(CryptoJS.DES.decrypt(des.toString(), "secret").toString(CryptoJS.enc.Utf8))
+                    .to.equal("hello des");
+                const fish = CryptoJS.Blowfish.encrypt("hello fish", "secret", { salt });
+                pm.expect(fish.toString().startsWith("U2FsdGVkX1")).to.be.true;
+                pm.expect(CryptoJS.Blowfish.decrypt(fish.toString(), "secret").toString(CryptoJS.enc.Utf8))
+                    .to.equal("hello fish");
+            });
+            "#,
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.tests.len(), 3, "{:?}", out.tests);
+        for test in &out.tests {
+            assert!(test.passed, "{} failed: {:?}", test.name, test.error);
+        }
+    }
+
+    #[test]
     fn crypto_js_aes_and_tripledes_match_known_vectors() {
         let out = run_tests(
             r#"

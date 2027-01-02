@@ -188,12 +188,14 @@ enum BlockCipher {
     Aes192(aes::Aes192),
     Aes256(aes::Aes256),
     TripleDes([u64; 16], [u64; 16], [u64; 16]),
+    Des([u64; 16]),
+    Blowfish(blowfish::Blowfish),
 }
 
 impl BlockCipher {
     fn block_size(&self) -> usize {
         match self {
-            BlockCipher::TripleDes(..) => 8,
+            BlockCipher::TripleDes(..) | BlockCipher::Des(_) | BlockCipher::Blowfish(_) => 8,
             _ => 16,
         }
     }
@@ -222,6 +224,15 @@ impl BlockCipher {
                 b = des_block(k3, b, false);
                 block.copy_from_slice(&b);
             }
+            BlockCipher::Des(subkeys) => {
+                let b = <[u8; 8]>::try_from(&block[..]).unwrap();
+                block.copy_from_slice(&des_block(subkeys, b, false));
+            }
+            BlockCipher::Blowfish(cipher) => {
+                let mut b = Array::from(<[u8; 8]>::try_from(&block[..]).unwrap());
+                cipher.encrypt_block(&mut b);
+                block.copy_from_slice(&b);
+            }
         }
     }
 
@@ -247,6 +258,15 @@ impl BlockCipher {
                 b = des_block(k3, b, true);
                 b = des_block(k2, b, false);
                 b = des_block(k1, b, true);
+                block.copy_from_slice(&b);
+            }
+            BlockCipher::Des(subkeys) => {
+                let b = <[u8; 8]>::try_from(&block[..]).unwrap();
+                block.copy_from_slice(&des_block(subkeys, b, true));
+            }
+            BlockCipher::Blowfish(cipher) => {
+                let mut b = Array::from(<[u8; 8]>::try_from(&block[..]).unwrap());
+                cipher.decrypt_block(&mut b);
                 block.copy_from_slice(&b);
             }
         }
@@ -296,6 +316,26 @@ fn build_cipher(algorithm: &str, key: &[u8]) -> Result<BlockCipher, String> {
                 des_subkeys(&k[8..16]),
                 des_subkeys(&k[16..24]),
             ))
+        }
+        "DES" => {
+            if key.len() != 8 {
+                return Err(format!(
+                    "DES 密钥长度必须为 8 字节（实际 {} 字节）",
+                    key.len()
+                ));
+            }
+            Ok(BlockCipher::Des(des_subkeys(key)))
+        }
+        "BLOWFISH" => {
+            if key.len() < 4 || key.len() > 56 {
+                return Err(format!(
+                    "Blowfish 密钥长度必须为 4–56 字节（实际 {} 字节）",
+                    key.len()
+                ));
+            }
+            let cipher = blowfish::Blowfish::new_from_slice(key)
+                .map_err(|_| "Blowfish 密钥初始化失败".to_string())?;
+            Ok(BlockCipher::Blowfish(cipher))
         }
         other => Err(format!("不支持的 CryptoJS 算法 `{other}`")),
     }
@@ -709,10 +749,16 @@ fn cipher_impl(request_json: &str) -> Result<String, String> {
     let is_rc4 = matches!(algorithm_upper.as_str(), "RC4" | "RC4DROP");
     let is_rabbit = matches!(algorithm_upper.as_str(), "RABBIT" | "RABBITLEGACY");
     let is_rabbit_legacy = algorithm_upper == "RABBITLEGACY";
+    let is_des = algorithm_upper == "DES";
+    let is_blowfish = algorithm_upper == "BLOWFISH";
     let algorithm = if is_aes {
         "AES".to_string()
     } else if algorithm_upper == "TRIPLEDES" {
         "TripleDES".to_string()
+    } else if is_des {
+        "DES".to_string()
+    } else if is_blowfish {
+        "Blowfish".to_string()
     } else if is_rc4 {
         algorithm_upper.clone()
     } else if is_rabbit {
@@ -747,6 +793,10 @@ fn cipher_impl(request_json: &str) -> Result<String, String> {
         } else if is_rc4 {
             (32, 0)
         } else if is_rabbit {
+            (16, 8)
+        } else if is_des {
+            (8, 8)
+        } else if is_blowfish {
             (16, 8)
         } else {
             (24, 8)
@@ -1045,6 +1095,60 @@ mod tests {
             )
             .unwrap(),
             "edb70567375dcd7cd89554f85e27a7c6"
+        );
+        // DES official CryptoJS DES test vectors.
+        assert_eq!(
+            call(
+                "encrypt",
+                "DES",
+                "ECB",
+                "NoPadding",
+                "8000000000000000",
+                "",
+                "0000000000000000",
+            )
+            .unwrap(),
+            "95a8d72813daa94d"
+        );
+        assert_eq!(
+            call(
+                "decrypt",
+                "DES",
+                "ECB",
+                "NoPadding",
+                "8000000000000000",
+                "",
+                "95a8d72813daa94d",
+            )
+            .unwrap(),
+            "0000000000000000"
+        );
+        // Blowfish standard ECB vectors.
+        assert_eq!(
+            call(
+                "encrypt",
+                "Blowfish",
+                "ECB",
+                "NoPadding",
+                "0000000000000000",
+                "",
+                "0000000000000000",
+            )
+            .unwrap(),
+            "4ef997456198dd78"
+        );
+        assert_eq!(
+            call(
+                "decrypt",
+                "Blowfish",
+                "ECB",
+                "NoPadding",
+                "ffffffffffffffff",
+                "",
+                "51866fd5b85ecb8a",
+            )
+            .unwrap(),
+            "ffffffffffffffff"
         );
         // Error paths.
         assert!(call("encrypt", "AES", "CBC", "Pkcs7", "00", "", "00").is_err());

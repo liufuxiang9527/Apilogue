@@ -403,6 +403,7 @@ dependencies = [
  "aes",
  "apilogue-core",
  "base64 0.22.1",
+ "blowfish",
  "getrandom 0.2.17",
  "hmac 0.12.1",
  "md-5 0.10.6",
@@ -1031,6 +1032,16 @@ dependencies = [
  "futures-io",
  "futures-lite",
  "piper",
+]
+
+[[package]]
+name = "blowfish"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62ce3946557b35e71d1bbe07ec385073ce9eda05043f95de134eb578fcf1a298"
+dependencies = [
+ "byteorder",
+ "cipher",
 ]
 
 [[package]]

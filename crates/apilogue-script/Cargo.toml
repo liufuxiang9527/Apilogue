@@ -8,6 +8,7 @@ rust-version.workspace = true
 apilogue-core = { path = "../apilogue-core" }
 aes = "0.9"
 base64 = "0.22"
+blowfish = "0.10"
 getrandom = "0.2"
 hmac = "0.12"
 md-5 = "0.10"

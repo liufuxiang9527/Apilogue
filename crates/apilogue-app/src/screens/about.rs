@@ -17,7 +17,7 @@ const LICENSE_ROWS: [(&str, &str); 8] = [
     ("reqwest / hyper / tokio", "MIT / Apache-2.0"),
     ("rquickjs / QuickJS", "MIT"),
     ("serde / serde_json / serde_yaml", "MIT / Apache-2.0"),
-    ("flate2 / brotli / zstd / snap", "MIT / Apache-2.0 / BSD-3-Clause"),
+    ("flate2 / brotli / zstd / snap / aes / blowfish", "MIT / Apache-2.0 / BSD-3-Clause"),
     ("ring", "ISC"),
     ("time / regex / url / base64", "MIT / Apache-2.0"),
     ("encoding_rs", "Apache-2.0 / MIT"),
