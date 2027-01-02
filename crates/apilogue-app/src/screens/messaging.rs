@@ -787,7 +787,7 @@ fn sio_body(
         .child(
             col()
                 .gap(px(4.))
-                .child(field_label("事件参数（JSON，例如 [\"hello\", {\"id\": 1}]，支持 {{变量}}）", &t))
+                .child(field_label("事件参数（JSON，例如 [\"hello\", {\"id\": 1}]；二进制用 {\"type\":\"Buffer\",\"data\":[1,2,3]}，支持 {{变量}}）", &t))
                 .child(msg_textarea(&app.sio_args_input, &t, 96.)),
         );
 
@@ -816,8 +816,8 @@ fn sio_body(
         &[
             "• 支持 http(s):// 与 ws(s):// 地址，自动转换为 Engine.IO v4 WebSocket（EIO=4&transport=websocket）。",
             "• 支持默认命名空间与自定义命名空间、CONNECT auth JSON、握手自定义 Header / 变量模板。",
-            "• 支持事件 emit / 接收、Socket.IO ACK（43）、Connect Error（44）与 Engine.IO ping / pong。",
-            "• TLS 复用「代理与网络」中的自定义 CA、客户端证书与证书校验设置；仅支持文本 / JSON 事件。",
+            "• 支持事件 emit / 接收、Socket.IO ACK（43）、二进制事件（45）/ 二进制 ACK（46）、Connect Error（44）与 Engine.IO ping / pong。",
+            "• 二进制值使用 Node Buffer JSON（{\"type\":\"Buffer\",\"data\":[1,2,3]}）表示并自动转为附件帧；TLS 复用「代理与网络」中的自定义 CA、客户端证书与证书校验设置。",
         ],
         &t,
     );

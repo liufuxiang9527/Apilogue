@@ -2,8 +2,10 @@
 //!
 //! Reuses [`apilogue_websocket`] for the RFC 6455 transport, TLS, proxy and
 //! mTLS handling. Covers the Engine.IO open packet, namespace CONNECT with
-//! optional auth JSON, event emit / receive, acks, ping / pong, disconnect
-//! and connect errors.
+//! optional auth JSON, event emit / receive, acks, ping / pong, disconnect,
+//! connect errors and binary events / binary acks. Binary values are exposed
+//! as Node-style `{"type":"Buffer","data":[..]}` JSON values and transferred
+//! via Socket.IO `_placeholder` packets plus Engine.IO binary frames.
 
 use apilogue_websocket::{WsConnectOptions, WsError, WsMessage, ConnectedWs};
 use serde_json::Value;
@@ -193,6 +195,20 @@ fn validate_auth_json(text: &str) -> Result<Option<String>, SocketIoError> {
     Ok(Some(trimmed.to_string()))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BinaryPacketKind {
+    Event,
+    Ack,
+}
+
+struct PendingBinaryPacket {
+    kind: BinaryPacketKind,
+    ack_id: Option<u64>,
+    payload: Value,
+    expected: usize,
+    attachments: Vec<Vec<u8>>,
+}
+
 pub struct SocketIoClient {
     ws: ConnectedWs,
     namespace: String,
@@ -200,6 +216,7 @@ pub struct SocketIoClient {
     engine_sid: Option<String>,
     read_timeout_ms: u64,
     pending_events: VecDeque<SocketIoEvent>,
+    pending_binary: Option<PendingBinaryPacket>,
 }
 
 impl SocketIoClient {
@@ -338,6 +355,7 @@ impl SocketIoClient {
             engine_sid,
             read_timeout_ms: options.read_timeout_ms.max(1),
             pending_events: VecDeque::new(),
+            pending_binary: None,
         })
     }
 
@@ -367,16 +385,25 @@ impl SocketIoClient {
         }
         let mut payload = vec![Value::String(event.to_string())];
         payload.extend_from_slice(args);
-        let array = Value::Array(payload);
+        let mut array = Value::Array(payload);
+        let mut attachments = Vec::new();
+        replace_outgoing_binary(&mut array, &mut attachments)?;
         let json = serde_json::to_string(&array)
             .map_err(|e| SocketIoError::Protocol(format!("事件参数序列化失败：{e}")))?;
-        let mut packet = String::from("42");
+        let mut packet = if attachments.is_empty() {
+            String::from("42")
+        } else {
+            format!("45{}-", attachments.len())
+        };
         if self.namespace != "/" {
             packet.push_str(&self.namespace);
             packet.push(',');
         }
         packet.push_str(&json);
         self.ws.send_text(&packet)?;
+        for bytes in attachments {
+            self.ws.send_binary(&bytes)?;
+        }
         Ok(())
     }
 
@@ -397,6 +424,12 @@ impl SocketIoClient {
         loop {
             match self.ws.read_message() {
                 Ok(WsMessage::Text(text)) => {
+                    if self.pending_binary.is_some() {
+                        self.pending_binary = None;
+                        return Ok(Some(SocketIoEvent::Error {
+                            message: "等待二进制附件时收到文本帧，已丢弃未完成的二进制包".into(),
+                        }));
+                    }
                     self.handle_text(&text)?;
                     if let Some(event) = self.pending_events.pop_front() {
                         return Ok(Some(event));
@@ -408,10 +441,22 @@ impl SocketIoClient {
                     return Ok(None);
                 }
                 Ok(WsMessage::Pong(_)) => return Ok(None),
-                Ok(WsMessage::Binary(_)) => {
-                    return Ok(Some(SocketIoEvent::Error {
-                        message: "收到二进制 WebSocket 帧（暂不支持二进制 Socket.IO 负载）".into(),
-                    }));
+                Ok(WsMessage::Binary(bytes)) => {
+                    let Some(mut pending) = self.pending_binary.take() else {
+                        return Ok(Some(SocketIoEvent::Error {
+                            message: "收到未关联到二进制事件的 WebSocket 二进制帧".into(),
+                        }));
+                    };
+                    pending.attachments.push(bytes);
+                    if pending.attachments.len() >= pending.expected {
+                        self.finish_binary_packet(pending);
+                        if let Some(event) = self.pending_events.pop_front() {
+                            return Ok(Some(event));
+                        }
+                        return Ok(None);
+                    }
+                    self.pending_binary = Some(pending);
+                    return Ok(None);
                 }
                 Ok(WsMessage::Close { code, reason }) => {
                     return Ok(Some(SocketIoEvent::Disconnected {
@@ -490,65 +535,32 @@ impl SocketIoClient {
                     reason: format!("服务端发送 DISCONNECT（命名空间 {ns}）"),
                 });
             }
-            '2' | '5' => {
-                if kind == '5' {
-                    self.pending_events.push_back(SocketIoEvent::Error {
-                        message: "收到二进制 Socket.IO 事件，当前仅支持文本 / JSON 事件".into(),
-                    });
-                    return Ok(());
-                }
-                let (ns, payload) = split_namespace(body);
+            '2' => {
+                let (_, payload) = split_namespace(body);
                 let (ack_id, json) = split_ack_id(payload);
                 match serde_json::from_str::<Value>(json) {
-                    Ok(Value::Array(mut items)) if !items.is_empty() => {
-                        let name = items
-                            .remove(0)
-                            .as_str()
-                            .unwrap_or("")
-                            .to_string();
-                        self.pending_events.push_back(SocketIoEvent::Event {
-                            name,
-                            args: items,
-                            ack_id,
-                        });
-                    }
-                    Ok(other) => {
-                        self.pending_events.push_back(SocketIoEvent::Error {
-                            message: format!("事件负载不是数组：{other}"),
-                        });
-                    }
+                    Ok(value) => self.push_event_payload(ack_id, value),
                     Err(err) => {
                         self.pending_events.push_back(SocketIoEvent::Error {
                             message: format!("事件 JSON 解析失败：{err}"),
                         });
                     }
                 }
-                let _ = ns;
             }
-            '3' | '6' => {
-                if kind == '6' {
-                    self.pending_events.push_back(SocketIoEvent::Error {
-                        message: "收到二进制 Socket.IO ACK，当前仅支持文本 / JSON".into(),
-                    });
-                    return Ok(());
-                }
+            '5' => self.start_binary_packet(BinaryPacketKind::Event, body)?,
+            '3' => {
                 let (_, payload) = split_namespace(body);
                 let (ack_id, json) = split_ack_id(payload);
-                let args = match serde_json::from_str::<Value>(json) {
-                    Ok(Value::Array(items)) => items,
-                    Ok(other) => vec![other],
+                match serde_json::from_str::<Value>(json) {
+                    Ok(value) => self.push_ack_payload(ack_id, value),
                     Err(err) => {
                         self.pending_events.push_back(SocketIoEvent::Error {
                             message: format!("ACK JSON 解析失败：{err}"),
                         });
-                        return Ok(());
                     }
-                };
-                if let Some(id) = ack_id {
-                    self.pending_events
-                        .push_back(SocketIoEvent::Ack { id, args });
                 }
             }
+            '6' => self.start_binary_packet(BinaryPacketKind::Ack, body)?,
             '4' => {
                 let (_, payload) = split_namespace(body);
                 let message = extract_error_message(payload);
@@ -559,6 +571,179 @@ impl SocketIoClient {
         }
         Ok(())
     }
+
+    fn push_event_payload(&mut self, ack_id: Option<u64>, value: Value) {
+        match value {
+            Value::Array(mut items) if !items.is_empty() => {
+                let name = items.remove(0).as_str().unwrap_or("").to_string();
+                self.pending_events.push_back(SocketIoEvent::Event {
+                    name,
+                    args: items,
+                    ack_id,
+                });
+            }
+            other => {
+                self.pending_events.push_back(SocketIoEvent::Error {
+                    message: format!("事件负载不是数组：{other}"),
+                });
+            }
+        }
+    }
+
+    fn push_ack_payload(&mut self, ack_id: Option<u64>, value: Value) {
+        let args = match value {
+            Value::Array(items) => items,
+            other => vec![other],
+        };
+        if let Some(id) = ack_id {
+            self.pending_events
+                .push_back(SocketIoEvent::Ack { id, args });
+        }
+    }
+
+    fn start_binary_packet(
+        &mut self,
+        kind: BinaryPacketKind,
+        body: &str,
+    ) -> Result<(), SocketIoError> {
+        let Some((count_text, rest)) = body.split_once('-') else {
+            return Err(SocketIoError::Protocol(format!(
+                "二进制 Socket.IO 包缺少附件数量分隔符：{body}"
+            )));
+        };
+        let expected = count_text.parse::<usize>().map_err(|_| {
+            SocketIoError::Protocol(format!("二进制 Socket.IO 附件数量无效：{count_text}"))
+        })?;
+        let (_, payload) = split_namespace(rest);
+        let (ack_id, json) = split_ack_id(payload);
+        let template = serde_json::from_str::<Value>(json).map_err(|err| {
+            SocketIoError::Protocol(format!("二进制 Socket.IO 负载 JSON 解析失败：{err}"))
+        })?;
+        let pending = PendingBinaryPacket {
+            kind,
+            ack_id,
+            payload: template,
+            expected,
+            attachments: Vec::new(),
+        };
+        if expected == 0 {
+            self.finish_binary_packet(pending);
+        } else {
+            self.pending_binary = Some(pending);
+        }
+        Ok(())
+    }
+
+    fn finish_binary_packet(&mut self, pending: PendingBinaryPacket) {
+        let PendingBinaryPacket {
+            kind,
+            ack_id,
+            mut payload,
+            attachments,
+            ..
+        } = pending;
+        if let Err(message) = resolve_binary_placeholders(&mut payload, &attachments) {
+            self.pending_events
+                .push_back(SocketIoEvent::Error { message });
+            return;
+        }
+        match kind {
+            BinaryPacketKind::Event => self.push_event_payload(ack_id, payload),
+            BinaryPacketKind::Ack => self.push_ack_payload(ack_id, payload),
+        }
+    }
+}
+
+fn buffer_json(bytes: &[u8]) -> Value {
+    serde_json::json!({
+        "type": "Buffer",
+        "data": bytes.to_vec(),
+    })
+}
+
+fn decode_buffer_map(map: &serde_json::Map<String, Value>) -> Result<Vec<u8>, SocketIoError> {
+    let Some(Value::Array(items)) = map.get("data") else {
+        return Err(SocketIoError::Protocol(
+            "二进制 Buffer 的 data 必须是 0–255 的字节数组".into(),
+        ));
+    };
+    let mut bytes = Vec::with_capacity(items.len());
+    for item in items {
+        let byte = item
+            .as_u64()
+            .filter(|value| *value <= 255)
+            .ok_or_else(|| {
+                SocketIoError::Protocol("二进制 Buffer 的 data 必须是 0–255 的字节数组".into())
+            })?;
+        bytes.push(byte as u8);
+    }
+    Ok(bytes)
+}
+
+/// Replace Node-style `{"type":"Buffer","data":[...]}` values with Socket.IO
+/// `_placeholder` objects and collect the binary attachments to send after the
+/// text packet.
+fn replace_outgoing_binary(
+    value: &mut Value,
+    attachments: &mut Vec<Vec<u8>>,
+) -> Result<(), SocketIoError> {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                replace_outgoing_binary(item, attachments)?;
+            }
+        }
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("Buffer") {
+                let bytes = decode_buffer_map(map)?;
+                let num = attachments.len();
+                attachments.push(bytes);
+                *value = serde_json::json!({ "_placeholder": true, "num": num });
+                return Ok(());
+            }
+            for item in map.values_mut() {
+                replace_outgoing_binary(item, attachments)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Replace incoming Socket.IO `_placeholder` objects with Node-style Buffer
+/// JSON values containing the received binary attachments.
+fn resolve_binary_placeholders(
+    value: &mut Value,
+    attachments: &[Vec<u8>],
+) -> Result<(), String> {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                resolve_binary_placeholders(item, attachments)?;
+            }
+        }
+        Value::Object(map) => {
+            if map.get("_placeholder").and_then(Value::as_bool) == Some(true) {
+                let num = map
+                    .get("num")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "二进制占位符缺少有效的 num".to_string())?;
+                let bytes = attachments.get(num as usize).ok_or_else(|| {
+                    format!(
+                        "二进制占位符 num={num} 超出附件数量 {}",
+                        attachments.len()
+                    )
+                })?;
+                *value = buffer_json(bytes);
+                return Ok(());
+            }
+            for item in map.values_mut() {
+                resolve_binary_placeholders(item, attachments)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Split optional `/namespace,` prefix from a Socket.IO packet body.
@@ -635,5 +820,23 @@ mod tests {
         let (ns, body) = split_namespace("/admin,{\"sid\":\"1\"}");
         assert_eq!(ns, "/admin");
         assert_eq!(body, "{\"sid\":\"1\"}");
+
+        let mut value = serde_json::json!([
+            "blob",
+            {"nested": {"type": "Buffer", "data": [1, 2, 3]}}
+        ]);
+        let mut attachments = Vec::new();
+        replace_outgoing_binary(&mut value, &mut attachments).unwrap();
+        assert_eq!(attachments, vec![vec![1, 2, 3]]);
+        assert_eq!(
+            value,
+            serde_json::json!(["blob", {"nested": {"_placeholder": true, "num": 0}}])
+        );
+        let mut restored = value;
+        resolve_binary_placeholders(&mut restored, &attachments).unwrap();
+        assert_eq!(
+            restored,
+            serde_json::json!(["blob", {"nested": {"type": "Buffer", "data": [1, 2, 3]}}])
+        );
     }
 }

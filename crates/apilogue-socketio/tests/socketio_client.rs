@@ -18,9 +18,8 @@ fn read_http_upgrade(stream: &mut TcpStream) -> String {
     String::from_utf8(head).unwrap()
 }
 
-fn write_server_text(stream: &mut TcpStream, text: &str) {
-    let payload = text.as_bytes();
-    let mut frame = vec![0x81u8];
+fn write_server_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) {
+    let mut frame = vec![0x80 | opcode];
     if payload.len() <= 125 {
         frame.push(payload.len() as u8);
     } else if payload.len() <= u16::MAX as usize {
@@ -33,6 +32,14 @@ fn write_server_text(stream: &mut TcpStream, text: &str) {
     frame.extend_from_slice(payload);
     stream.write_all(&frame).unwrap();
     stream.flush().unwrap();
+}
+
+fn write_server_text(stream: &mut TcpStream, text: &str) {
+    write_server_frame(stream, 0x1, text.as_bytes());
+}
+
+fn write_server_binary(stream: &mut TcpStream, bytes: &[u8]) {
+    write_server_frame(stream, 0x2, bytes);
 }
 
 fn read_client_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
@@ -239,5 +246,93 @@ fn connect_error_and_custom_namespace_are_handled() {
     .unwrap();
     assert_eq!(client.namespace(), "/admin");
     assert_eq!(client.sid(), "admin-1");
+    broker.join().unwrap();
+}
+
+#[test]
+fn binary_events_and_binary_ack_roundtrip() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let broker = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        handshake(&mut stream);
+        write_server_text(&mut stream, "0{\"sid\":\"engine-bin\"}");
+        let (_, payload) = read_client_frame(&mut stream);
+        assert_eq!(String::from_utf8(payload).unwrap(), "40");
+        write_server_text(&mut stream, "40{\"sid\":\"sock-bin\"}");
+
+        let (opcode, payload) = read_client_frame(&mut stream);
+        assert_eq!(opcode, 0x1);
+        assert_eq!(
+            String::from_utf8(payload).unwrap(),
+            "451-[\"blob\",{\"nested\":{\"_placeholder\":true,\"num\":0}},\"tail\"]"
+        );
+        let (opcode, payload) = read_client_frame(&mut stream);
+        assert_eq!(opcode, 0x2);
+        assert_eq!(payload, vec![1, 2, 3]);
+
+        write_server_text(
+            &mut stream,
+            "452-[\"asset\",{\"_placeholder\":true,\"num\":0},{\"_placeholder\":true,\"num\":1}]",
+        );
+        write_server_binary(&mut stream, &[9, 8, 7]);
+        write_server_binary(&mut stream, &[42, 43]);
+        write_server_text(
+            &mut stream,
+            "461-7[{\"_placeholder\":true,\"num\":0}]",
+        );
+        write_server_binary(&mut stream, &[5, 6]);
+
+        let (opcode, payload) = read_client_frame(&mut stream);
+        assert_eq!(opcode, 0x1);
+        assert_eq!(String::from_utf8(payload).unwrap(), "41");
+    });
+
+    let mut client = SocketIoClient::connect(&SocketIoConnectOptions {
+        url: format!("http://{addr}"),
+        read_timeout_ms: 100,
+        ..Default::default()
+    })
+    .unwrap();
+    let err = client
+        .emit("bad", &[json!({"type": "Buffer", "data": [300]})])
+        .unwrap_err();
+    assert!(err.to_string().contains("Buffer"));
+
+    client
+        .emit(
+            "blob",
+            &[
+                json!({"nested": {"type": "Buffer", "data": [1, 2, 3]}}),
+                json!("tail"),
+            ],
+        )
+        .unwrap();
+
+    match poll_until(&mut client, |e| matches!(e, SocketIoEvent::Event { .. })) {
+        SocketIoEvent::Event { name, args, ack_id } => {
+            assert_eq!(name, "asset");
+            assert_eq!(
+                args,
+                vec![
+                    json!({"type": "Buffer", "data": [9, 8, 7]}),
+                    json!({"type": "Buffer", "data": [42, 43]}),
+                ]
+            );
+            assert_eq!(ack_id, None);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    match poll_until(&mut client, |e| matches!(e, SocketIoEvent::Ack { .. })) {
+        SocketIoEvent::Ack { id, args } => {
+            assert_eq!(id, 7);
+            assert_eq!(args, vec![json!({"type": "Buffer", "data": [5, 6]})]);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    client.disconnect().unwrap();
     broker.join().unwrap();
 }
