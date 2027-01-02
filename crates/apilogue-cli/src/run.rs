@@ -21,6 +21,7 @@ use apilogue_storage::{
     PathVarData, RequestData, VariableData, load_state, state_path,
 };
 
+use crate::lang::CliLang;
 use crate::report::{
     AssertionResult, RequestResult, build_json_report, build_junit_report, summarize,
 };
@@ -52,40 +53,61 @@ pub struct RunOptions {
     pub report_junit: Option<PathBuf>,
     /// 0 = use [`SCRIPT_TIMEOUT_MS`]; otherwise 50–600000 ms.
     pub script_timeout_ms: u64,
+    /// Human-readable output language selected via `--lang` / `APILOGUE_LANG`.
+    pub lang: CliLang,
 }
 
 /// 执行 `run` 命令。`Err` 表示用法 / 配置错误（退出码 2）；
 /// `Ok(0)` 表示全部通过，`Ok(1)` 表示存在失败结果。
 pub fn run_command(options: RunOptions) -> Result<u8, String> {
+    let lang = options.lang;
     let data_dir = options
         .data_dir
         .clone()
         .unwrap_or_else(apilogue_storage::default_data_dir);
     let state = load_state(&data_dir).ok_or_else(|| {
-        format!(
-            "无法读取状态文件：{}（文件不存在或已损坏）",
-            state_path(&data_dir).display()
+        let path = state_path(&data_dir);
+        lang.m(
+            format!(
+                "无法读取状态文件：{}（文件不存在或已损坏）",
+                path.display()
+            ),
+            format!(
+                "Unable to read state file: {} (missing or corrupted)",
+                path.display()
+            ),
         )
     })?;
 
-    let collection = resolve_collection(&state, &options.collection)?;
-    let environment = resolve_environment(&state, options.environment.as_deref())?;
+    let collection = resolve_collection(&state, &options.collection, lang)?;
+    let environment = resolve_environment(&state, options.environment.as_deref(), lang)?;
     let environment_name = environment
         .map(|env| env.name.clone())
-        .unwrap_or_else(|| "无环境".to_string());
+        .unwrap_or_else(|| lang.m("无环境", "no environment"));
 
     let iteration_rows = match &options.data_file {
-        Some(path) => load_data_rows(path)?,
+        Some(path) => load_data_rows(path, lang)?,
         None => Vec::new(),
     };
     let iterations = match (&options.data_file, options.iterations) {
         (Some(_), Some(requested)) => {
             if requested > iteration_rows.len() {
                 eprintln!(
-                    "提示：数据文件仅有 {} 行，迭代次数按 {} 执行（忽略 --iterations {}）",
-                    iteration_rows.len(),
-                    iteration_rows.len(),
-                    requested
+                    "{}",
+                    lang.m(
+                        format!(
+                            "提示：数据文件仅有 {} 行，迭代次数按 {} 执行（忽略 --iterations {}）",
+                            iteration_rows.len(),
+                            iteration_rows.len(),
+                            requested
+                        ),
+                        format!(
+                            "Note: data file has only {} row(s); running {} iteration(s) (ignoring --iterations {})",
+                            iteration_rows.len(),
+                            iteration_rows.len(),
+                            requested
+                        ),
+                    )
                 );
             }
             requested.min(iteration_rows.len())
@@ -102,7 +124,7 @@ pub fn run_command(options: RunOptions) -> Result<u8, String> {
             .script_timeout_ms
             .clamp(SCRIPT_TIMEOUT_MIN_MS, SCRIPT_TIMEOUT_MAX_MS)
     };
-    let network = CliNetwork::from_settings(&state.network);
+    let network = CliNetwork::from_settings(&state.network, lang);
     let mut store = VarStore::new(&state, collection, environment);
     let mut cookie_jar: Vec<apilogue_core::Cookie> = Vec::new();
     let mut oauth_tokens: BTreeMap<String, apilogue_core::OAuthTokenData> = BTreeMap::new();
@@ -129,7 +151,15 @@ pub fn run_command(options: RunOptions) -> Result<u8, String> {
             steps += 1;
             if steps > MAX_RUNNER_STEPS {
                 println!(
-                    "已达到最大执行步数（{MAX_RUNNER_STEPS}），停止运行（可能存在 setNextRequest 循环）"
+                    "{}",
+                    lang.m(
+                        format!(
+                            "已达到最大执行步数（{MAX_RUNNER_STEPS}），停止运行（可能存在 setNextRequest 循环）"
+                        ),
+                        format!(
+                            "Reached maximum execution steps ({MAX_RUNNER_STEPS}); stopping (possible setNextRequest loop)"
+                        ),
+                    )
                 );
                 break 'run;
             }
@@ -157,28 +187,53 @@ pub fn run_command(options: RunOptions) -> Result<u8, String> {
                 let passed = outcome.result.passed();
                 if !passed && !outcome.result.skipped && attempt <= options.retries {
                     println!(
-                        "[迭代 {iteration}] {} {} · 第 {attempt} 次尝试失败（{}），{} ms 后重试",
-                        outcome.result.method,
-                        outcome.result.request,
-                        outcome.result.failure_reason(),
-                        RETRY_DELAY_MS
+                        "{}",
+                        lang.m(
+                            format!(
+                                "[迭代 {iteration}] {} {} · 第 {attempt} 次尝试失败（{}），{} ms 后重试",
+                                outcome.result.method,
+                                outcome.result.request,
+                                outcome.result.failure_reason(lang),
+                                RETRY_DELAY_MS
+                            ),
+                            format!(
+                                "[iteration {iteration}] {} {} · attempt {attempt} failed ({}); retrying in {RETRY_DELAY_MS} ms",
+                                outcome.result.method,
+                                outcome.result.request,
+                                outcome.result.failure_reason(lang),
+                            ),
+                        )
                     );
                     attempt += 1;
                     thread::sleep(Duration::from_millis(RETRY_DELAY_MS));
                     continue;
                 }
-                println!("{}", format_result_line(&outcome.result));
+                println!("{}", format_result_line(&outcome.result, lang));
                 break outcome;
             };
             let passed = outcome.result.passed();
             results.push(outcome.result);
             if !passed && options.stop_on_error {
-                println!("检测到失败，已按 --stop-on-error 停止运行");
+                println!(
+                    "{}",
+                    lang.m(
+                        "检测到失败，已按 --stop-on-error 停止运行",
+                        "Failure detected; stopping due to --stop-on-error"
+                    )
+                );
                 break 'run;
             }
             match outcome.next_request {
                 Some(NextRequestDirective::Stop) => {
-                    println!("[迭代 {iteration}] 脚本请求停止运行（setNextRequest(null)）");
+                    println!(
+                        "{}",
+                        lang.m(
+                            format!("[迭代 {iteration}] 脚本请求停止运行（setNextRequest(null)）"),
+                            format!(
+                                "[iteration {iteration}] Script requested stop (setNextRequest(null))"
+                            ),
+                        )
+                    );
                     break 'run;
                 }
                 Some(NextRequestDirective::Name(target)) => {
@@ -189,7 +244,15 @@ pub fn run_command(options: RunOptions) -> Result<u8, String> {
                         index = next_index;
                     } else {
                         println!(
-                            "[迭代 {iteration}] setNextRequest 未找到请求「{target}」，已停止运行"
+                            "{}",
+                            lang.m(
+                                format!(
+                                    "[迭代 {iteration}] setNextRequest 未找到请求「{target}」，已停止运行"
+                                ),
+                                format!(
+                                    "[iteration {iteration}] setNextRequest target \"{target}\" not found; stopping"
+                                ),
+                            )
                         );
                         break 'run;
                     }
@@ -209,57 +272,95 @@ pub fn run_command(options: RunOptions) -> Result<u8, String> {
     let summary = summarize(&results);
     if let Some(path) = &options.report_json {
         let report = build_json_report(&collection.name, &environment_name, iterations, &results);
-        let text = serde_json::to_string_pretty(&report)
-            .map_err(|e| format!("无法生成 JSON 报告：{e}"))?;
-        write_report(path, &format!("{text}\n"))?;
+        let text = serde_json::to_string_pretty(&report).map_err(|e| {
+            lang.m(
+                format!("无法生成 JSON 报告：{e}"),
+                format!("Unable to generate JSON report: {e}"),
+            )
+        })?;
+        write_report(path, &format!("{text}\n"), lang)?;
     }
     if let Some(path) = &options.report_junit {
-        let xml = build_junit_report(&collection.name, &environment_name, &results);
-        write_report(path, &xml)?;
+        let xml = build_junit_report(&collection.name, &environment_name, &results, lang);
+        write_report(path, &xml, lang)?;
     }
 
     println!(
-        "总计 {} · 通过 {} · 失败 {} · 断言 {}/{} · 平均 {} ms",
-        summary.total,
-        summary.passed,
-        summary.failed,
-        summary.assertions_passed,
-        summary.assertions_total,
-        summary.avg_elapsed_ms
+        "{}",
+        lang.m(
+            format!(
+                "总计 {} · 通过 {} · 失败 {} · 断言 {}/{} · 平均 {} ms",
+                summary.total,
+                summary.passed,
+                summary.failed,
+                summary.assertions_passed,
+                summary.assertions_total,
+                summary.avg_elapsed_ms
+            ),
+            format!(
+                "Total {} · Passed {} · Failed {} · Assertions {}/{} · Avg {} ms",
+                summary.total,
+                summary.passed,
+                summary.failed,
+                summary.assertions_passed,
+                summary.assertions_total,
+                summary.avg_elapsed_ms
+            ),
+        )
     );
     Ok(if summary.failed == 0 { 0 } else { 1 })
 }
 
-fn write_report(path: &Path, text: &str) -> Result<(), String> {
-    std::fs::write(path, text.as_bytes())
-        .map_err(|e| format!("无法写入报告文件 {}：{e}", path.display()))
+fn write_report(path: &Path, text: &str, lang: CliLang) -> Result<(), String> {
+    std::fs::write(path, text.as_bytes()).map_err(|e| {
+        lang.m(
+            format!("无法写入报告文件 {}：{e}", path.display()),
+            format!("Unable to write report file {}: {e}", path.display()),
+        )
+    })
 }
 
-fn format_result_line(result: &RequestResult) -> String {
+fn format_result_line(result: &RequestResult, lang: CliLang) -> String {
     let status = if result.skipped {
-        "已跳过".to_string()
+        lang.m("已跳过", "Skipped")
     } else {
         match result.status {
             Some(code) => code.to_string(),
-            None => "无响应".to_string(),
+            None => lang.m("无响应", "No response"),
         }
     };
     let outcome = if result.passed() {
-        "通过".to_string()
+        lang.m("通过", "Pass")
     } else {
-        format!("失败：{}", result.failure_reason())
+        lang.m(
+            format!("失败：{}", result.failure_reason(lang)),
+            format!("Fail: {}", result.failure_reason(lang)),
+        )
     };
-    let mut line = format!(
-        "[迭代 {}] {} {} → {} · {} ms · {}",
-        result.iteration, result.method, result.request, status, result.elapsed_ms, outcome
+    let mut line = lang.m(
+        format!(
+            "[迭代 {}] {} {} → {} · {} ms · {}",
+            result.iteration, result.method, result.request, status, result.elapsed_ms, outcome
+        ),
+        format!(
+            "[iteration {}] {} {} → {} · {} ms · {}",
+            result.iteration, result.method, result.request, status, result.elapsed_ms, outcome
+        ),
     );
     if result.attempt > 1 {
-        line.push_str(&format!(" · 尝试 {}", result.attempt));
+        line.push_str(&lang.m(
+            format!(" · 尝试 {}", result.attempt),
+            format!(" · attempt {}", result.attempt),
+        ));
     }
     line
 }
 
-fn resolve_collection<'a>(state: &'a AppStateData, query: &str) -> Result<&'a CollectionData, String> {
+fn resolve_collection<'a>(
+    state: &'a AppStateData,
+    query: &str,
+    lang: CliLang,
+) -> Result<&'a CollectionData, String> {
     if let Some(collection) = state.collections.iter().find(|c| c.id == query) {
         return Ok(collection);
     }
@@ -272,11 +373,14 @@ fn resolve_collection<'a>(state: &'a AppStateData, query: &str) -> Result<&'a Co
         .map(|c| format!("{}（{}）", c.name, c.id))
         .collect();
     let available = if available.is_empty() {
-        "（无可用集合）".to_string()
+        lang.m("（无可用集合）", "(no collections available)")
     } else {
-        available.join("、")
+        available.join(if lang.is_en() { ", " } else { "、" })
     };
-    Err(format!("找不到集合「{query}」。可用集合：{available}"))
+    Err(lang.m(
+        format!("找不到集合「{query}」。可用集合：{available}"),
+        format!("Collection \"{query}\" not found. Available collections: {available}"),
+    ))
 }
 
 fn find_environment<'a>(state: &'a AppStateData, query: &str) -> Option<&'a EnvironmentData> {
@@ -290,6 +394,7 @@ fn find_environment<'a>(state: &'a AppStateData, query: &str) -> Option<&'a Envi
 fn resolve_environment<'a>(
     state: &'a AppStateData,
     query: Option<&str>,
+    lang: CliLang,
 ) -> Result<Option<&'a EnvironmentData>, String> {
     match query {
         Some(query) => match find_environment(state, query) {
@@ -301,11 +406,14 @@ fn resolve_environment<'a>(
                     .map(|e| format!("{}（{}）", e.name, e.id))
                     .collect();
                 let available = if available.is_empty() {
-                    "（无可用环境）".to_string()
+                    lang.m("（无可用环境）", "(no environments available)")
                 } else {
-                    available.join("、")
+                    available.join(if lang.is_en() { ", " } else { "、" })
                 };
-                Err(format!("找不到环境「{query}」。可用环境：{available}"))
+                Err(lang.m(
+                    format!("找不到环境「{query}」。可用环境：{available}"),
+                    format!("Environment \"{query}\" not found. Available environments: {available}"),
+                ))
             }
         },
         None => {
@@ -319,18 +427,29 @@ fn resolve_environment<'a>(
     }
 }
 
-fn load_data_rows(path: &Path) -> Result<Vec<BTreeMap<String, String>>, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| format!("无法读取数据文件 {}：{e}", path.display()))?;
+fn load_data_rows(path: &Path, lang: CliLang) -> Result<Vec<BTreeMap<String, String>>, String> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        lang.m(
+            format!("无法读取数据文件 {}：{e}", path.display()),
+            format!("Unable to read data file {}: {e}", path.display()),
+        )
+    })?;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .map(|name| name.to_string())
         .unwrap_or_else(|| path.display().to_string());
-    let data = apilogue_core::parse_runner_data(&file_name, &bytes)
-        .map_err(|e| format!("数据文件解析失败：{e}"))?;
+    let data = apilogue_core::parse_runner_data(&file_name, &bytes).map_err(|e| {
+        lang.m(
+            format!("数据文件解析失败：{e}"),
+            format!("Failed to parse data file: {e}"),
+        )
+    })?;
     if data.rows.is_empty() {
-        return Err(format!("数据文件 {} 没有任何数据行", path.display()));
+        return Err(lang.m(
+            format!("数据文件 {} 没有任何数据行", path.display()),
+            format!("Data file {} contains no data rows", path.display()),
+        ));
     }
     Ok(data.rows)
 }
@@ -682,14 +801,15 @@ struct CliNetwork {
     global_proxy: Option<String>,
     bypass: Option<String>,
     pac_script: Option<String>,
+    lang: CliLang,
 }
 
 impl CliNetwork {
-    fn from_settings(settings: &NetworkSettingsData) -> Self {
-        let global_proxy = match build_global_proxy_url(settings) {
+    fn from_settings(settings: &NetworkSettingsData, lang: CliLang) -> Self {
+        let global_proxy = match build_global_proxy_url(settings, lang) {
             Ok(proxy) => proxy,
             Err(warning) => {
-                eprintln!("提示：{warning}");
+                eprintln!("{}", lang.m(format!("提示：{warning}"), format!("Note: {warning}")));
                 None
             }
         };
@@ -708,7 +828,15 @@ impl CliNetwork {
             match apilogue_http::fetch_pac_script(pac_source) {
                 Ok(script) => Some(script),
                 Err(err) => {
-                    eprintln!("提示：PAC 加载失败：{err}；本次回退系统 / 环境代理");
+                    eprintln!(
+                        "{}",
+                        lang.m(
+                            format!("提示：PAC 加载失败：{err}；本次回退系统 / 环境代理"),
+                            format!(
+                                "Note: failed to load PAC script: {err}; falling back to system / environment proxy"
+                            ),
+                        )
+                    );
                     None
                 }
             }
@@ -718,6 +846,7 @@ impl CliNetwork {
             global_proxy,
             bypass,
             pac_script,
+            lang,
         }
     }
 
@@ -762,7 +891,15 @@ impl CliNetwork {
         let raw = match apilogue_script::evaluate_pac_script(script, &prepared.url) {
             Ok(raw) => raw,
             Err(err) => {
-                eprintln!("提示：PAC 执行失败：{err}；本次回退系统 / 环境代理");
+                eprintln!(
+                    "{}",
+                    self.lang.m(
+                        format!("提示：PAC 执行失败：{err}；本次回退系统 / 环境代理"),
+                        format!(
+                            "Note: PAC script failed: {err}; falling back to system / environment proxy"
+                        ),
+                    )
+                );
                 return;
             }
         };
@@ -779,7 +916,15 @@ impl CliNetwork {
                 prepared.proxy = Some(url);
             }
             Err(err) => {
-                eprintln!("提示：PAC 返回无法使用的代理（{err}）；本次回退系统 / 环境代理");
+                eprintln!(
+                    "{}",
+                    self.lang.m(
+                        format!("提示：PAC 返回无法使用的代理（{err}）；本次回退系统 / 环境代理"),
+                        format!(
+                            "Note: PAC script returned an unusable proxy ({err}); falling back to system / environment proxy"
+                        ),
+                    )
+                );
             }
         }
     }
@@ -799,13 +944,19 @@ fn encode_proxy_userinfo(raw: &str) -> String {
 }
 
 /// Build the global custom proxy URL; `Ok(None)` means system / environment proxy.
-fn build_global_proxy_url(network: &NetworkSettingsData) -> Result<Option<String>, String> {
+fn build_global_proxy_url(
+    network: &NetworkSettingsData,
+    lang: CliLang,
+) -> Result<Option<String>, String> {
     if !network.uses_custom_proxy() {
         return Ok(None);
     }
     let host = network.proxy_host.trim();
     if host.is_empty() {
-        return Err("已启用全局自定义代理但未填写代理主机，本次按系统 / 环境代理处理".into());
+        return Err(lang.m(
+            "已启用全局自定义代理但未填写代理主机，本次按系统 / 环境代理处理",
+            "Global custom proxy is enabled but the proxy host is empty; falling back to system / environment proxy",
+        ));
     }
     if host.contains("://")
         || host.contains('/')
@@ -815,8 +966,13 @@ fn build_global_proxy_url(network: &NetworkSettingsData) -> Result<Option<String
             .chars()
             .any(|ch| ch.is_whitespace() || ch.is_control())
     {
-        return Err(format!(
-            "全局代理主机 `{host}` 无效：请只填写主机名或 IP（不要包含协议 / 路径 / 空格），本次按系统 / 环境代理处理"
+        return Err(lang.m(
+            format!(
+                "全局代理主机 `{host}` 无效：请只填写主机名或 IP（不要包含协议 / 路径 / 空格），本次按系统 / 环境代理处理"
+            ),
+            format!(
+                "Invalid global proxy host `{host}`: provide only a hostname or IP (no scheme / path / spaces); falling back to system / environment proxy"
+            ),
         ));
     }
     let host_part = if host.contains(':') && !host.starts_with('[') && !host.ends_with(']') {
@@ -831,8 +987,11 @@ fn build_global_proxy_url(network: &NetworkSettingsData) -> Result<Option<String
         match port.parse::<u16>() {
             Ok(value) if value > 0 => format!(":{value}"),
             _ => {
-                return Err(format!(
-                    "全局代理端口 `{port}` 无效（应为 1–65535），本次按系统 / 环境代理处理"
+                return Err(lang.m(
+                    format!("全局代理端口 `{port}` 无效（应为 1–65535），本次按系统 / 环境代理处理"),
+                    format!(
+                        "Invalid global proxy port `{port}` (expected 1–65535); falling back to system / environment proxy"
+                    ),
                 ))
             }
         }
@@ -1333,15 +1492,22 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            build_global_proxy_url(&settings).unwrap().as_deref(),
+            build_global_proxy_url(&settings, CliLang::ZhCn)
+                .unwrap()
+                .as_deref(),
             Some("http://user%20name:p%40ss@127.0.0.1:7890")
         );
         let mut invalid = settings.clone();
         invalid.proxy_port = "99999".into();
-        assert!(build_global_proxy_url(&invalid).is_err());
+        assert!(build_global_proxy_url(&invalid, CliLang::ZhCn).is_err());
         invalid.proxy_port = "7890".into();
         invalid.proxy_host = "http://host".into();
-        assert!(build_global_proxy_url(&invalid).is_err());
+        assert!(build_global_proxy_url(&invalid, CliLang::ZhCn).is_err());
+        assert!(
+            build_global_proxy_url(&invalid, CliLang::EnUs)
+                .unwrap_err()
+                .contains("Invalid global proxy host")
+        );
 
         let script = r#"
             function FindProxyForURL(url, host) {
@@ -1354,6 +1520,7 @@ mod tests {
             global_proxy: None,
             bypass: Some(".internal".into()),
             pac_script: Some(script.to_string()),
+            lang: CliLang::ZhCn,
         };
         let mut proxied = prepared("http://proxied.test/a");
         proxied.proxy_bypass = network.bypass.clone();
@@ -1378,6 +1545,7 @@ mod tests {
             global_proxy: None,
             bypass: None,
             pac_script: None,
+            lang: CliLang::ZhCn,
         };
         let mut plain = prepared("http://plain.test/a");
         no_cert.apply_to_prepared(&mut plain);

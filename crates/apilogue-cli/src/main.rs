@@ -4,9 +4,11 @@
 //! 按桌面端 Runner 的语义顺序执行集合请求，支持数据文件迭代、失败重试、
 //! 请求间隔、JSON 报告与 JUnit 报告。
 
+mod lang;
 mod report;
 mod run;
 
+use crate::lang::CliLang;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -16,42 +18,163 @@ enum Command {
     Help,
     Version,
     Run(run::RunOptions),
-    List { data_dir: Option<PathBuf> },
+    List {
+        data_dir: Option<PathBuf>,
+        lang: CliLang,
+    },
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match parse_command(&args) {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let env_lang = std::env::var("APILOGUE_LANG").ok();
+    let default_lang = CliLang::detect(env_lang.as_deref());
+    let (lang, args) = match extract_lang(&raw_args, default_lang) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("{}", format_error(default_lang, &message));
+            return ExitCode::from(2);
+        }
+    };
+    match parse_command(&args, lang) {
         Ok(Command::Help) => {
-            println!("{}", help_text());
+            println!("{}", help_text(lang));
             ExitCode::SUCCESS
         }
         Ok(Command::Version) => {
             println!("apilogue-cli {VERSION}");
             ExitCode::SUCCESS
         }
-        Ok(Command::List { data_dir }) => match list_command(data_dir) {
+        Ok(Command::List { data_dir, lang }) => match list_command(data_dir, lang) {
             Ok(()) => ExitCode::SUCCESS,
             Err(message) => {
-                eprintln!("错误：{message}");
+                eprintln!("{}", format_error(lang, &message));
                 ExitCode::from(2)
             }
         },
-        Ok(Command::Run(options)) => match run::run_command(options) {
-            Ok(code) => ExitCode::from(code),
-            Err(message) => {
-                eprintln!("错误：{message}");
-                ExitCode::from(2)
+        Ok(Command::Run(options)) => {
+            let lang = options.lang;
+            match run::run_command(options) {
+                Ok(code) => ExitCode::from(code),
+                Err(message) => {
+                    eprintln!("{}", format_error(lang, &message));
+                    ExitCode::from(2)
+                }
             }
-        },
+        }
         Err(message) => {
-            eprintln!("错误：{message}\n\n运行 `apilogue-cli --help` 查看用法。");
+            eprintln!(
+                "{}",
+                lang.m(
+                    format!("错误：{message}\n\n运行 `apilogue-cli --help` 查看用法。"),
+                    format!("Error: {message}\n\nRun `apilogue-cli --help` for usage."),
+                )
+            );
             ExitCode::from(2)
         }
     }
 }
 
-fn help_text() -> String {
+fn format_error(lang: CliLang, message: &str) -> String {
+    lang.m(format!("错误：{message}"), format!("Error: {message}"))
+}
+
+/// Extract `--lang <id>` / `--lang=<id>` anywhere in the argument list.
+fn extract_lang(
+    args: &[String],
+    default_lang: CliLang,
+) -> Result<(CliLang, Vec<String>), String> {
+    let mut lang = default_lang;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--lang" {
+            let Some(value) = args.get(index + 1) else {
+                return Err(parse_language_error(default_lang, "--lang", None));
+            };
+            if value.starts_with("--") {
+                return Err(parse_language_error(default_lang, "--lang", None));
+            }
+            lang = parse_language_value(value, default_lang)?;
+            index += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--lang=") {
+            lang = parse_language_value(value, default_lang)?;
+            index += 1;
+            continue;
+        }
+        rest.push(args[index].clone());
+        index += 1;
+    }
+    Ok((lang, rest))
+}
+
+fn parse_language_error(lang: CliLang, key: &str, value: Option<&str>) -> String {
+    match value {
+        Some(value) => lang.m(
+            format!("选项 {key} 的值「{value}」无效（可选：zh-CN、en-US）"),
+            format!("Invalid value \"{value}\" for {key} (supported: zh-CN, en-US)"),
+        ),
+        None => lang.m(
+            format!("选项 {key} 缺少参数值"),
+            format!("Option {key} requires a value"),
+        ),
+    }
+}
+
+fn parse_language_value(raw: &str, lang: CliLang) -> Result<CliLang, String> {
+    CliLang::from_id(raw).ok_or_else(|| parse_language_error(lang, "--lang", Some(raw)))
+}
+
+fn help_text(lang: CliLang) -> String {
+    if lang.is_en() {
+        return format!(
+            "Apilogue CLI Runner (apilogue-cli {VERSION})
+
+Usage:
+  apilogue-cli run --data-dir <dir> --collection <id-or-name> [options]
+  apilogue-cli list --data-dir <dir>
+  apilogue-cli --version
+  apilogue-cli --help | -h
+
+run options:
+  --data-dir <dir>            Data directory (defaults to the Apilogue data directory)
+  --collection <id-or-name>   Collection to run (required; exact id or name match)
+  --environment <id-or-name>  Environment (defaults to the active environment)
+  --iterations <N>            Iterations (1–10000, default 1; capped by data rows when provided)
+  --data <csv|json>           Runner data file (CSV / JSON, UTF-8 or GBK)
+  --delay-ms <ms>             Delay between requests (0–60000, default 0)
+  --retries <N>               Failure retries (0–10, default 0; total attempts = 1 + N)
+  --stop-on-error             Stop remaining requests and iterations after a final failure
+  --script-timeout-ms <ms>    Per-script timeout (50–600000, default 5000)
+  --report-json <file>        Write a JSON run report
+  --report-junit <file>       Write a JUnit XML run report
+
+list options:
+  --data-dir <dir>            Data directory (defaults to the Apilogue data directory)
+
+Other:
+  --lang <zh-CN|en-US>        Output language (default zh-CN; APILOGUE_LANG is also honored)
+  --version                   Print version (apilogue-cli <version>)
+  --help, -h                  Show this help
+
+Notes:
+  - Options accept both `--key value` and `--key=value` forms.
+  - Variable precedence: globals < collection < environment < current data row < APILOGUE_BASE_URL (overrides base_url).
+  - Each request runs Pre-request scripts (collection → folder ancestors → request), sends the HTTP request,
+    then runs Tests scripts (same inheritance order); scripts run in a QuickJS sandbox (default timeout 5000 ms).
+  - Supports setNextRequest (jump by request name / id or stop with null), skipRequest and an in-run Cookie Jar
+    (automatic Cookie sending / Set-Cookie capture across requests, shared with pm.sendRequest).
+  - Reuses state.json global proxy / bypass / PAC script / TLS verification / custom CA and client certificates;
+    expired OAuth2 tokens are refreshed in memory only (not written back to state.json).
+
+Exit codes:
+  0  All requests passed
+  1  One or more requests failed (HTTP error, script error or failed assertion)
+  2  Usage or configuration error (state read failure, missing collection / environment, data parse failure, report write failure, etc.)"
+        );
+    }
     format!(
         "Apilogue CLI Runner（apilogue-cli {VERSION}）
 
@@ -78,6 +201,7 @@ list 选项：
   --data-dir <目录>         数据目录（省略时使用 Apilogue 默认数据目录）
 
 其他：
+  --lang <zh-CN|en-US>      输出语言（默认 zh-CN；也可用环境变量 APILOGUE_LANG）
   --version                 打印版本（apilogue-cli <版本>）
   --help, -h                显示本帮助
 
@@ -98,17 +222,21 @@ list 选项：
     )
 }
 
-fn parse_command(args: &[String]) -> Result<Command, String> {
+fn parse_command(args: &[String], lang: CliLang) -> Result<Command, String> {
     let Some(first) = args.first() else {
-        return Err("缺少命令（可用命令：run、list、--help、--version）".to_string());
+        return Err(lang.m(
+            "缺少命令（可用命令：run、list、--help、--version）",
+            "Missing command (available: run, list, --help, --version)",
+        ));
     };
     match first.as_str() {
         "--help" | "-h" | "help" => Ok(Command::Help),
         "--version" | "-V" => Ok(Command::Version),
-        "run" => parse_run(&args[1..]),
-        "list" => parse_list(&args[1..]),
-        other => Err(format!(
-            "未知命令「{other}」（可用命令：run、list、--help、--version）"
+        "run" => parse_run(&args[1..], lang),
+        "list" => parse_list(&args[1..], lang),
+        other => Err(lang.m(
+            format!("未知命令「{other}」（可用命令：run、list、--help、--version）"),
+            format!("Unknown command \"{other}\" (available: run, list, --help, --version)"),
         )),
     }
 }
@@ -128,36 +256,49 @@ fn take_value(
     index: &mut usize,
     key: &str,
     inline: Option<String>,
+    lang: CliLang,
 ) -> Result<String, String> {
     if let Some(value) = inline {
         return Ok(value);
     }
     let Some(next) = args.get(*index + 1) else {
-        return Err(format!("选项 {key} 缺少参数值"));
+        return Err(lang.m(
+            format!("选项 {key} 缺少参数值"),
+            format!("Option {key} requires a value"),
+        ));
     };
     if next.starts_with("--") {
-        return Err(format!("选项 {key} 缺少参数值"));
+        return Err(lang.m(
+            format!("选项 {key} 缺少参数值"),
+            format!("Option {key} requires a value"),
+        ));
     }
     *index += 1;
     Ok(next.clone())
 }
 
-fn non_empty(key: &str, value: String) -> Result<PathBuf, String> {
+fn non_empty(key: &str, value: String, lang: CliLang) -> Result<PathBuf, String> {
     if value.trim().is_empty() {
-        return Err(format!("选项 {key} 的值不能为空"));
+        return Err(lang.m(
+            format!("选项 {key} 的值不能为空"),
+            format!("Option {key} value cannot be empty"),
+        ));
     }
     Ok(PathBuf::from(value))
 }
 
-fn parse_clamped(key: &str, raw: &str, min: i64, max: i64) -> Result<i64, String> {
+fn parse_clamped(key: &str, raw: &str, min: i64, max: i64, lang: CliLang) -> Result<i64, String> {
     let trimmed = raw.trim();
-    let value: i64 = trimmed
-        .parse()
-        .map_err(|_| format!("选项 {key} 的值「{raw}」不是有效整数"))?;
+    let value: i64 = trimmed.parse().map_err(|_| {
+        lang.m(
+            format!("选项 {key} 的值「{raw}」不是有效整数"),
+            format!("Invalid integer for option {key}: \"{raw}\""),
+        )
+    })?;
     Ok(value.clamp(min, max))
 }
 
-fn parse_run(args: &[String]) -> Result<Command, String> {
+fn parse_run(args: &[String], lang: CliLang) -> Result<Command, String> {
     let mut data_dir: Option<PathBuf> = None;
     let mut collection: Option<String> = None;
     let mut environment: Option<String> = None;
@@ -178,67 +319,91 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
         }
         let (key, inline) = split_option(arg);
         if !key.starts_with("--") {
-            return Err(format!("无法识别的参数「{arg}」"));
+            return Err(lang.m(
+                format!("无法识别的参数「{arg}」"),
+                format!("Unrecognized argument \"{arg}\""),
+            ));
         }
         match key.as_str() {
             "--data-dir" => {
-                let value = take_value(args, &mut index, &key, inline)?;
-                data_dir = Some(non_empty(&key, value)?);
+                let value = take_value(args, &mut index, &key, inline, lang)?;
+                data_dir = Some(non_empty(&key, value, lang)?);
             }
             "--collection" => {
-                collection = Some(take_value(args, &mut index, &key, inline)?);
+                collection = Some(take_value(args, &mut index, &key, inline, lang)?);
             }
             "--environment" => {
-                environment = Some(take_value(args, &mut index, &key, inline)?);
+                environment = Some(take_value(args, &mut index, &key, inline, lang)?);
             }
             "--iterations" => {
-                let raw = take_value(args, &mut index, &key, inline)?;
-                iterations = Some(parse_clamped(&key, &raw, 1, 10_000)? as usize);
+                let raw = take_value(args, &mut index, &key, inline, lang)?;
+                iterations = Some(parse_clamped(&key, &raw, 1, 10_000, lang)? as usize);
             }
             "--data" => {
-                let value = take_value(args, &mut index, &key, inline)?;
-                data_file = Some(non_empty(&key, value)?);
+                let value = take_value(args, &mut index, &key, inline, lang)?;
+                data_file = Some(non_empty(&key, value, lang)?);
             }
             "--delay-ms" => {
-                let raw = take_value(args, &mut index, &key, inline)?;
-                delay_ms = parse_clamped(&key, &raw, 0, 60_000)? as u64;
+                let raw = take_value(args, &mut index, &key, inline, lang)?;
+                delay_ms = parse_clamped(&key, &raw, 0, 60_000, lang)? as u64;
             }
             "--retries" => {
-                let raw = take_value(args, &mut index, &key, inline)?;
-                retries = parse_clamped(&key, &raw, 0, 10)? as u32;
+                let raw = take_value(args, &mut index, &key, inline, lang)?;
+                retries = parse_clamped(&key, &raw, 0, 10, lang)? as u32;
             }
             "--stop-on-error" => {
                 if inline.is_some() {
-                    return Err("选项 --stop-on-error 是开关，不接受参数值".to_string());
+                    return Err(lang.m(
+                        "选项 --stop-on-error 是开关，不接受参数值",
+                        "Option --stop-on-error is a flag and does not take a value",
+                    ));
                 }
                 stop_on_error = true;
             }
             "--script-timeout-ms" => {
-                let raw = take_value(args, &mut index, &key, inline)?;
-                script_timeout_ms = parse_clamped(&key, &raw, 50, 600_000)? as u64;
+                let raw = take_value(args, &mut index, &key, inline, lang)?;
+                script_timeout_ms = parse_clamped(&key, &raw, 50, 600_000, lang)? as u64;
             }
             "--report-json" => {
-                let value = take_value(args, &mut index, &key, inline)?;
-                report_json = Some(non_empty(&key, value)?);
+                let value = take_value(args, &mut index, &key, inline, lang)?;
+                report_json = Some(non_empty(&key, value, lang)?);
             }
             "--report-junit" => {
-                let value = take_value(args, &mut index, &key, inline)?;
-                report_junit = Some(non_empty(&key, value)?);
+                let value = take_value(args, &mut index, &key, inline, lang)?;
+                report_junit = Some(non_empty(&key, value, lang)?);
             }
-            other => return Err(format!("未知选项「{other}」（run 命令）")),
+            other => {
+                return Err(lang.m(
+                    format!("未知选项「{other}」（run 命令）"),
+                    format!("Unknown option \"{other}\" (command: run)"),
+                ))
+            }
         }
         index += 1;
     }
 
     let collection = match collection {
         Some(value) if !value.trim().is_empty() => value,
-        Some(_) => return Err("选项 --collection 的值不能为空".to_string()),
-        None => return Err("run 命令缺少必填选项 --collection".to_string()),
+        Some(_) => {
+            return Err(lang.m(
+                "选项 --collection 的值不能为空",
+                "Option --collection value cannot be empty",
+            ))
+        }
+        None => {
+            return Err(lang.m(
+                "run 命令缺少必填选项 --collection",
+                "The run command requires --collection",
+            ))
+        }
     };
     if let Some(value) = &environment
         && value.trim().is_empty()
     {
-        return Err("选项 --environment 的值不能为空".to_string());
+        return Err(lang.m(
+            "选项 --environment 的值不能为空",
+            "Option --environment value cannot be empty",
+        ));
     }
 
     Ok(Command::Run(run::RunOptions {
@@ -253,10 +418,11 @@ fn parse_run(args: &[String]) -> Result<Command, String> {
         report_json,
         report_junit,
         script_timeout_ms,
+        lang,
     }))
 }
 
-fn parse_list(args: &[String]) -> Result<Command, String> {
+fn parse_list(args: &[String], lang: CliLang) -> Result<Command, String> {
     let mut data_dir: Option<PathBuf> = None;
     let mut index = 0usize;
     while index < args.len() {
@@ -266,41 +432,68 @@ fn parse_list(args: &[String]) -> Result<Command, String> {
         }
         let (key, inline) = split_option(arg);
         if !key.starts_with("--") {
-            return Err(format!("无法识别的参数「{arg}」"));
+            return Err(lang.m(
+                format!("无法识别的参数「{arg}」"),
+                format!("Unrecognized argument \"{arg}\""),
+            ));
         }
         match key.as_str() {
             "--data-dir" => {
-                let value = take_value(args, &mut index, &key, inline)?;
-                data_dir = Some(non_empty(&key, value)?);
+                let value = take_value(args, &mut index, &key, inline, lang)?;
+                data_dir = Some(non_empty(&key, value, lang)?);
             }
-            other => return Err(format!("未知选项「{other}」（list 命令）")),
+            other => {
+                return Err(lang.m(
+                    format!("未知选项「{other}」（list 命令）"),
+                    format!("Unknown option \"{other}\" (command: list)"),
+                ))
+            }
         }
         index += 1;
     }
-    Ok(Command::List { data_dir })
+    Ok(Command::List { data_dir, lang })
 }
 
-fn list_command(data_dir: Option<PathBuf>) -> Result<(), String> {
+fn list_command(data_dir: Option<PathBuf>, lang: CliLang) -> Result<(), String> {
     let dir = data_dir.unwrap_or_else(apilogue_storage::default_data_dir);
     let state = apilogue_storage::load_state(&dir).ok_or_else(|| {
-        format!(
-            "无法读取状态文件：{}（文件不存在或已损坏）",
-            apilogue_storage::state_path(&dir).display()
+        let path = apilogue_storage::state_path(&dir);
+        lang.m(
+            format!("无法读取状态文件：{}（文件不存在或已损坏）", path.display()),
+            format!(
+                "Unable to read state file: {} (missing or corrupted)",
+                path.display()
+            ),
         )
     })?;
 
-    println!("数据目录：{}", dir.display());
+    println!(
+        "{}",
+        lang.m(
+            format!("数据目录：{}", dir.display()),
+            format!("Data directory: {}", dir.display())
+        )
+    );
     println!();
-    println!("集合（{}）：", state.collections.len());
+    println!(
+        "{}",
+        lang.m(
+            format!("集合（{}）：", state.collections.len()),
+            format!("Collections ({}):", state.collections.len())
+        )
+    );
     if state.collections.is_empty() {
-        println!("  （无）");
+        println!("  {}", lang.m("（无）", "(none)"));
     }
     for collection in &state.collections {
         println!(
-            "  {}  [{}]  {} 个请求",
+            "  {}  [{}]  {}",
             collection.name,
             collection.id,
-            collection.requests.len()
+            lang.m(
+                format!("{} 个请求", collection.requests.len()),
+                format!("{} request(s)", collection.requests.len())
+            )
         );
         for request in &collection.requests {
             let method = request.method.trim().to_ascii_uppercase();
@@ -313,16 +506,22 @@ fn list_command(data_dir: Option<PathBuf>) -> Result<(), String> {
         }
     }
     println!();
-    println!("环境（{}）：", state.environments.len());
+    println!(
+        "{}",
+        lang.m(
+            format!("环境（{}）：", state.environments.len()),
+            format!("Environments ({}):", state.environments.len())
+        )
+    );
     if state.environments.is_empty() {
-        println!("  （无）");
+        println!("  {}", lang.m("（无）", "(none)"));
     }
     for environment in &state.environments {
         let active = if !environment.id.is_empty() && environment.id == state.active_environment
         {
-            "  （当前）"
+            lang.m("  （当前）", "  (active)")
         } else {
-            ""
+            String::new()
         };
         println!("  {}  [{}]{active}", environment.name, environment.id);
     }

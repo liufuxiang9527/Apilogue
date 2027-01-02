@@ -1,5 +1,7 @@
 //! 运行结果模型与报告生成（JSON / JUnit XML）。
 
+use crate::lang::CliLang;
+
 /// 单条断言（`pm.test` / `pm.test.skip`）结果。
 #[derive(Clone, Debug)]
 pub struct AssertionResult {
@@ -36,7 +38,7 @@ impl RequestResult {
     }
 
     /// 第一条失败原因，用于进度行与 JUnit `message` 属性。
-    pub fn failure_reason(&self) -> String {
+    pub fn failure_reason(&self, lang: CliLang) -> String {
         if let Some(error) = &self.error {
             let first = first_line(error);
             if !first.is_empty() {
@@ -48,26 +50,30 @@ impl RequestResult {
             .iter()
             .filter(|a| !a.passed && !a.skipped)
             .map(|a| match &a.error {
-                Some(err) if !first_line(err).is_empty() => {
-                    format!("{}：{}", a.name, first_line(err))
-                }
+                Some(err) if !first_line(err).is_empty() => lang.m(
+                    format!("{}：{}", a.name, first_line(err)),
+                    format!("{}: {}", a.name, first_line(err)),
+                ),
                 _ => a.name.clone(),
             })
             .collect();
         if !failed.is_empty() {
-            return format!("断言失败：{}", failed.join("；"));
+            return lang.m(
+                format!("断言失败：{}", failed.join("；")),
+                format!("Assertion failed: {}", failed.join("; ")),
+            );
         }
-        "请求未通过".to_string()
+        lang.m("请求未通过", "Request failed")
     }
 }
 
 /// 完整失败文本，用于 JUnit `<failure>` 内容。
-fn failure_details(result: &RequestResult) -> String {
+fn failure_details(result: &RequestResult, lang: CliLang) -> String {
     let mut lines: Vec<String> = Vec::new();
     if let Some(error) = &result.error {
         let error = error.trim();
         if !error.is_empty() {
-            lines.push(format!("错误：{error}"));
+            lines.push(lang.m(format!("错误：{error}"), format!("Error: {error}")));
         }
     }
     for assertion in result
@@ -77,13 +83,19 @@ fn failure_details(result: &RequestResult) -> String {
     {
         match &assertion.error {
             Some(error) if !error.trim().is_empty() => {
-                lines.push(format!("断言失败「{}」：{}", assertion.name, error.trim()));
+                lines.push(lang.m(
+                    format!("断言失败「{}」：{}", assertion.name, error.trim()),
+                    format!("Assertion failed \"{}\": {}", assertion.name, error.trim()),
+                ));
             }
-            _ => lines.push(format!("断言失败「{}」", assertion.name)),
+            _ => lines.push(lang.m(
+                format!("断言失败「{}」", assertion.name),
+                format!("Assertion failed \"{}\"", assertion.name),
+            )),
         }
     }
     if lines.is_empty() {
-        lines.push("请求未通过".to_string());
+        lines.push(lang.m("请求未通过", "Request failed"));
     }
     lines.join("\n")
 }
@@ -212,7 +224,12 @@ pub fn xml_escape(input: &str) -> String {
 }
 
 /// 构造 JUnit XML 报告。
-pub fn build_junit_report(collection: &str, environment: &str, results: &[RequestResult]) -> String {
+pub fn build_junit_report(
+    collection: &str,
+    environment: &str,
+    results: &[RequestResult],
+    lang: CliLang,
+) -> String {
     let summary = summarize(results);
     let total_time = format_seconds(results.iter().map(|r| r.elapsed_ms).sum());
     let suite_name = xml_escape(&format!("{collection} · {environment}"));
@@ -228,7 +245,10 @@ pub fn build_junit_report(collection: &str, environment: &str, results: &[Reques
     ));
     for result in results {
         let classname = xml_escape(&format!("{collection}.{}", result.request));
-        let name = xml_escape(&format!("{} [迭代 {}]", result.request, result.iteration));
+        let name = xml_escape(&lang.m(
+            format!("{} [迭代 {}]", result.request, result.iteration),
+            format!("{} [iteration {}]", result.request, result.iteration),
+        ));
         let time = format_seconds(result.elapsed_ms);
         if result.skipped {
             out.push_str(&format!(
@@ -244,8 +264,8 @@ pub fn build_junit_report(collection: &str, environment: &str, results: &[Reques
             ));
             out.push_str(&format!(
                 "      <failure message=\"{}\">{}</failure>\n",
-                xml_escape(&result.failure_reason()),
-                xml_escape(&failure_details(result))
+                xml_escape(&result.failure_reason(lang)),
+                xml_escape(&failure_details(result, lang))
             ));
             out.push_str("    </testcase>\n");
         }
@@ -261,6 +281,7 @@ mod tests {
         build_json_report, build_junit_report, format_seconds, summarize, xml_escape,
         AssertionResult, RequestResult,
     };
+    use crate::lang::CliLang;
 
     fn sample_results() -> Vec<RequestResult> {
         vec![
@@ -355,7 +376,7 @@ mod tests {
         assert_eq!(format_seconds(12), "0.012");
         assert_eq!(format_seconds(1500), "1.500");
 
-        let xml = build_junit_report("集合", "环境", &sample_results());
+        let xml = build_junit_report("集合", "环境", &sample_results(), CliLang::ZhCn);
         assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
         assert!(xml.contains(
             "<testsuites name=\"Apilogue CLI Runner\" tests=\"2\" failures=\"1\" time=\"0.032\">"

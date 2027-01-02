@@ -301,6 +301,7 @@ fn run_cli(args: &[&str], extra_env: &[(&str, &str)]) -> Output {
     for key in [
         "APILOGUE_DATA_DIR",
         "APILOGUE_BASE_URL",
+        "APILOGUE_LANG",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "ALL_PROXY",
@@ -419,6 +420,66 @@ fn help_version_and_list_output() {
     let list_inline = run_cli(&["list", &inline], &[]);
     assert_eq!(code_of(&list_inline), 0);
     assert!(stdout_of(&list_inline).contains("订单服务"));
+
+    // 英文帮助与列表输出（--lang / --lang= / APILOGUE_LANG），且 CLI 参数优先于环境变量。
+    let en_help = run_cli(&["--lang", "en-US", "--help"], &[]);
+    assert_eq!(code_of(&en_help), 0);
+    let en_help_text = stdout_of(&en_help);
+    for needle in [
+        "Usage:",
+        "run options:",
+        "--lang <zh-CN|en-US>",
+        "Exit codes:",
+        "0  All requests passed",
+        "1  One or more requests failed",
+        "2  Usage or configuration error",
+    ] {
+        assert!(
+            en_help_text.contains(needle),
+            "英文帮助缺少「{needle}」：\n{en_help_text}"
+        );
+    }
+    assert!(!en_help_text.contains("退出码"));
+
+    let en_list = run_cli(&["--lang=en-US", "list", "--data-dir", data_dir], &[]);
+    assert_eq!(code_of(&en_list), 0, "stderr: {}", stderr_of(&en_list));
+    let en_list_out = stdout_of(&en_list);
+    for needle in [
+        "Data directory:",
+        "Collections (2):",
+        "2 request(s)",
+        "Environments (2):",
+        "(active)",
+    ] {
+        assert!(
+            en_list_out.contains(needle),
+            "英文 list 输出缺少「{needle}」：\n{en_list_out}"
+        );
+    }
+    assert!(!en_list_out.contains("个请求"));
+
+    let env_list = run_cli(
+        &["list", "--data-dir", data_dir],
+        &[("APILOGUE_LANG", "en-US")],
+    );
+    assert_eq!(code_of(&env_list), 0);
+    assert!(stdout_of(&env_list).contains("Collections (2):"));
+
+    let override_list = run_cli(
+        &["--lang", "zh-CN", "list", "--data-dir", data_dir],
+        &[("APILOGUE_LANG", "en-US")],
+    );
+    assert_eq!(code_of(&override_list), 0);
+    assert!(stdout_of(&override_list).contains("2 个请求"));
+
+    let bad_lang = run_cli(
+        &["--lang", "fr-FR", "--help"],
+        &[("APILOGUE_LANG", "en-US")],
+    );
+    assert_eq!(code_of(&bad_lang), 2);
+    let bad_lang_err = stderr_of(&bad_lang);
+    assert!(bad_lang_err.contains("Invalid value"), "{bad_lang_err}");
+    assert!(bad_lang_err.contains("fr-FR"), "{bad_lang_err}");
 }
 
 #[test]
@@ -554,6 +615,43 @@ fn run_success_with_prerequest_tests_auth_and_reports() {
     ));
     assert!(junit.contains("name=\"创建数据 [迭代 1]\""));
     assert!(!junit.contains("<failure"));
+
+    // 英文运行输出与英文 JUnit 报告（--lang 位于子命令前，也支持子命令后）。
+    let en_junit_path = dir.join("report-en.xml");
+    let en_output = run_cli(
+        &[
+            "--lang",
+            "en-US",
+            "run",
+            "--data-dir",
+            data_dir,
+            "--collection",
+            "col-users",
+            "--report-junit",
+            en_junit_path.to_str().unwrap(),
+        ],
+        &[("APILOGUE_BASE_URL", &base_url)],
+    );
+    let en_out = stdout_of(&en_output);
+    assert_eq!(
+        code_of(&en_output),
+        0,
+        "stdout:\n{en_out}\nstderr:\n{}",
+        stderr_of(&en_output)
+    );
+    assert!(
+        en_out.contains("[iteration 1] GET 获取数据 → 200"),
+        "{en_out}"
+    );
+    assert!(
+        en_out.contains("Total 2 · Passed 2 · Failed 0"),
+        "{en_out}"
+    );
+    assert!(en_out.contains("Assertions 2/2"), "{en_out}");
+    assert!(!en_out.contains("总计"), "{en_out}");
+    let en_junit = std::fs::read_to_string(&en_junit_path).unwrap();
+    assert!(en_junit.contains("name=\"获取数据 [iteration 1]\""), "{en_junit}");
+    assert!(en_junit.contains("name=\"创建数据 [iteration 1]\""), "{en_junit}");
 }
 
 #[test]
