@@ -1087,6 +1087,18 @@ fn validate_query_directive_value(
                             )
                             .map_err(|err| format!("字段 `{field_name}`：{err}"))?;
                         }
+                        for field_def in &schema_ty.fields {
+                            let required = field_def.type_text.trim().ends_with('!')
+                                && !field_def.has_default;
+                            if required
+                                && !fields.iter().any(|(name, _)| name == &field_def.name)
+                            {
+                                return Err(format!(
+                                    "输入对象 `{ty}` 缺少必填字段 `{}`（类型 {}）",
+                                    field_def.name, field_def.type_text
+                                ));
+                            }
+                        }
                         if schema_ty.is_one_of {
                             if fields.len() != 1 {
                                 return Err(format!(
@@ -5061,6 +5073,10 @@ mod tests {
                 "输入对象 `FilterInput` 不存在字段 `nope`",
             ),
             (
+                "{ post(id: \"1\", filter: {}) { id } }",
+                "输入对象 `FilterInput` 缺少必填字段 `active`（类型 Boolean!）",
+            ),
+            (
                 "{ post(id: $missing) { id } }",
                 "未定义变量 `$missing`",
             ),
@@ -5100,6 +5116,16 @@ mod tests {
             assert!(err.to_string().contains("GraphQL 字段错误"), "{query}: {err}");
             assert!(err.to_string().contains(expected), "{query}: {err}");
         }
+        let err = validate_graphql_query_with_schema(
+            "query Q($filter: FilterInput = {}) { post(id: \"1\", filter: $filter) { id } }",
+            &schema,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, GraphqlErrorKind::Variable, "{err}");
+        assert!(
+            err.to_string().contains("缺少必填字段 `active`"),
+            "{err}"
+        );
     }
 
     #[test]
