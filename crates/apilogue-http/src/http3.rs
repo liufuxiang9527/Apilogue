@@ -259,6 +259,13 @@ async fn send_http3_async(
     let mut redirect_security_note: Option<String> = None;
     let mut set_cookies: Vec<SetCookieRecord> = Vec::new();
     let mut hop_cookies: Vec<apilogue_core::Cookie> = Vec::new();
+    type H3Client = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
+    let mut h3_conn: Option<(
+        String,
+        quinn::Endpoint,
+        tokio::task::JoinHandle<()>,
+        H3Client,
+    )> = None;
 
     loop {
         if started.elapsed() >= req.timeout {
@@ -276,34 +283,45 @@ async fn send_http3_async(
             .to_string();
         let host_for_sni = host.trim_start_matches('[').trim_end_matches(']').to_string();
         let port = current_url.port().unwrap_or(443);
-        let addrs: Vec<SocketAddr> = (host_for_sni.as_str(), port)
-            .to_socket_addrs()
-            .map_err(|err| HttpError::Connect(format!("无法解析主机 `{host}`：{err}")))?
-            .collect();
-        let remote = *addrs
-            .first()
-            .ok_or_else(|| HttpError::Connect(format!("主机 `{host}` 没有可用地址")))?;
-        let bind = if remote.is_ipv4() {
-            SocketAddr::from(([0, 0, 0, 0], 0))
-        } else {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-        };
-        let mut endpoint = quinn::Endpoint::client(bind)
-            .map_err(|err| HttpError::Connect(format!("无法创建 QUIC UDP 端点：{err}")))?;
-        endpoint.set_default_client_config(client_config.clone());
-        let connecting = endpoint
-            .connect(remote, &host_for_sni)
-            .map_err(|err| HttpError::Connect(format!("HTTP/3 连接失败：{err}")))?;
-        let connection = connecting.await.map_err(|err| {
-            HttpError::Connect(format!("HTTP/3 连接 `{host_for_sni}:{port}` 失败：{err}"))
-        })?;
-        let quinn_conn = h3_quinn::Connection::new(connection);
-        let (mut driver, mut send_request) = h3::client::new(quinn_conn)
-            .await
-            .map_err(|err| HttpError::Other(format!("HTTP/3 连接初始化失败：{err}")))?;
-        let drive = tokio::spawn(async move {
-            let _ = driver.wait_idle().await;
-        });
+        let origin = format!("{host_for_sni}:{port}");
+        let reuse = h3_conn
+            .as_ref()
+            .is_some_and(|(cached_origin, _, _, _)| *cached_origin == origin);
+        if !reuse {
+            if let Some((_, endpoint, drive, _)) = h3_conn.take() {
+                drive.abort();
+                endpoint.close(quinn::VarInt::from_u32(0), b"");
+            }
+            let addrs: Vec<SocketAddr> = (host_for_sni.as_str(), port)
+                .to_socket_addrs()
+                .map_err(|err| HttpError::Connect(format!("无法解析主机 `{host}`：{err}")))?
+                .collect();
+            let remote = *addrs
+                .first()
+                .ok_or_else(|| HttpError::Connect(format!("主机 `{host}` 没有可用地址")))?;
+            let bind = if remote.is_ipv4() {
+                SocketAddr::from(([0, 0, 0, 0], 0))
+            } else {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+            };
+            let mut endpoint = quinn::Endpoint::client(bind)
+                .map_err(|err| HttpError::Connect(format!("无法创建 QUIC UDP 端点：{err}")))?;
+            endpoint.set_default_client_config(client_config.clone());
+            let connecting = endpoint
+                .connect(remote, &host_for_sni)
+                .map_err(|err| HttpError::Connect(format!("HTTP/3 连接失败：{err}")))?;
+            let connection = connecting.await.map_err(|err| {
+                HttpError::Connect(format!("HTTP/3 连接 `{host_for_sni}:{port}` 失败：{err}"))
+            })?;
+            let quinn_conn = h3_quinn::Connection::new(connection);
+            let (mut driver, send_request) = h3::client::new(quinn_conn)
+                .await
+                .map_err(|err| HttpError::Other(format!("HTTP/3 连接初始化失败：{err}")))?;
+            let drive = tokio::spawn(async move {
+                let _ = driver.wait_idle().await;
+            });
+            h3_conn = Some((origin, endpoint, drive, send_request));
+        }
 
         let uri: http::Uri = current_url
             .as_str()
@@ -315,10 +333,13 @@ async fn send_http3_async(
             .body(())
             .map_err(|err| HttpError::RequestBuild(format!("HTTP/3 构造请求失败：{err}")))?;
         *http_req.headers_mut() = sanitize_h3_headers(&headers);
-        let mut stream = send_request
-            .send_request(http_req)
-            .await
-            .map_err(|err| HttpError::Request(format!("HTTP/3 发送请求失败：{err}")))?;
+        let mut stream = {
+            let (_, _, _, send_request) = h3_conn.as_mut().expect("HTTP/3 connection");
+            send_request
+                .send_request(http_req)
+                .await
+                .map_err(|err| HttpError::Request(format!("HTTP/3 发送请求失败：{err}")))?
+        };
         if let Some(bytes) = &body {
             if !bytes.is_empty() {
                 stream
@@ -492,8 +513,6 @@ async fn send_http3_async(
                 apply_hop_cookies(&mut headers, &hop_cookies, &target_url);
                 current_url = target;
                 drop(stream);
-                drive.abort();
-                endpoint.close(quinn::VarInt::from_u32(0), b"");
                 continue;
             }
         }
@@ -523,8 +542,10 @@ async fn send_http3_async(
             }
         }
         drop(stream);
-        drive.abort();
-        endpoint.close(quinn::VarInt::from_u32(0), b"");
+        if let Some((_, endpoint, drive, _)) = h3_conn.take() {
+            drive.abort();
+            endpoint.close(quinn::VarInt::from_u32(0), b"");
+        }
 
         let content_type = response_headers
             .iter()
@@ -901,6 +922,109 @@ mod tests {
                 && value == "sid=h3; Path=/"));
         assert_eq!(response.set_cookies.len(), 1);
         assert_eq!(response.set_cookies[0].value, "sid=h3; Path=/");
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn http3_reuses_connection_across_same_origin_redirect() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(IpAddr::V4(
+                std::net::Ipv4Addr::LOCALHOST,
+            )));
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let cert_der = cert.der().clone();
+        let key_der = PrivatePkcs8KeyDer::from(key.serialize_der());
+        let mut server_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], PrivateKeyDer::Pkcs8(key_der))
+            .unwrap();
+        server_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let server_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap();
+        let server_config = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let endpoint = quinn::Endpoint::server(
+                    server_config,
+                    SocketAddr::from(([127, 0, 0, 1], 0)),
+                )
+                .unwrap();
+                addr_tx.send(endpoint.local_addr().unwrap()).unwrap();
+                let incoming = endpoint.accept().await.unwrap();
+                let connection = incoming.await.unwrap();
+                let mut h3_conn = h3::server::Connection::new(h3_quinn::Connection::new(connection))
+                    .await
+                    .unwrap();
+                for _ in 0..2 {
+                    let Some(resolver) = h3_conn.accept().await.unwrap() else {
+                        break;
+                    };
+                    let (req, mut stream) = resolver.resolve_request().await.unwrap();
+                    let path = req.uri().path().to_string();
+                    if path == "/start" {
+                        let response = http::Response::builder()
+                            .status(302)
+                            .header("location", "/final")
+                            .body(())
+                            .unwrap();
+                        stream.send_response(response).await.unwrap();
+                        stream.finish().await.unwrap();
+                    } else {
+                        let response = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "text/plain; charset=utf-8")
+                            .body(())
+                            .unwrap();
+                        stream.send_response(response).await.unwrap();
+                        stream.send_data(Bytes::from_static(b"reused-ok")).await.unwrap();
+                        stream.finish().await.unwrap();
+                    }
+                    drop(stream);
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            });
+        });
+
+        let addr = addr_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("h3 server addr");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "apilogue-http3-redirect-{}-{}",
+            std::process::id(),
+            stamp
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let ca_path = temp_dir.join("ca.pem");
+        std::fs::write(
+            &ca_path,
+            format!(
+                "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                base64::engine::general_purpose::STANDARD.encode(cert_der.as_ref())
+            ),
+        )
+        .unwrap();
+        let mut req = base_request(&format!("https://127.0.0.1:{}/start", addr.port()));
+        req.ca_cert_path = Some(ca_path.to_string_lossy().to_string());
+        let response = send(&req).unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body_text, "reused-ok");
+        assert_eq!(response.redirects.len(), 1);
+        assert_eq!(response.redirects[0].status, 302);
+        assert_eq!(response.redirects[0].target_url, format!("https://127.0.0.1:{}/final", addr.port()));
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
