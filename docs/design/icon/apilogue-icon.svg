@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 24 24">
+  <defs>
+    <linearGradient id="tile" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="24" y2="24">
+      <stop offset="0" stop-color="#182642"/>
+      <stop offset="1" stop-color="#0B1322"/>
+    </linearGradient>
+    <linearGradient id="glyph" gradientUnits="userSpaceOnUse" x1="4.8" y1="4.8" x2="19.2" y2="19.2">
+      <stop offset="0" stop-color="#45E0AC"/>
+      <stop offset="1" stop-color="#2ECF97"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="24" height="24" rx="5.3" ry="5.3" fill="url(#tile)"/>
+  <rect x="0.06" y="0.06" width="23.88" height="23.88" rx="5.24" ry="5.24" fill="none" stroke="rgba(148,163,184,0.22)" stroke-width="0.12"/>
+  <path d="M 6 6.2 L 11.6 12 L 6 17.8" fill="none" stroke="url(#glyph)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 13.8 17.8 L 18 17.8" fill="none" stroke="url(#glyph)" stroke-width="2.4" stroke-linecap="round"/>
+</svg>
