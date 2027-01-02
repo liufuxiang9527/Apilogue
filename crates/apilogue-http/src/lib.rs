@@ -1159,7 +1159,7 @@ fn send_internal(
     }
     let max_body_bytes = max_body_bytes.max(1);
     if req.http_version == "http3" {
-        return http3::send_http3(req, max_body_bytes);
+        return http3::send_http3(req, max_body_bytes, control);
     }
     let mut method = reqwest::Method::from_bytes(req.method.as_str().as_bytes())
         .map_err(|e| HttpError::RequestBuild(e.to_string()))?;

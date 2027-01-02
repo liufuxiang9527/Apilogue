@@ -1,14 +1,16 @@
 //! PRO-03: optional HTTP/3 (QUIC) transport built on `quinn` + `h3`.
 //!
 //! Supports HTTPS/QUIC requests (GET / POST / arbitrary methods), request
-//! bodies, custom CA, TLS verification toggle, PEM client certificates,
-//! redirects, Cookie hop handling, gzip/deflate/br/zstd response decompression
-//! and the same response charset / size limits as the HTTP/1.1 / HTTP/2 path.
-//! HTTP/3 proxies and streaming file uploads are not supported.
+//! bodies (including streaming file / multipart uploads with progress
+//! and cancellation), custom CA, TLS verification toggle, PEM client
+//! certificates, redirects, Cookie hop handling, gzip/deflate/br/zstd response
+//! decompression and the same response charset / size limits as the HTTP/1.1 /
+//! HTTP/2 path. HTTP/3 proxies are not supported.
 #![allow(deprecated)]
 
 use super::*;
 use bytes::{Buf, Bytes};
+use std::io::Read;
 use rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
@@ -197,11 +199,13 @@ fn timeout_error(req: &PreparedRequest) -> HttpError {
 pub(crate) fn send_http3(
     req: &PreparedRequest,
     max_body_bytes: usize,
+    control: Option<UploadControl>,
 ) -> Result<HttpResponseData, HttpError> {
-    if req.stream_body.is_some() && req.body.is_none() {
-        return Err(HttpError::RequestBuild(
-            "HTTP/3 暂不支持流式文件 / 表单上传；请改用 HTTP/1.1 或 HTTP/2".into(),
-        ));
+    if control
+        .as_ref()
+        .is_some_and(|control| control.is_cancelled())
+    {
+        return Err(HttpError::Cancelled);
     }
     let initial_url = reqwest::Url::parse(&req.url)
         .map_err(|err| HttpError::RequestBuild(format!("URL 无效：{err}")))?;
@@ -217,7 +221,11 @@ pub(crate) fn send_http3(
         .map_err(|err| HttpError::Other(format!("无法初始化 HTTP/3 运行时：{err}")))?;
     let deadline = req.timeout.max(Duration::from_millis(1));
     match runtime.block_on(async {
-        tokio::time::timeout(deadline, send_http3_async(req, initial_url, max_body_bytes)).await
+        tokio::time::timeout(
+            deadline,
+            send_http3_async(req, initial_url, max_body_bytes, control),
+        )
+        .await
     }) {
         Err(_) => Err(timeout_error(req)),
         Ok(result) => result,
@@ -228,6 +236,7 @@ async fn send_http3_async(
     req: &PreparedRequest,
     initial_url: reqwest::Url,
     max_body_bytes: usize,
+    control: Option<UploadControl>,
 ) -> Result<HttpResponseData, HttpError> {
     let tls_config = build_tls_config(req)?;
     let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
@@ -237,6 +246,7 @@ async fn send_http3_async(
     let mut current_url = initial_url;
     let mut method = req.method.as_str().to_string();
     let mut body = req.body.clone();
+    let mut stream_body = req.stream_body.clone();
     let mut headers = header_map(&req.headers)?;
     if !headers.contains_key(http::header::ACCEPT_ENCODING) {
         headers.insert(
@@ -315,6 +325,75 @@ async fn send_http3_async(
                     .send_data(Bytes::copy_from_slice(bytes))
                     .await
                     .map_err(|err| HttpError::Request(format!("HTTP/3 发送请求体失败：{err}")))?;
+            }
+        } else if let Some(stream_body) = &stream_body {
+            if let Some(control) = &control {
+                if control.is_cancelled() {
+                    return Err(HttpError::Cancelled);
+                }
+                control.reset();
+            }
+            for part in &stream_body.parts {
+                match part {
+                    apilogue_core::StreamPart::Bytes(bytes) => {
+                        if let Some(control) = &control {
+                            if control.is_cancelled() {
+                                return Err(HttpError::Cancelled);
+                            }
+                        }
+                        if !bytes.is_empty() {
+                            stream
+                                .send_data(Bytes::copy_from_slice(bytes))
+                                .await
+                                .map_err(|err| {
+                                    HttpError::Request(format!("HTTP/3 发送请求体失败：{err}"))
+                                })?;
+                            if let Some(control) = &control {
+                                control.add(bytes.len());
+                            }
+                        }
+                    }
+                    apilogue_core::StreamPart::File { path, len } => {
+                        let mut file = std::fs::File::open(path).map_err(|err| {
+                            HttpError::Request(format!(
+                                "HTTP/3 无法打开上传文件 `{path}`：{err}"
+                            ))
+                        })?;
+                        let mut remaining = *len;
+                        let mut buffer = vec![0u8; 64 * 1024];
+                        while remaining > 0 {
+                            if let Some(control) = &control {
+                                if control.is_cancelled() {
+                                    return Err(HttpError::Cancelled);
+                                }
+                            }
+                            let want = remaining.min(buffer.len() as u64) as usize;
+                            let read = file.read(&mut buffer[..want]).map_err(|err| {
+                                HttpError::Request(format!(
+                                    "HTTP/3 读取上传文件 `{path}` 失败：{err}"
+                                ))
+                            })?;
+                            if read == 0 {
+                                break;
+                            }
+                            stream
+                                .send_data(Bytes::copy_from_slice(&buffer[..read]))
+                                .await
+                                .map_err(|err| {
+                                    HttpError::Request(format!("HTTP/3 发送请求体失败：{err}"))
+                                })?;
+                            if let Some(control) = &control {
+                                control.add(read);
+                            }
+                            remaining -= read as u64;
+                        }
+                        if remaining > 0 {
+                            return Err(HttpError::Request(format!(
+                                "HTTP/3 上传文件 `{path}` 在发送前被截断（仍缺 {remaining} 字节）"
+                            )));
+                        }
+                    }
+                }
             }
         }
         stream
@@ -404,6 +483,7 @@ async fn send_http3_async(
                 }
                 if switched_to_bodyless || (next_method_str == "GET" && status_code == 303) {
                     body = None;
+                    stream_body = None;
                     for name in ["content-length", "content-type", "content-encoding"] {
                         headers.remove(name);
                     }
@@ -562,17 +642,154 @@ mod tests {
     }
 
     #[test]
-    fn http3_rejects_plain_http_and_streaming_upload() {
-        let err = send_http3(&base_request("http://example.com/"), 1024).unwrap_err();
+    fn http3_rejects_plain_http() {
+        let err = send_http3(&base_request("http://example.com/"), 1024, None).unwrap_err();
         assert!(format!("{err}").contains("仅支持 https://"));
-        let mut req = base_request("https://example.com/");
-        req.method = Method::Post;
-        req.stream_body = Some(StreamBody {
-            parts: Vec::new(),
-            total_len: 0,
+    }
+
+    #[test]
+    fn http3_streams_file_and_multipart_body_with_upload_control() {
+        // Cancelled uploads fail fast before any network access.
+        let mut cancelled = base_request("https://127.0.0.1:1/upload");
+        cancelled.stream_body = Some(StreamBody {
+            parts: vec![apilogue_core::StreamPart::Bytes(b"x".to_vec())],
+            total_len: 1,
         });
-        let err = send_http3(&req, 1024).unwrap_err();
-        assert!(format!("{err}").contains("暂不支持流式"));
+        let control = UploadControl::new(1);
+        control.cancel();
+        assert!(matches!(
+            send_with_upload_control(&cancelled, control),
+            Err(HttpError::Cancelled)
+        ));
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(IpAddr::V4(
+                std::net::Ipv4Addr::LOCALHOST,
+            )));
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let cert_der = cert.der().clone();
+        let key_der = PrivatePkcs8KeyDer::from(key.serialize_der());
+        let mut server_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], PrivateKeyDer::Pkcs8(key_der))
+            .unwrap();
+        server_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let server_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap();
+        let server_config = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let endpoint = quinn::Endpoint::server(
+                    server_config,
+                    SocketAddr::from(([127, 0, 0, 1], 0)),
+                )
+                .unwrap();
+                addr_tx.send(endpoint.local_addr().unwrap()).unwrap();
+                let incoming = endpoint.accept().await.unwrap();
+                let connection = incoming.await.unwrap();
+                let mut h3_conn = h3::server::Connection::new(h3_quinn::Connection::new(connection))
+                    .await
+                    .unwrap();
+                if let Ok(Some(resolver)) = h3_conn.accept().await {
+                    let (req, mut stream) = resolver.resolve_request().await.unwrap();
+                    let mut body = Vec::new();
+                    while let Ok(Some(mut chunk)) = stream.recv_data().await {
+                        let remaining = chunk.remaining();
+                        let bytes = chunk.copy_to_bytes(remaining);
+                        body.extend_from_slice(&bytes);
+                    }
+                    let total = body.len();
+                    let head_len = total.min(48);
+                    let tail_start = total.saturating_sub(48);
+                    let reply = format!(
+                        "path={};len={};head={};tail={};x-test={}",
+                        req.uri().path(),
+                        total,
+                        String::from_utf8_lossy(&body[..head_len]),
+                        String::from_utf8_lossy(&body[tail_start..]),
+                        req.headers()
+                            .get("x-test")
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or("")
+                    );
+                    let response = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "text/plain; charset=utf-8")
+                        .body(())
+                        .unwrap();
+                    stream.send_response(response).await.unwrap();
+                    stream.send_data(Bytes::from(reply)).await.unwrap();
+                    stream.finish().await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            });
+        });
+
+        let addr = addr_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("h3 server addr");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "apilogue-http3-stream-{}-{}",
+            std::process::id(),
+            stamp
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let ca_path = temp_dir.join("ca.pem");
+        std::fs::write(
+            &ca_path,
+            format!(
+                "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                base64::engine::general_purpose::STANDARD.encode(cert_der.as_ref())
+            ),
+        )
+        .unwrap();
+        let file_content = "streaming-file-part-".repeat(4000);
+        let upload_path = temp_dir.join("upload.txt");
+        std::fs::write(&upload_path, file_content.as_bytes()).unwrap();
+        let first = b"part-one:".to_vec();
+        let last = b":part-two".to_vec();
+        let total = first.len() as u64 + file_content.len() as u64 + last.len() as u64;
+        let mut req = base_request(&format!("https://127.0.0.1:{}/upload", addr.port()));
+        req.method = Method::Post;
+        req.headers = vec![("X-Test".into(), "stream".into())];
+        req.ca_cert_path = Some(ca_path.to_string_lossy().to_string());
+        req.stream_body = Some(StreamBody {
+            parts: vec![
+                apilogue_core::StreamPart::Bytes(first),
+                apilogue_core::StreamPart::File {
+                    path: upload_path.to_string_lossy().to_string(),
+                    len: file_content.len() as u64,
+                },
+                apilogue_core::StreamPart::Bytes(last),
+            ],
+            total_len: total,
+        });
+        let control = UploadControl::new(total);
+        let response = send_with_upload_control(&req, control.clone()).unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.http_version, "HTTP/3");
+        assert_eq!(control.uploaded(), total);
+        assert_eq!(control.percent(), 100);
+        assert!(response.body_text.starts_with(&format!(
+            "path=/upload;len={total};head=part-one:streaming-file-part-"
+        )), "{}", response.body_text);
+        assert!(response.body_text.contains("tail="), "{}", response.body_text);
+        assert!(response.body_text.ends_with(";x-test=stream"), "{}", response.body_text);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[test]

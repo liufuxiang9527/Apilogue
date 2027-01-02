@@ -5596,7 +5596,7 @@ fn settings_editor(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>)
                 )
                 .child(hint_text(
                     &t,
-                    "自动由服务器协商；HTTP/1.1 强制 HTTP/1；HTTP/2 使用 h2 先验知识；HTTP/3 使用 QUIC（仅支持 https://，直连、不支持代理与流式上传，可复用自定义 CA / 证书校验 / PEM 客户端证书）。",
+                    "自动由服务器协商；HTTP/1.1 强制 HTTP/1；HTTP/2 使用 h2 先验知识；HTTP/3 使用 QUIC（仅支持 https://，直连、暂不支持代理，支持流式文件 / 表单上传与取消，可复用自定义 CA / 证书校验 / PEM 客户端证书）。",
                 )),
         )
         .child(div().w_full().h(px(1.)).bg(t.line))
