@@ -3408,6 +3408,65 @@ mod tests {
     }
 
     #[test]
+    fn web_text_encoder_decoder_and_async_global_helpers_work() {
+        let out = run_tests(
+            r#"
+            pm.test("TextEncoder / TextDecoder UTF-8, UTF-16LE, latin1 and BOM", () => {
+                const encoder = new TextEncoder();
+                const decoder = new TextDecoder();
+                pm.expect(encoder.encoding).to.equal("utf-8");
+                pm.expect(decoder.encoding).to.equal("utf-8");
+                const bytes = encoder.encode("你好 A");
+                pm.expect(bytes instanceof Uint8Array).to.be.true;
+                pm.expect(Array.from(bytes)).to.eql([228, 189, 160, 229, 165, 189, 32, 65]);
+                pm.expect(bytes.length).to.equal(8);
+                pm.expect(decoder.decode(bytes)).to.equal("你好 A");
+                const withBom = new Uint8Array([0xef, 0xbb, 0xbf, 0x61, 0x62]);
+                pm.expect(decoder.decode(withBom)).to.equal("ab");
+                pm.expect(new TextDecoder("utf-8", { ignoreBOM: true }).decode(withBom))
+                    .to.equal("\ufeffab");
+                const utf16 = new TextDecoder("utf-16le");
+                pm.expect(utf16.decode(new Uint8Array([0x48, 0x00, 0x69, 0x00]))).to.equal("Hi");
+                pm.expect(new TextDecoder("utf-16le").decode(new Uint8Array([0xff, 0xfe, 0x41, 0x00])))
+                    .to.equal("A");
+                pm.expect(new TextDecoder("windows-1252").decode(new Uint8Array([0x80, 0x41])))
+                    .to.equal("\u20acA");
+                pm.expect(new TextDecoder("latin1").encoding).to.equal("windows-1252");
+                pm.expect(decoder.decode(new ArrayBuffer(0))).to.equal("");
+                pm.expect(decoder.decode(encoder.encode("")).length).to.equal(0);
+                const encoderFromBuffer = encoder.encode(Buffer.from("ok").toString("utf8"));
+                pm.expect(decoder.decode(encoderFromBuffer)).to.equal("ok");
+                let bad = "";
+                try { new TextDecoder("nope"); } catch (e) { bad = String(e.message || e); }
+                pm.expect(bad).to.include("不支持的编码");
+            });
+            pm.test("global, setImmediate, clearImmediate and queueMicrotask", async () => {
+                pm.expect(global).to.equal(globalThis);
+                pm.expect(typeof setImmediate).to.equal("function");
+                pm.expect(typeof clearImmediate).to.equal("function");
+                pm.expect(typeof queueMicrotask).to.equal("function");
+                let order = "";
+                const cancelled = setImmediate(() => { order += "cancelled;"; });
+                clearImmediate(cancelled);
+                queueMicrotask(() => { order += "micro;"; });
+                await new Promise((resolve) => {
+                    setImmediate(() => {
+                        order += "immediate;";
+                        resolve();
+                    });
+                });
+                pm.expect(order).to.equal("micro;immediate;");
+            });
+            "#,
+        );
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.tests.len(), 2, "{:?}", out.tests);
+        for test in &out.tests {
+            assert!(test.passed, "{} failed: {:?}", test.name, test.error);
+        }
+    }
+
+    #[test]
     fn cheerio_module_parses_html_and_queries_with_css_selectors() {
         let out = run_tests(
             r##"

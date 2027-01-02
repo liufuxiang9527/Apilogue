@@ -5703,6 +5703,118 @@ const __apilogue = (() => {
     return urlModule;
   })();
 
+  // ---- Web/Node global helpers (TextEncoder / TextDecoder / timers) ----
+  const textEncodingModule = (() => {
+    const normalizeEncoding = (encoding) => {
+      const raw = String(encoding === undefined || encoding === null ? 'utf-8' : encoding)
+        .trim()
+        .toLowerCase()
+        .replace(/_/g, '-');
+      if (raw === '' || raw === 'utf8' || raw === 'utf-8' || raw === 'unicode-1-1-utf-8') {
+        return 'utf-8';
+      }
+      if (
+        raw === 'utf-16le' ||
+        raw === 'utf16le' ||
+        raw === 'utf-16' ||
+        raw === 'ucs2' ||
+        raw === 'ucs-2'
+      ) {
+        return 'utf-16le';
+      }
+      if (raw === 'latin1' || raw === 'iso-8859-1' || raw === 'windows-1252') {
+        return 'windows-1252';
+      }
+      throw new Error('TextDecoder 不支持的编码：' + encoding);
+    };
+    const inputBytes = (input) => {
+      if (input === undefined || input === null) return [];
+      if (Array.isArray(input)) return input.map((b) => Number(b) & 0xff);
+      if (typeof input === 'string') return utf8Bytes(input);
+      if (input && typeof input === 'object') {
+        if (input._bytes && input.__isBuffer) return input._bytes.slice();
+        if (typeof ArrayBuffer !== 'undefined') {
+          if (input instanceof ArrayBuffer) return Array.from(new Uint8Array(input));
+          if (typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(input)) {
+            return Array.from(new Uint8Array(input.buffer, input.byteOffset, input.byteLength));
+          }
+        }
+        if (typeof input.length === 'number') {
+          const out = [];
+          for (let i = 0; i < input.length; i++) out.push(Number(input[i]) & 0xff);
+          return out;
+        }
+      }
+      throw new Error('TextDecoder.decode 需要 Uint8Array / ArrayBuffer');
+    };
+    function TextEncoder() {
+      if (!(this instanceof TextEncoder)) return new TextEncoder();
+      this.encoding = 'utf-8';
+      this.encode = (input) => {
+        const bytes = input === undefined ? [] : utf8Bytes(String(input));
+        return typeof Uint8Array !== 'undefined' ? new Uint8Array(bytes) : bytes;
+      };
+    }
+    function TextDecoder(encoding, options) {
+      if (!(this instanceof TextDecoder)) return new TextDecoder(encoding, options);
+      const opts = options || {};
+      this.encoding = normalizeEncoding(encoding);
+      this.fatal = !!opts.fatal;
+      this.ignoreBOM = !!opts.ignoreBOM;
+      this.decode = (input) => {
+        let bytes = inputBytes(input);
+        if (!this.ignoreBOM) {
+          if (
+            this.encoding === 'utf-8' &&
+            bytes.length >= 3 &&
+            bytes[0] === 0xef &&
+            bytes[1] === 0xbb &&
+            bytes[2] === 0xbf
+          ) {
+            bytes = bytes.slice(3);
+          } else if (
+            this.encoding === 'utf-16le' &&
+            bytes.length >= 2 &&
+            bytes[0] === 0xff &&
+            bytes[1] === 0xfe
+          ) {
+            bytes = bytes.slice(2);
+          }
+        }
+        if (this.encoding === 'utf-16le') {
+          let out = '';
+          for (let i = 0; i + 1 < bytes.length; i += 2) {
+            out += String.fromCharCode((bytes[i] | (bytes[i + 1] << 8)) & 0xffff);
+          }
+          return out;
+        }
+        if (this.encoding === 'windows-1252') {
+          const extra = {
+            0x80: '\u20ac', 0x82: '\u201a', 0x83: '\u0192', 0x84: '\u201e', 0x85: '\u2026',
+            0x86: '\u2020', 0x87: '\u2021', 0x88: '\u02c6', 0x89: '\u2030', 0x8a: '\u0160',
+            0x8b: '\u2039', 0x8c: '\u0152', 0x8e: '\u017d', 0x91: '\u2018', 0x92: '\u2019',
+            0x93: '\u201c', 0x94: '\u201d', 0x95: '\u2022', 0x96: '\u2013', 0x97: '\u2014',
+            0x98: '\u02dc', 0x99: '\u2122', 0x9a: '\u0161', 0x9b: '\u203a', 0x9c: '\u0153',
+            0x9e: '\u017e', 0x9f: '\u0178',
+          };
+          let out = '';
+          for (const byte of bytes) out += extra[byte] || String.fromCharCode(byte);
+          return out;
+        }
+        return binaryToUtf8(bytesToBinaryStr(bytes));
+      };
+    }
+    globalThis.TextEncoder = TextEncoder;
+    globalThis.TextDecoder = TextDecoder;
+    return { TextEncoder, TextDecoder };
+  })();
+  globalThis.global = globalThis;
+  globalThis.setImmediate = (fn, ...args) => globalThis.setTimeout(fn, 0, ...args);
+  globalThis.clearImmediate = (id) => globalThis.clearTimeout(id);
+  globalThis.queueMicrotask = (fn) => {
+    Promise.resolve().then(fn);
+  };
+
   const moduleCache = {};
   globalThis.require = function (name) {
     const raw = String(name == null ? '' : name).trim();
