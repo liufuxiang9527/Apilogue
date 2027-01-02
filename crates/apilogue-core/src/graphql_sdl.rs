@@ -6,7 +6,7 @@
 //! hints and the schema browser work without a live endpoint.
 
 use crate::graphql::{GraphqlSchema, GraphqlSchemaField, GraphqlSchemaType};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq)]
 enum TokenKind {
@@ -277,6 +277,10 @@ struct Parser {
     directive_defs: Vec<DirectiveDef>,
     directive_uses: Vec<DirectiveUse>,
     next_directive_node: usize,
+    /// Position of the current definition's name (for schema validation errors).
+    current_definition_pos: (usize, usize),
+    /// First declaration position of each named type.
+    type_positions: BTreeMap<String, (usize, usize)>,
 }
 
 impl Parser {
@@ -740,6 +744,288 @@ impl Parser {
         })
     }
 
+    fn output_type_known(schema: &GraphqlSchema, type_text: &str) -> bool {
+        let name = Self::named_type_of(type_text);
+        if matches!(name, "Int" | "Float" | "String" | "Boolean" | "ID") {
+            return true;
+        }
+        schema.types.iter().any(|ty| {
+            ty.name == name
+                && matches!(
+                    ty.kind.as_str(),
+                    "SCALAR" | "ENUM" | "OBJECT" | "INTERFACE" | "UNION"
+                )
+        })
+    }
+
+    fn type_position(&self, name: &str) -> (usize, usize) {
+        self.type_positions
+            .get(name)
+            .copied()
+            .unwrap_or((1, 1))
+    }
+
+    fn validate_schema_type_cycle(
+        &self,
+        schema: &GraphqlSchema,
+        name: &str,
+        stack: &mut Vec<String>,
+        done: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        if done.contains(name) {
+            return Ok(());
+        }
+        let Some(ty) = schema
+            .types
+            .iter()
+            .find(|ty| ty.name == name && ty.kind == "INPUT_OBJECT")
+        else {
+            return Ok(());
+        };
+        for field in &ty.fields {
+            let trimmed = field.type_text.trim();
+            let Some(inner) = trimmed.strip_suffix('!') else {
+                continue;
+            };
+            let inner = inner.trim();
+            if inner.starts_with('[') || inner.ends_with(']') {
+                continue;
+            }
+            let Some(next) = schema
+                .types
+                .iter()
+                .find(|candidate| {
+                    candidate.name == inner && candidate.kind == "INPUT_OBJECT"
+                })
+                .map(|candidate| candidate.name.as_str())
+            else {
+                continue;
+            };
+            if let Some(start) = stack.iter().position(|item| item == next) {
+                let mut chain: Vec<String> = stack[start..].to_vec();
+                chain.push(next.to_string());
+                let first = chain[0].clone();
+                let (line, col) = self.type_position(&first);
+                return Err(self.error_at(
+                    line,
+                    col,
+                    format!(
+                        "输入对象 `{first}` 存在非空循环引用：{}",
+                        chain.join(" -> ")
+                    ),
+                ));
+            }
+            stack.push(next.to_string());
+            self.validate_schema_type_cycle(schema, next, stack, done)?;
+            stack.pop();
+        }
+        done.insert(name.to_string());
+        Ok(())
+    }
+
+    fn validate_schema_types(&self, schema: &GraphqlSchema) -> Result<(), String> {
+        for (label, root) in [
+            ("查询", schema.query_type.as_deref()),
+            ("变更", schema.mutation_type.as_deref()),
+            ("订阅", schema.subscription_type.as_deref()),
+        ] {
+            let Some(root) = root else {
+                continue;
+            };
+            let (line, col) = self.type_position(root);
+            match schema.types.iter().find(|ty| ty.name == root) {
+                Some(ty) if ty.kind == "OBJECT" => {}
+                Some(ty) => {
+                    return Err(self.error_at(
+                        line,
+                        col,
+                        format!(
+                            "Schema {label}根类型 `{root}` 必须是对象类型（实际 {}）",
+                            ty.kind
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(self.error_at(
+                        1,
+                        1,
+                        format!("Schema {label}根类型 `{root}` 未定义"),
+                    ));
+                }
+            }
+        }
+
+        for ty in &schema.types {
+            let (line, col) = self.type_position(&ty.name);
+            let fail = |message: String| self.error_at(line, col, message);
+            match ty.kind.as_str() {
+                "OBJECT" | "INTERFACE" => {
+                    let mut seen_interfaces = BTreeSet::new();
+                    for interface in &ty.interfaces {
+                        if !seen_interfaces.insert(interface.as_str()) {
+                            return Err(fail(format!(
+                                "类型 `{}` 重复实现接口 `{interface}`",
+                                ty.name
+                            )));
+                        }
+                        match schema
+                            .types
+                            .iter()
+                            .find(|candidate| candidate.name == *interface)
+                        {
+                            Some(candidate) if candidate.kind == "INTERFACE" => {}
+                            Some(candidate) => {
+                                return Err(fail(format!(
+                                    "类型 `{}` 实现的 `{interface}` 不是接口类型（实际 {}）",
+                                    ty.name, candidate.kind
+                                )));
+                            }
+                            None => {
+                                return Err(fail(format!(
+                                    "类型 `{}` 实现了未知接口 `{interface}`",
+                                    ty.name
+                                )));
+                            }
+                        }
+                    }
+                    let mut seen_fields = BTreeSet::new();
+                    for field in &ty.fields {
+                        if !seen_fields.insert(field.name.as_str()) {
+                            return Err(fail(format!(
+                                "类型 `{}` 字段 `{}` 重复定义",
+                                ty.name, field.name
+                            )));
+                        }
+                        let named = Self::named_type_of(&field.type_text);
+                        if !Self::type_known(schema, &field.type_text) {
+                            return Err(fail(format!(
+                                "类型 `{}` 字段 `{}` 引用了未知类型 `{named}`",
+                                ty.name, field.name
+                            )));
+                        }
+                        if !Self::output_type_known(schema, &field.type_text) {
+                            return Err(fail(format!(
+                                "类型 `{}` 字段 `{}` 的类型 `{}` 不能作为输出类型",
+                                ty.name, field.name, field.type_text
+                            )));
+                        }
+                        let mut seen_args = BTreeSet::new();
+                        for arg in &field.args {
+                            if !seen_args.insert(arg.name.as_str()) {
+                                return Err(fail(format!(
+                                    "类型 `{}` 字段 `{}` 参数 `{}` 重复定义",
+                                    ty.name, field.name, arg.name
+                                )));
+                            }
+                            let arg_type = Self::named_type_of(&arg.type_text);
+                            if !Self::type_known(schema, &arg.type_text) {
+                                return Err(fail(format!(
+                                    "类型 `{}` 字段 `{}` 参数 `{}` 引用了未知类型 `{arg_type}`",
+                                    ty.name, field.name, arg.name
+                                )));
+                            }
+                            if !Self::input_type_known(schema, &arg.type_text) {
+                                return Err(fail(format!(
+                                    "类型 `{}` 字段 `{}` 参数 `{}` 的类型 `{}` 不能作为参数类型（必须是输入类型）",
+                                    ty.name, field.name, arg.name, arg.type_text
+                                )));
+                            }
+                        }
+                    }
+                }
+                "INPUT_OBJECT" => {
+                    let mut seen_fields = BTreeSet::new();
+                    for field in &ty.fields {
+                        if !seen_fields.insert(field.name.as_str()) {
+                            return Err(fail(format!(
+                                "输入类型 `{}` 字段 `{}` 重复定义",
+                                ty.name, field.name
+                            )));
+                        }
+                        let named = Self::named_type_of(&field.type_text);
+                        if !Self::type_known(schema, &field.type_text) {
+                            return Err(fail(format!(
+                                "输入类型 `{}` 字段 `{}` 引用了未知类型 `{named}`",
+                                ty.name, field.name
+                            )));
+                        }
+                        if !Self::input_type_known(schema, &field.type_text) {
+                            return Err(fail(format!(
+                                "输入类型 `{}` 字段 `{}` 的类型 `{}` 不能作为输入字段类型（必须是输入类型）",
+                                ty.name, field.name, field.type_text
+                            )));
+                        }
+                        if ty.is_one_of {
+                            if field.type_text.trim().ends_with('!') {
+                                return Err(fail(format!(
+                                    "@oneOf 输入对象 `{}` 字段 `{}` 必须为可空类型（当前 `{}`）",
+                                    ty.name, field.name, field.type_text
+                                )));
+                            }
+                            if field.has_default {
+                                return Err(fail(format!(
+                                    "@oneOf 输入对象 `{}` 字段 `{}` 不能有默认值",
+                                    ty.name, field.name
+                                )));
+                            }
+                        }
+                    }
+                }
+                "ENUM" => {
+                    let mut seen_values = BTreeSet::new();
+                    for value in &ty.fields {
+                        if !seen_values.insert(value.name.as_str()) {
+                            return Err(fail(format!(
+                                "枚举 `{}` 值 `{}` 重复定义",
+                                ty.name, value.name
+                            )));
+                        }
+                    }
+                }
+                "UNION" => {
+                    let mut seen_members = BTreeSet::new();
+                    for member in &ty.possible_types {
+                        if !seen_members.insert(member.as_str()) {
+                            return Err(fail(format!(
+                                "联合类型 `{}` 成员 `{member}` 重复定义",
+                                ty.name
+                            )));
+                        }
+                        match schema.types.iter().find(|candidate| candidate.name == *member) {
+                            Some(candidate) if candidate.kind == "OBJECT" => {}
+                            Some(candidate) => {
+                                return Err(fail(format!(
+                                    "联合类型 `{}` 成员 `{member}` 必须是对象类型（实际 {}）",
+                                    ty.name, candidate.kind
+                                )));
+                            }
+                            None => {
+                                return Err(fail(format!(
+                                    "联合类型 `{}` 引用了未知类型 `{member}`",
+                                    ty.name
+                                )));
+                            }
+                        }
+                    }
+                }
+                "SCALAR" => {}
+                other => {
+                    return Err(fail(format!("类型 `{}` 的类型种类 `{other}` 无效", ty.name)));
+                }
+            }
+        }
+
+        let mut done = BTreeSet::new();
+        for ty in &schema.types {
+            if ty.kind != "INPUT_OBJECT" || done.contains(&ty.name) {
+                continue;
+            }
+            let mut stack = vec![ty.name.clone()];
+            self.validate_schema_type_cycle(schema, &ty.name, &mut stack, &mut done)?;
+        }
+        Ok(())
+    }
+
     fn validate_directive_value(
         &self,
         type_text: &str,
@@ -1035,6 +1321,9 @@ impl Parser {
         } else if extend {
             return Err(self.error(format!("extend 的类型 `{}` 尚未定义", ty.name)));
         } else {
+            self.type_positions
+                .entry(ty.name.clone())
+                .or_insert(self.current_definition_pos);
             schema.types.push(ty);
         }
         Ok(())
@@ -1056,6 +1345,10 @@ impl Parser {
             let keyword = self.expect_name().map_err(|_| {
                 self.error("期望类型定义（type / interface / input / enum / union / scalar / schema / directive）")
             })?;
+            self.current_definition_pos = {
+                let token = self.peek();
+                (token.line, token.col)
+            };
             match keyword.as_str() {
                 "schema" => {
                     self.parse_directives("SCHEMA")?;
@@ -1206,6 +1499,7 @@ impl Parser {
         schema.subscription_type = explicit_subscription
             .or_else(|| has_type("Subscription").then(|| "Subscription".into()));
         self.validate_directives(&schema)?;
+        self.validate_schema_types(&schema)?;
         schema.directives = self
             .directive_defs
             .iter()
@@ -1243,6 +1537,8 @@ pub fn parse_graphql_sdl(source: &str) -> Result<GraphqlSchema, String> {
         directive_defs: Vec::new(),
         directive_uses: Vec::new(),
         next_directive_node: 0,
+        current_definition_pos: (1, 1),
+        type_positions: BTreeMap::new(),
     };
     parser.parse_document()
 }
@@ -1271,6 +1567,10 @@ enum Role {
 
 interface Node {
   id: ID!
+}
+
+interface Named {
+  name: String!
 }
 
 type User implements Node & Named @auth(role: "admin") {
@@ -1387,6 +1687,135 @@ type RootMutation {
 
         let schema = parse_graphql_sdl("type Query { ok: Boolean }").unwrap();
         assert_eq!(schema.query_type.as_deref(), Some("Query"));
+
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "unknown field type",
+                "type Query { ok: Missing }",
+                "类型 `Query` 字段 `ok` 引用了未知类型 `Missing`",
+            ),
+            (
+                "unknown nested field type",
+                "type Query { ok: [Missing!]! }",
+                "类型 `Query` 字段 `ok` 引用了未知类型 `Missing`",
+            ),
+            (
+                "input object as output type",
+                "input In { value: String }\ntype Query { ok: In }",
+                "类型 `Query` 字段 `ok` 的类型 `In` 不能作为输出类型",
+            ),
+            (
+                "unknown argument type",
+                "type Query { ok(x: Missing): Boolean }",
+                "类型 `Query` 字段 `ok` 参数 `x` 引用了未知类型 `Missing`",
+            ),
+            (
+                "output object as argument type",
+                "type Query { ok(x: Query): Boolean }",
+                "类型 `Query` 字段 `ok` 参数 `x` 的类型 `Query` 不能作为参数类型（必须是输入类型）",
+            ),
+            (
+                "duplicate field",
+                "type Query { ok: Boolean ok: String }",
+                "类型 `Query` 字段 `ok` 重复定义",
+            ),
+            (
+                "duplicate argument",
+                "type Query { ok(x: String, x: Int): Boolean }",
+                "类型 `Query` 字段 `ok` 参数 `x` 重复定义",
+            ),
+            (
+                "input field output type",
+                "input In { value: Query }\ntype Query { ok: Boolean }",
+                "输入类型 `In` 字段 `value` 的类型 `Query` 不能作为输入字段类型（必须是输入类型）",
+            ),
+            (
+                "duplicate input field",
+                "input In { value: String value: Int }\ntype Query { ok: Boolean }",
+                "输入类型 `In` 字段 `value` 重复定义",
+            ),
+            (
+                "duplicate enum value",
+                "enum Role { ADMIN ADMIN }\ntype Query { ok: Boolean }",
+                "枚举 `Role` 值 `ADMIN` 重复定义",
+            ),
+            (
+                "duplicate union member",
+                "type Query { ok: Boolean }\nunion Result = Query | Query",
+                "联合类型 `Result` 成员 `Query` 重复定义",
+            ),
+            (
+                "non-object union member",
+                "scalar S\ntype Query { ok: Boolean }\nunion Result = S",
+                "联合类型 `Result` 成员 `S` 必须是对象类型（实际 SCALAR）",
+            ),
+            (
+                "unknown union member",
+                "type Query { ok: Boolean }\nunion Result = Missing",
+                "联合类型 `Result` 引用了未知类型 `Missing`",
+            ),
+            (
+                "unknown implemented interface",
+                "type Query implements Missing { ok: Boolean }",
+                "类型 `Query` 实现了未知接口 `Missing`",
+            ),
+            (
+                "non-interface implement target",
+                "type Foo { id: ID }\ntype Query implements Foo { ok: Boolean }",
+                "类型 `Query` 实现的 `Foo` 不是接口类型（实际 OBJECT）",
+            ),
+            (
+                "missing root type",
+                "type User { id: ID }\nschema { query: Missing }",
+                "Schema 查询根类型 `Missing` 未定义",
+            ),
+            (
+                "non-object root type",
+                "scalar S\nschema { query: S }",
+                "Schema 查询根类型 `S` 必须是对象类型（实际 SCALAR）",
+            ),
+            (
+                "oneOf non-null field",
+                "input Pick @oneOf { id: ID! }\ntype Query { ok: Boolean }",
+                "@oneOf 输入对象 `Pick` 字段 `id` 必须为可空类型",
+            ),
+            (
+                "oneOf field with default",
+                "input Pick @oneOf { id: ID = null }\ntype Query { ok: Boolean }",
+                "@oneOf 输入对象 `Pick` 字段 `id` 不能有默认值",
+            ),
+            (
+                "non-null input cycle",
+                "input A { a: B! }\ninput B { b: A! }\ntype Query { f(a: A): Boolean }",
+                "输入对象 `A` 存在非空循环引用：A -> B -> A",
+            ),
+        ];
+        for (label, sdl, expected) in cases {
+            let err = match parse_graphql_sdl(sdl) {
+                Ok(_) => panic!("expected `{label}` to fail"),
+                Err(err) => err,
+            };
+            assert!(
+                err.contains(expected),
+                "{label}: expected `{expected}` in `{err}`"
+            );
+        }
+
+        let nullable = parse_graphql_sdl(
+            "type Query { f(a: A, b: B): Boolean }\ninput A { a: A }\ninput B { b: [B!]! }",
+        )
+        .expect("nullable / list input cycles are allowed");
+        assert!(nullable.types.iter().any(|ty| ty.name == "A"));
+        let one_of = parse_graphql_sdl(
+            "type Query { search(by: Pick): String }\ninput Pick @oneOf { id: ID email: String }",
+        )
+        .expect("valid @oneOf input object");
+        assert!(one_of
+            .types
+            .iter()
+            .find(|ty| ty.name == "Pick")
+            .unwrap()
+            .is_one_of);
     }
 
     #[test]
