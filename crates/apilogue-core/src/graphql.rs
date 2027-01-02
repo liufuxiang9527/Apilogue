@@ -484,6 +484,7 @@ enum QuerySelection {
 #[derive(Clone, Debug)]
 struct QueryOperation {
     kind: String,
+    name: Option<String>,
     variables: Vec<QueryVariableDef>,
     directives: Vec<QueryDirectiveUse>,
     selection: Vec<QuerySelection>,
@@ -616,6 +617,7 @@ impl Parser {
             let selection = self.parse_selection_set()?;
             self.operations.push(QueryOperation {
                 kind: "query".into(),
+                name: None,
                 variables: Vec::new(),
                 directives: Vec::new(),
                 selection,
@@ -651,9 +653,14 @@ impl Parser {
             "subscription" => "SUBSCRIPTION",
             _ => "QUERY",
         };
-        if matches!(self.peek_tok(), Tok::Name(_)) {
-            self.bump();
-        }
+        let name = if matches!(self.peek_tok(), Tok::Name(_)) {
+            match self.bump().tok {
+                Tok::Name(value) => Some(value),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let variables = if self.at_punct('(') {
             self.parse_variable_definitions()?
         } else {
@@ -663,6 +670,7 @@ impl Parser {
         let selection = self.parse_selection_set()?;
         self.operations.push(QueryOperation {
             kind: operation,
+            name,
             variables,
             directives,
             selection,
@@ -727,6 +735,12 @@ impl Parser {
         let start = self.peek().clone();
         self.bump(); // `fragment`
         let name = self.expect_name("Fragment 名称")?;
+        if name == "on" {
+            return self.err_at(
+                &start,
+                "Fragment 名称不能为保留字 `on`",
+            );
+        }
         if !self.at_name("on") {
             let t = self.peek().clone();
             return self.err_at(
@@ -1836,6 +1850,15 @@ fn collect_selection_variable_uses(
     }
 }
 
+fn value_contains_variable(value: &QueryValue) -> bool {
+    match value {
+        QueryValue::Variable(_) => true,
+        QueryValue::List(items) => items.iter().any(value_contains_variable),
+        QueryValue::Object(fields) => fields.iter().any(|(_, value)| value_contains_variable(value)),
+        _ => false,
+    }
+}
+
 fn validate_plain_variable_definitions(
     parsed: &ParsedQueryDocument,
 ) -> Result<(), GraphqlError> {
@@ -1849,13 +1872,185 @@ fn validate_plain_variable_definitions(
                     def.column,
                 ));
             }
-            if matches!(def.default, Some(QueryValue::Variable(_))) {
+            if def
+                .default
+                .as_ref()
+                .is_some_and(value_contains_variable)
+            {
                 return Err(GraphqlError::variable(
                     format!("变量 `${}` 的默认值不能引用变量", def.name),
                     def.line,
                     def.column,
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+/// GraphQL spec 5.2.1.1 / 5.2.2 / 5.2.3.1: operation names must be unique,
+/// anonymous operations must be alone, and subscriptions must have exactly one
+/// non-introspection root field.
+fn validate_operation_definitions(parsed: &ParsedQueryDocument) -> Result<(), GraphqlError> {
+    let multiple = parsed.operations.len() > 1;
+    let mut names = BTreeSet::new();
+    for op in &parsed.operations {
+        if let Some(name) = &op.name {
+            if !names.insert(name.as_str()) {
+                return Err(GraphqlError::field(
+                    format!("操作名称「{name}」重复定义"),
+                    op.line,
+                    op.column,
+                ));
+            }
+        } else if multiple {
+            return Err(GraphqlError::field(
+                "匿名操作必须单独存在（文档包含多个操作）",
+                op.line,
+                op.column,
+            ));
+        }
+        if op.kind == "subscription" {
+            let mut visited = BTreeSet::new();
+            let mut fields = Vec::new();
+            collect_merge_fields(
+                &op.selection,
+                &parsed.fragments,
+                None,
+                &mut visited,
+                &mut fields,
+            );
+            let mut seen_responses = BTreeSet::new();
+            let mut roots = Vec::new();
+            for (field, _) in fields {
+                let response = field
+                    .alias
+                    .clone()
+                    .unwrap_or_else(|| field.name.clone());
+                if seen_responses.insert(response) {
+                    roots.push(field);
+                }
+            }
+            if roots.len() != 1 {
+                return Err(GraphqlError::field(
+                    format!("订阅操作只能包含一个根字段（实际 {} 个）", roots.len()),
+                    op.line,
+                    op.column,
+                ));
+            }
+            if roots[0].name.starts_with("__") {
+                return Err(GraphqlError::field(
+                    format!("订阅根字段 `{}` 不能是内省字段", roots[0].name),
+                    roots[0].line,
+                    roots[0].column,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_query_value_input_fields(
+    value: &QueryValue,
+    kind: GraphqlErrorKind,
+    line: usize,
+    column: usize,
+) -> Result<(), GraphqlError> {
+    match value {
+        QueryValue::List(items) => {
+            for item in items {
+                check_query_value_input_fields(item, kind, line, column)?;
+            }
+        }
+        QueryValue::Object(fields) => {
+            let mut seen = BTreeSet::new();
+            for (name, field_value) in fields {
+                if !seen.insert(name.as_str()) {
+                    let message = format!("输入对象字段 `{name}` 重复");
+                    return Err(match kind {
+                        GraphqlErrorKind::Variable => GraphqlError::variable(message, line, column),
+                        GraphqlErrorKind::Directive => {
+                            GraphqlError::directive(message, line, column)
+                        }
+                        _ => GraphqlError::field(message, line, column),
+                    });
+                }
+                check_query_value_input_fields(field_value, kind, line, column)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_selection_uniqueness(selections: &[QuerySelection]) -> Result<(), GraphqlError> {
+    for selection in selections {
+        match selection {
+            QuerySelection::Field(field) => {
+                let mut seen = BTreeSet::new();
+                for (arg_name, value) in &field.args {
+                    if !seen.insert(arg_name.as_str()) {
+                        return Err(GraphqlError::field(
+                            format!("字段 `{}` 参数 `{arg_name}` 重复", field.name),
+                            field.line,
+                            field.column,
+                        ));
+                    }
+                    check_query_value_input_fields(
+                        value,
+                        GraphqlErrorKind::Field,
+                        field.line,
+                        field.column,
+                    )?;
+                }
+                validate_selection_uniqueness(&field.selection)?;
+            }
+            QuerySelection::InlineFragment { selection, .. } => {
+                validate_selection_uniqueness(selection)?;
+            }
+            QuerySelection::FragmentSpread { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+/// Argument names and input object fields must be unique even when no schema is
+/// loaded (GraphQL spec 5.4.2 / 5.6.3).
+fn validate_argument_and_input_uniqueness(
+    parsed: &ParsedQueryDocument,
+) -> Result<(), GraphqlError> {
+    for op in &parsed.operations {
+        for def in &op.variables {
+            if let Some(default) = &def.default {
+                check_query_value_input_fields(
+                    default,
+                    GraphqlErrorKind::Variable,
+                    def.line,
+                    def.column,
+                )?;
+            }
+        }
+        validate_selection_uniqueness(&op.selection)?;
+    }
+    for fragment in &parsed.fragments {
+        validate_selection_uniqueness(&fragment.selection)?;
+    }
+    for usage in &parsed.directive_uses {
+        let mut seen = BTreeSet::new();
+        for (arg_name, value) in &usage.args {
+            if !seen.insert(arg_name.as_str()) {
+                return Err(GraphqlError::directive(
+                    format!("指令 `@{}` 参数 `{arg_name}` 重复", usage.name),
+                    usage.line,
+                    usage.column,
+                ));
+            }
+            check_query_value_input_fields(
+                value,
+                GraphqlErrorKind::Directive,
+                usage.line,
+                usage.column,
+            )?;
         }
     }
     Ok(())
@@ -1914,11 +2109,13 @@ fn validate_operation_variable_usages(
 /// with its position.
 pub fn validate_graphql_query(source: &str) -> Result<(), GraphqlError> {
     let parsed = parse_query_document(source)?;
+    validate_operation_definitions(&parsed)?;
     validate_query_directives(&parsed.directive_uses, None)?;
     validate_fragment_definitions(&parsed)?;
     validate_plain_variable_definitions(&parsed)?;
     validate_query_merges(&parsed, None)?;
-    validate_operation_variable_usages(&parsed)
+    validate_operation_variable_usages(&parsed)?;
+    validate_argument_and_input_uniqueness(&parsed)
 }
 
 fn validate_variable_type_name(type_text: &str, schema: &GraphqlSchema) -> Result<(), String> {
@@ -2470,6 +2667,7 @@ pub fn validate_graphql_query_with_schema(
     schema: &GraphqlSchema,
 ) -> Result<(), GraphqlError> {
     let parsed = parse_query_document(source)?;
+    validate_operation_definitions(&parsed)?;
     validate_query_directives(&parsed.directive_uses, Some(schema))?;
     validate_fragment_definitions(&parsed)?;
     for op in &parsed.operations {
@@ -2478,7 +2676,7 @@ pub fn validate_graphql_query_with_schema(
     validate_query_selections(&parsed, schema)?;
     validate_query_merges(&parsed, Some(schema))?;
     validate_operation_variable_usages(&parsed)?;
-    Ok(())
+    validate_argument_and_input_uniqueness(&parsed)
 }
 
 /// Validate the GraphQL Variables editor: empty or a JSON object.
@@ -3940,6 +4138,77 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.message.contains("未定义变量 `$id`"), "{err}");
+    }
+
+    #[test]
+    fn graphql_operation_names_subscription_roots_and_duplicate_inputs_are_validated() {
+        let err = validate_graphql_query("query Q { ok }\nquery Q { ok }").unwrap_err();
+        assert!(err.message.contains("操作名称「Q」重复定义"), "{err}");
+        assert_eq!(err.line, 2);
+
+        let err = validate_graphql_query("{ ok }\n{ ok }").unwrap_err();
+        assert!(err.message.contains("匿名操作必须单独存在"), "{err}");
+        let err = validate_graphql_query("query A { ok }\n{ ok }").unwrap_err();
+        assert!(err.message.contains("匿名操作必须单独存在"), "{err}");
+
+        assert!(validate_graphql_query("subscription S { only }").is_ok());
+        assert!(validate_graphql_query("subscription S { only only }").is_ok());
+        assert!(validate_graphql_query(
+            "subscription S { ...F }\nfragment F on Subscription { only }"
+        )
+        .is_ok());
+        let err = validate_graphql_query("subscription S { a b }").unwrap_err();
+        assert!(
+            err.message.contains("订阅操作只能包含一个根字段（实际 2 个）"),
+            "{err}"
+        );
+        let err = validate_graphql_query("subscription S { x: a y: a }").unwrap_err();
+        assert!(err.message.contains("订阅操作只能包含一个根字段"), "{err}");
+        let err = validate_graphql_query("subscription S { __typename }").unwrap_err();
+        assert!(err.message.contains("不能是内省字段"), "{err}");
+
+        let schema = crate::parse_graphql_sdl(
+            "type Query { ok: Boolean }\ntype Subscription { only: String }",
+        )
+        .expect("schema");
+        assert!(validate_graphql_query_with_schema("subscription S { only }", &schema).is_ok());
+        let err = validate_graphql_query_with_schema("subscription S { only a: only }", &schema)
+            .unwrap_err();
+        assert!(err.message.contains("订阅操作只能包含一个根字段"), "{err}");
+
+        let err = validate_graphql_query("fragment on on Query { ok }\n{ ok }").unwrap_err();
+        assert!(err.message.contains("Fragment 名称不能为保留字"), "{err}");
+
+        let err = validate_graphql_query(
+            "query Q($a: [Int] = [$b], $b: Int) { x(a: $a, b: $b) }",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("默认值不能引用变量"), "{err}");
+
+        let err = validate_graphql_query(
+            "query Q($a: Int, $b: Int) { field(x: $a, x: $b) }",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("字段 `field` 参数 `x` 重复"), "{err}");
+        let err = validate_graphql_query(
+            "query Q($v: Int) { field @custom(a: 1, a: $v) }",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("指令 `@custom` 参数 `a` 重复"), "{err}");
+        let err = validate_graphql_query(
+            "query Q($v: Int) { field(a: { x: 1, x: $v }) }",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("输入对象字段 `x` 重复"), "{err}");
+        let err = validate_graphql_query(
+            "query Q($a: [Int] = [{x: 1, x: 2}], $b: Int) { field(a: $a, b: $b) }",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("输入对象字段 `x` 重复"), "{err}");
+        assert!(validate_graphql_query(
+            "query Q($v: Int) { field(a: { x: $v }) }\nquery R { ok }"
+        )
+        .is_ok());
     }
 
     #[test]
