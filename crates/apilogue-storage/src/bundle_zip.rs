@@ -11,8 +11,8 @@ use crate::bundle::{
     BUNDLE_FORMAT, BUNDLE_SCHEMA_VERSION, BUNDLE_VERSION,
 };
 use crate::{
-    BundleData, BundleSettings, CollectionData, EnvironmentData, HistoryEntry, SseSavedRequestData,
-    VariableData, WebSocketSavedRequestData,
+    BundleData, BundleSettings, CollectionData, DocCommentData, EnvironmentData, HistoryEntry,
+    SseSavedRequestData, VariableData, WebSocketSavedRequestData,
 };
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
@@ -139,6 +139,12 @@ pub fn bundle_to_zip_with_signature(
         files.push((
             "sse_saved.json".into(),
             stable_json_bytes(&bundle.sse_saved)?,
+        ));
+    }
+    if !bundle.doc_comments.is_empty() {
+        files.push((
+            "doc_comments.json".into(),
+            stable_json_bytes(&bundle.doc_comments)?,
         ));
     }
     let checksums: BTreeMap<String, String> = files
@@ -290,6 +296,12 @@ pub fn parse_bundle_zip(bytes: &[u8]) -> Result<BundleData, String> {
     } else {
         Vec::new()
     };
+    let doc_comments: Vec<DocCommentData> = if entries.contains_key("doc_comments.json") {
+        serde_json::from_slice(parse_json("doc_comments.json")?)
+            .map_err(|err| format!("ZIP 数据包 doc_comments.json 无效：{err}"))?
+    } else {
+        Vec::new()
+    };
     let mut collections: Vec<CollectionData> = Vec::new();
     let mut collection_names: Vec<&str> = data_files
         .keys()
@@ -328,6 +340,7 @@ pub fn parse_bundle_zip(bytes: &[u8]) -> Result<BundleData, String> {
             || *name == "history.json"
             || *name == "websocket_saved.json"
             || *name == "sse_saved.json"
+            || *name == "doc_comments.json"
             || (name.starts_with("collections/") && name.ends_with(".json"))
             || (name.starts_with("environments/") && name.ends_with(".json"));
         if !known {
@@ -350,6 +363,7 @@ pub fn parse_bundle_zip(bytes: &[u8]) -> Result<BundleData, String> {
         history,
         websocket_saved,
         sse_saved,
+        doc_comments,
         signature: None,
         validation_notes: Vec::new(),
     };
@@ -668,6 +682,16 @@ mod tests {
                 url: "https://api.example.com/events".into(),
                 headers_text: "Accept: text/event-stream".into(),
             }],
+            doc_comments: vec![DocCommentData {
+                id: "doccmt-1".into(),
+                collection_id: "col-1".into(),
+                target_kind: "collection".into(),
+                target_id: String::new(),
+                author: "审阅者".into(),
+                content: "请补充错误码".into(),
+                created_at_ms: 1_700_000_000_000,
+                resolved: false,
+            }],
             ..BundleData::default()
         }
     }
@@ -687,6 +711,7 @@ mod tests {
             "history.json",
             "websocket_saved.json",
             "sse_saved.json",
+            "doc_comments.json",
         ] {
             assert!(entries.contains_key(required), "missing {required}");
         }
@@ -698,7 +723,7 @@ mod tests {
         assert!(manifest.includes.history);
         assert!(!manifest.includes.credentials);
         assert!(manifest.includes.globals && manifest.includes.settings);
-        assert_eq!(manifest.checksums.len(), 5);
+        assert_eq!(manifest.checksums.len(), 6);
         assert!(manifest.checksums.contains_key("globals.json"));
 
         let parsed = parse_bundle_zip(&zip).unwrap();
@@ -708,6 +733,8 @@ mod tests {
         assert_eq!(parsed.websocket_saved[0].id, "ws-1");
         assert_eq!(parsed.websocket_saved[0].subprotocol, "chat");
         assert_eq!(parsed.sse_saved[0].id, "sse-1");
+        assert_eq!(parsed.doc_comments[0].id, "doccmt-1");
+        assert_eq!(parsed.doc_comments[0].content, "请补充错误码");
         assert!(parsed.includes_history);
         assert_eq!(parsed.app_version, "0.6.2-test");
         assert_eq!(parsed.exported_at, 1_700_000_000_123);

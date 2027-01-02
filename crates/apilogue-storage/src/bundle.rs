@@ -7,8 +7,8 @@
 //! mutation is applied.
 
 use crate::{
-    AppStateData, AuthData, CollectionData, EnvironmentData, FormFieldData, HistoryEntry,
-    SseSavedRequestData, VariableData, WebDavData, WebSocketSavedRequestData,
+    AppStateData, AuthData, CollectionData, DocCommentData, EnvironmentData, FormFieldData,
+    HistoryEntry, SseSavedRequestData, VariableData, WebDavData, WebSocketSavedRequestData,
 };
 use base64::Engine as _;
 use ring::rand::SystemRandom;
@@ -131,6 +131,9 @@ pub struct BundleData {
     /// Saved SSE request presets (`state.sse.saved`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sse_saved: Vec<SseSavedRequestData>,
+    /// Collection documentation review comments (`state.doc_comments`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub doc_comments: Vec<DocCommentData>,
     /// Optional Ed25519 source signature over the payload checksum.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<BundleSignature>,
@@ -157,6 +160,7 @@ impl Default for BundleData {
             history: Vec::new(),
             websocket_saved: Vec::new(),
             sse_saved: Vec::new(),
+            doc_comments: Vec::new(),
             signature: None,
             validation_notes: Vec::new(),
         }
@@ -320,6 +324,7 @@ pub fn bundle_from_state(state: &AppStateData, options: BundleExportOptions) -> 
         },
         websocket_saved: state.websocket.saved.clone(),
         sse_saved: state.sse.saved.clone(),
+        doc_comments: state.doc_comments.clone(),
         ..BundleData::default()
     };
     bundle.version = BUNDLE_VERSION;
@@ -738,6 +743,15 @@ pub fn apply_bundle_with_selection(
                 }
             }
             state.sse.saved.truncate(50);
+            for comment in &bundle.doc_comments {
+                if !state
+                    .doc_comments
+                    .iter()
+                    .any(|existing| existing.id == comment.id)
+                {
+                    state.doc_comments.push(comment.clone());
+                }
+            }
         }
         BundleImportMode::Replace => {
             if selection.selects_all(bundle) {
@@ -796,6 +810,9 @@ pub fn apply_bundle_with_selection(
                     state.sse.saved = bundle.sse_saved.clone();
                     state.sse.saved.truncate(50);
                 }
+                if !bundle.doc_comments.is_empty() {
+                    state.doc_comments = bundle.doc_comments.clone();
+                }
                 summary.collections_added = bundle.collections.len();
                 summary.requests_added = bundle.collections.iter().map(|c| c.requests.len()).sum();
                 summary.environments_added = bundle.environments.len();
@@ -846,11 +863,18 @@ pub fn apply_bundle_with_selection(
             }
         }
         BundleImportMode::Copy => {
+            let mut copied_comment_targets: Vec<(
+                String,
+                String,
+                Vec<(String, String)>,
+                Vec<(String, String)>,
+            )> = Vec::new();
             for collection in bundle
                 .collections
                 .iter()
                 .filter(|c| selection.selects_collection(&c.id))
             {
+                let original_collection_id = collection.id.clone();
                 let mut copy = collection.clone();
                 copy.id = next_id("col");
                 let base = format!("{}（副本）", collection.name);
@@ -867,8 +891,12 @@ pub fn apply_bundle_with_selection(
                     folder.id = fresh.clone();
                     folder_map.push((old, fresh));
                 }
+                let mut request_map: Vec<(String, String)> = Vec::new();
                 for request in &mut copy.requests {
-                    request.id = next_id("req");
+                    let old = request.id.clone();
+                    let fresh = next_id("req");
+                    request.id = fresh.clone();
+                    request_map.push((old, fresh));
                     if let Some(old_folder) = &request.folder_id {
                         if let Some((_, fresh)) =
                             folder_map.iter().find(|(old, _)| old == old_folder)
@@ -877,6 +905,12 @@ pub fn apply_bundle_with_selection(
                         }
                     }
                 }
+                copied_comment_targets.push((
+                    original_collection_id,
+                    copy.id.clone(),
+                    folder_map,
+                    request_map,
+                ));
                 summary.collections_added += 1;
                 summary.requests_added += copy.requests.len();
                 state.collections.push(copy);
@@ -942,6 +976,50 @@ pub fn apply_bundle_with_selection(
                 state.sse.saved.push(copy);
             }
             state.sse.saved.truncate(50);
+            for comment in &bundle.doc_comments {
+                let Some((_, new_collection_id, folder_map, request_map)) =
+                    copied_comment_targets
+                        .iter()
+                        .find(|(old_collection_id, ..)| old_collection_id == &comment.collection_id)
+                else {
+                    continue;
+                };
+                let mut copy = comment.clone();
+                copy.id = next_id("doccmt");
+                copy.collection_id = new_collection_id.clone();
+                match copy.target_kind.as_str() {
+                    "folder" => {
+                        if let Some((_, fresh)) =
+                            folder_map.iter().find(|(old, _)| old == &copy.target_id)
+                        {
+                            copy.target_id = fresh.clone();
+                        } else {
+                            copy.target_kind = "collection".into();
+                            copy.target_id.clear();
+                        }
+                    }
+                    "request" => {
+                        if let Some((_, fresh)) =
+                            request_map.iter().find(|(old, _)| old == &copy.target_id)
+                        {
+                            copy.target_id = fresh.clone();
+                        } else {
+                            copy.target_kind = "collection".into();
+                            copy.target_id.clear();
+                        }
+                    }
+                    "collection" => {
+                        if !comment.target_id.is_empty() {
+                            copy.target_id = new_collection_id.clone();
+                        }
+                    }
+                    _ => {
+                        copy.target_kind = "collection".into();
+                        copy.target_id.clear();
+                    }
+                }
+                state.doc_comments.push(copy);
+            }
         }
     }
     summary
@@ -1087,6 +1165,16 @@ mod tests {
                 ok: true,
                 request: None,
             }],
+            doc_comments: vec![DocCommentData {
+                id: "doccmt-1".into(),
+                collection_id: "col-users".into(),
+                target_kind: "request".into(),
+                target_id: "req-1".into(),
+                author: "审阅者".into(),
+                content: "请补充错误码说明".into(),
+                created_at_ms: 1_700_000_000_000,
+                resolved: false,
+            }],
             websocket: crate::WebSocketSettingsData {
                 saved: vec![WebSocketSavedRequestData {
                     id: "ws-saved-1".into(),
@@ -1190,6 +1278,8 @@ mod tests {
             full.sse_saved[0].headers_text,
             "X-Api-Key: sse-header-secret\nAccept: text/event-stream"
         );
+        assert_eq!(bundle.doc_comments, state.doc_comments);
+        assert_eq!(full.doc_comments, state.doc_comments);
     }
 
     #[test]
@@ -1475,6 +1565,7 @@ mod tests {
         state.history.clear();
         state.websocket.saved.clear();
         state.sse.saved.clear();
+        state.doc_comments.clear();
         let bundle = bundle_from_state(
             &sample_state(),
             BundleExportOptions {
@@ -1529,6 +1620,9 @@ mod tests {
         assert_eq!(state.websocket.saved[0].id, "ws-saved-1");
         assert_eq!(state.sse.saved.len(), 1);
         assert_eq!(state.sse.saved[0].id, "sse-saved-1");
+        assert_eq!(state.doc_comments.len(), 1);
+        assert_eq!(state.doc_comments[0].id, "doccmt-1");
+        assert_eq!(state.doc_comments[0].target_id, "req-1");
     }
 
     #[test]
@@ -1576,6 +1670,12 @@ mod tests {
         assert_eq!(state.sse.saved.len(), 2);
         assert_eq!(state.sse.saved[1].id, "sse-saved-copy-6");
         assert_eq!(state.sse.saved[1].name, "事件流 (2)");
+        assert_eq!(state.doc_comments.len(), 2);
+        assert_eq!(state.doc_comments[1].id, "doccmt-copy-7");
+        assert_eq!(state.doc_comments[1].collection_id, "col-copy-1");
+        assert_eq!(state.doc_comments[1].target_kind, "request");
+        assert_eq!(state.doc_comments[1].target_id, "req-copy-3");
+        assert_eq!(state.doc_comments[1].content, "请补充错误码说明");
 
         // A second copy gets a numbered name instead of colliding.
         let summary = apply_bundle(&mut state, &bundle, BundleImportMode::Copy, &mut next_id);

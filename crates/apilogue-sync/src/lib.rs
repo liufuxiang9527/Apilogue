@@ -3,9 +3,9 @@
 //!
 //! Remote layout (under `<base>/<remote_dir>/`), DAV-13 split layout:
 //! ```text
-//! manifest.json         # schema_version 8, layout="split", overall sha256, parts{path→sha256,size}
+//! manifest.json         # schema_version 9, layout="split", overall sha256, parts{path→sha256,size}
 //! manifest.backup.json  # DAV-23 redundant manifest copy (used when manifest.json is corrupt/missing)
-//! settings.json         # workspace settings block incl. saved WebSocket / SSE presets (collections/env/globals/history cleared)
+//! settings.json         # workspace settings block incl. saved WebSocket / SSE presets and doc comments (collections/env/globals/history cleared)
 //! collections/0000-<id>.json  # one file per collection (only changed files are uploaded)
 //! environments/0000-<id>.json # one file per environment
 //! globals.json          # global variables
@@ -19,8 +19,8 @@
 //! settings are never synced.
 
 use apilogue_storage::{
-    AuthData, CollectionData, EnvironmentData, FormFieldData, HistoryEntry, SseSavedRequestData,
-    VariableData, WebDavData, WebSocketSavedRequestData,
+    AuthData, CollectionData, DocCommentData, EnvironmentData, FormFieldData, HistoryEntry,
+    SseSavedRequestData, VariableData, WebDavData, WebSocketSavedRequestData,
 };
 use reqwest::blocking::Client;
 use reqwest::header::CONTENT_TYPE;
@@ -51,7 +51,7 @@ pub const LAYOUT_SPLIT: &str = "split";
 pub const LAYOUT_ENCRYPTED: &str = "encrypted";
 /// DAV-17: remote directory holding content-addressed encrypted snapshot payloads.
 pub const ENCRYPTED_DIR: &str = "encrypted";
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 8;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 9;
 /// DAV-11: maximum deletion tombstones carried in a sync snapshot.
 pub const SYNC_TOMBSTONE_LIMIT: usize = 200;
 
@@ -128,6 +128,8 @@ pub struct SyncSnapshot {
     pub websocket_saved: Vec<WebSocketSavedRequestData>,
     /// Saved SSE request presets (workspace settings block, schema 8).
     pub sse_saved: Vec<SseSavedRequestData>,
+    /// Collection documentation review comments (workspace settings block, schema 9).
+    pub doc_comments: Vec<DocCommentData>,
     /// Whether the workspace settings block above is part of this snapshot
     /// (DAV-04). Snapshots written before schema 5 always carried settings, so
     /// the default is `true`.
@@ -171,6 +173,7 @@ impl Default for SyncSnapshot {
             runner_stop_on_script_error: false,
             websocket_saved: Vec::new(),
             sse_saved: Vec::new(),
+            doc_comments: Vec::new(),
             includes_settings: true,
             history: None,
             tombstones: Vec::new(),
@@ -452,6 +455,7 @@ pub fn summarize_snapshot_diff(
             old.runner_stop_on_script_error != new.runner_stop_on_script_error,
             old.websocket_saved != new.websocket_saved,
             old.sse_saved != new.sse_saved,
+            old.doc_comments != new.doc_comments,
         ];
         changed += checks.iter().filter(|&&c| c).count();
         summary.updated += changed;
@@ -485,6 +489,7 @@ fn copy_settings_block(dst: &mut SyncSnapshot, src: &SyncSnapshot) {
     dst.runner_stop_on_script_error = src.runner_stop_on_script_error;
     dst.websocket_saved = src.websocket_saved.clone();
     dst.sse_saved = src.sse_saved.clone();
+    dst.doc_comments = src.doc_comments.clone();
     dst.includes_settings = true;
 }
 
@@ -2960,6 +2965,16 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
                 url: "https://api.apilogue.dev/events".into(),
                 headers_text: "Accept: text/event-stream".into(),
             }],
+            doc_comments: vec![DocCommentData {
+                id: "doccmt-sample".into(),
+                collection_id: "col-users".into(),
+                target_kind: "request".into(),
+                target_id: "req-create-user".into(),
+                author: "审阅者".into(),
+                content: "请补充错误码说明".into(),
+                created_at_ms: 1_700_000_000_000,
+                resolved: false,
+            }],
             collections: vec![apilogue_storage::CollectionData {
                 id: "col-users".into(),
                 name: "用户服务".into(),
@@ -4234,6 +4249,26 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
             url: "https://remote.example.com/events".into(),
             headers_text: String::new(),
         }];
+        local.doc_comments = vec![DocCommentData {
+            id: "local-doc".into(),
+            collection_id: "col-users".into(),
+            target_kind: "collection".into(),
+            target_id: String::new(),
+            author: "本地审阅者".into(),
+            content: "本地评论".into(),
+            created_at_ms: 1,
+            resolved: false,
+        }];
+        remote.doc_comments = vec![DocCommentData {
+            id: "remote-doc".into(),
+            collection_id: "col-users".into(),
+            target_kind: "collection".into(),
+            target_id: String::new(),
+            author: "远端审阅者".into(),
+            content: "远端评论".into(),
+            created_at_ms: 2,
+            resolved: true,
+        }];
 
         let only_collections = SyncScope {
             collections: true,
@@ -4251,6 +4286,7 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
         assert_eq!(merged.history, remote.history);
         assert_eq!(merged.websocket_saved, remote.websocket_saved);
         assert_eq!(merged.sse_saved, remote.sse_saved);
+        assert_eq!(merged.doc_comments, remote.doc_comments);
         assert!(merged.includes_settings);
 
         let only_environments = SyncScope {
@@ -4283,6 +4319,7 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
         assert_eq!(merged.history, local.history);
         assert_eq!(merged.websocket_saved, local.websocket_saved);
         assert_eq!(merged.sse_saved, local.sse_saved);
+        assert_eq!(merged.doc_comments, local.doc_comments);
         assert!(merged.includes_settings);
 
         // First upload (no remote) with only collections selected leaves the
@@ -4301,6 +4338,7 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
         assert!(fresh.includes_settings);
         assert_eq!(fresh.websocket_saved, local.websocket_saved);
         assert_eq!(fresh.sse_saved, local.sse_saved);
+        assert_eq!(fresh.doc_comments, local.doc_comments);
         assert_eq!(fresh.history, local.history);
 
         // Full scope replaces every module from local.
@@ -4430,13 +4468,23 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
             url: "https://new.example.com/events".into(),
             headers_text: String::new(),
         });
+        new.doc_comments.push(DocCommentData {
+            id: "doccmt-new".into(),
+            collection_id: "col-users".into(),
+            target_kind: "collection".into(),
+            target_id: String::new(),
+            author: "审阅者".into(),
+            content: "新评论".into(),
+            created_at_ms: 3,
+            resolved: false,
+        });
 
         let full = summarize_snapshot_diff(&old, &new, SyncScope::ALL);
         assert_eq!(full.added, 7, "{full:?}");
-        assert_eq!(full.updated, 9, "{full:?}");
+        assert_eq!(full.updated, 10, "{full:?}");
         assert_eq!(full.removed, 4, "{full:?}");
         assert_eq!(full.conflicts, 0);
-        assert_eq!(full.label(), "新增 7 · 更新 9 · 删除 4 · 冲突 0");
+        assert_eq!(full.label(), "新增 7 · 更新 10 · 删除 4 · 冲突 0");
         assert!(!full.is_empty());
 
         // Settings and history are excluded by the default scope.
@@ -4556,6 +4604,7 @@ ulk5tF4xkdIQzh8jKUzbJgbqGp26D2TBLgUIRn/EOWRNmM2Z1tOm
                 assert_eq!(after.history, remote.history);
                 assert_eq!(after.websocket_saved, remote.websocket_saved);
                 assert_eq!(after.sse_saved, remote.sse_saved);
+                assert_eq!(after.doc_comments, remote.doc_comments);
                 assert_ne!(m.sha256, first.sha256);
             }
             other => panic!("expected upload, got {other:?}"),
