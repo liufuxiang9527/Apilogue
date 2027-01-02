@@ -1249,6 +1249,117 @@ fn collect_selection_variables(
     }
 }
 
+fn collect_selection_fragment_spreads(
+    selections: &[QuerySelection],
+    out: &mut BTreeSet<String>,
+) {
+    for selection in selections {
+        match selection {
+            QuerySelection::Field(field) => {
+                collect_selection_fragment_spreads(&field.selection, out);
+            }
+            QuerySelection::InlineFragment { selection, .. } => {
+                collect_selection_fragment_spreads(selection, out);
+            }
+            QuerySelection::FragmentSpread { name, .. } => {
+                out.insert(name.clone());
+            }
+        }
+    }
+}
+
+fn collect_reachable_fragments(
+    name: &str,
+    fragments: &[QueryFragmentDef],
+    used: &mut BTreeSet<String>,
+) {
+    if !used.insert(name.to_string()) {
+        return;
+    }
+    let Some(fragment) = fragments.iter().find(|fragment| fragment.name == name) else {
+        return;
+    };
+    let mut direct = BTreeSet::new();
+    collect_selection_fragment_spreads(&fragment.selection, &mut direct);
+    for child in direct {
+        collect_reachable_fragments(&child, fragments, used);
+    }
+}
+
+fn detect_fragment_cycle(
+    name: &str,
+    fragments: &[QueryFragmentDef],
+    stack: &mut Vec<String>,
+    done: &mut BTreeSet<String>,
+) -> Result<(), GraphqlError> {
+    if done.contains(name) {
+        return Ok(());
+    }
+    if let Some(pos) = stack.iter().position(|entry| entry == name) {
+        let mut chain: Vec<String> = stack[pos..].to_vec();
+        chain.push(name.to_string());
+        let fragment = fragments
+            .iter()
+            .find(|fragment| fragment.name == name)
+            .expect("cycle node exists");
+        return Err(GraphqlError::field(
+            format!("Fragment 循环引用：{}", chain.join(" → ")),
+            fragment.line,
+            fragment.column,
+        ));
+    }
+    stack.push(name.to_string());
+    if let Some(fragment) = fragments.iter().find(|fragment| fragment.name == name) {
+        let mut direct = BTreeSet::new();
+        collect_selection_fragment_spreads(&fragment.selection, &mut direct);
+        for child in direct {
+            detect_fragment_cycle(&child, fragments, stack, done)?;
+        }
+    }
+    stack.pop();
+    done.insert(name.to_string());
+    Ok(())
+}
+
+/// GraphQL spec 5.5.1: fragment names are unique, fragments must not spread
+/// themselves directly or transitively, and every fragment must be used by at
+/// least one operation.
+fn validate_fragment_definitions(parsed: &ParsedQueryDocument) -> Result<(), GraphqlError> {
+    let mut seen = BTreeSet::new();
+    for fragment in &parsed.fragments {
+        if !seen.insert(fragment.name.clone()) {
+            return Err(GraphqlError::field(
+                format!("Fragment 名称 `{}` 重复定义", fragment.name),
+                fragment.line,
+                fragment.column,
+            ));
+        }
+    }
+    let mut done = BTreeSet::new();
+    for fragment in &parsed.fragments {
+        let mut stack = Vec::new();
+        detect_fragment_cycle(&fragment.name, &parsed.fragments, &mut stack, &mut done)?;
+    }
+    let mut used = BTreeSet::new();
+    for op in &parsed.operations {
+        let mut direct = BTreeSet::new();
+        collect_selection_fragment_spreads(&op.selection, &mut direct);
+        for name in direct {
+            collect_reachable_fragments(&name, &parsed.fragments, &mut used);
+        }
+    }
+    for fragment in &parsed.fragments {
+        if !used.contains(&fragment.name) {
+            return Err(GraphqlError::field(
+                format!("Fragment `{}` 未被任何操作使用", fragment.name),
+                fragment.line,
+                fragment.column,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// GraphQL spec 5.8.4: every variable defined by an operation must be used by
 /// that operation or by a fragment it transitively spreads.
 fn validate_operation_variable_usages(
@@ -1283,6 +1394,7 @@ fn validate_operation_variable_usages(
 pub fn validate_graphql_query(source: &str) -> Result<(), GraphqlError> {
     let parsed = parse_query_document(source)?;
     validate_query_directives(&parsed.directive_uses, None)?;
+    validate_fragment_definitions(&parsed)?;
     validate_operation_variable_usages(&parsed)
 }
 
@@ -1735,6 +1847,7 @@ pub fn validate_graphql_query_with_schema(
 ) -> Result<(), GraphqlError> {
     let parsed = parse_query_document(source)?;
     validate_query_directives(&parsed.directive_uses, Some(schema))?;
+    validate_fragment_definitions(&parsed)?;
     for op in &parsed.operations {
         validate_variable_definitions(&op.variables, schema)?;
     }
@@ -3126,6 +3239,57 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind, GraphqlErrorKind::Variable);
         assert!(err.message.contains("变量 `$id` 未被使用"), "{err}");
+    }
+
+    #[test]
+    fn graphql_fragment_names_cycles_and_usage_are_validated() {
+        let err = validate_graphql_query(
+            "query Q { ...F }\nfragment F on Query { a }\nfragment F on Query { b }",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, GraphqlErrorKind::Field);
+        assert!(err.message.contains("Fragment 名称 `F` 重复定义"), "{err}");
+        assert_eq!(err.line, 3);
+
+        let err = validate_graphql_query(
+            "query Q { ...A }\nfragment A on Query { ...B }\nfragment B on Query { ...A }",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("Fragment 循环引用：A → B → A"), "{err}");
+        let err = validate_graphql_query(
+            "query Q { ...A }\nfragment A on Query { ...A }",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("Fragment 循环引用：A → A"), "{err}");
+
+        let err =
+            validate_graphql_query("query Q { ok }\nfragment Unused on Query { a }").unwrap_err();
+        assert_eq!(err.kind, GraphqlErrorKind::Field);
+        assert!(err.message.contains("Fragment `Unused` 未被任何操作使用"), "{err}");
+        assert_eq!(err.line, 2);
+
+        assert!(validate_graphql_query(
+            "query Q { ...A }\nfragment A on Query { ...B }\nfragment B on Query { ok }"
+        )
+        .is_ok());
+        assert!(validate_graphql_query(
+            "query Q { user { ...F } ... on Query { ...G } }\nfragment F on User { id }\nfragment G on Query { ok }"
+        )
+        .is_ok());
+
+        let schema = crate::parse_graphql_sdl("type Query { ok: Boolean }").expect("schema");
+        let err = validate_graphql_query_with_schema(
+            "query Q { ok }\nfragment F on Query { ok }",
+            &schema,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("Fragment `F` 未被任何操作使用"), "{err}");
+        let err = validate_graphql_query_with_schema(
+            "query Q { ...F }\nfragment F on Query { ...F }",
+            &schema,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("Fragment 循环引用：F → F"), "{err}");
     }
 
     #[test]
