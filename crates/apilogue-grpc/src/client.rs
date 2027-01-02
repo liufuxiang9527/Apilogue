@@ -1553,6 +1553,21 @@ mod tests {
             json_request.headers().get("content-type").unwrap(),
             "application/grpc+json"
         );
+        let custom_request = build_request(
+            &target,
+            "/demo.Echo/Say",
+            &[(
+                "content-type".into(),
+                "application/grpc+connect+json".into(),
+            )],
+            1000,
+            GrpcCompression::None,
+        )
+        .unwrap();
+        assert_eq!(
+            custom_request.headers().get("content-type").unwrap(),
+            "application/grpc+connect+json"
+        );
         assert_eq!(GrpcCompression::from_id("zstd"), GrpcCompression::Zstd);
         assert_eq!(
             GrpcCompression::from_id("snappy"),

@@ -117,6 +117,18 @@ impl GrpcPayloadEncoding {
     }
 }
 
+/// Effective request `content-type`: a non-empty normalized custom subtype
+/// overrides the default `application/grpc+<proto|json>` for the selected
+/// payload encoding.
+pub fn grpc_effective_content_type(encoding: GrpcPayloadEncoding, subtype: &str) -> String {
+    let subtype = apilogue_storage::normalize_grpc_content_subtype(subtype);
+    if subtype.is_empty() {
+        encoding.content_type().to_string()
+    } else {
+        format!("application/grpc+{subtype}")
+    }
+}
+
 /// Encode a JSON request value as raw `application/grpc+json` payload bytes.
 pub fn grpc_json_payload_bytes(value: &serde_json::Value) -> Result<Vec<u8>, String> {
     serde_json::to_vec(value).map_err(|err| format!("JSON 负载编码失败：{err}"))
@@ -252,6 +264,25 @@ mod tests {
         );
         assert_eq!(GrpcPayloadEncoding::from_id("proto"), GrpcPayloadEncoding::Proto);
         assert_eq!(GrpcPayloadEncoding::from_id("unknown"), GrpcPayloadEncoding::Proto);
+        assert_eq!(
+            grpc_effective_content_type(GrpcPayloadEncoding::Proto, ""),
+            "application/grpc+proto"
+        );
+        assert_eq!(
+            grpc_effective_content_type(GrpcPayloadEncoding::Json, "  "),
+            "application/grpc+json"
+        );
+        assert_eq!(
+            grpc_effective_content_type(
+                GrpcPayloadEncoding::Proto,
+                " Application/gRPC+Connect+JSON "
+            ),
+            "application/grpc+connect+json"
+        );
+        assert_eq!(
+            grpc_effective_content_type(GrpcPayloadEncoding::Json, "bad subtype!"),
+            "application/grpc+json"
+        );
         let value = serde_json::json!({"message":"hello","n":1});
         let bytes = grpc_json_payload_bytes(&value).unwrap();
         let decoded: serde_json::Value = serde_json::from_slice(&bytes).unwrap();

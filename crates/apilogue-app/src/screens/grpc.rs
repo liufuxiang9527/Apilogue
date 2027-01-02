@@ -1,7 +1,10 @@
 //! PRO-06 / PRO-10 · gRPC 调试器（Proto / 服务反射、方法浏览、Metadata、四类调用与状态详情）
 
 use crate::app::{ApilogueApp, MainScreen};
-use crate::grpc::{grpc_kind_label, GrpcCallPhase, GrpcLogDirection, GrpcPayloadEncoding};
+use crate::grpc::{
+    grpc_effective_content_type, grpc_kind_label, GrpcCallPhase, GrpcLogDirection,
+    GrpcPayloadEncoding,
+};
 use crate::icons::{icon, Ic};
 use crate::theme::Tokens;
 use crate::ui::*;
@@ -232,8 +235,12 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 )),
         );
     }
+    let payload_content_type = grpc_effective_content_type(
+        app.grpc_payload_encoding,
+        app.grpc_content_subtype_input.read(cx).value().trim(),
+    );
     let payload_chips = payload_chips.child(normal(
-        app.grpc_payload_encoding.content_type().to_string(),
+        payload_content_type.clone(),
         10.,
         t.text_faint,
     ));
@@ -303,6 +310,18 @@ pub fn render(app: &ApilogueApp, t: &Tokens, cx: &mut Context<ApilogueApp>) -> A
                 .gap(px(8.))
                 .child(field_label("负载编码", &t))
                 .child(payload_chips),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(px(8.))
+                .child(field_label("Content Subtype", &t))
+                .child(
+                    div()
+                        .w(px(220.))
+                        .child(grpc_input(&app.grpc_content_subtype_input, &t, true)),
+                )
+                .child(normal(payload_content_type, 10., t.text_faint)),
         )
         .child(
             col()

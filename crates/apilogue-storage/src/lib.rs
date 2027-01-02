@@ -712,8 +712,55 @@ pub struct GrpcSettingsData {
     pub compression: String,
     /// gRPC payload encoding: `proto` (`application/grpc+proto`) / `json` (`application/grpc+json`).
     pub payload_encoding: String,
+    /// Optional custom gRPC content subtype overriding the default
+    /// `application/grpc+<subtype>` derived from `payload_encoding`.
+    pub content_subtype: String,
     /// Last selected method full path (`/package.Service/Method`).
     pub selected_method: String,
+}
+
+/// Normalize a user-supplied gRPC content subtype (for example
+/// `Application/gRPC+Connect+JSON` → `connect+json`). Empty or invalid tokens
+/// return an empty string so the caller falls back to the payload encoding.
+pub fn normalize_grpc_content_subtype(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let value = if let Some(rest) = trimmed.strip_prefix("application/grpc+") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("grpc+") {
+        rest
+    } else if trimmed == "application/grpc" || trimmed == "grpc" {
+        return String::new();
+    } else {
+        trimmed.as_str()
+    };
+    if value.is_empty() || value.len() > 64 {
+        return String::new();
+    }
+    if !value.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+    }) {
+        return String::new();
+    }
+    value.to_string()
 }
 
 impl Default for GrpcSettingsData {
@@ -729,6 +776,7 @@ impl Default for GrpcSettingsData {
             deadline_ms: 30_000,
             compression: "identity".into(),
             payload_encoding: "proto".into(),
+            content_subtype: String::new(),
             selected_method: String::new(),
         }
     }
@@ -758,6 +806,7 @@ impl GrpcSettingsData {
             deadline_ms: self.deadline_ms.clamp(100, 3_600_000),
             compression: compression.to_string(),
             payload_encoding: payload_encoding.to_string(),
+            content_subtype: normalize_grpc_content_subtype(&self.content_subtype),
             selected_method: self.selected_method.trim().to_string(),
         }
     }
@@ -3240,6 +3289,7 @@ mod tests {
                 deadline_ms: 12_345,
                 compression: "gzip".into(),
                 payload_encoding: "json".into(),
+                content_subtype: "connect+json".into(),
                 selected_method: "/demo.Echo/Say".into(),
             },
             doc_comments: vec![DocCommentData {
@@ -3601,10 +3651,29 @@ mod tests {
         assert_eq!(loaded.grpc.deadline_ms, 12_345);
         assert_eq!(loaded.grpc.compression, "gzip");
         assert_eq!(loaded.grpc.payload_encoding, "json");
+        assert_eq!(loaded.grpc.content_subtype, "connect+json");
+        assert_eq!(loaded.grpc.selected_method, "/demo.Echo/Say");
         assert!(!loaded.grpc.use_tls);
         assert_eq!(GrpcSettingsData::default().deadline_ms, 30_000);
         assert_eq!(GrpcSettingsData::default().compression, "identity");
         assert_eq!(GrpcSettingsData::default().payload_encoding, "proto");
+        assert_eq!(GrpcSettingsData::default().content_subtype, "");
+        assert_eq!(
+            normalize_grpc_content_subtype(" Application/gRPC+Connect+JSON "),
+            "connect+json"
+        );
+        assert_eq!(normalize_grpc_content_subtype("grpc+custom.v1"), "custom.v1");
+        assert_eq!(normalize_grpc_content_subtype("application/grpc"), "");
+        assert_eq!(normalize_grpc_content_subtype("bad subtype!"), "");
+        assert_eq!(
+            GrpcSettingsData {
+                content_subtype: " Application/gRPC+Connect+JSON ".into(),
+                ..Default::default()
+            }
+            .normalized()
+            .content_subtype,
+            "connect+json"
+        );
         assert_eq!(
             GrpcSettingsData {
                 payload_encoding: "application/grpc+json".into(),

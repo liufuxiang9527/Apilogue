@@ -53,10 +53,10 @@ use crate::sse::{
     SSE_STREAM_READ_TIMEOUT_MS,
 };
 use crate::grpc::{
-    grpc_decode_json_response, grpc_json_payload_bytes, grpc_methods_from_schema,
-    grpc_schema_summary, grpc_status_summary, parse_grpc_deadline_ms, parse_grpc_import_paths,
-    parse_grpc_metadata, GrpcCallPhase, GrpcLogDirection, GrpcLogEntry, GrpcPayloadEncoding,
-    GRPC_DEFAULT_DEADLINE_MS, GRPC_MAX_LOGS,
+    grpc_decode_json_response, grpc_effective_content_type, grpc_json_payload_bytes,
+    grpc_methods_from_schema, grpc_schema_summary, grpc_status_summary, parse_grpc_deadline_ms,
+    parse_grpc_import_paths, parse_grpc_metadata, GrpcCallPhase, GrpcLogDirection, GrpcLogEntry,
+    GrpcPayloadEncoding, GRPC_DEFAULT_DEADLINE_MS, GRPC_MAX_LOGS,
 };
 use apilogue_grpc::{
     GrpcCallConfig, GrpcCallKind, GrpcCommand, GrpcCompression, GrpcEndpoint, GrpcEvent,
@@ -4308,6 +4308,7 @@ pub struct ApilogueApp {
     pub grpc_verify_tls: bool,
     pub grpc_compression: GrpcCompression,
     pub grpc_payload_encoding: GrpcPayloadEncoding,
+    pub grpc_content_subtype_input: Entity<InputState>,
     pub grpc_schema: Option<GrpcSchema>,
     pub grpc_methods: Vec<GrpcMethodInfo>,
     pub grpc_selected_method: Option<String>,
@@ -6277,6 +6278,13 @@ impl ApilogueApp {
                 .default_value(saved_grpc.deadline_ms.to_string())
                 .placeholder(crate::i18n::tr("Deadline ms（100–3600000，默认 30000）"))
         });
+        let grpc_content_subtype_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(saved_grpc.content_subtype.clone())
+                .placeholder(crate::i18n::tr(
+                    "可选自定义 Content Subtype，例如 connect+json（留空按负载编码）",
+                ))
+        });
         let grpc_metadata_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(3)
@@ -6716,6 +6724,7 @@ impl ApilogueApp {
             &grpc_proto_input,
             &grpc_import_paths_input,
             &grpc_deadline_input,
+            &grpc_content_subtype_input,
         ] {
             form_subs.push(cx.subscribe_in(
                 input,
@@ -7435,6 +7444,7 @@ impl ApilogueApp {
             grpc_verify_tls: saved_grpc.verify_tls,
             grpc_compression: GrpcCompression::from_id(&saved_grpc.compression),
             grpc_payload_encoding: GrpcPayloadEncoding::from_id(&saved_grpc.payload_encoding),
+            grpc_content_subtype_input,
             grpc_schema: None,
             grpc_methods: Vec::new(),
             grpc_selected_method: if saved_grpc.selected_method.trim().is_empty() {
@@ -30813,6 +30823,12 @@ impl ApilogueApp {
             deadline_ms,
             compression: self.grpc_compression.id().to_string(),
             payload_encoding: self.grpc_payload_encoding.id().to_string(),
+            content_subtype: self
+                .grpc_content_subtype_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string(),
             selected_method: self.grpc_selected_method.clone().unwrap_or_default(),
         }
         .normalized()
@@ -31249,10 +31265,11 @@ impl ApilogueApp {
             }
         };
         metadata.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
-        metadata.push((
-            "content-type".to_string(),
-            self.grpc_payload_encoding.content_type().to_string(),
-        ));
+        let content_type = grpc_effective_content_type(
+            self.grpc_payload_encoding,
+            self.grpc_content_subtype_input.read(cx).value().trim(),
+        );
+        metadata.push(("content-type".to_string(), content_type.clone()));
         let deadline_raw = self.grpc_deadline_input.read(cx).value();
         let (deadline_ms, deadline_warn) =
             parse_grpc_deadline_ms(&deadline_raw, GRPC_DEFAULT_DEADLINE_MS);
@@ -31327,8 +31344,10 @@ impl ApilogueApp {
                         format!("，请求压缩 {}", self.grpc_compression.label())
                     } else {
                         String::new()
-                    } + &if self.grpc_payload_encoding == GrpcPayloadEncoding::Json {
-                        "，负载 application/grpc+json".to_string()
+                    } + &if self.grpc_payload_encoding == GrpcPayloadEncoding::Json
+                        || content_type != self.grpc_payload_encoding.content_type()
+                    {
+                        format!("，负载 {content_type}")
                     } else {
                         String::new()
                     },
