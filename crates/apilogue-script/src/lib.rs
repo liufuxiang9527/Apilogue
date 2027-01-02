@@ -3541,9 +3541,58 @@ mod tests {
         assert_eq!(result.id, 8);
         assert!(!result.ok);
         assert!(result.value.contains("missingName"), "{result:?}");
+        cmd_tx
+            .send(DebugCommand::Evaluate {
+                id: 9,
+                expression: "hit + '/' + hitCount".into(),
+            })
+            .unwrap();
+        let result = eval_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("eval hit count result");
+        assert_eq!(result.id, 9);
+        assert!(result.ok, "{result:?}");
+        assert_eq!(result.value, "1/1");
         cmd_tx.send(DebugCommand::Continue).unwrap();
         let outcome = handle.join().unwrap();
         assert!(outcome.error.is_none(), "error={:?}", outcome.error);
         assert!(outcome.logs.iter().any(|l| l.message == "6"));
+    }
+
+    #[test]
+    fn script_debugger_condition_can_use_hit_count() {
+        use std::sync::mpsc;
+        let script = "let total = 0;\nfor (let i = 0; i < 3; i++) {\n  total += i;\n}\nconsole.log(total);\n";
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let (eval_tx, _eval_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            run_script_with_debug(
+                script,
+                ScriptPhase::PreRequest,
+                &req(),
+                None,
+                &vars(),
+                5_000,
+                &ScriptOptions::default(),
+                DebugOptions {
+                    breakpoints: vec![3],
+                    conditions: BTreeMap::from([(3, "hit === 3".to_string())]),
+                    stop_on_entry: false,
+                    commands: cmd_rx,
+                    events: evt_tx,
+                    eval_events: eval_tx,
+                },
+            )
+        });
+        let pause = evt_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("third loop iteration pause");
+        assert_eq!(pause.line, 3);
+        cmd_tx.send(DebugCommand::Continue).unwrap();
+        assert!(evt_rx.recv_timeout(Duration::from_millis(300)).is_err());
+        let outcome = handle.join().unwrap();
+        assert!(outcome.error.is_none(), "error={:?}", outcome.error);
+        assert!(outcome.logs.iter().any(|entry| entry.message == "3"));
     }
 }

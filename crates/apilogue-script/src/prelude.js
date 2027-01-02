@@ -3493,20 +3493,24 @@ const __apilogue = (() => {
     pushMap('iterationData', iterationData);
     return items;
   }
-  function __apilogueDebugEvaluate(locals, expression) {
-    const keys = [];
-    const values = [];
+  function __apilogueDebugEvaluate(locals, expression, extras) {
+    const scope = Object.create(null);
     if (locals && typeof locals === 'object') {
       for (const k of Object.keys(locals)) {
-        if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k)) {
-          keys.push(k);
-          values.push(locals[k]);
-        }
+        if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k)) scope[k] = locals[k];
       }
     }
+    if (extras && typeof extras === 'object') {
+      for (const k of Object.keys(extras)) {
+        if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k)) scope[k] = extras[k];
+      }
+    }
+    const keys = Object.keys(scope);
+    const values = keys.map((k) => scope[k]);
     const fn = Function.apply(null, keys.concat(['return (' + String(expression) + '\n);']));
     return fn.apply(globalThis, values);
   }
+  const __apilogueDebugHitCounts = Object.create(null);
   let __apilogueDebugConditions = {};
   try {
     const parsedConditions = JSON.parse(globalThis.__apilogueDebugConditionsJson || '{}');
@@ -3519,11 +3523,15 @@ const __apilogue = (() => {
   if (typeof __apilogueDebugPause === 'function') {
     globalThis.__apilogueDebug = function (line, locals) {
       const lineNo = Number(line) || 0;
-      const condition = __apilogueDebugConditions[String(lineNo)];
+      const lineKey = String(lineNo);
+      const hitCount = (__apilogueDebugHitCounts[lineKey] || 0) + 1;
+      __apilogueDebugHitCounts[lineKey] = hitCount;
+      const debugExtras = { hit: hitCount, hitCount: hitCount };
+      const condition = __apilogueDebugConditions[lineKey];
       if (condition) {
         let shouldPause = true;
         try {
-          shouldPause = !!__apilogueDebugEvaluate(locals, condition);
+          shouldPause = !!__apilogueDebugEvaluate(locals, condition, debugExtras);
         } catch (e) {
           // A broken condition should surface the breakpoint instead of
           // silently skipping it.
@@ -3549,7 +3557,7 @@ const __apilogue = (() => {
           let ok = true;
           let value = '';
           try {
-            value = __apilogueDebugFormat(__apilogueDebugEvaluate(locals, request.expr));
+            value = __apilogueDebugFormat(__apilogueDebugEvaluate(locals, request.expr, debugExtras));
           } catch (e) {
             ok = false;
             value = (e && e.message) ? String(e.message) : String(e);
