@@ -271,6 +271,15 @@ struct DirectiveUse {
     col: usize,
 }
 
+#[derive(Clone, Debug)]
+struct PendingDefaultValue {
+    label: String,
+    type_text: String,
+    value: DirectiveValue,
+    line: usize,
+    col: usize,
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -281,6 +290,8 @@ struct Parser {
     current_definition_pos: (usize, usize),
     /// First declaration position of each named type.
     type_positions: BTreeMap<String, (usize, usize)>,
+    /// Default values collected from field args / input fields / directive args.
+    default_values: Vec<PendingDefaultValue>,
 }
 
 impl Parser {
@@ -412,11 +423,22 @@ impl Parser {
                 }
                 Ok(DirectiveValue::Object(fields))
             }
-            TokenKind::Punct('$') => {
-                Err(self.error("SDL 指令参数中不允许使用变量 `$`"))
-            }
+            TokenKind::Punct('$') => Err(self.error("SDL 值中不允许使用变量 `$`")),
             _ => Err(self.error("期望指令参数值")),
         }
+    }
+
+    fn parse_default_value(&mut self, label: String, type_text: &str) -> Result<(), String> {
+        let token = self.peek().clone();
+        let value = self.parse_directive_value()?;
+        self.default_values.push(PendingDefaultValue {
+            label,
+            type_text: type_text.to_string(),
+            value,
+            line: token.line,
+            col: token.col,
+        });
+        Ok(())
     }
 
     /// Parse zero or more `@directive(args)` usages at `location`, recording
@@ -451,43 +473,6 @@ impl Parser {
         Ok(())
     }
 
-    fn skip_value(&mut self) -> Result<(), String> {
-        match self.peek().kind.clone() {
-            TokenKind::String(_) | TokenKind::Number(_) | TokenKind::Name(_) => {
-                self.advance();
-                Ok(())
-            }
-            TokenKind::Punct('[') => {
-                self.advance();
-                while !self.consume_punct(']') {
-                    if self.is_eof() {
-                        return Err(self.error("列表默认值未闭合"));
-                    }
-                    self.skip_value()?;
-                }
-                Ok(())
-            }
-            TokenKind::Punct('{') => {
-                self.advance();
-                while !self.consume_punct('}') {
-                    if self.is_eof() {
-                        return Err(self.error("对象默认值未闭合"));
-                    }
-                    self.expect_name()?;
-                    self.expect_punct(':')?;
-                    self.skip_value()?;
-                }
-                Ok(())
-            }
-            TokenKind::Punct('$') => {
-                self.advance();
-                self.expect_name()?;
-                Ok(())
-            }
-            _ => Err(self.error("期望默认值")),
-        }
-    }
-
     fn parse_type_ref(&mut self) -> Result<String, String> {
         let mut text = if self.consume_punct('[') {
             let inner = self.parse_type_ref()?;
@@ -504,6 +489,7 @@ impl Parser {
 
     fn parse_argument_definitions(
         &mut self,
+        field_name: &str,
     ) -> Result<(String, Vec<GraphqlSchemaField>), String> {
         self.expect_punct('(')?;
         let mut labels = Vec::new();
@@ -518,7 +504,10 @@ impl Parser {
             self.expect_punct(':')?;
             let type_text = self.parse_type_ref()?;
             let has_default = if self.consume_punct('=') {
-                self.skip_value()?;
+                self.parse_default_value(
+                    format!("字段 `{field_name}` 参数 `{name}`"),
+                    &type_text,
+                )?;
                 true
             } else {
                 false
@@ -547,7 +536,7 @@ impl Parser {
             let description = self.parse_description();
             let name = self.expect_name()?;
             let (args_text, args) = if self.peek_punct('(') {
-                self.parse_argument_definitions()?
+                self.parse_argument_definitions(&name)?
             } else {
                 (String::new(), Vec::new())
             };
@@ -566,7 +555,10 @@ impl Parser {
         Ok(fields)
     }
 
-    fn parse_input_fields(&mut self) -> Result<Vec<GraphqlSchemaField>, String> {
+    fn parse_input_fields(
+        &mut self,
+        type_name: &str,
+    ) -> Result<Vec<GraphqlSchemaField>, String> {
         self.expect_punct('{')?;
         let mut fields = Vec::new();
         while !self.consume_punct('}') {
@@ -578,7 +570,10 @@ impl Parser {
             self.expect_punct(':')?;
             let type_text = self.parse_type_ref()?;
             let has_default = if self.consume_punct('=') {
-                self.skip_value()?;
+                self.parse_default_value(
+                    format!("输入字段 `{type_name}.{name}`"),
+                    &type_text,
+                )?;
                 true
             } else {
                 false
@@ -631,7 +626,7 @@ impl Parser {
         Ok(interfaces)
     }
 
-    fn parse_directive_arg_defs(&mut self) -> Result<Vec<DirectiveArgDef>, String> {
+    fn parse_directive_arg_defs(&mut self, directive_name: &str) -> Result<Vec<DirectiveArgDef>, String> {
         self.expect_punct('(')?;
         let mut args = Vec::new();
         while !self.consume_punct(')') {
@@ -643,7 +638,10 @@ impl Parser {
             self.expect_punct(':')?;
             let type_text = self.parse_type_ref()?;
             let has_default = if self.consume_punct('=') {
-                self.skip_value()?;
+                self.parse_default_value(
+                    format!("指令 `@{directive_name}` 参数 `{name}`"),
+                    &type_text,
+                )?;
                 true
             } else {
                 false
@@ -663,7 +661,7 @@ impl Parser {
         self.expect_punct('@')?;
         let name = self.expect_name()?;
         let args = if self.peek_punct('(') {
-            self.parse_directive_arg_defs()?
+            self.parse_directive_arg_defs(&name)?
         } else {
             Vec::new()
         };
@@ -1124,6 +1122,32 @@ impl Parser {
                                     format!("字段 `{field_name}`：{err}")
                                 })?;
                             }
+                            for field_def in &schema_type.fields {
+                                let required = field_def.type_text.trim().ends_with('!')
+                                    && !field_def.has_default;
+                                if required
+                                    && !fields.iter().any(|(name, _)| name == &field_def.name)
+                                {
+                                    return Err(format!(
+                                        "输入对象 `{other}` 缺少必填字段 `{}`（类型 {}）",
+                                        field_def.name, field_def.type_text
+                                    ));
+                                }
+                            }
+                            if schema_type.is_one_of {
+                                if fields.len() != 1 {
+                                    return Err(format!(
+                                        "oneOf 输入对象 `{other}` 必须且只能提供一个字段（实际 {} 个）",
+                                        fields.len()
+                                    ));
+                                }
+                                if matches!(fields[0].1, DirectiveValue::Null) {
+                                    return Err(format!(
+                                        "oneOf 输入对象 `{other}` 字段 `{}` 不能为 null",
+                                        fields[0].0
+                                    ));
+                                }
+                            }
                             Ok(())
                         }
                         _ => Err(format!("期望输入对象 `{other}` 值 {{ ... }}")),
@@ -1133,6 +1157,23 @@ impl Parser {
                 }
             }
         }
+    }
+
+    fn validate_default_values(&self, schema: &GraphqlSchema) -> Result<(), String> {
+        for item in &self.default_values {
+            self.validate_directive_value(&item.type_text, &item.value, schema)
+                .map_err(|err| {
+                    self.error_at(
+                        item.line,
+                        item.col,
+                        format!(
+                            "{} 的默认值类型不匹配（类型 {}）：{err}",
+                            item.label, item.type_text
+                        ),
+                    )
+                })?;
+        }
+        Ok(())
     }
 
     fn validate_directives(&self, schema: &GraphqlSchema) -> Result<(), String> {
@@ -1403,7 +1444,7 @@ impl Parser {
                     let is_one_of = self.directive_uses[before_uses..]
                         .iter()
                         .any(|usage| usage.name == "oneOf");
-                    let fields = self.parse_input_fields()?;
+                    let fields = self.parse_input_fields(&name)?;
                     self.upsert_type(
                         &mut schema,
                         extend,
@@ -1500,6 +1541,7 @@ impl Parser {
             .or_else(|| has_type("Subscription").then(|| "Subscription".into()));
         self.validate_directives(&schema)?;
         self.validate_schema_types(&schema)?;
+        self.validate_default_values(&schema)?;
         schema.directives = self
             .directive_defs
             .iter()
@@ -1539,6 +1581,7 @@ pub fn parse_graphql_sdl(source: &str) -> Result<GraphqlSchema, String> {
         next_directive_node: 0,
         current_definition_pos: (1, 1),
         type_positions: BTreeMap::new(),
+        default_values: Vec::new(),
     };
     parser.parse_document()
 }
@@ -1789,6 +1832,41 @@ type RootMutation {
                 "input A { a: B! }\ninput B { b: A! }\ntype Query { f(a: A): Boolean }",
                 "输入对象 `A` 存在非空循环引用：A -> B -> A",
             ),
+            (
+                "field argument default wrong type",
+                "type Query { ok(limit: Int = \"x\"): Boolean }",
+                "字段 `ok` 参数 `limit` 的默认值类型不匹配（类型 Int）：期望 Int 整数字面量",
+            ),
+            (
+                "input field default wrong type",
+                "input Filter { active: Boolean = \"yes\" }\ntype Query { ok(filter: Filter): Boolean }",
+                "输入字段 `Filter.active` 的默认值类型不匹配（类型 Boolean）：期望布尔值 true / false",
+            ),
+            (
+                "directive argument default wrong type",
+                "directive @tag(level: Int = \"x\") on FIELD_DEFINITION\ntype Query { ok: Boolean }",
+                "指令 `@tag` 参数 `level` 的默认值类型不匹配（类型 Int）：期望 Int 整数字面量",
+            ),
+            (
+                "input object default missing required field",
+                "input Filter { active: Boolean! }\ntype Query { ok(filter: Filter = {}): Boolean }",
+                "输入对象 `Filter` 缺少必填字段 `active`（类型 Boolean!）",
+            ),
+            (
+                "default value variable reference",
+                "type Query { ok(limit: Int = $x): Boolean }",
+                "SDL 值中不允许使用变量",
+            ),
+            (
+                "directive literal missing input required field",
+                "directive @f(filter: Filter) on FIELD_DEFINITION\ninput Filter { term: String! }\ntype Query { ok: Boolean @f(filter: {}) }",
+                "输入对象 `Filter` 缺少必填字段 `term`（类型 String!）",
+            ),
+            (
+                "directive literal oneOf multiple fields",
+                "directive @f(filter: Filter) on FIELD_DEFINITION\ninput Filter @oneOf { a: String b: String }\ntype Query { ok: Boolean @f(filter: { a: \"x\", b: \"y\" }) }",
+                "oneOf 输入对象 `Filter` 必须且只能提供一个字段（实际 2 个）",
+            ),
         ];
         for (label, sdl, expected) in cases {
             let err = match parse_graphql_sdl(sdl) {
@@ -1816,6 +1894,10 @@ type RootMutation {
             .find(|ty| ty.name == "Pick")
             .unwrap()
             .is_one_of);
+        parse_graphql_sdl(
+            "enum Role { ADMIN }\ninput Filter { active: Boolean! limit: Int = 10 role: Role = ADMIN }\ndirective @tag(level: Int = 2) on FIELD_DEFINITION\ntype Query { ok(limit: Int = 1, filter: Filter = { active: true }): Boolean @tag }",
+        )
+        .expect("valid default values");
     }
 
     #[test]
