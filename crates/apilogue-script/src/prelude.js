@@ -5995,6 +5995,184 @@ const __apilogue = (() => {
       }
       return makeCipher(spec, keyBytes, ivBytes, false);
     };
+    const x509PemEncode = (label, der) => {
+      const base64 = globalThis.Buffer.from(der).toString('base64');
+      const lines = base64.match(/.{1,64}/g) || [];
+      return (
+        '-----BEGIN ' + label + '-----\n' +
+        lines.join('\n') +
+        '\n-----END ' + label + '-----\n'
+      );
+    };
+    const makeX509PublicKey = (hex, type, namedCurve) => {
+      const der = globalThis.Buffer.from(hex || '', 'hex');
+      const pem = x509PemEncode('PUBLIC KEY', der);
+      const details = {};
+      if (namedCurve) details.namedCurve = namedCurve;
+      return {
+        type: 'public',
+        extractable: true,
+        asymmetricKeyType: type || 'unknown',
+        asymmetricKeyDetails: details,
+        export: (options) => {
+          const opts =
+            typeof options === 'string'
+              ? { type: options, format: 'pem' }
+              : options || {};
+          const format = String(opts.format || 'pem').toLowerCase();
+          if (opts.type !== undefined && String(opts.type).toLowerCase() !== 'spki') {
+            throw new Error('X509Certificate.publicKey 仅支持导出 spki 格式');
+          }
+          if (format === 'der') return globalThis.Buffer.from(der);
+          if (format === 'pem') return pem;
+          throw new Error('X509Certificate.publicKey 不支持的导出格式：' + format);
+        },
+      };
+    };
+    const x509NormalizeHost = (value) =>
+      String(value == null ? '' : value).trim().toLowerCase().replace(/\.$/, '');
+    const x509DnsMatch = (pattern, host) => {
+      const normalized = x509NormalizeHost(pattern);
+      if (!normalized || !host) return false;
+      if (normalized === host) return true;
+      if (normalized.startsWith('*.')) {
+        const suffix = normalized.slice(1);
+        if (!host.endsWith(suffix)) return false;
+        const label = host.slice(0, host.length - suffix.length);
+        return label.length > 0 && label.indexOf('.') === -1;
+      }
+      return false;
+    };
+    function X509Certificate(cert) {
+      if (!(this instanceof X509Certificate)) {
+        throw new TypeError('X509Certificate 需要使用 new 构造');
+      }
+      if (typeof __apilogueX509 !== 'function') {
+        throw new Error('X509Certificate 不可用：缺少原生支持');
+      }
+      const data =
+        typeof cert === 'string'
+          ? globalThis.Buffer.from(cert, 'utf8')
+          : globalThis.Buffer.from(cert);
+      const response = JSON.parse(
+        __apilogueX509(JSON.stringify({ data_hex: data.toString('hex') }))
+      );
+      if (!response || !response.ok) {
+        throw new Error((response && response.error) || 'X509Certificate 解析失败');
+      }
+      const raw = globalThis.Buffer.from(response.raw_hex || '', 'hex');
+      const internal = {
+        sanDns: Array.isArray(response.san_dns) ? response.san_dns.slice() : [],
+        sanIp: Array.isArray(response.san_ip) ? response.san_ip.slice() : [],
+        sanEmail: Array.isArray(response.san_email) ? response.san_email.slice() : [],
+        sanUri: Array.isArray(response.san_uri) ? response.san_uri.slice() : [],
+        subjectCn: Array.isArray(response.subject_cn) ? response.subject_cn.slice() : [],
+      };
+      Object.defineProperty(this, '_x509', { value: internal, enumerable: false });
+      this.raw = raw;
+      this.subject = response.subject || '';
+      this.issuer = response.issuer || '';
+      this.validFrom = response.valid_from || '';
+      this.validTo = response.valid_to || '';
+      this.validFromDate = new Date(Number(response.valid_from_ms) || 0);
+      this.validToDate = new Date(Number(response.valid_to_ms) || 0);
+      this.serialNumber = response.serial_number || '';
+      this.fingerprint = response.fingerprint || '';
+      this.fingerprint256 = response.fingerprint256 || '';
+      this.fingerprint512 = response.fingerprint512 || '';
+      this.subjectAltName = response.subject_alt_name || undefined;
+      this.keyUsage = Array.isArray(response.key_usage) ? response.key_usage.slice() : [];
+      this.ca = !!response.ca;
+      this.infoAccess = response.info_access || '';
+      this.issuerCertificate = undefined;
+      this.publicKey = makeX509PublicKey(
+        response.public_key_hex,
+        response.public_key_type,
+        response.named_curve
+      );
+    }
+    X509Certificate.prototype.checkHost = function (name, options) {
+      const host = x509NormalizeHost(name);
+      if (!host) return undefined;
+      const mode = options && options.subject ? String(options.subject) : 'default';
+      for (const pattern of this._x509.sanDns) {
+        if (x509DnsMatch(pattern, host)) return pattern;
+      }
+      if (mode !== 'never' && (mode === 'always' || this._x509.sanDns.length === 0)) {
+        for (const cn of this._x509.subjectCn) {
+          if (x509DnsMatch(cn, host)) return cn;
+        }
+      }
+      return undefined;
+    };
+    X509Certificate.prototype.checkIP = function (ip) {
+      const target = String(ip == null ? '' : ip)
+        .trim()
+        .replace(/^\[|\]$/g, '')
+        .toLowerCase();
+      if (!target) return undefined;
+      for (const candidate of this._x509.sanIp) {
+        if (String(candidate).toLowerCase() === target) return candidate;
+      }
+      return undefined;
+    };
+    X509Certificate.prototype.checkEmail = function (email) {
+      const target = String(email == null ? '' : email).trim().toLowerCase();
+      if (!target) return undefined;
+      for (const candidate of this._x509.sanEmail) {
+        if (String(candidate).toLowerCase() === target) return candidate;
+      }
+      return undefined;
+    };
+    X509Certificate.prototype.checkIssued = function (other) {
+      if (!(other instanceof X509Certificate)) {
+        throw new TypeError('X509Certificate.checkIssued 需要 X509Certificate 参数');
+      }
+      return this.issuer === other.subject;
+    };
+    X509Certificate.prototype.toString = function () {
+      return x509PemEncode('CERTIFICATE', this.raw);
+    };
+    X509Certificate.prototype.toJSON = function () {
+      return {
+        subject: this.subject,
+        issuer: this.issuer,
+        subjectAltName: this.subjectAltName,
+        validFrom: this.validFrom,
+        validTo: this.validTo,
+        validFromDate: this.validFromDate,
+        validToDate: this.validToDate,
+        serialNumber: this.serialNumber,
+        fingerprint: this.fingerprint,
+        fingerprint256: this.fingerprint256,
+        fingerprint512: this.fingerprint512,
+        keyUsage: this.keyUsage.slice(),
+        ca: this.ca,
+        infoAccess: this.infoAccess,
+        raw: this.raw,
+      };
+    };
+    X509Certificate.prototype.toLegacyObject = function () {
+      return {
+        subject: this.subject,
+        issuer: this.issuer,
+        valid_from: this.validFrom,
+        valid_to: this.validTo,
+        serial_number: this.serialNumber,
+        fingerprint: this.fingerprint,
+        fingerprint256: this.fingerprint256,
+        subjectaltname: this.subjectAltName,
+        keyUsage: this.keyUsage.slice(),
+        ca: this.ca,
+        raw: this.raw,
+      };
+    };
+    X509Certificate.prototype.verify = function () {
+      throw new Error('X509Certificate.verify 暂不支持（未实现公钥签名校验）');
+    };
+    X509Certificate.prototype.checkPrivateKey = function () {
+      throw new Error('X509Certificate.checkPrivateKey 暂不支持');
+    };
     return {
       createHash,
       createHmac,
@@ -6009,6 +6187,7 @@ const __apilogue = (() => {
       webcrypto,
       randomUUID,
       timingSafeEqual,
+      X509Certificate,
       getHashes: () => SUPPORTED_HASHES.slice(),
       getCiphers: () => SUPPORTED_CIPHERS.slice(),
     };

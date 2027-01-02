@@ -621,6 +621,11 @@ fn run_script_internal(
             let _ = ctx.globals().set("__apilogueBrotli", func);
         }
         if let Ok(func) = Function::new(ctx.clone(), |request: String| -> String {
+            native_x509(&request)
+        }) {
+            let _ = ctx.globals().set("__apilogueX509", func);
+        }
+        if let Ok(func) = Function::new(ctx.clone(), |request: String| -> String {
             native_aes_gcm(&request)
         }) {
             let _ = ctx.globals().set("__apilogueAesGcm", func);
@@ -985,6 +990,287 @@ fn native_brotli(request_json: &str) -> String {
     })();
     match result {
         Ok(bytes) => serde_json::json!({ "ok": true, "hex": zlib_bytes_to_hex(&bytes) }).to_string(),
+        Err(error) => serde_json::json!({ "ok": false, "error": error }).to_string(),
+    }
+}
+
+fn x509_colon_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for (index, byte) in bytes.iter().enumerate() {
+        if index > 0 {
+            out.push(':');
+        }
+        let _ = write!(&mut out, "{byte:02X}");
+    }
+    out
+}
+
+fn x509_ip_string(bytes: &[u8]) -> String {
+    match bytes.len() {
+        4 => format!("{}.{}.{}.{}", bytes[0], bytes[1], bytes[2], bytes[3]),
+        16 => {
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(bytes);
+            std::net::Ipv6Addr::from(octets).to_string()
+        }
+        _ => x509_colon_hex(bytes),
+    }
+}
+
+fn x509_attribute_name(oid: &x509_parser::der_parser::oid::Oid<'_>) -> String {
+    let raw = oid.to_id_string();
+    match raw.as_str() {
+        "2.5.4.3" => "CN".to_string(),
+        "2.5.4.6" => "C".to_string(),
+        "2.5.4.7" => "L".to_string(),
+        "2.5.4.8" => "ST".to_string(),
+        "2.5.4.10" => "O".to_string(),
+        "2.5.4.11" => "OU".to_string(),
+        "2.5.4.5" => "serialNumber".to_string(),
+        "2.5.4.9" => "street".to_string(),
+        "2.5.4.12" => "title".to_string(),
+        "2.5.4.13" => "description".to_string(),
+        "2.5.4.15" => "businessCategory".to_string(),
+        "2.5.4.17" => "postalCode".to_string(),
+        "1.2.840.113549.1.9.1" => "emailAddress".to_string(),
+        "0.9.2342.19200300.100.1.25" => "DC".to_string(),
+        _ => raw,
+    }
+}
+
+fn x509_name_string(name: &x509_parser::x509::X509Name<'_>) -> String {
+    let mut lines = Vec::new();
+    for rdn in name.iter() {
+        let mut parts = Vec::new();
+        for attr in rdn.iter() {
+            let value = attr
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|_| String::from_utf8_lossy(attr.as_slice()).to_string());
+            parts.push(format!("{}={}", x509_attribute_name(attr.attr_type()), value));
+        }
+        lines.push(parts.join(" + "));
+    }
+    lines.join("\n")
+}
+
+fn native_x509(request_json: &str) -> String {
+    #[derive(Deserialize)]
+    struct X509Request {
+        data_hex: String,
+    }
+    let result = (|| -> Result<serde_json::Value, String> {
+        use x509_parser::extensions::{GeneralName, ParsedExtension};
+        use x509_parser::pem::parse_x509_pem;
+        use x509_parser::parse_x509_certificate;
+
+        let request: X509Request = serde_json::from_str(request_json)
+            .map_err(|err| format!("X509 参数无效：{err}"))?;
+        let data = zlib_hex_to_bytes(&request.data_hex)
+            .map_err(|err| err.replace("zlib", "X509"))?;
+        let der_owned;
+        let der: &[u8] = if data.starts_with(b"-----BEGIN") {
+            let (_, pem) = parse_x509_pem(&data)
+                .map_err(|err| format!("X509 PEM 解析失败：{err:?}"))?;
+            if pem.label != "CERTIFICATE" {
+                return Err(format!(
+                    "X509 PEM 标签不是 CERTIFICATE：{}",
+                    pem.label
+                ));
+            }
+            der_owned = pem.contents;
+            der_owned.as_slice()
+        } else {
+            data.as_slice()
+        };
+        let (_, cert) = parse_x509_certificate(der)
+            .map_err(|err| format!("X509 DER 解析失败：{err}"))?;
+        let raw = cert.as_raw();
+        let subject = x509_name_string(cert.subject());
+        let issuer = x509_name_string(cert.issuer());
+        let mut subject_cn = Vec::new();
+        for cn in cert.subject().iter_common_name() {
+            if let Ok(value) = cn.as_str() {
+                subject_cn.push(value.to_string());
+            }
+        }
+        let not_before = cert.validity().not_before.to_datetime();
+        let not_after = cert.validity().not_after.to_datetime();
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let format_time = |month: u8, day: u8, hour: u8, minute: u8, second: u8, year: i32| {
+            let name = MONTHS
+                .get(month.saturating_sub(1) as usize)
+                .copied()
+                .unwrap_or("Jan");
+            format!("{name} {day:>2} {hour:02}:{minute:02}:{second:02} {year} GMT")
+        };
+        let valid_from = format_time(
+            not_before.month() as u8,
+            not_before.day(),
+            not_before.hour(),
+            not_before.minute(),
+            not_before.second(),
+            not_before.year(),
+        );
+        let valid_to = format_time(
+            not_after.month() as u8,
+            not_after.day(),
+            not_after.hour(),
+            not_after.minute(),
+            not_after.second(),
+            not_after.year(),
+        );
+        let serial_bytes = cert.raw_serial();
+        let mut serial_hex = String::new();
+        for byte in serial_bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut serial_hex, "{byte:02X}");
+        }
+        let fingerprint = x509_colon_hex(&<Sha1 as Digest>::digest(raw));
+        let fingerprint256 = x509_colon_hex(&<Sha256 as Digest>::digest(raw));
+        let fingerprint512 = x509_colon_hex(&<Sha512 as Digest>::digest(raw));
+
+        let mut san_dns = Vec::new();
+        let mut san_ip = Vec::new();
+        let mut san_email = Vec::new();
+        let mut san_uri = Vec::new();
+        let mut san_display = Vec::new();
+        let mut key_usage = Vec::new();
+        let mut ca = false;
+        let mut info_access = Vec::new();
+        for extension in cert.extensions() {
+            match extension.parsed_extension() {
+                ParsedExtension::SubjectAlternativeName(san) => {
+                    for name in &san.general_names {
+                        match name {
+                            GeneralName::DNSName(value) => {
+                                san_dns.push(value.to_string());
+                                san_display.push(format!("DNS:{value}"));
+                            }
+                            GeneralName::RFC822Name(value) => {
+                                san_email.push(value.to_string());
+                                san_display.push(format!("email:{value}"));
+                            }
+                            GeneralName::URI(value) => {
+                                san_uri.push(value.to_string());
+                                san_display.push(format!("URI:{value}"));
+                            }
+                            GeneralName::IPAddress(bytes) => {
+                                let ip = x509_ip_string(bytes);
+                                san_display.push(format!("IP Address:{ip}"));
+                                san_ip.push(ip);
+                            }
+                            GeneralName::RegisteredID(oid) => {
+                                san_display.push(format!("Registered ID:{}", oid.to_id_string()));
+                            }
+                            GeneralName::DirectoryName(name) => {
+                                san_display.push(format!("DirName:{}", x509_name_string(name)));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                ParsedExtension::KeyUsage(usage) => {
+                    let mut push = |enabled: bool, name: &str| {
+                        if enabled {
+                            key_usage.push(name.to_string());
+                        }
+                    };
+                    push(usage.digital_signature(), "Digital Signature");
+                    push(usage.non_repudiation(), "Non Repudiation");
+                    push(usage.key_encipherment(), "Key Encipherment");
+                    push(usage.data_encipherment(), "Data Encipherment");
+                    push(usage.key_agreement(), "Key Agreement");
+                    push(usage.key_cert_sign(), "Key Cert Sign");
+                    push(usage.crl_sign(), "CRL Sign");
+                    push(usage.encipher_only(), "Encipher Only");
+                    push(usage.decipher_only(), "Decipher Only");
+                }
+                ParsedExtension::BasicConstraints(constraints) => {
+                    ca = constraints.ca;
+                }
+                ParsedExtension::AuthorityInfoAccess(aia) => {
+                    for desc in aia.iter() {
+                        let method = match desc.access_method.to_id_string().as_str() {
+                            "1.3.6.1.5.5.7.48.1" => "OCSP".to_string(),
+                            "1.3.6.1.5.5.7.48.2" => "CA Issuers".to_string(),
+                            other => other.to_string(),
+                        };
+                        let location = match &desc.access_location {
+                            GeneralName::URI(uri) => format!("URI:{uri}"),
+                            GeneralName::DNSName(dns) => format!("DNS:{dns}"),
+                            GeneralName::IPAddress(bytes) => {
+                                format!("IP Address:{}", x509_ip_string(bytes))
+                            }
+                            _ => String::new(),
+                        };
+                        if !location.is_empty() {
+                            info_access.push(format!("{method} - {location}"));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let public_key_oid = cert.public_key().algorithm.algorithm.to_id_string();
+        let public_key_type = match public_key_oid.as_str() {
+            "1.2.840.113549.1.1.1" => "rsa",
+            "1.2.840.10045.2.1" => "ec",
+            "1.3.101.112" => "ed25519",
+            "1.3.101.113" => "ed448",
+            "1.2.840.10040.4.1" => "dsa",
+            _ => "unknown",
+        };
+        let named_curve = cert
+            .public_key()
+            .algorithm
+            .parameters
+            .as_ref()
+            .and_then(|params| params.as_oid().ok())
+            .map(|oid| match oid.to_id_string().as_str() {
+                "1.2.840.10045.3.1.7" => "prime256v1".to_string(),
+                "1.3.132.0.34" => "secp384r1".to_string(),
+                "1.3.132.0.35" => "secp521r1".to_string(),
+                other => other.to_string(),
+            });
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "raw_hex": zlib_bytes_to_hex(raw),
+            "subject": subject,
+            "subject_cn": subject_cn,
+            "issuer": issuer,
+            "valid_from": valid_from,
+            "valid_to": valid_to,
+            "valid_from_ms": not_before.unix_timestamp() * 1000,
+            "valid_to_ms": not_after.unix_timestamp() * 1000,
+            "serial_number": serial_hex,
+            "fingerprint": fingerprint,
+            "fingerprint256": fingerprint256,
+            "fingerprint512": fingerprint512,
+            "subject_alt_name": if san_display.is_empty() {
+                None
+            } else {
+                Some(san_display.join(", "))
+            },
+            "san_dns": san_dns,
+            "san_ip": san_ip,
+            "san_email": san_email,
+            "san_uri": san_uri,
+            "key_usage": key_usage,
+            "ca": ca,
+            "info_access": info_access.join("\n"),
+            "public_key_type": public_key_type,
+            "named_curve": named_curve,
+            "public_key_hex": zlib_bytes_to_hex(cert.public_key().raw),
+        }))
+    })();
+    match result {
+        Ok(value) => value.to_string(),
         Err(error) => serde_json::json!({ "ok": false, "error": error }).to_string(),
     }
 }
@@ -3724,10 +4010,43 @@ mod tests {
         }
     }
 
+    fn generate_x509_test_cert() -> String {
+        let mut params = rcgen::CertificateParams::new(vec![
+            "example.com".to_string(),
+            "*.example.com".to_string(),
+        ])
+        .expect("certificate params");
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CountryName, "US");
+        params
+            .distinguished_name
+            .push(rcgen::DnType::OrganizationName, "Apilogue Test");
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "example.com");
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(std::net::IpAddr::V4(
+                std::net::Ipv4Addr::new(127, 0, 0, 1),
+            )));
+        params.subject_alt_names.push(rcgen::SanType::Rfc822Name(
+            "test@example.com".try_into().expect("ia5 email"),
+        ));
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::DigitalSignature,
+            rcgen::KeyUsagePurpose::KeyEncipherment,
+        ];
+        let key = rcgen::KeyPair::generate().expect("key pair");
+        let cert = params.self_signed(&key).expect("self signed cert");
+        cert.pem()
+    }
+
     #[test]
     fn node_crypto_module_hashes_hmac_pbkdf2_and_random_work() {
-        let out = run_tests(
-            r#"
+        let cert_pem = generate_x509_test_cert();
+        let script = r#"
             const crypto = require("crypto");
             const nodeCrypto = require("node:crypto");
             const { Buffer } = require("buffer");
@@ -4131,10 +4450,75 @@ mod tests {
                 );
                 pm.expect(generatedHmac.algorithm.hash.name).to.equal("SHA-256");
             });
-            "#,
-        );
+            pm.test("crypto.X509Certificate parses PEM/DER, fingerprints, SAN and checks", () => {
+                const certPem = __X509_CERT_PEM__;
+                const cert = new crypto.X509Certificate(certPem);
+                pm.expect(cert.subject).to.include("CN=example.com");
+                pm.expect(cert.subject).to.include("O=Apilogue Test");
+                pm.expect(cert.subject).to.include("C=US");
+                pm.expect(cert.issuer).to.equal(cert.subject);
+                pm.expect(cert.ca).to.be.true;
+                pm.expect(cert.keyUsage).to.include("Digital Signature");
+                pm.expect(cert.keyUsage).to.include("Key Encipherment");
+                pm.expect(cert.subjectAltName).to.include("DNS:example.com");
+                pm.expect(cert.subjectAltName).to.include("DNS:*.example.com");
+                pm.expect(cert.subjectAltName).to.include("IP Address:127.0.0.1");
+                pm.expect(cert.subjectAltName).to.include("email:test@example.com");
+                pm.expect(cert.serialNumber.length > 0).to.be.true;
+                pm.expect(/^[0-9A-F]+$/.test(cert.serialNumber)).to.be.true;
+                pm.expect(cert.fingerprint).to.match(/^[0-9A-F]{2}(:[0-9A-F]{2}){19}$/);
+                pm.expect(cert.fingerprint256).to.match(/^[0-9A-F]{2}(:[0-9A-F]{2}){31}$/);
+                pm.expect(cert.fingerprint512).to.match(/^[0-9A-F]{2}(:[0-9A-F]{2}){63}$/);
+                pm.expect(cert.validFrom).to.include("GMT");
+                pm.expect(cert.validFromDate instanceof Date).to.be.true;
+                pm.expect(cert.validToDate.getTime() > cert.validFromDate.getTime()).to.be.true;
+                const pem = cert.toString();
+                pm.expect(pem).to.include("-----BEGIN CERTIFICATE-----");
+                const fromPem = new crypto.X509Certificate(Buffer.from(pem));
+                pm.expect(fromPem.fingerprint256).to.equal(cert.fingerprint256);
+                const fromDer = new crypto.X509Certificate(cert.raw);
+                pm.expect(fromDer.fingerprint256).to.equal(cert.fingerprint256);
+                pm.expect(cert.checkHost("example.com")).to.equal("example.com");
+                pm.expect(cert.checkHost("host.example.com")).to.equal("*.example.com");
+                pm.expect(cert.checkHost("a.b.example.com")).to.equal(undefined);
+                pm.expect(cert.checkHost("other.test")).to.equal(undefined);
+                pm.expect(cert.checkIP("127.0.0.1")).to.equal("127.0.0.1");
+                pm.expect(cert.checkIP("10.0.0.1")).to.equal(undefined);
+                pm.expect(cert.checkEmail("TEST@example.com")).to.equal("test@example.com");
+                pm.expect(cert.checkEmail("nope@example.com")).to.equal(undefined);
+                pm.expect(cert.checkIssued(cert)).to.be.true;
+                const other = new crypto.X509Certificate(cert.raw);
+                pm.expect(other.checkIssued(cert)).to.be.true;
+                const exported = cert.publicKey.export({ type: "spki", format: "pem" });
+                pm.expect(exported).to.include("-----BEGIN PUBLIC KEY-----");
+                pm.expect(
+                    Buffer.isBuffer(cert.publicKey.export({ type: "spki", format: "der" }))
+                ).to.be.true;
+                pm.expect(cert.publicKey.asymmetricKeyType).to.equal("ec");
+                const json = cert.toJSON();
+                pm.expect(json.subject).to.equal(cert.subject);
+                pm.expect(json.fingerprint256).to.equal(cert.fingerprint256);
+                const legacy = cert.toLegacyObject();
+                pm.expect(legacy.serial_number).to.equal(cert.serialNumber);
+                let bad = "";
+                try {
+                    new crypto.X509Certificate("not a certificate");
+                } catch (e) {
+                    bad = String(e.message || e);
+                }
+                pm.expect(bad).to.include("X509");
+                let unsupported = "";
+                try {
+                    cert.verify();
+                } catch (e) {
+                    unsupported = String(e.message || e);
+                }
+                pm.expect(unsupported).to.include("暂不支持");
+            });
+            "#.replace("__X509_CERT_PEM__", &serde_json::to_string(&cert_pem).unwrap());
+        let out = run_tests(&script);
         assert!(out.error.is_none(), "{:?}", out.error);
-        assert_eq!(out.tests.len(), 8, "{:?}", out.tests);
+        assert_eq!(out.tests.len(), 9, "{:?}", out.tests);
         for test in &out.tests {
             assert!(test.passed, "{} failed: {:?}", test.name, test.error);
         }
