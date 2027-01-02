@@ -26,6 +26,7 @@ pub enum MqttError {
     UnsupportedScheme(String),
     Config(String),
     Network(String),
+    Proxy(String),
     Tls(String),
     WebSocket(String),
     Protocol(String),
@@ -47,6 +48,7 @@ impl fmt::Display for MqttError {
             }
             MqttError::Config(msg) => write!(f, "MQTT 配置错误：{msg}"),
             MqttError::Network(msg) => write!(f, "MQTT 网络错误：{msg}"),
+            MqttError::Proxy(msg) => write!(f, "MQTT 代理错误：{msg}"),
             MqttError::Tls(msg) => write!(f, "MQTT TLS 错误：{msg}"),
             MqttError::WebSocket(msg) => write!(f, "MQTT WebSocket 错误：{msg}"),
             MqttError::Protocol(msg) => write!(f, "MQTT 协议错误：{msg}"),
@@ -82,6 +84,10 @@ pub struct MqttConnectOptions {
     pub ca_cert_path: Option<String>,
     pub client_cert_path: Option<String>,
     pub client_cert_password: Option<String>,
+    /// Optional HTTP CONNECT / SOCKS5 proxy URL for TCP / TLS and WebSocket.
+    pub proxy: Option<String>,
+    /// Force direct connections (bypass proxy / environment proxies).
+    pub direct: bool,
 }
 
 impl Default for MqttConnectOptions {
@@ -99,6 +105,8 @@ impl Default for MqttConnectOptions {
             ca_cert_path: None,
             client_cert_path: None,
             client_cert_password: None,
+            proxy: None,
+            direct: false,
         }
     }
 }
@@ -242,6 +250,8 @@ impl WsTransport {
             ca_cert_path: options.ca_cert_path.clone(),
             client_cert_path: options.client_cert_path.clone(),
             client_cert_password: options.client_cert_password.clone(),
+            proxy: options.proxy.clone(),
+            direct: options.direct,
             ..Default::default()
         };
         let ws = apilogue_websocket::connect(&ws_options).map_err(|err| match err {
@@ -636,7 +646,31 @@ impl MqttClient {
         let transport: Box<dyn Transport> = if parsed.websocket {
             Box::new(WsTransport::connect(options, &parsed)?)
         } else {
-            let stream = connect_tcp(&parsed.host, parsed.port, connect_timeout)?;
+            let proxy = if options.direct {
+                None
+            } else {
+                options
+                    .proxy
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|proxy| !proxy.is_empty())
+            };
+            let stream = match proxy {
+                Some(proxy_raw) => {
+                    let target_host = parsed
+                        .host
+                        .trim_start_matches('[')
+                        .trim_end_matches(']');
+                    apilogue_websocket::open_proxy_tunnel(
+                        proxy_raw,
+                        target_host,
+                        parsed.port,
+                        connect_timeout,
+                    )
+                    .map_err(|err| MqttError::Proxy(err.to_string()))?
+                }
+                None => connect_tcp(&parsed.host, parsed.port, connect_timeout)?,
+            };
             if parsed.tls {
                 let mut builder = native_tls::TlsConnector::builder();
                 if !options.verify_tls {

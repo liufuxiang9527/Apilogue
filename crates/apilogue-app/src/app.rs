@@ -31372,6 +31372,11 @@ impl ApilogueApp {
             parse_mqtt_keep_alive(&keepalive_raw, MQTT_DEFAULT_KEEP_ALIVE);
         let (ca_cert_path, client_cert_path, client_cert_password, network_verify_tls) =
             self.messaging_tls_paths(cx);
+        let net = self.update_net_config(cx, &url);
+        let proxy = net
+            .proxy
+            .clone()
+            .or_else(|| (!net.direct).then(|| environment_socks_proxy(&url)).flatten());
         let options = MqttConnectOptions {
             url: url.clone(),
             client_id: client_id.clone(),
@@ -31385,6 +31390,8 @@ impl ApilogueApp {
             ca_cert_path,
             client_cert_path,
             client_cert_password,
+            proxy,
+            direct: net.direct,
         };
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
@@ -31801,6 +31808,11 @@ impl ApilogueApp {
         };
         let (ca_cert_path, client_cert_path, client_cert_password, network_verify_tls) =
             self.messaging_tls_paths(cx);
+        let net = self.update_net_config(cx, &url);
+        let proxy = net
+            .proxy
+            .clone()
+            .or_else(|| (!net.direct).then(|| environment_socks_proxy(&url)).flatten());
         let options = SocketIoConnectOptions {
             url: url.clone(),
             namespace: namespace.clone(),
@@ -31813,8 +31825,8 @@ impl ApilogueApp {
             ca_cert_path,
             client_cert_path,
             client_cert_password,
-            proxy: None,
-            direct: false,
+            proxy,
+            direct: net.direct,
         };
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();

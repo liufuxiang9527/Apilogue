@@ -526,3 +526,61 @@ fn mqtt_over_websocket_connects_subscribes_publishes_and_receives() {
     client.disconnect().unwrap();
     broker.join().unwrap();
 }
+
+#[test]
+fn mqtt_tcp_connects_through_http_connect_proxy() {
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy = thread::spawn(move || {
+        let (mut stream, _) = proxy_listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut request = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            stream.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+            if request.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let request = String::from_utf8(request).unwrap();
+        assert!(
+            request.starts_with("CONNECT 127.0.0.1:1883 HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert!(
+            request.contains("Proxy-Authorization: Basic YWxpY2U6czNjcmV0\r\n"),
+            "{request}"
+        );
+        stream
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .unwrap();
+        stream.flush().unwrap();
+
+        let (header, body) = read_packet(&mut stream);
+        assert_eq!(header, 0x10);
+        let mut pos = 0usize;
+        assert_eq!(read_string(&body, &mut pos), "MQTT");
+        assert_eq!(body[pos], 4);
+        pos += 1;
+        pos += 1; // flags
+        pos += 2; // keep alive
+        assert_eq!(read_string(&body, &mut pos), "proxy-client");
+        write_packet(&mut stream, 0x20, &[0x00, 0x00]);
+        let (header, _) = read_packet(&mut stream);
+        assert_eq!(header, 0xE0, "DISCONNECT");
+    });
+
+    let mut client = MqttClient::connect(&MqttConnectOptions {
+        url: "mqtt://127.0.0.1:1883".into(),
+        client_id: "proxy-client".into(),
+        read_timeout_ms: 100,
+        proxy: Some(format!("http://alice:s3cret@{proxy_addr}")),
+        ..Default::default()
+    })
+    .unwrap();
+    client.disconnect().unwrap();
+    proxy.join().unwrap();
+}

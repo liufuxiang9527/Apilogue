@@ -644,7 +644,7 @@ fn mqtt_body(
     let session = session_card("MQTT", app.mqtt_status, session_rows, &t);
     let help = help_card(
         &[
-            "• 支持 mqtt://（TCP）、mqtts://（TLS）、ws:// 与 wss://（MQTT over WebSocket，子协议 mqtt）；TLS 复用「代理与网络」中的自定义 CA / 客户端证书。",
+            "• 支持 mqtt://（TCP）、mqtts://（TLS）、ws:// 与 wss://（MQTT over WebSocket，子协议 mqtt）；TLS 与 HTTP CONNECT / SOCKS5 代理复用「代理与网络」中的自定义 CA / 客户端证书 / 代理 / PAC 设置。",
             "• 订阅 / 发布主题与负载支持 {{变量}}，按当前环境解析；发布支持 QoS 0 / 1 / 2 与 Retain（QoS 2 自动完成 PUBREC / PUBREL / PUBCOMP）。",
             "• 收到 QoS 1 / 2 的 PUBLISH 会自动回 PUBACK / PUBREC / PUBCOMP；Keep Alive 到期自动发送 PINGREQ。",
             "• 客户端 ID 留空时自动生成；用户名 / 密码写入 state.json 时加密保存。",
@@ -850,7 +850,7 @@ fn sio_body(
             "• 支持 http(s):// 与 ws(s):// 地址，自动转换为 Engine.IO v4 WebSocket（EIO=4&transport=websocket）。",
             "• 支持默认命名空间与自定义命名空间、CONNECT auth JSON、握手自定义 Header / 变量模板。",
             "• 支持事件 emit / 接收、入站事件 ACK 回执（43 / 二进制 46）、二进制事件（45）与二进制 ACK、Connect Error（44）与 Engine.IO ping / pong。",
-            "• 二进制值使用 Node Buffer JSON（{\"type\":\"Buffer\",\"data\":[1,2,3]}）表示并自动转为附件帧；TLS 复用「代理与网络」中的自定义 CA、客户端证书与证书校验设置。",
+            "• 二进制值使用 Node Buffer JSON（{\"type\":\"Buffer\",\"data\":[1,2,3]}）表示并自动转为附件帧；TLS 与代理复用「代理与网络」中的自定义 CA、客户端证书、校验设置、代理 / PAC 设置。",
         ],
         &t,
     );

@@ -363,7 +363,11 @@ fn load_client_identity(path: &str, password: &str) -> Result<native_tls::Identi
     })
 }
 
-fn open_proxy_tunnel(
+/// Open a plain TCP tunnel through an HTTP `CONNECT` or SOCKS5 proxy.
+///
+/// Used by the WebSocket transport and by other protocol clients (for example
+/// MQTT) that need the same proxy / auth / timeout behavior.
+pub fn open_proxy_tunnel(
     proxy_raw: &str,
     target_host: &str,
     target_port: u16,
