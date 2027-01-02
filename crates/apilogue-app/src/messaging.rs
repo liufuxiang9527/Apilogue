@@ -343,6 +343,7 @@ pub fn mqtt_worker_main(
 #[derive(Clone, Debug)]
 pub enum SocketIoCommand {
     Emit { event: String, args: Vec<Value> },
+    Ack { id: u64, args: Vec<Value> },
     Disconnect,
 }
 
@@ -392,6 +393,11 @@ pub fn socketio_worker_main(
         match cmd_rx.recv_timeout(Duration::from_millis(40)) {
             Ok(SocketIoCommand::Emit { event, args }) => {
                 if let Err(err) = client.emit(&event, &args) {
+                    let _ = event_tx.send(SocketIoWorkerEvent::Error(err.to_string()));
+                }
+            }
+            Ok(SocketIoCommand::Ack { id, args }) => {
+                if let Err(err) = client.ack(id, &args) {
                     let _ = event_tx.send(SocketIoWorkerEvent::Error(err.to_string()));
                 }
             }

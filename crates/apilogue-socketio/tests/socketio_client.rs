@@ -336,3 +336,84 @@ fn binary_events_and_binary_ack_roundtrip() {
     client.disconnect().unwrap();
     broker.join().unwrap();
 }
+
+#[test]
+fn inbound_events_can_be_acknowledged_with_text_and_binary_args() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let broker = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        handshake(&mut stream);
+        write_server_text(&mut stream, "0{\"sid\":\"engine-ack\"}");
+        let (_, payload) = read_client_frame(&mut stream);
+        assert_eq!(String::from_utf8(payload).unwrap(), "40");
+        write_server_text(&mut stream, "40{\"sid\":\"sock-ack\"}");
+
+        write_server_text(&mut stream, "421[\"ask\",\"q\"]");
+        let (opcode, payload) = read_client_frame(&mut stream);
+        assert_eq!(opcode, 0x1);
+        assert_eq!(
+            String::from_utf8(payload).unwrap(),
+            "431[\"answer\",{\"ok\":true}]"
+        );
+
+        write_server_text(
+            &mut stream,
+            "451-2[\"binask\",{\"_placeholder\":true,\"num\":0}]",
+        );
+        write_server_binary(&mut stream, &[9, 8]);
+        let (opcode, payload) = read_client_frame(&mut stream);
+        assert_eq!(opcode, 0x1);
+        assert_eq!(
+            String::from_utf8(payload).unwrap(),
+            "461-2[\"binans\",{\"_placeholder\":true,\"num\":0}]"
+        );
+        let (opcode, payload) = read_client_frame(&mut stream);
+        assert_eq!(opcode, 0x2);
+        assert_eq!(payload, vec![1, 2]);
+
+        let (opcode, payload) = read_client_frame(&mut stream);
+        assert_eq!(opcode, 0x1);
+        assert_eq!(String::from_utf8(payload).unwrap(), "41");
+    });
+
+    let mut client = SocketIoClient::connect(&SocketIoConnectOptions {
+        url: format!("http://{addr}"),
+        read_timeout_ms: 100,
+        ..Default::default()
+    })
+    .unwrap();
+    match poll_until(&mut client, |e| matches!(e, SocketIoEvent::Event { .. })) {
+        SocketIoEvent::Event { name, args, ack_id } => {
+            assert_eq!(name, "ask");
+            assert_eq!(args, vec![json!("q")]);
+            assert_eq!(ack_id, Some(1));
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    client
+        .ack(1, &[json!("answer"), json!({"ok": true})])
+        .unwrap();
+    match poll_until(&mut client, |e| matches!(e, SocketIoEvent::Event { .. })) {
+        SocketIoEvent::Event { name, args, ack_id } => {
+            assert_eq!(name, "binask");
+            assert_eq!(args, vec![json!({"type": "Buffer", "data": [9, 8]})]);
+            assert_eq!(ack_id, Some(2));
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    client
+        .ack(
+            2,
+            &[
+                json!("binans"),
+                json!({"type": "Buffer", "data": [1, 2]}),
+            ],
+        )
+        .unwrap();
+    client.disconnect().unwrap();
+    broker.join().unwrap();
+}

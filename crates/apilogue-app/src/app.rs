@@ -4341,6 +4341,8 @@ pub struct ApilogueApp {
     pub sio_headers_input: Entity<TextareaState>,
     pub sio_event_input: Entity<InputState>,
     pub sio_args_input: Entity<TextareaState>,
+    pub sio_pending_ack: Option<u64>,
+    pub sio_ack_args_input: Entity<TextareaState>,
     pub sio_status: MessagingStatus,
     pub sio_logs: Vec<MessagingLogEntry>,
     pub sio_feedback: Option<(bool, String)>,
@@ -6349,6 +6351,12 @@ impl ApilogueApp {
                 .default_value(saved_messaging.socketio.event_args.clone())
                 .placeholder("事件参数 JSON 数组，例如 [\"hello\", {\"id\": 1}]")
         });
+        let sio_ack_args_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(3)
+                .default_value("[]")
+                .placeholder("ACK 回执参数 JSON 数组，例如 [\"ok\", {\"id\": 1}]")
+        });
         let docs_comment_author_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value("本地审阅者")
@@ -7441,6 +7449,8 @@ impl ApilogueApp {
             sio_headers_input,
             sio_event_input,
             sio_args_input,
+            sio_pending_ack: None,
+            sio_ack_args_input,
             sio_status: MessagingStatus::Disconnected,
             sio_logs: Vec::new(),
             sio_feedback: None,
@@ -31814,6 +31824,7 @@ impl ApilogueApp {
         let rx_arc = Arc::new(Mutex::new(event_rx));
         self.sio_event_rx = Some(rx_arc.clone());
         self.sio_status = MessagingStatus::Connecting;
+        self.sio_pending_ack = None;
         self.sio_feedback = None;
         self.sio_append_log(
             MessagingLogDirection::System,
@@ -31886,6 +31897,7 @@ impl ApilogueApp {
     }
 
     pub fn sio_disconnect(&mut self, cx: &mut Context<Self>) {
+        self.sio_pending_ack = None;
         if let Some(tx) = self.sio_cmd_tx.as_ref() {
             let _ = tx.send(SocketIoCommand::Disconnect);
             self.sio_append_log(
@@ -31956,6 +31968,67 @@ impl ApilogueApp {
         cx.notify();
     }
 
+    pub fn sio_send_ack(&mut self, cx: &mut Context<Self>) {
+        if self.sio_status != MessagingStatus::Connected {
+            self.sio_feedback = Some((false, "请先连接 Socket.IO 服务器".into()));
+            cx.notify();
+            return;
+        }
+        let Some(id) = self.sio_pending_ack else {
+            return;
+        };
+        let vars = self.active_variable_map(cx);
+        let resolve = |raw: &str| apilogue_core::resolve_template(raw, &vars).text;
+        let args_text = resolve(&self.sio_ack_args_input.read(cx).value());
+        let args = match parse_socketio_args(&args_text) {
+            Ok(args) => args,
+            Err(message) => {
+                self.sio_feedback = Some((false, message.clone()));
+                self.sio_append_log(MessagingLogDirection::System, "ERROR", message, 0);
+                cx.notify();
+                return;
+            }
+        };
+        let payload_json = serde_json::to_string(&args).unwrap_or_else(|_| args_text.clone());
+        let Some(tx) = self.sio_cmd_tx.as_ref() else {
+            self.sio_feedback = Some((false, "Socket.IO 连接已断开".into()));
+            cx.notify();
+            return;
+        };
+        if tx
+            .send(SocketIoCommand::Ack { id, args })
+            .is_err()
+        {
+            self.sio_feedback = Some((false, "发送 ACK 命令失败".into()));
+            self.sio_status = MessagingStatus::Disconnected;
+            self.sio_cmd_tx = None;
+            self.sio_pending_ack = None;
+            cx.notify();
+            return;
+        }
+        let bytes = payload_json.len();
+        self.sio_append_log(
+            MessagingLogDirection::Outgoing,
+            "ACK",
+            format!("#{id} {payload_json}"),
+            bytes,
+        );
+        self.sio_pending_ack = None;
+        cx.notify();
+    }
+
+    pub fn sio_ignore_ack(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.sio_pending_ack.take() {
+            self.sio_append_log(
+                MessagingLogDirection::System,
+                "ACK",
+                format!("已忽略回执 #{id}"),
+                0,
+            );
+        }
+        cx.notify();
+    }
+
     fn sio_handle_event(&mut self, event: SocketIoWorkerEvent) {
         match event {
             SocketIoWorkerEvent::Connected {
@@ -31993,6 +32066,9 @@ impl ApilogueApp {
                 let ack = ack_id
                     .map(|id| format!(" · ack #{id}"))
                     .unwrap_or_default();
+                if let Some(id) = ack_id {
+                    self.sio_pending_ack = Some(id);
+                }
                 self.sio_append_log(
                     MessagingLogDirection::Incoming,
                     "EVENT",
@@ -32015,6 +32091,7 @@ impl ApilogueApp {
                 self.sio_status = MessagingStatus::Disconnected;
                 self.sio_cmd_tx = None;
                 self.sio_event_rx = None;
+                self.sio_pending_ack = None;
                 self.sio_append_log(MessagingLogDirection::System, "CLOSED", reason, 0);
             }
         }

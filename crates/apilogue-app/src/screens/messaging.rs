@@ -791,6 +791,39 @@ fn sio_body(
                 .child(msg_textarea(&app.sio_args_input, &t, 96.)),
         );
 
+    let ack_card: Option<AnyElement> = app.sio_pending_ack.map(|id| {
+        card(&t)
+            .flex_none()
+            .px(px(14.))
+            .py(px(12.))
+            .gap(px(8.))
+            .child(
+                row()
+                    .items_center()
+                    .gap(px(7.))
+                    .child(icon(Ic::Send, t.accent_text, 14.))
+                    .child(semibold(format!("待回执 ACK #{id}"), 12.5, t.text))
+                    .child(div().flex_1())
+                    .child(
+                        button(&t, BtnKind::Primary, Some(Ic::Send), "发送 ACK", 30., true)
+                            .id("sio-ack-send")
+                            .on_click(cx.listener(|this, _, _, cx| this.sio_send_ack(cx))),
+                    )
+                    .child(
+                        button(&t, BtnKind::Secondary, None, "忽略", 30., true)
+                            .id("sio-ack-ignore")
+                            .on_click(cx.listener(|this, _, _, cx| this.sio_ignore_ack(cx))),
+                    ),
+            )
+            .child(
+                col()
+                    .gap(px(4.))
+                    .child(field_label("ACK 参数（JSON 数组，支持 {{变量}}；二进制用 Buffer JSON）", &t))
+                    .child(msg_textarea(&app.sio_ack_args_input, &t, 72.)),
+            )
+            .into_any_element()
+    });
+
     let log = log_card(&app.sio_logs, "sio-log", "sio-logs-scroll", &t);
 
     let session = session_card(
@@ -816,21 +849,24 @@ fn sio_body(
         &[
             "• 支持 http(s):// 与 ws(s):// 地址，自动转换为 Engine.IO v4 WebSocket（EIO=4&transport=websocket）。",
             "• 支持默认命名空间与自定义命名空间、CONNECT auth JSON、握手自定义 Header / 变量模板。",
-            "• 支持事件 emit / 接收、Socket.IO ACK（43）、二进制事件（45）/ 二进制 ACK（46）、Connect Error（44）与 Engine.IO ping / pong。",
+            "• 支持事件 emit / 接收、入站事件 ACK 回执（43 / 二进制 46）、二进制事件（45）与二进制 ACK、Connect Error（44）与 Engine.IO ping / pong。",
             "• 二进制值使用 Node Buffer JSON（{\"type\":\"Buffer\",\"data\":[1,2,3]}）表示并自动转为附件帧；TLS 复用「代理与网络」中的自定义 CA、客户端证书与证书校验设置。",
         ],
         &t,
     );
 
-    let left_col = col()
+    let mut left_col = col()
         .flex_1()
         .h_full()
         .min_w(px(0.))
         .min_h(px(0.))
         .gap(px(12.))
         .child(conn_card)
-        .child(emit_card)
-        .child(log);
+        .child(emit_card);
+    if let Some(ack) = ack_card {
+        left_col = left_col.child(ack);
+    }
+    let left_col = left_col.child(log);
     let right_col = col()
         .flex_none()
         .w(px(320.))

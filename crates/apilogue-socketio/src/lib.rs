@@ -407,6 +407,31 @@ impl SocketIoClient {
         Ok(())
     }
 
+    /// Reply to an incoming event that carried an ack id (`42<id>[...]`).
+    pub fn ack(&mut self, id: u64, args: &[Value]) -> Result<(), SocketIoError> {
+        let mut array = Value::Array(args.to_vec());
+        let mut attachments = Vec::new();
+        replace_outgoing_binary(&mut array, &mut attachments)?;
+        let json = serde_json::to_string(&array)
+            .map_err(|e| SocketIoError::Protocol(format!("ACK 参数序列化失败：{e}")))?;
+        let mut packet = if attachments.is_empty() {
+            String::from("43")
+        } else {
+            format!("46{}-", attachments.len())
+        };
+        if self.namespace != "/" {
+            packet.push_str(&self.namespace);
+            packet.push(',');
+        }
+        packet.push_str(&id.to_string());
+        packet.push_str(&json);
+        self.ws.send_text(&packet)?;
+        for bytes in attachments {
+            self.ws.send_binary(&bytes)?;
+        }
+        Ok(())
+    }
+
     pub fn disconnect(&mut self) -> Result<(), SocketIoError> {
         if self.namespace == "/" {
             let _ = self.ws.send_text("41");
