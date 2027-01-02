@@ -1349,6 +1349,46 @@ fn detect_fragment_cycle(
     Ok(())
 }
 
+fn validate_fragment_spreads_exist(parsed: &ParsedQueryDocument) -> Result<(), GraphqlError> {
+    fn walk(
+        selections: &[QuerySelection],
+        fragments: &[QueryFragmentDef],
+    ) -> Result<(), GraphqlError> {
+        for selection in selections {
+            match selection {
+                QuerySelection::Field(field) => {
+                    walk(&field.selection, fragments)?;
+                }
+                QuerySelection::InlineFragment { selection, .. } => {
+                    walk(selection, fragments)?;
+                }
+                QuerySelection::FragmentSpread {
+                    name,
+                    line,
+                    column,
+                    ..
+                } => {
+                    if !fragments.iter().any(|fragment| fragment.name == *name) {
+                        return Err(GraphqlError::field(
+                            format!("未知 Fragment `...{name}`"),
+                            *line,
+                            *column,
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    for op in &parsed.operations {
+        walk(&op.selection, &parsed.fragments)?;
+    }
+    for fragment in &parsed.fragments {
+        walk(&fragment.selection, &parsed.fragments)?;
+    }
+    Ok(())
+}
+
 /// GraphQL spec 5.5.1: fragment names are unique, fragments must not spread
 /// themselves directly or transitively, and every fragment must be used by at
 /// least one operation.
@@ -2036,6 +2076,18 @@ fn validate_argument_and_input_uniqueness(
         validate_selection_uniqueness(&fragment.selection)?;
     }
     for usage in &parsed.directive_uses {
+        if usage.location == "VARIABLE_DEFINITION"
+            && usage
+                .args
+                .iter()
+                .any(|(_, value)| value_contains_variable(value))
+        {
+            return Err(GraphqlError::variable(
+                "变量定义上的指令参数不能引用变量",
+                usage.line,
+                usage.column,
+            ));
+        }
         let mut seen = BTreeSet::new();
         for (arg_name, value) in &usage.args {
             if !seen.insert(arg_name.as_str()) {
@@ -2109,6 +2161,7 @@ fn validate_operation_variable_usages(
 /// with its position.
 pub fn validate_graphql_query(source: &str) -> Result<(), GraphqlError> {
     let parsed = parse_query_document(source)?;
+    validate_fragment_spreads_exist(&parsed)?;
     validate_operation_definitions(&parsed)?;
     validate_query_directives(&parsed.directive_uses, None)?;
     validate_fragment_definitions(&parsed)?;
@@ -2667,6 +2720,7 @@ pub fn validate_graphql_query_with_schema(
     schema: &GraphqlSchema,
 ) -> Result<(), GraphqlError> {
     let parsed = parse_query_document(source)?;
+    validate_fragment_spreads_exist(&parsed)?;
     validate_operation_definitions(&parsed)?;
     validate_query_directives(&parsed.directive_uses, Some(schema))?;
     validate_fragment_definitions(&parsed)?;
@@ -4207,6 +4261,29 @@ mod tests {
         assert!(err.message.contains("输入对象字段 `x` 重复"), "{err}");
         assert!(validate_graphql_query(
             "query Q($v: Int) { field(a: { x: $v }) }\nquery R { ok }"
+        )
+        .is_ok());
+
+        let err = validate_graphql_query("{ ...Missing }").unwrap_err();
+        assert_eq!(err.kind, GraphqlErrorKind::Field);
+        assert!(err.message.contains("未知 Fragment `...Missing`"), "{err}");
+        let err = validate_graphql_query("subscription S { ...Missing }").unwrap_err();
+        assert!(err.message.contains("未知 Fragment `...Missing`"), "{err}");
+        assert!(validate_graphql_query_with_schema("{ ...Missing }", &schema)
+            .unwrap_err()
+            .message
+            .contains("未知 Fragment `...Missing`"));
+        let err = validate_graphql_query(
+            "query Q($a: Int @custom(x: $b), $b: Int) { field(a: $a, b: $b) }",
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, GraphqlErrorKind::Variable);
+        assert!(
+            err.message.contains("变量定义上的指令参数不能引用变量"),
+            "{err}"
+        );
+        assert!(validate_graphql_query(
+            "query Q($a: Int @custom(x: 1)) { field(a: $a) }"
         )
         .is_ok());
     }
