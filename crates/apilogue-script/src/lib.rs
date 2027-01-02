@@ -3422,14 +3422,55 @@ mod tests {
                 let levelError = false;
                 try { zlib.gzipSync(input, { level: 10 }); } catch (e) { levelError = true; }
                 pm.expect(levelError).to.be.true;
-                let streamError = "";
-                try { zlib.createGzip(); } catch (e) { streamError = String(e.message || e); }
-                pm.expect(streamError).to.include("暂未兼容");
+            });
+            pm.test("zlib streaming createGzip, createGunzip, raw and unzip", async () => {
+                const input = Buffer.from("stream zlib 你好".repeat(10));
+                const collect = (stream) =>
+                    new Promise((resolve, reject) => {
+                        const chunks = [];
+                        stream.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+                        stream.on("end", () => resolve(Buffer.concat(chunks)));
+                        stream.on("error", reject);
+                    });
+                const gzip = zlib.createGzip({ level: 9 });
+                const compressedPromise = collect(gzip);
+                gzip.write(input.slice(0, 5));
+                gzip.end(input.slice(5));
+                const compressed = await compressedPromise;
+                pm.expect(compressed[0]).to.equal(0x1f);
+                pm.expect(compressed[1]).to.equal(0x8b);
+                const gunzip = zlib.createGunzip();
+                const plainPromise = collect(gunzip);
+                gunzip.end(compressed);
+                pm.expect((await plainPromise).toString()).to.equal(input.toString());
+                const deflate = zlib.createDeflate();
+                const deflatedPromise = collect(deflate);
+                deflate.end(input);
+                const deflated = await deflatedPromise;
+                const unzip = zlib.createUnzip();
+                const unzippedPromise = collect(unzip);
+                unzip.end(deflated);
+                pm.expect((await unzippedPromise).toString()).to.equal(input.toString());
+                const raw = zlib.createDeflateRaw();
+                const rawPromise = collect(raw);
+                raw.end(input);
+                const rawBytes = await rawPromise;
+                const inflateRaw = zlib.createInflateRaw();
+                const rawPlainPromise = collect(inflateRaw);
+                inflateRaw.end(rawBytes);
+                pm.expect((await rawPlainPromise).toString()).to.equal(input.toString());
+                const bad = zlib.createGunzip();
+                const badError = await new Promise((resolve) => {
+                    bad.on("error", (err) => resolve(String(err.message || err)));
+                    bad.on("data", () => {});
+                    bad.end(Buffer.from("not gzip"));
+                });
+                pm.expect(badError.length > 0).to.be.true;
             });
             "#,
         );
         assert!(out.error.is_none(), "{:?}", out.error);
-        assert_eq!(out.tests.len(), 5, "{:?}", out.tests);
+        assert_eq!(out.tests.len(), 6, "{:?}", out.tests);
         for test in &out.tests {
             assert!(test.passed, "{} failed: {:?}", test.name, test.error);
         }

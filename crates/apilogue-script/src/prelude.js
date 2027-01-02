@@ -7229,18 +7229,43 @@ const __apilogue = (() => {
           }
         }, 0);
       };
-    const unsupportedStream = (name) =>
-      function () {
-        throw new Error('zlib 流式接口 ' + name + ' 暂未兼容');
-      };
+    const gzipSync = (data, options) => call('gzip', data, parseLevel(options));
+    const gunzipSync = (data) => call('gunzip', data, -1);
+    const deflateSync = (data, options) => call('deflate', data, parseLevel(options));
+    const inflateSync = (data) => call('inflate', data, -1);
+    const deflateRawSync = (data, options) =>
+      call('deflateRaw', data, parseLevel(options));
+    const inflateRawSync = (data) => call('inflateRaw', data, -1);
+    const unzipSync = (data) => call('unzip', data, -1);
+    const createStream = (syncFn) => {
+      const chunks = [];
+      return new nodeStreamModule.Transform({
+        transform(chunk, _encoding, callback) {
+          try {
+            chunks.push(Buffer.from(chunk));
+            callback();
+          } catch (error) {
+            callback(error);
+          }
+        },
+        flush(callback) {
+          try {
+            const input = Buffer.concat(chunks);
+            callback(null, syncFn(input));
+          } catch (error) {
+            callback(error);
+          }
+        },
+      });
+    };
     return {
-      gzipSync: (data, options) => call('gzip', data, parseLevel(options)),
-      gunzipSync: (data) => call('gunzip', data, -1),
-      deflateSync: (data, options) => call('deflate', data, parseLevel(options)),
-      inflateSync: (data) => call('inflate', data, -1),
-      deflateRawSync: (data, options) => call('deflateRaw', data, parseLevel(options)),
-      inflateRawSync: (data) => call('inflateRaw', data, -1),
-      unzipSync: (data) => call('unzip', data, -1),
+      gzipSync,
+      gunzipSync,
+      deflateSync,
+      inflateSync,
+      deflateRawSync,
+      inflateRawSync,
+      unzipSync,
       gzip: asyncWrap('gzip', true),
       gunzip: asyncWrap('gunzip', false),
       deflate: asyncWrap('deflate', true),
@@ -7248,13 +7273,14 @@ const __apilogue = (() => {
       deflateRaw: asyncWrap('deflateRaw', true),
       inflateRaw: asyncWrap('inflateRaw', false),
       unzip: asyncWrap('unzip', false),
-      createGzip: unsupportedStream('createGzip'),
-      createGunzip: unsupportedStream('createGunzip'),
-      createDeflate: unsupportedStream('createDeflate'),
-      createInflate: unsupportedStream('createInflate'),
-      createDeflateRaw: unsupportedStream('createDeflateRaw'),
-      createInflateRaw: unsupportedStream('createInflateRaw'),
-      createUnzip: unsupportedStream('createUnzip'),
+      createGzip: (options) => createStream((input) => gzipSync(input, options)),
+      createGunzip: () => createStream((input) => gunzipSync(input)),
+      createDeflate: (options) => createStream((input) => deflateSync(input, options)),
+      createInflate: () => createStream((input) => inflateSync(input)),
+      createDeflateRaw: (options) =>
+        createStream((input) => deflateRawSync(input, options)),
+      createInflateRaw: () => createStream((input) => inflateRawSync(input)),
+      createUnzip: () => createStream((input) => unzipSync(input)),
       constants: {
         Z_NO_COMPRESSION: 0,
         Z_BEST_SPEED: 1,
