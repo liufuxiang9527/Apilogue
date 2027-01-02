@@ -1,7 +1,7 @@
 //! GraphQL query validation, payload building and schema introspection helpers
 //! (PRO-07 / PRO-11).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
@@ -1173,12 +1173,117 @@ fn validate_query_directives(
     Ok(())
 }
 
+fn collect_value_variables(value: &QueryValue, out: &mut BTreeSet<String>) {
+    match value {
+        QueryValue::Variable(name) => {
+            out.insert(name.clone());
+        }
+        QueryValue::List(items) => {
+            for item in items {
+                collect_value_variables(item, out);
+            }
+        }
+        QueryValue::Object(fields) => {
+            for (_, field_value) in fields {
+                collect_value_variables(field_value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_directive_variables(directives: &[QueryDirectiveUse], out: &mut BTreeSet<String>) {
+    for usage in directives {
+        for (_, value) in &usage.args {
+            collect_value_variables(value, out);
+        }
+    }
+}
+
+fn collect_selection_variables(
+    selections: &[QuerySelection],
+    fragments: &[QueryFragmentDef],
+    visited_fragments: &mut BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    for selection in selections {
+        match selection {
+            QuerySelection::Field(field) => {
+                for (_, value) in &field.args {
+                    collect_value_variables(value, out);
+                }
+                collect_directive_variables(&field.directives, out);
+                collect_selection_variables(
+                    &field.selection,
+                    fragments,
+                    visited_fragments,
+                    out,
+                );
+            }
+            QuerySelection::InlineFragment {
+                directives,
+                selection,
+                ..
+            } => {
+                collect_directive_variables(directives, out);
+                collect_selection_variables(selection, fragments, visited_fragments, out);
+            }
+            QuerySelection::FragmentSpread {
+                name, directives, ..
+            } => {
+                collect_directive_variables(directives, out);
+                if !visited_fragments.insert(name.clone()) {
+                    continue;
+                }
+                if let Some(fragment) = fragments.iter().find(|fragment| fragment.name == *name) {
+                    collect_directive_variables(&fragment.directives, out);
+                    collect_selection_variables(
+                        &fragment.selection,
+                        fragments,
+                        visited_fragments,
+                        out,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// GraphQL spec 5.8.4: every variable defined by an operation must be used by
+/// that operation or by a fragment it transitively spreads.
+fn validate_operation_variable_usages(
+    parsed: &ParsedQueryDocument,
+) -> Result<(), GraphqlError> {
+    for op in &parsed.operations {
+        let mut used = BTreeSet::new();
+        collect_directive_variables(&op.directives, &mut used);
+        let mut visited_fragments = BTreeSet::new();
+        collect_selection_variables(
+            &op.selection,
+            &parsed.fragments,
+            &mut visited_fragments,
+            &mut used,
+        );
+        for def in &op.variables {
+            if !used.contains(&def.name) {
+                return Err(GraphqlError::variable(
+                    format!("变量 `${}` 未被使用", def.name),
+                    def.line,
+                    def.column,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validate a GraphQL executable document (query / mutation / subscription /
 /// fragment definitions). Returns the first syntax or built-in directive error
 /// with its position.
 pub fn validate_graphql_query(source: &str) -> Result<(), GraphqlError> {
     let parsed = parse_query_document(source)?;
-    validate_query_directives(&parsed.directive_uses, None)
+    validate_query_directives(&parsed.directive_uses, None)?;
+    validate_operation_variable_usages(&parsed)
 }
 
 fn validate_variable_type_name(type_text: &str, schema: &GraphqlSchema) -> Result<(), String> {
@@ -1634,6 +1739,7 @@ pub fn validate_graphql_query_with_schema(
         validate_variable_definitions(&op.variables, schema)?;
     }
     validate_query_selections(&parsed, schema)?;
+    validate_operation_variable_usages(&parsed)?;
     Ok(())
 }
 
@@ -2838,12 +2944,15 @@ mod tests {
               tags: [String!]
               role: Role
             }
-            type Query { ok: Boolean }
+            type Query {
+              ok: Boolean
+              withId(id: ID!, count: Int, filter: FilterInput, roles: [Role!], when: DateTime): Boolean
+            }
             "#,
         )
         .expect("schema");
 
-        let query = "query Q($id: ID!, $count: Int = 3, $filter: FilterInput, $roles: [Role!], $when: DateTime) { ok }";
+        let query = "query Q($id: ID!, $count: Int = 3, $filter: FilterInput, $roles: [Role!], $when: DateTime) { withId(id: $id, count: $count, filter: $filter, roles: $roles, when: $when) }";
         assert!(validate_graphql_query_with_schema(query, &schema).is_ok());
         assert!(validate_graphql_variables_with_schema(
             query,
@@ -2976,6 +3085,47 @@ mod tests {
         let filter = intro.types.iter().find(|t| t.name == "Filter").unwrap();
         assert!(!filter.fields[0].has_default);
         assert!(filter.fields[1].has_default);
+    }
+
+    #[test]
+    fn graphql_unused_variables_are_rejected_across_operations_and_fragments() {
+        let err =
+            validate_graphql_query("query Q($id: ID!) {\n  user { id }\n}").unwrap_err();
+        assert_eq!(err.kind, GraphqlErrorKind::Variable);
+        assert_eq!(err.line, 1);
+        assert!(err.message.contains("变量 `$id` 未被使用"), "{err}");
+        assert!(err.to_string().starts_with("GraphQL 变量错误："), "{err}");
+
+        assert!(validate_graphql_query(
+            "query Q($id: ID!, $cond: Boolean!, $limit: Int) {\n  user(id: $id) @include(if: $cond) { posts(limit: $limit) { id } }\n}"
+        )
+        .is_ok());
+        assert!(validate_graphql_query(
+            "query Q($id: ID!, $cond: Boolean!) { ...F @skip(if: $cond) } fragment F on Query { user(id: $id) { id } }"
+        )
+        .is_ok());
+        assert!(validate_graphql_query(
+            "query Q($x: ID!, $y: Boolean!) { search(ids: [$x], filter: {flag: $y}) { id } ... on Query { ok } }"
+        )
+        .is_ok());
+        // A variable used only by an operation's directive counts as used.
+        assert!(validate_graphql_query(
+            "query Q($cond: Boolean!) @custom(flag: $cond) { ok }"
+        )
+        .is_ok());
+        // Variables used in fragments are scoped to each operation separately.
+        let err = validate_graphql_query(
+            "query A($id: ID!) { ...F } query B($id: ID!) { ok } fragment F on Query { user(id: $id) { id } }",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("变量 `$id` 未被使用"), "{err}");
+        assert_eq!(err.line, 1);
+
+        let schema = crate::parse_graphql_sdl("type Query { ok: Boolean }").expect("schema");
+        let err = validate_graphql_query_with_schema("query Q($id: ID!) { ok }", &schema)
+            .unwrap_err();
+        assert_eq!(err.kind, GraphqlErrorKind::Variable);
+        assert!(err.message.contains("变量 `$id` 未被使用"), "{err}");
     }
 
     #[test]
