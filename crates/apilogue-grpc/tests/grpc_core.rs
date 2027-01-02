@@ -248,6 +248,7 @@ fn encode_test_compressed(encoding: &str, bytes: &[u8]) -> Vec<u8> {
             encoder.finish().unwrap()
         }
         "zstd" => zstd::stream::encode_all(bytes, 3).unwrap(),
+        "snappy" | "x-snappy" => snap::raw::Encoder::new().compress_vec(bytes).unwrap(),
         other => panic!("unsupported test encoding {other}"),
     }
 }
@@ -274,6 +275,9 @@ fn decode_test_compressed(encoding: &str, bytes: &[u8]) -> Vec<u8> {
         }
         "zstd" => {
             out = zstd::stream::decode_all(bytes).unwrap();
+        }
+        "snappy" | "x-snappy" => {
+            out = snap::raw::Decoder::new().decompress_vec(bytes).unwrap();
         }
         other => panic!("unsupported test encoding {other}"),
     }
@@ -574,6 +578,8 @@ async fn handle_request(
                 Some("deflate")
             } else if reply_message.contains("resp-zstd") {
                 Some("zstd")
+            } else if reply_message.contains("resp-snappy") {
+                Some("snappy")
             } else {
                 None
             };
@@ -833,7 +839,7 @@ fn unary_server_client_bidi_calls_and_metadata_work() {
 }
 
 #[test]
-fn compression_roundtrips_request_and_response_gzip_deflate_and_zstd() {
+fn compression_roundtrips_request_and_response_gzip_deflate_zstd_and_snappy() {
     let (addr, _server) = spawn_mock_server();
     let schema = std::sync::Arc::new(demo_schema());
     let ep = endpoint(&addr);
@@ -842,6 +848,7 @@ fn compression_roundtrips_request_and_response_gzip_deflate_and_zstd() {
         (GrpcCompression::Gzip, "gzip"),
         (GrpcCompression::Deflate, "deflate"),
         (GrpcCompression::Zstd, "zstd"),
+        (GrpcCompression::Snappy, "snappy"),
     ] {
         let req = encode_message(
             &schema,
@@ -875,7 +882,7 @@ fn compression_roundtrips_request_and_response_gzip_deflate_and_zstd() {
         );
     }
 
-    for message in ["resp-gzip", "resp-deflate", "resp-zstd"] {
+    for message in ["resp-gzip", "resp-deflate", "resp-zstd", "resp-snappy"] {
         let req = encode_message(
             &schema,
             "demo.EchoRequest",

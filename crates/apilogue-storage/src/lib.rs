@@ -708,7 +708,7 @@ pub struct GrpcSettingsData {
     pub use_tls: bool,
     pub verify_tls: bool,
     pub deadline_ms: u64,
-    /// Outgoing gRPC request compression: `identity` / `gzip` / `deflate` / `zstd`.
+    /// Outgoing gRPC request compression: `identity` / `gzip` / `deflate` / `zstd` / `snappy`.
     pub compression: String,
     /// Last selected method full path (`/package.Service/Method`).
     pub selected_method: String,
@@ -737,6 +737,7 @@ impl GrpcSettingsData {
             "gzip" | "x-gzip" => "gzip",
             "deflate" | "zlib" => "deflate",
             "zstd" => "zstd",
+            "snappy" | "x-snappy" => "snappy",
             _ => "identity",
         };
         Self {
@@ -3577,6 +3578,15 @@ mod tests {
             .normalized()
             .compression,
             "zstd"
+        );
+        assert_eq!(
+            GrpcSettingsData {
+                compression: "snappy".into(),
+                ..Default::default()
+            }
+            .normalized()
+            .compression,
+            "snappy"
         );
         assert_eq!(
             GrpcSettingsData {

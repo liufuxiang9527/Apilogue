@@ -143,8 +143,8 @@ pub enum GrpcEvent {
 }
 
 /// Request message compression for gRPC (`grpc-encoding`). Responses are
-/// always decompressed for `gzip` / `deflate` / `zstd` when the server sends
-/// `grpc-encoding`.
+/// always decompressed for `gzip` / `deflate` / `zstd` / `snappy` when the
+/// server sends `grpc-encoding`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GrpcCompression {
     #[default]
@@ -152,10 +152,17 @@ pub enum GrpcCompression {
     Gzip,
     Deflate,
     Zstd,
+    Snappy,
 }
 
 impl GrpcCompression {
-    pub const ALL: [Self; 4] = [Self::None, Self::Gzip, Self::Deflate, Self::Zstd];
+    pub const ALL: [Self; 5] = [
+        Self::None,
+        Self::Gzip,
+        Self::Deflate,
+        Self::Zstd,
+        Self::Snappy,
+    ];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -163,6 +170,7 @@ impl GrpcCompression {
             Self::Gzip => "gzip",
             Self::Deflate => "deflate",
             Self::Zstd => "zstd",
+            Self::Snappy => "snappy",
         }
     }
 
@@ -172,6 +180,7 @@ impl GrpcCompression {
             Self::Gzip => "gzip",
             Self::Deflate => "deflate",
             Self::Zstd => "zstd",
+            Self::Snappy => "snappy",
         }
     }
 
@@ -180,6 +189,7 @@ impl GrpcCompression {
             "gzip" | "x-gzip" => Self::Gzip,
             "deflate" | "zlib" => Self::Deflate,
             "zstd" => Self::Zstd,
+            "snappy" | "x-snappy" => Self::Snappy,
             _ => Self::None,
         }
     }
@@ -202,7 +212,7 @@ pub struct GrpcCallConfig {
     pub deadline_ms: u64,
     /// Used to decode `grpc-status-details-bin` `Any` details.
     pub schema: Option<Arc<GrpcSchema>>,
-    /// Outgoing message compression (`identity` / `gzip` / `deflate` / `zstd`).
+    /// Outgoing message compression (`identity` / `gzip` / `deflate` / `zstd` / `snappy`).
     pub compression: GrpcCompression,
 }
 
@@ -458,7 +468,7 @@ fn build_request(
         .version(http::Version::HTTP_2)
         .header("content-type", "application/grpc+proto")
         .header("te", "trailers")
-        .header("grpc-accept-encoding", "gzip, deflate, zstd")
+        .header("grpc-accept-encoding", "gzip, deflate, zstd, snappy")
         .header("user-agent", format!("Apilogue/{}", env!("CARGO_PKG_VERSION")))
         .header("grpc-timeout", format!("{timeout}m"));
     if compression.is_enabled() {
@@ -509,6 +519,9 @@ fn compress_grpc_payload(compression: GrpcCompression, bytes: &[u8]) -> Result<V
         }
         GrpcCompression::Zstd => zstd::stream::encode_all(bytes, 3)
             .map_err(|e| err(format!("zstd 压缩失败：{e}"))),
+        GrpcCompression::Snappy => snap::raw::Encoder::new()
+            .compress_vec(bytes)
+            .map_err(|e| err(format!("snappy 压缩失败：{e}"))),
     }
 }
 
@@ -545,8 +558,11 @@ fn decompress_grpc_payload(encoding: &str, bytes: &[u8]) -> Result<Vec<u8>> {
                 .map_err(|e| err(format!("解压 zstd gRPC 消息失败：{e}")))?;
             Ok(out)
         }
+        "snappy" | "x-snappy" => snap::raw::Decoder::new()
+            .decompress_vec(bytes)
+            .map_err(|e| err(format!("解压 snappy gRPC 消息失败：{e}"))),
         other => Err(err(format!(
-            "不支持的 gRPC 压缩编码 `{other}`（支持 gzip / deflate / zstd）"
+            "不支持的 gRPC 压缩编码 `{other}`（支持 gzip / deflate / zstd / snappy）"
         ))),
     }
 }
@@ -1512,9 +1528,25 @@ mod tests {
         assert_eq!(request.headers().get("grpc-encoding").unwrap(), "gzip");
         assert_eq!(
             request.headers().get("grpc-accept-encoding").unwrap(),
-            "gzip, deflate, zstd"
+            "gzip, deflate, zstd, snappy"
         );
         assert_eq!(GrpcCompression::from_id("zstd"), GrpcCompression::Zstd);
+        assert_eq!(
+            GrpcCompression::from_id("snappy"),
+            GrpcCompression::Snappy
+        );
+        let snappy_request = build_request(
+            &target,
+            "/demo.Echo/Say",
+            &[],
+            1000,
+            GrpcCompression::Snappy,
+        )
+        .unwrap();
+        assert_eq!(
+            snappy_request.headers().get("grpc-encoding").unwrap(),
+            "snappy"
+        );
         let zstd_request = build_request(
             &target,
             "/demo.Echo/Say",
