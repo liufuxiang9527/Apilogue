@@ -687,9 +687,28 @@ fn collection_comments_html(
         }
     }
     if interactive_comments {
-        out.push_str(&format!(
-            "<form class=\"comment-form\" data-collection=\"{}\">\n<div class=\"comment-form-row\"><input name=\"author\" maxlength=\"80\" placeholder=\"署名（默认：浏览器访客）\"><button type=\"submit\">提交评论</button></div>\n<textarea name=\"content\" maxlength=\"4000\" rows=\"3\" required placeholder=\"添加评论（纯文本）\"></textarea>\n<p class=\"form-status\" role=\"status\"></p>\n</form>\n",
+        let mut options = format!(
+            "<option value=\"collection:{}\">集合文档</option>\n",
             escape_html(&collection.id)
+        );
+        for folder in &collection.folders {
+            options.push_str(&format!(
+                "<option value=\"folder:{}\">文件夹「{}」</option>\n",
+                escape_html(&folder.id),
+                escape_html(&display_name(&folder.name, "未命名文件夹"))
+            ));
+        }
+        for request in &collection.requests {
+            options.push_str(&format!(
+                "<option value=\"request:{}\">请求「{}」</option>\n",
+                escape_html(&request.id),
+                escape_html(&display_name(&request.name, "未命名请求"))
+            ));
+        }
+        out.push_str(&format!(
+            "<form class=\"comment-form\" data-collection=\"{}\">\n<div class=\"comment-form-row\"><input name=\"author\" maxlength=\"80\" placeholder=\"署名（默认：浏览器访客）\"><button type=\"submit\">提交评论</button></div>\n<select name=\"target\" aria-label=\"评论目标\">\n{}</select>\n<textarea name=\"content\" maxlength=\"4000\" rows=\"3\" required placeholder=\"添加评论（纯文本）\"></textarea>\n<p class=\"form-status\" role=\"status\"></p>\n</form>\n",
+            escape_html(&collection.id),
+            options
         ));
     }
     out.push_str("</section>\n");
@@ -718,8 +737,8 @@ const SITE_CSS: &str = r#"
 .comment-body{margin-top:6px;font-size:13px;white-space:normal}
 .comment-form{margin-top:12px;padding-top:12px;border-top:1px dashed var(--line);display:flex;flex-direction:column;gap:8px}
 .comment-form-row{display:flex;gap:8px;align-items:center}
-.comment-form input,.comment-form textarea{background:#fff;border:1px solid var(--line);border-radius:8px;padding:7px 9px;font:inherit;color:var(--text);box-sizing:border-box}
-.comment-form input{flex:1;max-width:240px}.comment-form textarea{width:100%;resize:vertical}
+.comment-form input,.comment-form select,.comment-form textarea{background:#fff;border:1px solid var(--line);border-radius:8px;padding:7px 9px;font:inherit;color:var(--text);box-sizing:border-box}
+.comment-form input{flex:1;max-width:240px}.comment-form select{width:100%;max-width:360px}.comment-form textarea{width:100%;resize:vertical}
 .comment-form button{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:7px 14px;cursor:pointer;font:inherit}
 .comment-form button:hover{filter:brightness(.94)}.form-status{margin:0;font-size:12px;color:var(--muted)}
 @media (max-width:860px){.site-layout{flex-direction:column}.site-nav{position:static;width:100%}}
@@ -733,6 +752,15 @@ document.querySelectorAll('.comment-form').forEach(function (form) {
     var status = form.querySelector('.form-status');
     var author = form.querySelector('[name="author"]').value || '';
     var content = form.querySelector('[name="content"]').value || '';
+    var select = form.querySelector('[name="target"]');
+    var target = select ? select.value : ('collection:' + form.dataset.collection);
+    var split = target.indexOf(':');
+    var kind = split >= 0 ? target.slice(0, split) : 'collection';
+    var targetId = split >= 0 ? target.slice(split + 1) : form.dataset.collection;
+    if (kind === 'collection' || !targetId) {
+      kind = 'collection';
+      targetId = form.dataset.collection;
+    }
     if (!content.trim()) {
       status.textContent = '请填写评论内容';
       return;
@@ -743,8 +771,8 @@ document.querySelectorAll('.comment-form').forEach(function (form) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         collection_id: form.dataset.collection,
-        target_kind: 'collection',
-        target_id: form.dataset.collection,
+        target_kind: kind,
+        target_id: targetId,
         author: author.trim(),
         content: content.trim()
       })
@@ -1084,6 +1112,13 @@ mod tests {
         assert!(super::format_doc_comment_time(1_700_000_100_000).ends_with(" UTC"));
         assert!(html.contains("class=\"comment-form\""));
         assert!(html.contains("data-collection=\"col-orders\""));
+        assert!(html.contains("<select name=\"target\" aria-label=\"评论目标\">"));
+        assert!(html.contains("<option value=\"collection:col-orders\">集合文档</option>"));
+        assert!(html.contains("<option value=\"folder:fld-orders\">文件夹「订单管理」</option>"));
+        assert!(html.contains("<option value=\"request:req-create\">请求「创建订单」</option>"));
+        assert!(html.contains("var kind = split >= 0 ? target.slice(0, split) : 'collection';"));
+        assert!(html.contains("target_kind: kind,"));
+        assert!(html.contains("target_id: targetId,"));
         assert!(html.contains("fetch('/api/comments'"));
         let static_html = build_docs_site_html(
             &[collection],
