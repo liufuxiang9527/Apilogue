@@ -2,7 +2,7 @@
 //!
 //! Supports `mqtt://` (TCP), `mqtts://` (TLS with optional custom CA /
 //! client certificate), and MQTT over WebSocket (`ws://` / `wss://`, subprotocol
-//! `mqtt`), CONNECT / CONNACK, SUBSCRIBE / SUBACK, PUBLISH with QoS 0 / 1
+//! `mqtt`), CONNECT / CONNACK, SUBSCRIBE / SUBACK, PUBLISH with QoS 0 / 1 / 2
 //! (incoming QoS 2 is acknowledged and delivered once as well), UNSUBSCRIBE /
 //! UNSUBACK, PINGREQ / PINGRESP and DISCONNECT. The client is driven from a
 //! background worker thread with a short read timeout so the UI can poll
@@ -125,6 +125,8 @@ pub enum MqttEvent {
     SubAck { packet_id: u16, granted: Vec<u8> },
     UnsubAck { packet_id: u16 },
     PubAck { packet_id: u16 },
+    PubRec { packet_id: u16 },
+    PubComp { packet_id: u16 },
     PingResp,
     Disconnected,
 }
@@ -521,10 +523,10 @@ fn build_publish_packet(
     if topic.is_empty() {
         return Err(MqttError::Protocol("发布主题不能为空".into()));
     }
-    if qos > 1 {
-        return Err(MqttError::Protocol(
-            "发布仅支持 QoS 0 / 1（暂不支持发布 QoS 2）".into(),
-        ));
+    if qos > 2 {
+        return Err(MqttError::Protocol(format!(
+            "发布仅支持 QoS 0 / 1 / 2（收到无效 QoS {qos}）"
+        )));
     }
     let mut body = Vec::new();
     encode_string(topic, &mut body)?;
@@ -624,6 +626,7 @@ pub struct MqttClient {
     buffer: Vec<u8>,
     next_packet_id: u16,
     qos2_received: HashSet<u16>,
+    qos2_outgoing: HashSet<u16>,
 }
 
 impl MqttClient {
@@ -678,6 +681,7 @@ impl MqttClient {
             buffer: Vec::new(),
             next_packet_id: 1,
             qos2_received: HashSet::new(),
+            qos2_outgoing: HashSet::new(),
         };
         let _ = client
             .transport
@@ -795,6 +799,11 @@ impl MqttClient {
         qos: u8,
         retain: bool,
     ) -> Result<Option<u16>, MqttError> {
+        if qos > 2 {
+            return Err(MqttError::Protocol(format!(
+                "发布仅支持 QoS 0 / 1 / 2（收到无效 QoS {qos}）"
+            )));
+        }
         let packet_id = if qos > 0 {
             Some(self.alloc_packet_id())
         } else {
@@ -802,6 +811,11 @@ impl MqttClient {
         };
         let packet = build_publish_packet(topic, payload, qos, retain, packet_id)?;
         self.write_raw(&packet)?;
+        if qos == 2 {
+            if let Some(id) = packet_id {
+                self.qos2_outgoing.insert(id);
+            }
+        }
         Ok(packet_id)
     }
 
@@ -884,11 +898,21 @@ impl MqttClient {
             4 => Ok(Some(MqttEvent::PubAck {
                 packet_id: read_packet_id(&body)?,
             })),
+            5 => {
+                let packet_id = read_packet_id(&body)?;
+                self.write_raw(&ack_packet(6, 2, packet_id))?;
+                Ok(Some(MqttEvent::PubRec { packet_id }))
+            }
             6 => {
                 let packet_id = read_packet_id(&body)?;
                 self.qos2_received.remove(&packet_id);
                 self.write_raw(&ack_packet(7, 0, packet_id))?;
                 Ok(None)
+            }
+            7 => {
+                let packet_id = read_packet_id(&body)?;
+                self.qos2_outgoing.remove(&packet_id);
+                Ok(Some(MqttEvent::PubComp { packet_id }))
             }
             9 => {
                 if body.len() < 3 {

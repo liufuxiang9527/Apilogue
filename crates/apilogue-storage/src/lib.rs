@@ -802,7 +802,7 @@ impl MqttSettingsData {
             subscribe_qos: self.subscribe_qos.min(2),
             publish_topic: self.publish_topic.trim().to_string(),
             publish_payload: self.publish_payload,
-            publish_qos: self.publish_qos.min(1),
+            publish_qos: self.publish_qos.min(2),
             publish_retain: self.publish_retain,
         }
     }
@@ -3502,6 +3502,14 @@ mod tests {
         assert_eq!(loaded.messaging.mqtt.url, "mqtt://127.0.0.1:1883");
         assert_eq!(loaded.messaging.mqtt.password, "broker-secret");
         assert_eq!(loaded.messaging.mqtt.keep_alive_secs, 45);
+        let normalized_qos = MqttSettingsData {
+            subscribe_qos: 9,
+            publish_qos: 9,
+            ..Default::default()
+        }
+        .normalized();
+        assert_eq!(normalized_qos.subscribe_qos, 2);
+        assert_eq!(normalized_qos.publish_qos, 2);
         assert_eq!(loaded.messaging.socketio.namespace, "/admin");
         assert_eq!(MessagingSettingsData::default().protocol, "mqtt");
         let raw = fs::read_to_string(dir.join("state.json")).unwrap();

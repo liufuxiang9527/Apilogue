@@ -232,6 +232,8 @@ pub enum MqttWorkerEvent {
     SubAck { packet_id: u16, granted: Vec<u8> },
     UnsubAck { packet_id: u16 },
     PubAck { packet_id: u16 },
+    PubRec { packet_id: u16 },
+    PubComp { packet_id: u16 },
     Closed(String),
 }
 
@@ -314,6 +316,12 @@ pub fn mqtt_worker_main(
                 }
                 Ok(Some(MqttEvent::PubAck { packet_id })) => {
                     let _ = event_tx.send(MqttWorkerEvent::PubAck { packet_id });
+                }
+                Ok(Some(MqttEvent::PubRec { packet_id })) => {
+                    let _ = event_tx.send(MqttWorkerEvent::PubRec { packet_id });
+                }
+                Ok(Some(MqttEvent::PubComp { packet_id })) => {
+                    let _ = event_tx.send(MqttWorkerEvent::PubComp { packet_id });
                 }
                 Ok(Some(MqttEvent::PingResp)) | Ok(None) => break,
                 Ok(Some(MqttEvent::Disconnected)) => {

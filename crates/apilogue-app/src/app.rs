@@ -31091,7 +31091,7 @@ impl ApilogueApp {
     }
 
     pub fn set_mqtt_pub_qos(&mut self, qos: u8, cx: &mut Context<Self>) {
-        self.mqtt_pub_qos = parse_mqtt_qos(qos, 1);
+        self.mqtt_pub_qos = parse_mqtt_qos(qos, 2);
         self.persist_messaging_fields(cx);
         cx.notify();
     }
@@ -31510,6 +31510,22 @@ impl ApilogueApp {
                     MessagingLogDirection::System,
                     "PUBACK",
                     format!("packet #{packet_id} · 发布已被代理确认"),
+                    0,
+                );
+            }
+            MqttWorkerEvent::PubRec { packet_id } => {
+                self.mqtt_append_log(
+                    MessagingLogDirection::System,
+                    "PUBREC",
+                    format!("packet #{packet_id} · 已收到 PUBREC，已发送 PUBREL"),
+                    0,
+                );
+            }
+            MqttWorkerEvent::PubComp { packet_id } => {
+                self.mqtt_append_log(
+                    MessagingLogDirection::System,
+                    "PUBCOMP",
+                    format!("packet #{packet_id} · QoS 2 发布完成"),
                     0,
                 );
             }

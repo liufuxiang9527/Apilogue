@@ -239,16 +239,40 @@ fn connack_error_maps_to_chinese_message() {
 }
 
 #[test]
-fn publish_qos2_and_invalid_urls_are_rejected() {
+fn publish_qos2_completes_handshake_and_invalid_requests_are_rejected() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let broker = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let _ = read_packet(&mut stream);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let (header, _) = read_packet(&mut stream);
+        assert_eq!(header, 0x10);
         write_packet(&mut stream, 0x20, &[0x00, 0x00]);
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-        let mut buf = [0u8; 8];
-        let _ = stream.read(&mut buf);
+
+        let (header, body) = read_packet(&mut stream);
+        assert_eq!(header & 0xf0, 0x30);
+        assert_eq!((header >> 1) & 0x03, 2, "PUBLISH QoS 2");
+        let mut pos = 0usize;
+        assert_eq!(read_string(&body, &mut pos), "qos2/topic");
+        let packet_id = u16::from_be_bytes([body[pos], body[pos + 1]]);
+        pos += 2;
+        assert_eq!(&body[pos..], b"payload");
+        write_packet(
+            &mut stream,
+            0x50,
+            &[(packet_id >> 8) as u8, packet_id as u8],
+        );
+
+        let (header, body) = read_packet(&mut stream);
+        assert_eq!(header, 0x62, "PUBREL fixed header flags must be 0010");
+        assert_eq!(body, vec![(packet_id >> 8) as u8, packet_id as u8]);
+        write_packet(
+            &mut stream,
+            0x70,
+            &[(packet_id >> 8) as u8, packet_id as u8],
+        );
     });
     let mut client = MqttClient::connect(&MqttConnectOptions {
         url: format!("mqtt://{addr}"),
@@ -257,7 +281,20 @@ fn publish_qos2_and_invalid_urls_are_rejected() {
         ..Default::default()
     })
     .unwrap();
-    let err = client.publish("a", b"x", 2, false).unwrap_err();
+    let packet_id = client
+        .publish("qos2/topic", b"payload", 2, false)
+        .unwrap()
+        .expect("QoS 2 publish id");
+    assert_eq!(packet_id, 1);
+    match poll_until(&mut client, |e| matches!(e, MqttEvent::PubRec { .. })) {
+        MqttEvent::PubRec { packet_id } => assert_eq!(packet_id, 1),
+        other => panic!("unexpected event: {other:?}"),
+    }
+    match poll_until(&mut client, |e| matches!(e, MqttEvent::PubComp { .. })) {
+        MqttEvent::PubComp { packet_id } => assert_eq!(packet_id, 1),
+        other => panic!("unexpected event: {other:?}"),
+    }
+    let err = client.publish("a", b"x", 3, false).unwrap_err();
     assert!(err.to_string().contains("QoS"));
     assert!(client.subscribe(&[]).is_err());
     assert!(client.unsubscribe("  ").is_err());
