@@ -153,9 +153,9 @@ pub(crate) fn builtin_graphql_directives() -> Vec<GraphqlDirectiveDef> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Tok {
     Name(String),
-    Int,
-    Float,
-    Str,
+    Int(String),
+    Float(String),
+    Str(String),
     Punct(char),
     Spread,
     Eof,
@@ -227,13 +227,16 @@ fn tokenize(source: &str) -> Result<Vec<Token>, GraphqlError> {
                 // Block string.
                 i += 3;
                 col += 3;
+                let content_start = i;
                 let mut closed = false;
+                let mut content = String::new();
                 while i < chars.len() {
                     if chars[i] == '"'
                         && i + 2 < chars.len()
                         && chars[i + 1] == '"'
                         && chars[i + 2] == '"'
                     {
+                        content = chars[content_start..i].iter().collect();
                         i += 3;
                         col += 3;
                         closed = true;
@@ -265,7 +268,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>, GraphqlError> {
                     ));
                 }
                 out.push(Token {
-                    tok: Tok::Str,
+                    tok: Tok::Str(content),
                     line: token_line,
                     column: token_col,
                 });
@@ -273,10 +276,13 @@ fn tokenize(source: &str) -> Result<Vec<Token>, GraphqlError> {
             }
             i += 1;
             col += 1;
+            let content_start = i;
             let mut closed = false;
+            let mut content = String::new();
             while i < chars.len() {
                 let ch = chars[i];
                 if ch == '"' {
+                    content = chars[content_start..i].iter().collect();
                     i += 1;
                     col += 1;
                     closed = true;
@@ -323,7 +329,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>, GraphqlError> {
                 ));
             }
             out.push(Token {
-                tok: Tok::Str,
+                tok: Tok::Str(content),
                 line: token_line,
                 column: token_col,
             });
@@ -346,6 +352,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>, GraphqlError> {
         }
         if c == '-' || c.is_ascii_digit() {
             let mut is_float = false;
+            let number_start = i;
             i += 1;
             col += 1;
             while i < chars.len() && chars[i].is_ascii_digit() {
@@ -374,8 +381,13 @@ fn tokenize(source: &str) -> Result<Vec<Token>, GraphqlError> {
                     col += 1;
                 }
             }
+            let number: String = chars[number_start..i].iter().collect();
             out.push(Token {
-                tok: if is_float { Tok::Float } else { Tok::Int },
+                tok: if is_float {
+                    Tok::Float(number)
+                } else {
+                    Tok::Int(number)
+                },
                 line: token_line,
                 column: token_col,
             });
@@ -410,9 +422,9 @@ fn tokenize(source: &str) -> Result<Vec<Token>, GraphqlError> {
 #[derive(Clone, Debug)]
 enum QueryValue {
     Variable(String),
-    Int,
-    Float,
-    String,
+    Int(String),
+    Float(String),
+    String(String),
     Boolean(bool),
     Null,
     Enum(String),
@@ -443,6 +455,7 @@ struct QueryVariableDef {
 #[derive(Clone, Debug)]
 struct QueryFieldUse {
     name: String,
+    alias: Option<String>,
     args: Vec<(String, QueryValue)>,
     directives: Vec<QueryDirectiveUse>,
     line: usize,
@@ -526,9 +539,9 @@ impl Parser {
             Tok::Name(n) => format!("`{n}`"),
             Tok::Punct(c) => format!("`{c}`"),
             Tok::Spread => "`...`".into(),
-            Tok::Str => "字符串".into(),
-            Tok::Int => "整数".into(),
-            Tok::Float => "小数".into(),
+            Tok::Str(_) => "字符串".into(),
+            Tok::Int(_) => "整数".into(),
+            Tok::Float(_) => "小数".into(),
             Tok::Eof => "文档结尾".into(),
         }
     }
@@ -800,11 +813,11 @@ impl Parser {
         }
         let start = self.peek().clone();
         let first = self.expect_name("字段名")?;
-        let name = if self.at_punct(':') {
+        let (alias, name) = if self.at_punct(':') {
             self.bump();
-            self.expect_name("字段名")?
+            (Some(first), self.expect_name("字段名")?)
         } else {
-            first
+            (None, first)
         };
         let args = if self.at_punct('(') {
             self.parse_arguments()?
@@ -819,6 +832,7 @@ impl Parser {
         };
         Ok(QuerySelection::Field(QueryFieldUse {
             name,
+            alias,
             args,
             directives,
             line: start.line,
@@ -881,17 +895,17 @@ impl Parser {
                 let name = self.expect_name("变量名")?;
                 Ok(QueryValue::Variable(name))
             }
-            Tok::Int => {
+            Tok::Int(raw) => {
                 self.bump();
-                Ok(QueryValue::Int)
+                Ok(QueryValue::Int(raw))
             }
-            Tok::Float => {
+            Tok::Float(raw) => {
                 self.bump();
-                Ok(QueryValue::Float)
+                Ok(QueryValue::Float(raw))
             }
-            Tok::Str => {
+            Tok::Str(raw) => {
                 self.bump();
-                Ok(QueryValue::String)
+                Ok(QueryValue::String(raw))
             }
             Tok::Name(name) => {
                 self.bump();
@@ -999,15 +1013,15 @@ fn validate_query_directive_value(
     }
     match ty {
         "Int" => match value {
-            QueryValue::Int => Ok(()),
+            QueryValue::Int(_) => Ok(()),
             _ => Err("期望整数字面量".into()),
         },
         "Float" => match value {
-            QueryValue::Float | QueryValue::Int => Ok(()),
+            QueryValue::Float(_) | QueryValue::Int(_) => Ok(()),
             _ => Err("期望小数字面量（整数也可）".into()),
         },
         "String" => match value {
-            QueryValue::String => Ok(()),
+            QueryValue::String(_) => Ok(()),
             _ => Err("期望字符串字面量".into()),
         },
         "Boolean" => match value {
@@ -1015,7 +1029,7 @@ fn validate_query_directive_value(
             _ => Err("期望布尔字面量".into()),
         },
         "ID" => match value {
-            QueryValue::String | QueryValue::Int => Ok(()),
+            QueryValue::String(_) | QueryValue::Int(_) => Ok(()),
             _ => Err("期望字符串或整数字面量".into()),
         },
         _ => {
@@ -1360,6 +1374,266 @@ fn validate_fragment_definitions(parsed: &ParsedQueryDocument) -> Result<(), Gra
     Ok(())
 }
 
+fn query_values_equal(left: &QueryValue, right: &QueryValue) -> bool {
+    match (left, right) {
+        (QueryValue::Variable(a), QueryValue::Variable(b)) => a == b,
+        (QueryValue::Int(a), QueryValue::Int(b))
+        | (QueryValue::Float(a), QueryValue::Float(b))
+        | (QueryValue::String(a), QueryValue::String(b)) => a == b,
+        (QueryValue::Null, QueryValue::Null) => true,
+        (QueryValue::Boolean(a), QueryValue::Boolean(b)) => a == b,
+        (QueryValue::Enum(a), QueryValue::Enum(b)) => a == b,
+        (QueryValue::List(a), QueryValue::List(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(left, right)| query_values_equal(left, right))
+        }
+        (QueryValue::Object(a), QueryValue::Object(b)) => {
+            if a.len() != b.len() {
+                return false;
+            }
+            let mut used = vec![false; b.len()];
+            for (a_name, a_value) in a {
+                let Some(index) = b.iter().enumerate().position(|(index, (b_name, b_value))| {
+                    !used[index] && b_name == a_name && query_values_equal(a_value, b_value)
+                }) else {
+                    return false;
+                };
+                used[index] = true;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn query_args_equal(
+    left: &[(String, QueryValue)],
+    right: &[(String, QueryValue)],
+) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut used = vec![false; right.len()];
+    for (left_name, left_value) in left {
+        let Some(index) = right
+            .iter()
+            .enumerate()
+            .position(|(index, (right_name, right_value))| {
+                !used[index]
+                    && right_name == left_name
+                    && query_values_equal(left_value, right_value)
+            })
+        else {
+            return false;
+        };
+        used[index] = true;
+    }
+    true
+}
+
+fn collect_merge_fields<'a>(
+    selections: &'a [QuerySelection],
+    fragments: &'a [QueryFragmentDef],
+    parent_type: Option<String>,
+    visited_fragments: &mut BTreeSet<String>,
+    out: &mut Vec<(&'a QueryFieldUse, Option<String>)>,
+) {
+    for selection in selections {
+        match selection {
+            QuerySelection::Field(field) => out.push((field, parent_type.clone())),
+            QuerySelection::InlineFragment {
+                type_condition,
+                selection,
+                ..
+            } => {
+                let next = type_condition.clone().or_else(|| parent_type.clone());
+                collect_merge_fields(selection, fragments, next, visited_fragments, out);
+            }
+            QuerySelection::FragmentSpread { name, .. } => {
+                if !visited_fragments.insert(name.clone()) {
+                    continue;
+                }
+                if let Some(fragment) = fragments.iter().find(|fragment| fragment.name == *name) {
+                    collect_merge_fields(
+                        &fragment.selection,
+                        fragments,
+                        Some(fragment.type_condition.clone()),
+                        visited_fragments,
+                        out,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn parent_types_mutually_exclusive(
+    schema: Option<&GraphqlSchema>,
+    left: Option<&str>,
+    right: Option<&str>,
+) -> bool {
+    let (Some(left), Some(right)) = (left, right) else {
+        return false;
+    };
+    if left == right {
+        return false;
+    }
+    if let Some(schema) = schema {
+        let (Some(left_ty), Some(right_ty)) =
+            (schema_type(schema, left), schema_type(schema, right))
+        else {
+            return false;
+        };
+        left_ty.kind == "OBJECT" && right_ty.kind == "OBJECT"
+    } else {
+        true
+    }
+}
+
+fn merged_field_child_type(
+    schema: Option<&GraphqlSchema>,
+    group: &[(&QueryFieldUse, Option<String>)],
+) -> Option<String> {
+    let schema = schema?;
+    let (field, origin) = group.first()?;
+    let parent = schema_type(schema, origin.as_deref()?)?;
+    let field_def = parent.fields.iter().find(|item| item.name == field.name)?;
+    Some(directive_named_type(&field_def.type_text).to_string())
+}
+
+/// GraphQL spec 5.3.2 (simplified FieldsInSetCanMerge): fields sharing a
+/// response name must select the same field with identical arguments, coherent
+/// sub-selections, and recursively mergeable child selection sets. Fields under
+/// distinct concrete object parent types are mutually exclusive.
+fn validate_selection_merges(
+    schema: Option<&GraphqlSchema>,
+    parent_type: Option<&str>,
+    selections: &[QuerySelection],
+    fragments: &[QueryFragmentDef],
+) -> Result<(), GraphqlError> {
+    let mut fields = Vec::new();
+    let mut visited_fragments = BTreeSet::new();
+    collect_merge_fields(
+        selections,
+        fragments,
+        parent_type.map(str::to_string),
+        &mut visited_fragments,
+        &mut fields,
+    );
+    let mut groups: BTreeMap<String, Vec<(&QueryFieldUse, Option<String>)>> = BTreeMap::new();
+    for (field, origin) in fields {
+        let response_key = field
+            .alias
+            .clone()
+            .unwrap_or_else(|| field.name.clone());
+        groups.entry(response_key).or_default().push((field, origin));
+    }
+    for (response_key, group) in &groups {
+        let mut all_exclusive = group.len() >= 2;
+        for i in 0..group.len() {
+            for j in (i + 1)..group.len() {
+                let (left, left_origin) = &group[i];
+                let (right, right_origin) = &group[j];
+                let exclusive = parent_types_mutually_exclusive(
+                    schema,
+                    left_origin.as_deref(),
+                    right_origin.as_deref(),
+                );
+                if !exclusive {
+                    all_exclusive = false;
+                    if left.name != right.name {
+                        return Err(GraphqlError::field(
+                            format!(
+                                "响应名 `{response_key}` 冲突：字段 `{}` 与 `{}` 别名相同",
+                                left.name, right.name
+                            ),
+                            right.line,
+                            right.column,
+                        ));
+                    }
+                    if !query_args_equal(&left.args, &right.args) {
+                        return Err(GraphqlError::field(
+                            format!(
+                                "字段 `{}` 使用相同响应名 `{response_key}` 但参数不一致",
+                                left.name
+                            ),
+                            right.line,
+                            right.column,
+                        ));
+                    }
+                    if left.selection.is_empty() != right.selection.is_empty() {
+                        return Err(GraphqlError::field(
+                            format!(
+                                "字段 `{}` 使用相同响应名 `{response_key}` 但子选择不一致",
+                                left.name
+                            ),
+                            right.line,
+                            right.column,
+                        ));
+                    }
+                }
+            }
+        }
+        if all_exclusive {
+            continue;
+        }
+        let merged: Vec<QuerySelection> = group
+            .iter()
+            .flat_map(|(field, _)| field.selection.iter().cloned())
+            .collect();
+        if !merged.is_empty() {
+            let child_parent = merged_field_child_type(schema, group);
+            validate_selection_merges(
+                schema,
+                child_parent.as_deref(),
+                &merged,
+                fragments,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn operation_root_type_name<'a>(
+    schema: &'a GraphqlSchema,
+    op: &QueryOperation,
+) -> Option<&'a str> {
+    match op.kind.as_str() {
+        "mutation" => schema
+            .mutation_type
+            .as_deref()
+            .or_else(|| schema_type(schema, "Mutation").map(|ty| ty.name.as_str())),
+        "subscription" => schema
+            .subscription_type
+            .as_deref()
+            .or_else(|| schema_type(schema, "Subscription").map(|ty| ty.name.as_str())),
+        _ => schema
+            .query_type
+            .as_deref()
+            .or_else(|| schema_type(schema, "Query").map(|ty| ty.name.as_str())),
+    }
+}
+
+fn validate_query_merges(
+    parsed: &ParsedQueryDocument,
+    schema: Option<&GraphqlSchema>,
+) -> Result<(), GraphqlError> {
+    for op in &parsed.operations {
+        let root = schema
+            .and_then(|schema| operation_root_type_name(schema, op))
+            .map(str::to_string);
+        validate_selection_merges(
+            schema,
+            root.as_deref(),
+            &op.selection,
+            &parsed.fragments,
+        )?;
+    }
+    Ok(())
+}
+
 /// GraphQL spec 5.8.4: every variable defined by an operation must be used by
 /// that operation or by a fragment it transitively spreads.
 fn validate_operation_variable_usages(
@@ -1395,6 +1669,7 @@ pub fn validate_graphql_query(source: &str) -> Result<(), GraphqlError> {
     let parsed = parse_query_document(source)?;
     validate_query_directives(&parsed.directive_uses, None)?;
     validate_fragment_definitions(&parsed)?;
+    validate_query_merges(&parsed, None)?;
     validate_operation_variable_usages(&parsed)
 }
 
@@ -1953,6 +2228,7 @@ pub fn validate_graphql_query_with_schema(
         validate_variable_definitions(&op.variables, schema)?;
     }
     validate_query_selections(&parsed, schema)?;
+    validate_query_merges(&parsed, Some(schema))?;
     validate_operation_variable_usages(&parsed)?;
     Ok(())
 }
@@ -3545,6 +3821,90 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.message.contains("不兼容"), "{err}");
+    }
+
+    #[test]
+    fn graphql_field_merging_and_alias_conflicts_are_validated() {
+        assert!(validate_graphql_query("{ user { id name } }").is_ok());
+        assert!(validate_graphql_query("{ display: name display: name }").is_ok());
+        assert!(validate_graphql_query(
+            "{ user(a: 1, b: 2) { id } user(b: 2, a: 1) { id } }"
+        )
+        .is_ok());
+        assert!(validate_graphql_query(
+            "{ search(filter: {a: 1, b: 2}) { id } search(filter: {b: 2, a: 1}) { id } }"
+        )
+        .is_ok());
+        assert!(validate_graphql_query("{ user { id } user { name } }").is_ok());
+
+        let err = validate_graphql_query("{ same: a\nsame: b }").unwrap_err();
+        assert_eq!(err.kind, GraphqlErrorKind::Field);
+        assert!(err.message.contains("响应名 `same` 冲突"), "{err}");
+        assert!(err.message.contains("`a` 与 `b`"), "{err}");
+
+        let err =
+            validate_graphql_query("{ user(id: 1) { id }\nuser(id: 2) { id } }").unwrap_err();
+        assert!(
+            err.message
+                .contains("相同响应名 `user` 但参数不一致"),
+            "{err}"
+        );
+
+        let err = validate_graphql_query("{ user { id } user }").unwrap_err();
+        assert!(err.message.contains("子选择不一致"), "{err}");
+
+        let err = validate_graphql_query("{ user { a: x } user { a: y } }").unwrap_err();
+        assert!(err.message.contains("响应名 `a` 冲突"), "{err}");
+
+        let err = validate_graphql_query("{ ...F\na: x } fragment F on Query { a: y }")
+            .unwrap_err();
+        assert!(err.message.contains("响应名 `a` 冲突"), "{err}");
+
+        let schema = crate::parse_graphql_sdl(
+            r#"
+            type Dog { name: String nickname: String }
+            type Cat { name: String nickname: String }
+            union Pet = Dog | Cat
+            type User { id: ID! name: String }
+            type Query {
+              pet: Pet
+              user(id: ID!): User
+            }
+            "#,
+        )
+        .expect("schema");
+        assert!(validate_graphql_query_with_schema(
+            "{ pet { ... on Dog { name } ... on Cat { name } } }",
+            &schema
+        )
+        .is_ok());
+        assert!(validate_graphql_query_with_schema(
+            "{ pet { ... on Dog { label: name } ... on Cat { label: nickname } } }",
+            &schema
+        )
+        .is_ok());
+        let err = validate_graphql_query_with_schema(
+            "{ pet { ... on Dog { label: name label: nickname } } }",
+            &schema,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("响应名 `label` 冲突"), "{err}");
+        let err = validate_graphql_query_with_schema(
+            "{ user(id: \"1\") { p: id } user(id: \"1\") { p: name } }",
+            &schema,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("响应名 `p` 冲突"), "{err}");
+        let err = validate_graphql_query_with_schema(
+            "{ user(id: \"1\") { id } user(id: \"2\") { id } }",
+            &schema,
+        )
+        .unwrap_err();
+        assert!(
+            err.message
+                .contains("相同响应名 `user` 但参数不一致"),
+            "{err}"
+        );
     }
 
     #[test]
