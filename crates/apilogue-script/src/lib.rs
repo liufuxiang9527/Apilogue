@@ -615,6 +615,11 @@ fn run_script_internal(
         ) {
             let _ = ctx.globals().set("__apilogueZlib", func);
         }
+        if let Ok(func) = Function::new(ctx.clone(), |request: String| -> String {
+            native_aes_gcm(&request)
+        }) {
+            let _ = ctx.globals().set("__apilogueAesGcm", func);
+        }
         if let Some(debug) = debug_runtime.clone() {
             let runtime_for_hook = debug.clone();
             if let Ok(func) = Function::new(
@@ -910,6 +915,110 @@ fn native_zlib(operation: &str, data_hex: &str, level: i64) -> String {
                 }
             }
             other => Err(format!("zlib 不支持的操作：{other}")),
+        }
+    })();
+    match result {
+        Ok(bytes) => serde_json::json!({ "ok": true, "hex": zlib_bytes_to_hex(&bytes) }).to_string(),
+        Err(error) => serde_json::json!({ "ok": false, "error": error }).to_string(),
+    }
+}
+
+fn native_aes_gcm(request_json: &str) -> String {
+    #[derive(Deserialize)]
+    struct GcmRequest {
+        op: String,
+        bits: u32,
+        key_hex: String,
+        nonce_hex: String,
+        #[serde(default)]
+        aad_hex: String,
+        data_hex: String,
+        #[serde(default)]
+        tag_hex: String,
+    }
+    let result = (|| -> Result<Vec<u8>, String> {
+        use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM, AES_256_GCM};
+        let request: GcmRequest = serde_json::from_str(request_json)
+            .map_err(|err| format!("AES-GCM 参数无效：{err}"))?;
+        let algorithm = match request.bits {
+            128 => &AES_128_GCM,
+            256 => &AES_256_GCM,
+            other => return Err(format!("不支持的 AES-GCM 密钥长度：{other} 位")),
+        };
+        let decode = |hex: &str, label: &str| -> Result<Vec<u8>, String> {
+            if hex.trim().is_empty() {
+                return Ok(Vec::new());
+            }
+            let bytes = hex.trim().as_bytes();
+            if bytes.len() % 2 != 0 {
+                return Err(format!("AES-GCM {label} Hex 长度无效"));
+            }
+            let mut out = Vec::with_capacity(bytes.len() / 2);
+            let mut index = 0;
+            while index < bytes.len() {
+                let hi = (bytes[index] as char)
+                    .to_digit(16)
+                    .ok_or_else(|| format!("AES-GCM {label} 含非法 Hex 字符"))?;
+                let lo = (bytes[index + 1] as char)
+                    .to_digit(16)
+                    .ok_or_else(|| format!("AES-GCM {label} 含非法 Hex 字符"))?;
+                out.push(((hi << 4) | lo) as u8);
+                index += 2;
+            }
+            Ok(out)
+        };
+        let key = decode(&request.key_hex, "密钥")?;
+        let expected_key_len = request.bits as usize / 8;
+        if key.len() != expected_key_len {
+            return Err(format!(
+                "AES-GCM 密钥长度必须为 {expected_key_len} 字节（实际 {} 字节）",
+                key.len()
+            ));
+        }
+        let nonce = decode(&request.nonce_hex, "nonce")?;
+        if nonce.len() != 12 {
+            return Err(format!(
+                "AES-GCM nonce 必须为 12 字节（实际 {} 字节）",
+                nonce.len()
+            ));
+        }
+        let mut nonce_bytes = [0u8; 12];
+        nonce_bytes.copy_from_slice(&nonce);
+        let aad = decode(&request.aad_hex, "AAD")?;
+        let mut data = decode(&request.data_hex, "数据")?;
+        let unbound = UnboundKey::new(algorithm, &key)
+            .map_err(|_| "AES-GCM 密钥初始化失败".to_string())?;
+        let key_handle = LessSafeKey::new(unbound);
+        match request.op.as_str() {
+            "encrypt" => {
+                key_handle
+                    .seal_in_place_append_tag(
+                        Nonce::assume_unique_for_key(nonce_bytes),
+                        Aad::from(aad.as_slice()),
+                        &mut data,
+                    )
+                    .map_err(|_| "AES-GCM 加密失败".to_string())?;
+                Ok(data)
+            }
+            "decrypt" => {
+                let tag = decode(&request.tag_hex, "认证标签")?;
+                if tag.len() != 16 {
+                    return Err(format!(
+                        "AES-GCM 认证标签必须为 16 字节（实际 {} 字节）",
+                        tag.len()
+                    ));
+                }
+                data.extend_from_slice(&tag);
+                let plain = key_handle
+                    .open_in_place(
+                        Nonce::assume_unique_for_key(nonce_bytes),
+                        Aad::from(aad.as_slice()),
+                        &mut data,
+                    )
+                    .map_err(|_| "GCM 认证失败（数据、AAD 或认证标签无效）".to_string())?;
+                Ok(plain.to_vec())
+            }
+            other => Err(format!("未知 AES-GCM 操作：{other}")),
         }
     })();
     match result {
@@ -3648,11 +3757,12 @@ mod tests {
                 let badIv = false;
                 try { crypto.createCipheriv("aes-128-cbc", key128, Buffer.alloc(8)); } catch (e) { badIv = true; }
                 pm.expect(badIv).to.be.true;
-                let gcm = false;
-                try { crypto.createCipheriv("aes-256-gcm", Buffer.alloc(32), Buffer.alloc(12)); } catch (e) {
-                    gcm = /不支持/.test(String(e.message || e));
-                }
-                pm.expect(gcm).to.be.true;
+                const gcmCipher = crypto.createCipheriv(
+                    "aes-256-gcm",
+                    Buffer.alloc(32),
+                    Buffer.alloc(12)
+                );
+                pm.expect(typeof gcmCipher.getAuthTag).to.equal("function");
                 let paddingErr = false;
                 try {
                     const bad = crypto.createCipheriv("aes-128-cbc", key128, iv);
@@ -3662,10 +3772,67 @@ mod tests {
                 } catch (e) { paddingErr = true; }
                 pm.expect(paddingErr).to.be.true;
             });
+            pm.test("AES-GCM auth tag, AAD and authentication errors", () => {
+                const key128 = Buffer.alloc(16, 0);
+                const iv12 = Buffer.alloc(12, 0);
+                const gcm = crypto.createCipheriv("aes-128-gcm", key128, iv12);
+                const updateOut = gcm.update(Buffer.alloc(16, 0), "utf8", "hex");
+                const finalOut = gcm.final("hex");
+                pm.expect(updateOut).to.equal("");
+                pm.expect(finalOut).to.equal("0388dace60b6a392f328c2b971b2fe78");
+                const tag = gcm.getAuthTag();
+                pm.expect(tag.toString("hex")).to.equal("ab6e47d42cec13bdf53a67b21257bddf");
+                const key256 = Buffer.alloc(32, 0x42);
+                const iv256 = Buffer.alloc(12, 0x24);
+                const enc = crypto.createCipheriv("aes-256-gcm", key256, iv256);
+                enc.setAAD(Buffer.from("header"));
+                const encrypted = Buffer.concat([
+                    enc.update("hello "),
+                    enc.update("gcm"),
+                    enc.final(),
+                ]);
+                const tag256 = enc.getAuthTag();
+                const dec = crypto.createDecipheriv("aes-256-gcm", key256, iv256);
+                dec.setAAD(Buffer.from("header"));
+                dec.setAuthTag(tag256);
+                const plain = Buffer.concat([
+                    dec.update(encrypted.slice(0, 3)),
+                    dec.update(encrypted.slice(3)),
+                    dec.final(),
+                ]);
+                pm.expect(plain.toString()).to.equal("hello gcm");
+                const bad = crypto.createDecipheriv("aes-256-gcm", key256, iv256);
+                bad.setAAD(Buffer.from("header"));
+                const badTag = Buffer.from(tag256);
+                badTag.writeUInt8((badTag.readUInt8(0) ^ 1) & 0xff, 0);
+                bad.setAuthTag(badTag);
+                let authError = "";
+                try {
+                    bad.update(encrypted);
+                    bad.final();
+                } catch (e) { authError = String(e.message || e); }
+                pm.expect(authError).to.include("GCM 认证失败");
+                let noTag = false;
+                try { crypto.createDecipheriv("aes-256-gcm", key256, iv256).final(); } catch (e) {
+                    noTag = /setAuthTag/.test(String(e.message || e));
+                }
+                pm.expect(noTag).to.be.true;
+                let wrongIv = false;
+                try { crypto.createCipheriv("aes-128-gcm", key128, Buffer.alloc(16)); } catch (e) {
+                    wrongIv = /12 字节/.test(String(e.message || e));
+                }
+                pm.expect(wrongIv).to.be.true;
+                let unsupported = false;
+                try { crypto.createCipheriv("aes-192-gcm", Buffer.alloc(24), iv12); } catch (e) {
+                    unsupported = /不支持/.test(String(e.message || e));
+                }
+                pm.expect(unsupported).to.be.true;
+                pm.expect(crypto.getCiphers()).to.include("aes-256-gcm");
+            });
             "#,
         );
         assert!(out.error.is_none(), "{:?}", out.error);
-        assert_eq!(out.tests.len(), 5, "{:?}", out.tests);
+        assert_eq!(out.tests.len(), 6, "{:?}", out.tests);
         for test in &out.tests {
             assert!(test.passed, "{} failed: {:?}", test.name, test.error);
         }

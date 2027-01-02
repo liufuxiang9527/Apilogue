@@ -14,6 +14,7 @@ getrandom = "0.2"
 hmac = "0.12"
 md-5 = "0.10"
 reqwest = { version = "0.12", features = ["blocking", "json"] }
+ring = "0.17"
 ripemd = "0.1"
 rquickjs = "0.15"
 serde = { version = "1", features = ["derive"] }

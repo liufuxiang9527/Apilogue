@@ -5163,12 +5163,34 @@ const __apilogue = (() => {
         SUPPORTED_CIPHERS.push('aes-' + bits + '-' + mode);
       }
     }
-    SUPPORTED_CIPHERS.push('des-ede3-cbc', 'des-ede3', 'des-cbc', 'des-ecb');
+    SUPPORTED_CIPHERS.push(
+      'des-ede3-cbc',
+      'des-ede3',
+      'des-cbc',
+      'des-ecb',
+      'aes-128-gcm',
+      'aes-256-gcm'
+    );
     const parseCipherSpec = (cipherName) => {
       const raw = String(cipherName == null ? '' : cipherName)
         .trim()
         .toLowerCase()
         .replace(/_/g, '-');
+      const gcm = /^aes-?(128|256)-gcm$/.exec(raw);
+      if (gcm) {
+        const bits = Number(gcm[1]);
+        return {
+          algorithm: 'AES',
+          keyLen: bits / 8,
+          ivLen: 12,
+          blockSize: 16,
+          mode: 'GCM',
+          bits,
+        };
+      }
+      if (/^aes-?(192)-gcm$/.test(raw)) {
+        throw new Error('crypto 暂不支持 aes-192-gcm（仅支持 aes-128-gcm / aes-256-gcm）');
+      }
       const aes = /^aes-?(128|192|256)-(cbc|ecb|ctr|ofb|cfb)$/.exec(raw);
       if (aes) {
         const bits = Number(aes[1]);
@@ -5404,6 +5426,106 @@ const __apilogue = (() => {
       };
       return api;
     };
+    const makeGcmCipher = (spec, keyBytes, ivBytes, encrypt) => {
+      let finished = false;
+      let aad = [];
+      let chunks = [];
+      let authTag = null;
+      const formatOutput = (bytes, outputEncoding) => {
+        const buffer = globalThis.Buffer.from(bytes);
+        if (
+          outputEncoding === undefined ||
+          outputEncoding === null ||
+          outputEncoding === 'buffer'
+        ) {
+          return buffer;
+        }
+        return buffer.toString(outputEncoding);
+      };
+      const api = {
+        update(data, inputEncoding, outputEncoding) {
+          if (finished) throw new Error('crypto Cipher 已结束，不能再 update');
+          let inputEnc = 'utf8';
+          let outputEnc;
+          if (typeof data === 'string') {
+            if (typeof inputEncoding === 'string') inputEnc = inputEncoding;
+            if (typeof outputEncoding === 'string') outputEnc = outputEncoding;
+          } else if (typeof outputEncoding === 'string') {
+            outputEnc = outputEncoding;
+          } else if (typeof inputEncoding === 'string') {
+            outputEnc = inputEncoding;
+          }
+          const bytes = toBytes(data, inputEnc);
+          for (const byte of bytes) chunks.push(byte);
+          return formatOutput([], outputEnc);
+        },
+        final(outputEncoding) {
+          if (finished) throw new Error('crypto Cipher 已结束，不能再 final');
+          finished = true;
+          const request = {
+            op: encrypt ? 'encrypt' : 'decrypt',
+            bits: spec.bits,
+            key_hex: bytesToHex(keyBytes),
+            nonce_hex: bytesToHex(ivBytes),
+            aad_hex: bytesToHex(aad),
+            data_hex: bytesToHex(chunks),
+          };
+          if (!encrypt) {
+            if (!authTag) {
+              throw new Error('GCM 解密需要先调用 setAuthTag');
+            }
+            request.tag_hex = bytesToHex(authTag);
+          }
+          const response = JSON.parse(__apilogueAesGcm(JSON.stringify(request)));
+          if (!response || !response.ok) {
+            throw new Error(
+              (response && response.error) ||
+                (encrypt ? 'AES-GCM 加密失败' : 'AES-GCM 解密失败')
+            );
+          }
+          const output = hexToBytes(response.hex || '');
+          if (encrypt) {
+            if (output.length < 16) {
+              throw new Error('AES-GCM 加密结果缺少认证标签');
+            }
+            authTag = output.slice(output.length - 16);
+            return formatOutput(output.slice(0, output.length - 16), outputEncoding);
+          }
+          return formatOutput(output, outputEncoding);
+        },
+        setAAD(buffer, options) {
+          if (finished) throw new Error('crypto Cipher 已结束，不能修改 AAD');
+          const encoding =
+            options && typeof options === 'object' && typeof options.encoding === 'string'
+              ? options.encoding
+              : 'utf8';
+          aad = toBytes(buffer, encoding);
+          return api;
+        },
+        getAuthTag() {
+          if (!encrypt || !authTag) {
+            throw new Error('getAuthTag 仅可在 GCM 加密 final 后调用');
+          }
+          return globalThis.Buffer.from(authTag);
+        },
+        setAuthTag(tag) {
+          if (encrypt) throw new Error('setAuthTag 仅用于 GCM 解密');
+          if (finished) throw new Error('crypto Cipher 已结束，不能再 setAuthTag');
+          const bytes = toBytes(tag, 'utf8');
+          if (bytes.length !== 16) {
+            throw new Error(
+              'GCM 认证标签长度必须为 16 字节（实际 ' + bytes.length + ' 字节）'
+            );
+          }
+          authTag = bytes;
+          return api;
+        },
+        setAutoPadding() {
+          return api;
+        },
+      };
+      return api;
+    };
     const createCipheriv = (cipherName, key, iv) => {
       const spec = parseCipherSpec(cipherName);
       const keyBytes = toBytes(key, 'utf8');
@@ -5413,6 +5535,9 @@ const __apilogue = (() => {
         );
       }
       const ivBytes = normalizeCipherIv(cipherName, spec, iv);
+      if (spec.mode === 'GCM') {
+        return makeGcmCipher(spec, keyBytes, ivBytes, true);
+      }
       return makeCipher(spec, keyBytes, ivBytes, true);
     };
     const createDecipheriv = (cipherName, key, iv) => {
@@ -5424,6 +5549,9 @@ const __apilogue = (() => {
         );
       }
       const ivBytes = normalizeCipherIv(cipherName, spec, iv);
+      if (spec.mode === 'GCM') {
+        return makeGcmCipher(spec, keyBytes, ivBytes, false);
+      }
       return makeCipher(spec, keyBytes, ivBytes, false);
     };
     return {
