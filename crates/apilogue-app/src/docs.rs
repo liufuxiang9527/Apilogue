@@ -650,7 +650,11 @@ fn comment_body_html(content: &str) -> String {
     escape_html(content.trim()).replace('\n', "<br>")
 }
 
-fn collection_comments_html(collection: &CollectionData, comments: &[DocCommentData]) -> String {
+fn collection_comments_html(
+    collection: &CollectionData,
+    comments: &[DocCommentData],
+    interactive_comments: bool,
+) -> String {
     let items = comments_for_collection(comments, &collection.id);
     let mut out = String::new();
     out.push_str(&format!(
@@ -682,6 +686,12 @@ fn collection_comments_html(collection: &CollectionData, comments: &[DocCommentD
             ));
         }
     }
+    if interactive_comments {
+        out.push_str(&format!(
+            "<form class=\"comment-form\" data-collection=\"{}\">\n<div class=\"comment-form-row\"><input name=\"author\" maxlength=\"80\" placeholder=\"署名（默认：浏览器访客）\"><button type=\"submit\">提交评论</button></div>\n<textarea name=\"content\" maxlength=\"4000\" rows=\"3\" required placeholder=\"添加评论（纯文本）\"></textarea>\n<p class=\"form-status\" role=\"status\"></p>\n</form>\n",
+            escape_html(&collection.id)
+        ));
+    }
     out.push_str("</section>\n");
     out
 }
@@ -706,16 +716,60 @@ const SITE_CSS: &str = r#"
 .comment-meta strong{color:var(--text)}.comment-meta .target{background:var(--accent-soft);color:var(--accent);border-radius:999px;padding:1px 8px}
 .comment-meta .state{background:#dcfce7;color:#166534;border-radius:999px;padding:1px 8px}
 .comment-body{margin-top:6px;font-size:13px;white-space:normal}
+.comment-form{margin-top:12px;padding-top:12px;border-top:1px dashed var(--line);display:flex;flex-direction:column;gap:8px}
+.comment-form-row{display:flex;gap:8px;align-items:center}
+.comment-form input,.comment-form textarea{background:#fff;border:1px solid var(--line);border-radius:8px;padding:7px 9px;font:inherit;color:var(--text);box-sizing:border-box}
+.comment-form input{flex:1;max-width:240px}.comment-form textarea{width:100%;resize:vertical}
+.comment-form button{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:7px 14px;cursor:pointer;font:inherit}
+.comment-form button:hover{filter:brightness(.94)}.form-status{margin:0;font-size:12px;color:var(--muted)}
 @media (max-width:860px){.site-layout{flex-direction:column}.site-nav{position:static;width:100%}}
 @media print{.site-nav{display:none}.site-layout{display:block}.comments{break-inside:avoid}}
 "#;
 
+const COMMENT_FORM_SCRIPT: &str = r#"<script>
+document.querySelectorAll('.comment-form').forEach(function (form) {
+  form.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var status = form.querySelector('.form-status');
+    var author = form.querySelector('[name="author"]').value || '';
+    var content = form.querySelector('[name="content"]').value || '';
+    if (!content.trim()) {
+      status.textContent = '请填写评论内容';
+      return;
+    }
+    status.textContent = '提交中…';
+    fetch('/api/comments', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        collection_id: form.dataset.collection,
+        target_kind: 'collection',
+        target_id: form.dataset.collection,
+        author: author.trim(),
+        content: content.trim()
+      })
+    }).then(function (res) {
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return res.json();
+    }).then(function () {
+      status.textContent = '已提交，正在刷新…';
+      setTimeout(function () { location.reload(); }, 600);
+    }).catch(function (err) {
+      status.textContent = '提交失败：' + err.message;
+    });
+  });
+});
+</script>"#;
+
 /// MOCK-06: build a self-contained multi-collection documentation site with
-/// navigation and local review comments.
+/// navigation and local review comments. When `interactive_comments` is true,
+/// each collection also includes a browser comment form backed by
+/// `POST /api/comments`.
 pub fn build_docs_site_html(
     collections: &[CollectionData],
     comments: &[DocCommentData],
     generated_at_ms: u64,
+    interactive_comments: bool,
 ) -> String {
     let total_comments = comments.len();
     let mut nav = String::new();
@@ -750,14 +804,19 @@ pub fn build_docs_site_html(
         main.push_str(&format!(
             "<section class=\"site-collection\" id=\"site-col-{idx}\">\n<div class=\"doc\">\n{}</div>\n{}</section>\n",
             collection_doc_body(collection),
-            collection_comments_html(collection, comments)
+            collection_comments_html(collection, comments, interactive_comments)
         ));
     }
     main.push_str("</main>\n");
+    let script = if interactive_comments {
+        COMMENT_FORM_SCRIPT
+    } else {
+        ""
+    };
 
     format!(
-        "<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Apilogue 文档站</title>\n<style>\n{}\n{}\n</style>\n</head>\n<body>\n<div class=\"site-layout\">\n{}{}</div>\n<footer>由 Apilogue 生成本地文档站 · 凭据仅显示授权类型</footer>\n</body>\n</html>\n",
-        DOC_CSS, SITE_CSS, nav, main
+        "<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Apilogue 文档站</title>\n<style>\n{}\n{}\n</style>\n</head>\n<body>\n<div class=\"site-layout\">\n{}{}</div>\n<footer>由 Apilogue 生成本地文档站 · 凭据仅显示授权类型</footer>\n{}\n</body>\n</html>\n",
+        DOC_CSS, SITE_CSS, nav, main, script
     )
 }
 
@@ -984,7 +1043,12 @@ mod tests {
                 resolved: false,
             },
         ];
-        let html = build_docs_site_html(&[collection.clone(), second], &comments, 1_700_000_400_000);
+        let html = build_docs_site_html(
+            &[collection.clone(), second],
+            &comments,
+            1_700_000_400_000,
+            true,
+        );
         assert!(html.starts_with("<!DOCTYPE html>\n<html lang=\"zh-CN\">"));
         assert!(html.contains("Apilogue 文档站"));
         assert!(html.contains("订单服务"));
@@ -1018,5 +1082,16 @@ mod tests {
         );
         assert!(html.contains(&super::format_doc_comment_time(1_700_000_100_000)));
         assert!(super::format_doc_comment_time(1_700_000_100_000).ends_with(" UTC"));
+        assert!(html.contains("class=\"comment-form\""));
+        assert!(html.contains("data-collection=\"col-orders\""));
+        assert!(html.contains("fetch('/api/comments'"));
+        let static_html = build_docs_site_html(
+            &[collection],
+            &comments,
+            1_700_000_400_000,
+            false,
+        );
+        assert!(!static_html.contains("class=\"comment-form\""));
+        assert!(!static_html.contains("fetch('/api/comments'"));
     }
 }

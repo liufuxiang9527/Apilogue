@@ -10533,8 +10533,8 @@ pub fn collection_scripts_modal(
     };
 
     let scripts_body = {
-        let mut pane = |title: &'static str,
-                        hint: &'static str,
+        let pane = |title: &'static str,
+                    hint: &'static str,
                         input: &Entity<gpui_kit::component::input::TextareaState>,
                         phase: apilogue_script::ScriptPhase,
                         debug_id: &'static str|

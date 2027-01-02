@@ -585,6 +585,8 @@ pub fn collection_docs_modal(
         .gap(px(8.))
         .px(px(18.))
         .pb(px(10.))
+        .child(normal("端口", 10., t.text_muted))
+        .child(div().w(px(64.)).child(docs_input(&app.docs_site_port_input, &t)))
         .child(
             button(
                 &t,
@@ -628,7 +630,7 @@ pub fn collection_docs_modal(
     } else {
         site_bar = site_bar.child(
             div().flex_1().min_w(px(0.)).child(paragraph(
-                "发布后生成包含全部集合与评论的本地站点（写入数据目录 docs-site/index.html）并启动 127.0.0.1 临时服务器；关闭弹窗会停止服务。",
+                "发布后生成包含全部集合与评论的本地站点（写入数据目录 docs-site/index.html）并启动 127.0.0.1 临时服务器；端口 0=自动，页面内可提交评论并回写 state.json；关闭弹窗会停止服务。",
                 10.,
                 t.text_faint,
             )),

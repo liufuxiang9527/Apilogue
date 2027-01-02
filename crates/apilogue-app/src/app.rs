@@ -3955,6 +3955,8 @@ pub struct ApilogueApp {
     pub doc_comments: Vec<DocCommentData>,
     pub docs_site_server: Option<crate::docs_site::DocsSiteServer>,
     pub docs_site_url: Option<String>,
+    pub docs_site_port_input: Entity<InputState>,
+    docs_site_comment_rx: Option<std::sync::mpsc::Receiver<DocCommentData>>,
     /// Import workflow state (Postman Collection or OpenAPI/Swagger source).
     pub import_source: ImportSource,
     pub import_path_input: Entity<InputState>,
@@ -6370,6 +6372,11 @@ impl ApilogueApp {
                 .rows(4)
                 .placeholder("添加对文档的评论或审阅意见（支持多行纯文本）")
         });
+        let docs_site_port_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value("0")
+                .placeholder("0=自动端口")
+        });
 
         // MOCK-02/03/07/08 local Mock Server inputs.
         let saved_mock = saved.mock.normalized();
@@ -7127,6 +7134,8 @@ impl ApilogueApp {
             doc_comments: saved.doc_comments.clone(),
             docs_site_server: None,
             docs_site_url: None,
+            docs_site_port_input,
+            docs_site_comment_rx: None,
             collection_modal_tab: CollectionModalTab::Scripts,
             collection_pre_script_input,
             collection_test_script_input,
@@ -7845,6 +7854,8 @@ impl ApilogueApp {
                         this.maybe_run_runner_monitors(window, cx);
                         // DAV-10: scheduler tick for startup / debounce / periodic sync.
                         this.tick_auto_sync(window, cx);
+                        // MOCK-06: browser comment submissions from the local docs site.
+                        this.poll_docs_site_comments(cx);
                     })
                     .is_ok();
                 if !alive {
@@ -10996,14 +11007,31 @@ impl ApilogueApp {
             server.shutdown();
         }
         self.docs_site_url = None;
+        self.docs_site_comment_rx = None;
     }
 
     pub fn publish_docs_site(&mut self, cx: &mut Context<Self>) {
+        let port_raw = self.docs_site_port_input.read(cx).value().trim().to_string();
+        let port: u16 = if port_raw.is_empty() {
+            0
+        } else {
+            match port_raw.parse::<u16>() {
+                Ok(port) => port,
+                Err(_) => {
+                    let message = format!("文档站端口无效：`{port_raw}`（范围 0–65535，0=自动）");
+                    self.docs_feedback = Some((false, message.clone()));
+                    self.push_toast(ToastTone::Error, "文档站端口无效", cx);
+                    cx.notify();
+                    return;
+                }
+            }
+        };
         self.shutdown_docs_site_server();
         let html = crate::docs::build_docs_site_html(
             &self.collections,
             &self.doc_comments,
             now_unix_ms() as u64,
+            true,
         );
         let dir = self.data_dir.join("docs-site");
         if let Err(err) = std::fs::create_dir_all(&dir) {
@@ -11021,13 +11049,15 @@ impl ApilogueApp {
             cx.notify();
             return;
         }
-        match crate::docs_site::DocsSiteServer::start(html) {
+        let (comment_tx, comment_rx) = mpsc::channel::<DocCommentData>();
+        match crate::docs_site::DocsSiteServer::start_on_port(html, port, Some(comment_tx)) {
             Ok(server) => {
                 let url = server.base_url();
                 self.docs_site_url = Some(url.clone());
                 self.docs_site_server = Some(server);
+                self.docs_site_comment_rx = Some(comment_rx);
                 let message = format!(
-                    "本地文档站已发布：{url}（静态文件：{}）",
+                    "本地文档站已发布：{url}（静态文件：{}，支持浏览器评论提交）",
                     path.display()
                 );
                 self.docs_feedback = Some((true, message));
@@ -11065,6 +11095,86 @@ impl ApilogueApp {
         self.shutdown_docs_site_server();
         self.docs_feedback = Some((true, "已停止本地文档站".into()));
         self.push_toast(ToastTone::Info, "已停止本地文档站", cx);
+        cx.notify();
+    }
+
+    /// MOCK-06: pull browser comment submissions received by the local docs
+    /// site server, persist them, and hot-update the served / saved HTML.
+    fn poll_docs_site_comments(&mut self, cx: &mut Context<Self>) {
+        let mut incoming = Vec::new();
+        if let Some(rx) = self.docs_site_comment_rx.as_ref() {
+            while let Ok(comment) = rx.try_recv() {
+                incoming.push(comment);
+            }
+        }
+        if incoming.is_empty() {
+            return;
+        }
+        let mut accepted = 0usize;
+        for mut comment in incoming {
+            let Some(collection) = self
+                .collections
+                .iter()
+                .find(|collection| collection.id == comment.collection_id)
+            else {
+                continue;
+            };
+            let target_ok = match comment.target_kind.as_str() {
+                "collection" => comment.target_id == comment.collection_id,
+                "folder" => collection
+                    .folders
+                    .iter()
+                    .any(|folder| folder.id == comment.target_id),
+                "request" => collection
+                    .requests
+                    .iter()
+                    .any(|request| request.id == comment.target_id),
+                _ => false,
+            };
+            if !target_ok {
+                continue;
+            }
+            let content: String = comment.content.trim().chars().take(4000).collect();
+            if content.is_empty() {
+                continue;
+            }
+            comment.content = content;
+            comment.author = if comment.author.trim().is_empty() {
+                "浏览器访客".to_string()
+            } else {
+                comment.author.trim().chars().take(80).collect()
+            };
+            comment.resolved = false;
+            while self
+                .doc_comments
+                .iter()
+                .any(|existing| existing.id == comment.id)
+            {
+                comment.id.push_str("-1");
+            }
+            self.doc_comments.push(comment);
+            accepted += 1;
+        }
+        if accepted == 0 {
+            return;
+        }
+        self.persist(cx);
+        if self.docs_site_server.is_some() {
+            let html = crate::docs::build_docs_site_html(
+                &self.collections,
+                &self.doc_comments,
+                now_unix_ms() as u64,
+                true,
+            );
+            if let Some(server) = self.docs_site_server.as_ref() {
+                server.update_html(html.clone());
+            }
+            let dir = self.data_dir.join("docs-site");
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join("index.html"), html.as_bytes());
+        }
+        self.docs_feedback = Some((true, format!("已接收浏览器评论 {accepted} 条")));
+        self.push_toast(ToastTone::Success, "已接收浏览器评论", cx);
         cx.notify();
     }
 
