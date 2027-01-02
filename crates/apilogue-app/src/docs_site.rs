@@ -15,9 +15,55 @@ const MAX_BODY_BYTES: usize = 64 * 1024;
 /// A loopback-only HTTP server that serves the generated documentation site.
 pub struct DocsSiteServer {
     addr: SocketAddr,
+    scheme: &'static str,
+    cert_der: Option<Vec<u8>>,
     html: Arc<Mutex<String>>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+}
+
+fn build_tls_config() -> Result<(Arc<rustls::ServerConfig>, Vec<u8>), String> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::new())
+        .map_err(|e| format!("生成文档站自签证书失败：{e}"))?;
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+        rcgen::KeyUsagePurpose::DigitalSignature,
+    ];
+    let ca_key = rcgen::KeyPair::generate().map_err(|e| format!("生成文档站自签证书失败：{e}"))?;
+    let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key)
+        .map_err(|e| format!("生成文档站自签证书失败：{e}"))?;
+    let ca_der = ca.der().to_vec();
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+        .map_err(|e| format!("生成文档站自签证书失败：{e}"))?;
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::DigitalSignature,
+        rcgen::KeyUsagePurpose::KeyEncipherment,
+    ];
+    params
+        .subject_alt_names
+        .push(rcgen::SanType::IpAddress(std::net::IpAddr::V4(
+            std::net::Ipv4Addr::LOCALHOST,
+        )));
+    let key = rcgen::KeyPair::generate().map_err(|e| format!("生成文档站自签证书失败：{e}"))?;
+    let cert = params
+        .signed_by(&key, &ca)
+        .map_err(|e| format!("生成文档站自签证书失败：{e}"))?;
+    let cert_der = cert.der().to_vec();
+    let key_der = PrivatePkcs8KeyDer::from(key.serialize_der());
+    let mut config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert_der)],
+            PrivateKeyDer::Pkcs8(key_der),
+        )
+        .map_err(|e| format!("配置文档站 HTTPS 失败：{e}"))?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok((Arc::new(config), ca_der))
 }
 
 impl DocsSiteServer {
@@ -33,6 +79,21 @@ impl DocsSiteServer {
         port: u16,
         comment_tx: Option<Sender<DocCommentData>>,
     ) -> Result<Self, String> {
+        Self::start_on_port_with_tls(html, port, comment_tx, false)
+    }
+
+    pub fn start_on_port_with_tls(
+        html: String,
+        port: u16,
+        comment_tx: Option<Sender<DocCommentData>>,
+        use_tls: bool,
+    ) -> Result<Self, String> {
+        let (tls_config, cert_der, scheme) = if use_tls {
+            let (config, cert_der) = build_tls_config()?;
+            (Some(config), Some(cert_der), "https")
+        } else {
+            (None, None, "http")
+        };
         let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| {
             if port == 0 {
                 format!("绑定本地文档站端口失败：{e}")
@@ -54,13 +115,30 @@ impl DocsSiteServer {
             while !stop_for_thread.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                         let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-                        let _ = handle_client(
-                            &mut stream,
-                            &html_for_thread,
-                            comment_tx.as_ref(),
-                        );
+                        if let Some(config) = tls_config.as_ref() {
+                            let Ok(connection) = rustls::ServerConnection::new(config.clone())
+                            else {
+                                continue;
+                            };
+                            let mut tls = rustls::StreamOwned::new(connection, stream);
+                            let _ = handle_client(
+                                &mut tls,
+                                &html_for_thread,
+                                comment_tx.as_ref(),
+                            );
+                            let _ = tls.conn.send_close_notify();
+                            let _ = tls.flush();
+                            let _ = tls.sock.shutdown(std::net::Shutdown::Write);
+                        } else {
+                            let _ = handle_client(
+                                &mut stream,
+                                &html_for_thread,
+                                comment_tx.as_ref(),
+                            );
+                        }
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(20));
@@ -71,6 +149,8 @@ impl DocsSiteServer {
         });
         Ok(Self {
             addr,
+            scheme,
+            cert_der,
             html,
             stop,
             handle: Some(handle),
@@ -82,7 +162,11 @@ impl DocsSiteServer {
     }
 
     pub fn base_url(&self) -> String {
-        format!("http://{}", self.addr)
+        format!("{}://{}", self.scheme, self.addr)
+    }
+
+    pub fn certificate_der(&self) -> Option<&[u8]> {
+        self.cert_der.as_deref()
     }
 
     pub fn update_html(&self, html: String) {
@@ -105,7 +189,13 @@ impl Drop for DocsSiteServer {
     }
 }
 
-fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &str, head_only: bool) {
+fn write_response<W: Write>(
+    stream: &mut W,
+    status: &str,
+    content_type: &str,
+    body: &str,
+    head_only: bool,
+) {
     let response_head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n",
         body.len()
@@ -133,7 +223,9 @@ fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<(String, Vec<u8>)>> {
+fn read_http_request<R: Read>(
+    stream: &mut R,
+) -> std::io::Result<Option<(String, Vec<u8>)>> {
     let mut raw = Vec::new();
     let mut chunk = [0u8; 8192];
     let header_end = loop {
@@ -192,8 +284,8 @@ fn read_http_request(stream: &mut TcpStream) -> std::io::Result<Option<(String, 
 
 static WEB_COMMENT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-fn handle_comment_submission(
-    stream: &mut TcpStream,
+fn handle_comment_submission<W: Write>(
+    stream: &mut W,
     body: &[u8],
     comment_tx: Option<&Sender<DocCommentData>>,
 ) {
@@ -304,8 +396,8 @@ fn handle_comment_submission(
     );
 }
 
-fn handle_client(
-    stream: &mut TcpStream,
+fn handle_client<S: Read + Write>(
+    stream: &mut S,
     html: &Mutex<String>,
     comment_tx: Option<&Sender<DocCommentData>>,
 ) -> std::io::Result<()> {
@@ -439,5 +531,82 @@ mod tests {
         let port = occupied.local_addr().unwrap().port();
         let err = DocsSiteServer::start_on_port("x".into(), port, None).err().unwrap();
         assert!(err.contains(&port.to_string()), "{err}");
+    }
+
+    #[test]
+    fn docs_site_https_server_serves_html_with_self_signed_cert() {
+        use rustls::pki_types::{CertificateDer, ServerName};
+        let (comment_tx, comment_rx) = std::sync::mpsc::channel();
+        let mut server = DocsSiteServer::start_on_port_with_tls(
+            "<h1>Secure Apilogue Docs</h1>".into(),
+            0,
+            Some(comment_tx),
+            true,
+        )
+        .unwrap();
+        let addr = server.local_addr();
+        assert!(server.base_url().starts_with("https://127.0.0.1:"));
+        let cert_der = server.certificate_der().expect("self-signed cert").to_vec();
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(cert_der))
+            .expect("add root cert");
+        let config = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        let connection = rustls::ClientConnection::new(
+            config,
+            ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let mut tls = rustls::StreamOwned::new(connection, tcp);
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        tls.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.contains("<h1>Secure Apilogue Docs</h1>"));
+
+        let tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        let connection = rustls::ClientConnection::new(
+            Arc::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates({
+                        let mut roots = rustls::RootCertStore::empty();
+                        roots
+                            .add(CertificateDer::from(
+                                server.certificate_der().unwrap().to_vec(),
+                            ))
+                            .unwrap();
+                        roots
+                    })
+                    .with_no_client_auth(),
+            ),
+            ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let mut tls = rustls::StreamOwned::new(connection, tcp);
+        let body = r#"{"collection_id":"col-1","target_kind":"collection","target_id":"col-1","author":"TLS","content":"安全评论"}"#;
+        let request = format!(
+            "POST /api/comments HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        tls.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        tls.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 201 Created"), "{response}");
+        let comment = comment_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("TLS comment submission");
+        assert_eq!(comment.content, "安全评论");
+        server.shutdown();
     }
 }

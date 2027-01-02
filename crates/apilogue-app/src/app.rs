@@ -3959,6 +3959,7 @@ pub struct ApilogueApp {
     pub docs_site_server: Option<crate::docs_site::DocsSiteServer>,
     pub docs_site_url: Option<String>,
     pub docs_site_port_input: Entity<InputState>,
+    pub docs_site_https: bool,
     docs_site_comment_rx: Option<std::sync::mpsc::Receiver<DocCommentData>>,
     /// Import workflow state (Postman Collection or OpenAPI/Swagger source).
     pub import_source: ImportSource,
@@ -7149,6 +7150,7 @@ impl ApilogueApp {
             docs_site_server: None,
             docs_site_url: None,
             docs_site_port_input,
+            docs_site_https: false,
             docs_site_comment_rx: None,
             collection_modal_tab: CollectionModalTab::Scripts,
             collection_pre_script_input,
@@ -11069,14 +11071,24 @@ impl ApilogueApp {
             return;
         }
         let (comment_tx, comment_rx) = mpsc::channel::<DocCommentData>();
-        match crate::docs_site::DocsSiteServer::start_on_port(html, port, Some(comment_tx)) {
+        match crate::docs_site::DocsSiteServer::start_on_port_with_tls(
+            html,
+            port,
+            Some(comment_tx),
+            self.docs_site_https,
+        ) {
             Ok(server) => {
                 let url = server.base_url();
                 self.docs_site_url = Some(url.clone());
                 self.docs_site_server = Some(server);
                 self.docs_site_comment_rx = Some(comment_rx);
+                let scheme_label = if self.docs_site_https {
+                    "HTTPS（自签证书）"
+                } else {
+                    "HTTP"
+                };
                 let message = format!(
-                    "本地文档站已发布：{url}（静态文件：{}，支持浏览器评论提交）",
+                    "本地文档站已发布：{url}（{scheme_label}，静态文件：{}，支持浏览器评论提交）",
                     path.display()
                 );
                 self.docs_feedback = Some((true, message));
@@ -11091,6 +11103,18 @@ impl ApilogueApp {
                 self.push_toast(ToastTone::Error, "本地文档站启动失败", cx);
             }
         }
+        cx.notify();
+    }
+
+    pub fn toggle_docs_site_https(&mut self, cx: &mut Context<Self>) {
+        self.docs_site_https = !self.docs_site_https;
+        let message = if self.docs_site_https {
+            "已开启文档站 HTTPS（自签证书，浏览器需信任例外或继续访问）；重新发布后生效"
+        } else {
+            "已关闭文档站 HTTPS；重新发布后生效"
+        };
+        self.docs_feedback = Some((true, message.to_string()));
+        self.push_toast(ToastTone::Info, message, cx);
         cx.notify();
     }
 

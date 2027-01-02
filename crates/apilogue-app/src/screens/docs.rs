@@ -590,6 +590,22 @@ pub fn collection_docs_modal(
         .child(
             button(
                 &t,
+                if app.docs_site_https {
+                    BtnKind::Primary
+                } else {
+                    BtnKind::Secondary
+                },
+                Some(Ic::Lock),
+                if app.docs_site_https { "HTTPS 自签" } else { "HTTP" },
+                28.,
+                true,
+            )
+            .id("docs-site-https-toggle")
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_docs_site_https(cx))),
+        )
+        .child(
+            button(
+                &t,
                 BtnKind::Secondary,
                 Some(Ic::Globe),
                 if app.docs_site_url.is_some() {
