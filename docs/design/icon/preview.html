@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Apilogue 系统图标 · 验收预览</title>
+<style>
+  body { margin: 0; padding: 32px; font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif; background: #E6EBF2; color: #0F172A; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p.sub { font-size: 13px; color: #5B6B82; margin: 0 0 24px; }
+  .panel { border-radius: 14px; padding: 24px; margin-bottom: 20px; }
+  .panel h2 { font-size: 14px; margin: 0 0 16px; font-weight: 600; }
+  .dark { background: #0B1322; color: #E8EFF9; }
+  .light { background: #F4F6FA; color: #0F172A; }
+  .row { display: flex; align-items: flex-end; gap: 28px; flex-wrap: wrap; }
+  .cell { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+  .cell img { display: block; }
+  .cell .label { font-size: 11px; opacity: .65; font-family: Consolas, monospace; }
+  .bar { margin-top: 24px; display: inline-flex; align-items: center; gap: 10px; padding: 6px 14px; border-radius: 8px; }
+  .dark .bar { background: rgba(148,163,184,.12); }
+  .light .bar { background: rgba(15,23,42,.06); }
+  .bar span { font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>Apilogue 系统图标 · 验收预览</h1>
+<p class="sub">方向 1:终端提示符 &gt;_ · 源文件 docs/design/icon/apilogue-icon.svg · 重新生成:powershell -ExecutionPolicy Bypass -File docs\design\icon\render-icon.ps1</p>
+
+<div class="panel dark">
+  <h2>深色背景(应用 / 深色任务栏)</h2>
+  <div class="row">
+    <div class="cell"><img src="preview/icon-256.png" width="256" height="256"><div class="label">256</div></div>
+    <div class="cell"><img src="preview/icon-128.png" width="128" height="128"><div class="label">128</div></div>
+    <div class="cell"><img src="preview/icon-64.png" width="64" height="64"><div class="label">64</div></div>
+    <div class="cell"><img src="preview/icon-48.png" width="48" height="48"><div class="label">48</div></div>
+    <div class="cell"><img src="preview/icon-32.png" width="32" height="32"><div class="label">32</div></div>
+    <div class="cell"><img src="preview/icon-24.png" width="24" height="24"><div class="label">24</div></div>
+    <div class="cell"><img src="preview/icon-16.png" width="16" height="16"><div class="label">16</div></div>
+  </div>
+  <div class="bar"><img src="preview/icon-16.png" width="16" height="16"><span>任务栏 16px 模拟</span></div>
+</div>
+
+<div class="panel light">
+  <h2>浅色背景(文件资源管理器 / 浅色桌面)</h2>
+  <div class="row">
+    <div class="cell"><img src="preview/icon-256.png" width="256" height="256"><div class="label">256</div></div>
+    <div class="cell"><img src="preview/icon-128.png" width="128" height="128"><div class="label">128</div></div>
+    <div class="cell"><img src="preview/icon-64.png" width="64" height="64"><div class="label">64</div></div>
+    <div class="cell"><img src="preview/icon-48.png" width="48" height="48"><div class="label">48</div></div>
+    <div class="cell"><img src="preview/icon-32.png" width="32" height="32"><div class="label">32</div></div>
+    <div class="cell"><img src="preview/icon-24.png" width="24" height="24"><div class="label">24</div></div>
+    <div class="cell"><img src="preview/icon-16.png" width="16" height="16"><div class="label">16</div></div>
+  </div>
+</div>
+</body>
+</html>
